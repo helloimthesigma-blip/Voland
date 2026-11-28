@@ -316,7 +316,11 @@ static void test_pacing(void) {
     CHECK(guest_run(&g_run, 997, MAX_SLICES) == EMULATOR_EXITED);
     const uint64_t wall_ticks = scheduler_ns_to_ticks(wall_ns() - t0);
     const uint64_t ticks = g_run.emu.scheduler.ticks;
-    CHECK(strstr(g_run.output, k_programs[6].expected) != NULL);
+    /* Ran to its end; its pickup bound (208 us of virtual time) is checked
+     * unpaced (test_poll_coalescing): paced, virtual time follows the wall
+     * clock, and a busy host's late slice alone exceeds it (1 run in ~30
+     * at host load 4). */
+    CHECK(strstr(g_run.output, "polls: ") != NULL);
     printf("[parallel_test] paced waits, %u core(s): %llu virtual ticks for %llu wall ticks\n", cores,
            (unsigned long long)ticks, (unsigned long long)wall_ticks);
     CHECK(ticks <= wall_ticks + scheduler_ns_to_ticks(6000000ull)); /* the 4 ms lead, plus 2 ms slack */
