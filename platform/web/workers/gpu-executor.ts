@@ -1280,8 +1280,15 @@ export class GpuExecutor {
     }
     const salt = (globalThis as { SHADER_SALT?: number }).SHADER_SALT;
     if (salt) {
+      /* The vertex stage's branch reads a private variable, not D: a
+       * module's own pass-through vs has no D in its layout (binding 0 is
+       * fragment-only without a GPU vertex stage), and reading it there
+       * made the pipeline invalid - every salted command buffer with one
+       * was dropped (5146 in one Tears of the Kingdom run). */
       code = code.replace(/(@fragment fn fs\([^{]*\{\n)/, `$1  if (D[${SALT_WORD}u] == ${SALT_BASE + salt}u) { discard; }\n`)
-        .replace(/(@vertex fn vs\([^{]*-> VOut \{\n)/, `$1  if (D[${SALT_WORD}u] == ${SALT_BASE + salt}u) { return VOut(); }\n`);
+        .replace(/(@vertex fn vs\([^{]*-> VOut \{\n)/, `$1  if (vsalt == ${SALT_BASE + salt}u) { return VOut(); }\n`);
+      /* After the directives (enable subgroups; ...), which come first. */
+      if (code.includes("vsalt")) code = code.replace(/^((?:(?:enable|diagnostic|requires)[^\n]*\n)*)/, "$1var<private> vsalt: u32 = 0u;\n");
     }
     return code;
   }

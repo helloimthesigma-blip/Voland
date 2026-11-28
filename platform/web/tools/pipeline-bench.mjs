@@ -79,7 +79,9 @@ async function benchInPage({ last, skip, only, replace, salt, parallel }) {
   const salted = (code) =>
     salt > 0
       ? code.replace(/(@fragment fn fs\([^{]*\{\n)/, `$1  if (D[${DRAW_FLAGS_WORD}u] == ${SALT_BASE + salt}u) { discard; }\n`)
-        .replace(/(@vertex fn vs\([^{]*-> VOut \{\n)/, `$1  if (D[${DRAW_FLAGS_WORD}u] == ${SALT_BASE + salt}u) { return VOut(); }\n`)
+        .replace(/(@vertex fn vs\([^{]*-> VOut \{\n)/, `$1  if (vsalt == ${SALT_BASE + salt}u) { return VOut(); }\n`)
+        /* not D: a pass-through vs has none (workers/gpu-executor.ts); after the directives */
+        .replace(/^((?:(?:enable|diagnostic|requires)[^\n]*\n)*)/, "$1var<private> vsalt: u32 = 0u;\n")
       : code;
   const root = await navigator.storage.getDirectory();
   let dir;
