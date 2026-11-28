@@ -284,6 +284,10 @@ static uint64_t wall_ns(void) {
 
 /* Longer than the polls program's 11 ms of sleeps with room to spare. */
 #define PACED_BURST_MS 60u
+/* The paced run lasts a few ms of wall time: a busy host's one late
+ * slice is a large share of that, so the keep-up check allows this much
+ * on top of its ratio (it failed 1 run in 3 at host load 4). */
+#define PACED_SLACK_NS 2000000ull
 
 static void test_pacing(void) {
   for (uint32_t cores = 0; cores <= 3; cores += 3) {
@@ -298,7 +302,8 @@ static void test_pacing(void) {
       CHECK(status == EMULATOR_EXITED && strstr(g_run.output, k_programs[3].expected) != NULL);
       printf("[parallel_test] pacing %s, %u core(s): %llu virtual ticks for %llu wall ticks\n", paced ? "on" : "off",
              cores, (unsigned long long)ticks, (unsigned long long)wall_ticks);
-      if (paced) CHECK(ticks * 10u >= wall_ticks * 8u); /* keeps up (the first slice sets the origin) */
+      /* keeps up (the first slice sets the origin) */
+      if (paced) CHECK((ticks + scheduler_ns_to_ticks(PACED_SLACK_NS)) * 10u >= wall_ticks * 8u);
       guest_shutdown(&g_run);
     }
     /* Waiting is paced too: a program that sleeps 11 ms must not race
