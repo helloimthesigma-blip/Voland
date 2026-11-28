@@ -607,7 +607,13 @@ static const char *const k_prelude[] = {
  * per row and column rather than per texel, one exit, the slice blend
  * only where the texture can be 3D (`planar` rules it out), and no
  * filtering in the shader beside a hardware sampler (`hw`) unless a
- * sample compares depth (`shadowed`), which that sampler cannot. */
+ * sample compares depth (`shadowed`), which that sampler cannot.
+ * Since then the helpers are a small share (Tears of the Kingdom, Lookout
+ * Landing's 869 pipelines, cold, tools/pipeline-bench.mjs --sub,
+ * 2026-11-28): no cube branch, no lod helper or no swizzle each saved
+ * 0-1%, nearest-only shader filtering 7%, all three 5%. Stubbing every
+ * sample (--stub-textures) saved 45%, but by folding away the game's own
+ * math on the texels, not the helpers. */
 static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool hw, bool planar, bool shadowed) {
   const char *type = sample_type == WGSL_SAMPLE_UINT ? "u32" : (sample_type == WGSL_SAMPLE_SINT ? "i32" : "f32");
   const char *conv = sample_type == WGSL_SAMPLE_UINT ? "v" : "bitcast<vec4<u32>>(v)";
