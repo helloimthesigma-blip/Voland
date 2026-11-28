@@ -24,6 +24,12 @@
  *     [--top N]       rows printed (default 20)
  *     [--dump DIR]    the WGSL of the printed rows, as DIR/<hash>.wgsl
  *     [--software]    SwiftShader instead of the hardware adapter
+ *     [--stub-textures]  every texture sample returns zeros (the
+ *                     tN_sample2 helpers' bodies dropped): how much of the
+ *                     compile time the sampling helpers are, at most
+ *     [--sub REGEX TEXT]  every shader's text with REGEX (global, multiline)
+ *                     replaced by TEXT ($1.. as String.replace), to time a
+ *                     change to the translator's output (repeatable)
  *
  * A profile the game registered its service worker in fails at page.goto
  * (net::ERR_FAILED): bench a copy of the profile with its
@@ -44,7 +50,7 @@ const BENCH_TIMEOUT_MS = 3_600_000;
 
 function parseArgs(argv) {
   const opts = {
-    userDataDir: "", port: PROFILE_PORT, last: 0, skip: 0, only: "", replace: {}, salt: 0, parallel: 1, top: 20, dump: "", software: false,
+    userDataDir: "", port: PROFILE_PORT, last: 0, skip: 0, only: "", replace: {}, salt: 0, parallel: 1, top: 20, dump: "", software: false, stubTextures: false, subs: [],
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -62,6 +68,8 @@ function parseArgs(argv) {
     else if (a === "--top") opts.top = Number(next());
     else if (a === "--dump") opts.dump = next();
     else if (a === "--software") opts.software = true;
+    else if (a === "--stub-textures") opts.stubTextures = true;
+    else if (a === "--sub") opts.subs = [...opts.subs, [next(), next()]];
     else throw new Error(`unknown argument ${a}`);
   }
   if (!opts.userDataDir) throw new Error("--user-data-dir DIR is required");
@@ -69,20 +77,35 @@ function parseArgs(argv) {
 }
 
 /** Runs in the page: every cache file's pipelines, built and timed. */
-async function benchInPage({ last, skip, only, replace, salt, parallel }) {
+async function benchInPage({ last, skip, only, replace, salt, parallel, stubTextures, subs }) {
   /* As the executor's (workers/gpu-executor.ts pipelineDescriptor), with
    * the bind-group layout left to the shader: the layout costs nothing to
    * build, and blending and stencil are not shader work. */
   const VERTEX_HEADER_BYTES = 16; /* bindings/gpu-records.ts */
   const DRAW_FLAGS_WORD = 1; /* core/gpu/wgsl.h WGSL_DRAW_FLAGS: a few low bits, never a salt */
   const SALT_BASE = 0x5a000000;
-  const salted = (code) =>
-    salt > 0
+  /* --stub-textures: each `fn tN_sample2(...) -> vec4<u32> {` body becomes `return vec4<u32>(0u);`. */
+  const stubbed = (code) => {
+    const head = /^fn t\d+_sample2\(.*\) -> vec4<u32> \{\n/gm;
+    let out = "", at = 0, m;
+    while ((m = head.exec(code)) !== null) {
+      let depth = 1, end = m.index + m[0].length;
+      for (; depth > 0; end++) depth += code[end] === "{" ? 1 : code[end] === "}" ? -1 : 0;
+      out += `${code.slice(at, m.index + m[0].length)}  return vec4<u32>(0u);\n}`;
+      at = end;
+      head.lastIndex = end;
+    }
+    return out + code.slice(at);
+  };
+  const salted = (text) => {
+    const code = subs.reduce((c, [re, to]) => c.replace(new RegExp(re, "gm"), to), stubTextures ? stubbed(text) : text);
+    return salt > 0
       ? code.replace(/(@fragment fn fs\([^{]*\{\n)/, `$1  if (D[${DRAW_FLAGS_WORD}u] == ${SALT_BASE + salt}u) { discard; }\n`)
         .replace(/(@vertex fn vs\([^{]*-> VOut \{\n)/, `$1  if (vsalt == ${SALT_BASE + salt}u) { return VOut(); }\n`)
         /* not D: a pass-through vs has none (workers/gpu-executor.ts); after the directives */
         .replace(/^((?:(?:enable|diagnostic|requires)[^\n]*\n)*)/, "$1var<private> vsalt: u32 = 0u;\n")
       : code;
+  };
   const root = await navigator.storage.getDirectory();
   let dir;
   try {
@@ -195,7 +218,7 @@ async function main() {
     await page.route("**/*", (route) => route.fulfill({ contentType: "text/html", body: "<!doctype html><title>pipeline bench</title>" }));
     await page.goto(`http://localhost:${opts.port}/`);
     const result = await page.evaluate(benchInPage, {
-      last: opts.last, skip: opts.skip, only: opts.only, replace: opts.replace, salt: opts.salt, parallel: opts.parallel,
+      last: opts.last, skip: opts.skip, only: opts.only, replace: opts.replace, salt: opts.salt, parallel: opts.parallel, stubTextures: opts.stubTextures, subs: opts.subs,
     });
     if (result.error) throw new Error(result.error);
     for (const file of result.files) {
