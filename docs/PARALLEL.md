@@ -466,6 +466,15 @@ Tears of the Kingdom, native interpreter, three cores, 300k slices
 | Affinity enforced (default) | ~410 | ~9 of 12 |
 | Free | ~2930 (~24 per virtual second) | 3 of 9 |
 
+In the browser after the multicore crash fix (Mac mini, Lookout Landing,
+2026-11-28, three alternating pairs each): free placement on three cores
+13.32 fps against 13.42 (no change, no crash in 6 runs); on four cores
+10.5-11.2 against 13.1-14.2, with 400-680 ms frames. With four the cores
+ran ~57% and idled ~37% each (three: ~73% and ~21%): the guest's work
+does not spread further, and a fourth busy host thread competes with the
+GPU thread and Chrome for the mini's four performance cores. Tears of the
+Kingdom is bound by each core's speed, not by placement.
+
 ## Diagnostics for the multicore crash (fixed 2026-11-20)
 
 **Resolution.** The crash was a kernel bug, not a race in the scheduler or
