@@ -348,6 +348,15 @@ a save state 7.92 M ticks/s, 24.7 fps sliced vs 9.49 M, 29.6 fps free
 worse. 60 s of Silksong at the default pacing: steady 40-45 fps, no gaps.
 Save states load across sessions in either mode.
 
+Tried and dropped (2026-11-28): idle cores spinning up to 50 us on a
+wake counter, without the kernel lock, before sleeping on `core_cv`, so
+a thread another core wakes is picked without a host thread wake-up.
+Tears of the Kingdom's cores idle ~21% each, mostly between job-system
+forks and joins. Lookout Landing, 4 alternating pairs: 13.47 fps against
+13.83 without (a first 3-pair run that showed +5% was noise); Super Mario
+Odyssey running in Tostarena 49.9 against 50.5 (3/3 pairs lost: the
+spinning cores take host time from its one busy thread).
+
 ## Affinity in the browser (fixed 2026-10-29)
 
 Until 2026-10-29 the web build enforced no thread affinity at all. The
