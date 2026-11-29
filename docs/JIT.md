@@ -824,6 +824,15 @@ the same period), not specification guarantees.
   modules, three cores compiled three copies of every region and
   exhausted it under Node. Identical bytes per core fixed that, because
   V8 shares identical modules.
+- **Cold code is not what the front end pays for.** "Followers" (an
+  access through a base register an earlier access of the block used,
+  unchanged since, checks the translation cache and takes the slow path
+  on a miss, without a walk and refill of its own) made Tears of the
+  Kingdom's modules 7% smaller (loads and stores 198 -> 173 B), yet
+  Lookout Landing ran 14.02 against 13.89 fps and Super Mario Odyssey
+  running 49.54 against 49.53 (3 pairs each, 2026-11-28): the walk only
+  runs on a miss, and V8 lays such branches out of the hot path. Only
+  code that runs counts; removed, not kept.
 - **Small functions are not inlined across calls.** A shared softmmu
   walk function (one call per access) made modules smaller, but
   memory-heavy loops ran 20–90% slower in `tests/jit_bench.c`. The walk
