@@ -81,8 +81,31 @@ const READBACK_WAIT_MS = 10000;
 const POLL_MS = 4;
 /* Until the core turns GPU mode on, the stream header is all zeroes. */
 const STREAM_IDLE_POLL_MS = 50;
-/* Longest the stream loop runs without yielding to the message queue. */
-const STREAM_BUSY_YIELD_MS = 500;
+/* Longest the stream loop runs without yielding to the event loop
+ * (?busyyield=N overrides): the worker's requestAnimationFrame ticks -
+ * the frame pacer's refreshes - only run between tasks. At the 500 ms it
+ * was, a stream that never drained kept them waiting: Mario Kart 8
+ * Deluxe's races measured a refresh of 18.6-22.9 ms, and frames the game
+ * made in time were shown a refresh late. */
+const STREAM_BUSY_YIELD_MS = 4;
+let streamBusyYieldMs = STREAM_BUSY_YIELD_MS;
+
+/* A yield with no timer clamp (setTimeout(0) waits 4 ms once timers nest):
+ * a message to ourselves on a private channel, as cpu.worker.ts does. It
+ * carries no data (§6: a scheduling signal only). */
+const yieldChannel = new MessageChannel();
+let yieldResume: (() => void) | null = null;
+yieldChannel.port1.onmessage = () => {
+  const resume = yieldResume;
+  yieldResume = null;
+  resume?.();
+};
+function yieldTask(): Promise<void> {
+  return new Promise((resolve) => {
+    yieldResume = resolve;
+    yieldChannel.port2.postMessage(null);
+  });
+}
 const OPTIONAL_FEATURES: readonly GPUFeatureName[] = [
   "rg11b10ufloat-renderable", "depth32float-stencil8", "float32-filterable", "float32-blendable",
   "texture-compression-bc", "texture-compression-astc", "depth-clip-control",
@@ -494,13 +517,20 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
         }
       }
       read += size;
+      const busy = performance.now() - yielded > streamBusyYieldMs;
       /* The producer learns of the space a few records at a time: a BigInt
        * and a notify per record were a GPU-worker cost of their own. */
-      if (++unpublished >= READ_PUBLISH_RECORDS || read >= write) {
+      if (++unpublished >= READ_PUBLISH_RECORDS || read >= write || busy) {
         Atomics.store(wide, OFF_READ / 8, BigInt(read));
         Atomics.add(words, OFF_READ_SIGNAL / 4, 1);
         Atomics.notify(words, OFF_READ_SIGNAL / 4);
         unpublished = 0;
+      }
+      if (busy && read < write) { /* a refresh may be due: let its tick run */
+        const yieldBegan = performance.now();
+        await yieldTask();
+        yielded = performance.now();
+        times.yielded += yielded - yieldBegan;
       }
     }
     const flushBegan = performance.now();
@@ -513,11 +543,11 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
       await waitForChange(words, OFF_WRITE_SIGNAL / 4, seen);
       yielded = performance.now();
       times.idle += yielded - idleBegan;
-    } else if (performance.now() - yielded > STREAM_BUSY_YIELD_MS) {
-      /* An unpaced guest keeps the ring full and this loop never waits;
-       * let queued messages (debug-dump-targets) run now and then. */
+    } else if (performance.now() - yielded > streamBusyYieldMs) {
+      /* An unpaced guest keeps the ring full and this loop never waits:
+       * let refresh ticks and queued messages (debug-dump-targets) run. */
       const yieldBegan = performance.now();
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await yieldTask();
       yielded = performance.now();
       times.yielded += yielded - yieldBegan;
     }
@@ -773,6 +803,7 @@ self.addEventListener("message", (event: MessageEvent<MainToGPUMessage>) => {
     if (event.data.noWriteStaging) (globalThis as { NO_WRITE_STAGING?: boolean }).NO_WRITE_STAGING = true;
     lookAhead = !event.data.noLookAhead;
     framePace = event.data.framePace;
+    if (event.data.busyYieldMs > 0) streamBusyYieldMs = event.data.busyYieldMs;
     if (event.data.skipBuilding) (globalThis as { SKIP_BUILDING?: number }).SKIP_BUILDING = event.data.skipBuilding;
     if (event.data.shaderSalt) {
       (globalThis as { SHADER_SALT?: number }).SHADER_SALT = event.data.shaderSalt;

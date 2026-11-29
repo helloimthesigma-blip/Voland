@@ -291,6 +291,7 @@ async function boot(): Promise<BootResult | null> {
             noLookAhead: new URLSearchParams(location.search).get("lookahead") === "0",
             skipBuilding: Number(new URLSearchParams(location.search).get("skipbuilding") ?? DEFAULT_SKIP_BUILDING) || 0,
             shaderSalt: Number(new URLSearchParams(location.search).get("shadersalt")) || 0,
+            busyYieldMs: Number(new URLSearchParams(location.search).get("busyyield")) || 0,
             framePace: new URLSearchParams(location.search).get("framepace") !== "0" } satisfies MainToGPUMessage,
           [offscreen],
         );

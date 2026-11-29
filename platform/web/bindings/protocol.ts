@@ -236,6 +236,9 @@ export type MainToGPUMessage =
        * the GPU's compiler and the persistent shader cache stays out of
        * it - a title's first visit to each scene, as often as wanted. */
       readonly shaderSalt: number;
+      /* ?busyyield=N (ms; 0 = the default): longest the GPU worker's stream
+       * loop runs before yielding to its event loop (refresh ticks). */
+      readonly busyYieldMs: number;
       /* Guest frames reach the screen on an even cadence (gpu.worker.ts
        * FramePacer); ?framepace=0: at the first refresh after each is drawn. */
       readonly framePace: boolean;
