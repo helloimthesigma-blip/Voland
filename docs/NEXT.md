@@ -65,8 +65,14 @@ roughly 3x.
    already used, through a copy, and a copy cannot be recorded inside a
    render pass. On a tile-based GPU each split stores the attachments and
    loads them again; for the 1280x720 G-buffer (six RG11B10 targets and
-   depth) that is ~25 MB a split. The idea: write such a page to a fresh
-   place and point the later draws there instead of splitting the pass.
+   depth) that is ~25 MB a split. The idea was to write such a page to a
+   fresh place and point the later draws there instead of splitting the
+   pass. **Upper bound measured, no gain (2026-11-29):** a throwaway build
+   wrote those pages in place, with no split and the wrong order. Mini,
+   two alternating rounds, three measures each: frames shown 55.8 and
+   56.1/s against 56.1, fps 58.4 and 57.8 against 58.4, late ticks the
+   same. The timed pass sum fell ~12%, but none of it reached the screen.
+   Not worth building.
 
 Measure with: `~/WORKSPACE/bot2-work/mk8web/race.sh` (serial is
 deterministic; `CORES=3` for multicore, but multicore runs differ run to
