@@ -2009,6 +2009,38 @@ void emulator_dump_threads(Emulator *emulator, bool backtrace) {
              (unsigned long long)pc, th->last_core,
              th->thread.preferred_core, (unsigned long long)th->core_mask, (unsigned long long)th->last_run,
              (unsigned long long)th->cycles_run, (unsigned long long)(th->run_ns / EMULATOR_NS_PER_MS));
+    {
+      /* What it waited on since the last dump (Sched_Thread.waited), in ms. */
+      static const char *const k_wait[WAIT_KINDS] = {"none", "sleep", "sync", "lock", "cond", "address", "off-core"};
+      const double ticks_per_ms = (double)scheduler_ns_to_ticks(EMULATOR_NS_PER_MS);
+      char line[1024];
+      int n = 0;
+      for (uint32_t k = 1; k < WAIT_KINDS && n >= 0 && (size_t)n < sizeof(line); k++) {
+        if (!th->waited[k]) continue;
+        n += snprintf(line + n, sizeof(line) - (size_t)n, " %s %.0f (%u)", k_wait[k], (double)th->waited[k] / ticks_per_ms,
+                      th->waits[k]);
+      }
+      for (uint32_t h = 0; h < SCHEDULER_WAITED_HANDLES && n >= 0 && (size_t)n < sizeof(line); h++) {
+        if (!th->waited_handle_ticks[h]) continue;
+        n += snprintf(line + n, sizeof(line) - (size_t)n, "%s 0x%x %.0f", h ? "," : "; sync on", th->waited_handle[h],
+                      (double)th->waited_handle_ticks[h] / ticks_per_ms);
+      }
+      for (uint32_t h = 0; h < SCHEDULER_WAITED_HANDLES && n >= 0 && (size_t)n < sizeof(line); h++) {
+        if (!th->waited_lock_count[h]) continue;
+        n += snprintf(line + n, sizeof(line) - (size_t)n, "%s 0x%llx %.0f (%u)", h ? "," : "; locks",
+                      (unsigned long long)th->waited_lock[h], (double)th->waited_lock_ticks[h] / ticks_per_ms,
+                      th->waited_lock_count[h]);
+      }
+      if (n > 0) log_warn("[threads]   waited (ms, waits):%s", line);
+      Sched_Thread *reset = &emulator->scheduler.threads[i];
+      memset(reset->waited, 0, sizeof(reset->waited));
+      memset(reset->waits, 0, sizeof(reset->waits));
+      memset(reset->waited_lock, 0, sizeof(reset->waited_lock));
+      memset(reset->waited_lock_ticks, 0, sizeof(reset->waited_lock_ticks));
+      memset(reset->waited_lock_count, 0, sizeof(reset->waited_lock_count));
+      memset(reset->waited_handle, 0, sizeof(reset->waited_handle));
+      memset(reset->waited_handle_ticks, 0, sizeof(reset->waited_handle_ticks));
+    }
     if (th->budget_runs || th->other_runs) { /* VOLAND_PC_HIST */
       char line[512];
       int n = snprintf(line, sizeof(line), "%llu budget-ended runs, %llu others; blocks:",

@@ -51,7 +51,11 @@ typedef enum Wait_Kind {
   WAIT_ADDRESS,        /* WaitForAddress */
   WAIT_OFF_CORE,       /* SetThreadActivity(Paused) on a thread running on another core
                         * (parallel mode): until it leaves the core. wait_address = its index. */
+  WAIT_KINDS
 } Wait_Kind;
+
+/* WaitSynchronization handles a thread's wait accounting keeps apart. */
+#define SCHEDULER_WAITED_HANDLES 8u
 
 /* Blocks per thread VOLAND_PC_HIST keeps (heavy hitters: Misra-Gries). */
 #define SCHEDULER_PC_HIST_BLOCKS 16u
@@ -91,6 +95,17 @@ typedef struct Sched_Thread {
    * heaviest 256-byte guest code blocks among their stop PCs (an unbiased
    * sample of what the thread executes), and runs ended otherwise. */
   uint64_t budget_runs, other_runs;
+  /* Diagnostics: virtual ticks spent waiting since the last [threads]
+   * dump, by kind, and WaitSynchronization's by its first handle (the
+   * first SCHEDULER_WAITED_HANDLES seen) - what a thread waits on. */
+  uint64_t wait_began;
+  uint64_t waited[WAIT_KINDS];
+  uint32_t waits[WAIT_KINDS];
+  uint64_t waited_lock[SCHEDULER_WAITED_HANDLES]; /* ArbitrateLock's mutex words, likewise */
+  uint64_t waited_lock_ticks[SCHEDULER_WAITED_HANDLES];
+  uint32_t waited_lock_count[SCHEDULER_WAITED_HANDLES];
+  uint32_t waited_handle[SCHEDULER_WAITED_HANDLES];
+  uint64_t waited_handle_ticks[SCHEDULER_WAITED_HANDLES];
   uint64_t hist_block[SCHEDULER_PC_HIST_BLOCKS];
   uint64_t hist_hits[SCHEDULER_PC_HIST_BLOCKS];
 } Sched_Thread;

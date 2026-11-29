@@ -164,6 +164,7 @@ Sched_Thread *scheduler_thread_by_state(Scheduler *sched, const CPU_State *state
 }
 
 void scheduler_block(Scheduler *sched, Sched_Thread *thread, Wait_Kind kind, uint64_t timeout_ns) {
+  thread->wait_began = sched->ticks;
   thread->state = THREAD_STATE_WAITING;
   thread->wait = kind;
   thread->wait_sequence = ++sched->wait_counter;
@@ -238,7 +239,40 @@ uint32_t scheduler_stop_runs(Scheduler *sched) {
   return asked;
 }
 
+/* Wait accounting (Sched_Thread.waited): the wait ending now. */
+static void note_wait(const Scheduler *sched, Sched_Thread *thread) {
+  if (thread->wait >= WAIT_KINDS || sched->ticks < thread->wait_began) return;
+  const uint64_t ticks = sched->ticks - thread->wait_began;
+  thread->waited[thread->wait] += ticks;
+  thread->waits[thread->wait]++;
+  if (thread->wait == WAIT_ARBITER_LOCK) { /* the word, or a free slot, or the least waited on gives way */
+    uint32_t slot = SCHEDULER_WAITED_HANDLES;
+    for (uint32_t i = 0; i < SCHEDULER_WAITED_HANDLES && slot == SCHEDULER_WAITED_HANDLES; i++)
+      if (thread->waited_lock[i] == thread->wait_address || thread->waited_lock_count[i] == 0) slot = i;
+    if (slot == SCHEDULER_WAITED_HANDLES) {
+      slot = 0;
+      for (uint32_t i = 1; i < SCHEDULER_WAITED_HANDLES; i++)
+        if (thread->waited_lock_ticks[i] < thread->waited_lock_ticks[slot]) slot = i;
+      thread->waited_lock_ticks[slot] = 0;
+      thread->waited_lock_count[slot] = 0;
+    }
+    thread->waited_lock[slot] = thread->wait_address;
+    thread->waited_lock_ticks[slot] += ticks;
+    thread->waited_lock_count[slot]++;
+    return;
+  }
+  if (thread->wait != WAIT_SYNCHRONIZATION || !thread->wait_handle_count) return;
+  const uint32_t handle = thread->wait_handles[0];
+  for (uint32_t i = 0; i < SCHEDULER_WAITED_HANDLES; i++) {
+    if (thread->waited_handle[i] != handle && thread->waited_handle[i] != 0) continue;
+    thread->waited_handle[i] = handle;
+    thread->waited_handle_ticks[i] += ticks;
+    return;
+  }
+}
+
 void scheduler_wake(Scheduler *sched, Sched_Thread *thread, uint32_t result) {
+  note_wait(sched, thread);
   forget_coalescing(sched, thread);
   thread->state = THREAD_STATE_RUNNABLE;
   thread->wait = WAIT_NONE;

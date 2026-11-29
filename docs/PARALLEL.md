@@ -771,6 +771,16 @@ installed them (every wasm thread has its own table). So:
 
 ## Measuring
 
+What each guest thread waits on: the `[threads]` dump (perf.mjs drive
+`threads`, `--log-match "\[threads\]"`) prints per thread the virtual
+milliseconds and number of waits since the last dump by kind, the
+WaitSynchronization handles and the ArbitrateLock mutex words most waited
+on (`Sched_Thread.waited`, reset by each dump). Mario Kart 8 Deluxe in a
+race (2026-11-28): the main thread's waits are ~60 a second on one mutex
+of ~11.6 ms each - the frame gate - so in virtual time its frame's work is
+~5 ms, which the JIT runs in ~13 ms of host time: it is bound by its own
+code's speed, not by its workers or by lock hand-offs.
+
 On a busy machine, wall time says little: the cores compete with
 everything else. `voland-cli --host-cores N` therefore ends with the
 scheduler's own account:
