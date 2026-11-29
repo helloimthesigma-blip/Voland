@@ -353,14 +353,16 @@ broadcast so another idle core takes it over, whenever it does anything
 else: running a thread, the idle step, or waiting for work that only
 another core may run.
 
-Measured on the mini, three browser pairs each, against the old wait:
+Measured on the mini, three alternating browser pairs each, against the old
+wait (re-checked 2026-11-29; an earlier Mario Kart pair was taken
+against a stale build):
 
 | Scene | Old wait | One pacer |
 |---|---|---|
-| Super Mario Odyssey, Tostarena | 50.4-50.9 fps | 51.6-52.7 fps (3 of 3) |
+| Super Mario Odyssey, Tostarena | 50.5-51.0 fps | 51.7-52.7 fps (3 of 3) |
 | Vsync lateness there | avg 8 ms, 70-75% over 2 ms | avg 0.4 ms |
-| Mario Kart 8 Deluxe race | 58.2 fps, 56.2 shown/s | 58.2 fps, 56.7 shown/s |
-| The Legend of Zelda: Tears of the Kingdom, Lookout Landing | 13.9 fps | 13.7 fps (level: 13.85 vs 13.97 in the first A/B) |
+| Mario Kart 8 Deluxe race | 58.2 fps, 56.7 shown/s | 58.2 fps, 56.8 shown/s (level) |
+| The Legend of Zelda: Tears of the Kingdom, Lookout Landing | 12.9-14.4 fps, mean 13.7 | 13.4-15.1 fps, mean 14.1 (level: runs spread 12-15) |
 
 The first version had every idle core pacing. It was a little faster in
 Tostarena (52.0-53.1 fps), but Mario Kart 8 Deluxe showed fewer frames
