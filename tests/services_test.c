@@ -362,6 +362,16 @@ static void test_vi(void) {
   r = call(display, 5202, &policy, sizeof(policy), NULL);
   CHECK(r.copy_count == 1);
   CHECK(vi_next_wake(&g_emu.vi) == g_emu.vi.next_vsync_ticks);
+
+  /* A late update keeps the 60 Hz grid: the next vsync is a period after
+   * the one due, not after the update. Vsyncs missed whole are skipped. */
+  {
+    const uint64_t due = g_emu.vi.next_vsync_ticks;
+    vi_update(&g_emu.vi, &g_emu.hle, due + VI_TICKS_PER_VSYNC / 8u);
+    CHECK(g_emu.vi.next_vsync_ticks == due + VI_TICKS_PER_VSYNC);
+    vi_update(&g_emu.vi, &g_emu.hle, due + 3u * VI_TICKS_PER_VSYNC + 1u);
+    CHECK(g_emu.vi.next_vsync_ticks == due + 4u * VI_TICKS_PER_VSYNC);
+  }
 }
 
 /* ------------------------------------------------------------------ */

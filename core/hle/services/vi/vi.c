@@ -424,7 +424,14 @@ static void present_layer(Vi_State *s, HLE_Context *c, Vi_Layer *layer) {
 
 void vi_update(Vi_State *s, HLE_Context *c, uint64_t now_ticks) {
   if (now_ticks < s->next_vsync_ticks) return;
-  s->next_vsync_ticks = now_ticks + VI_TICKS_PER_VSYNC;
+  /* The next vsync is on the 60 Hz grid, not a period after this update:
+   * devices are updated when a core gets to it, and a core busy in a long
+   * slice gets to it late, so "now + period" stretched every frame by that
+   * lateness (Mario Kart 8 Deluxe's races: 18.4 ms frames; on the grid
+   * 58.6 fps against 57.2, three of three browser pairs). Vsyncs missed
+   * whole are skipped, as on a display. */
+  const uint64_t late = now_ticks - s->next_vsync_ticks;
+  s->next_vsync_ticks += (late / VI_TICKS_PER_VSYNC + 1u) * VI_TICKS_PER_VSYNC;
   for (uint32_t i = 0; i < VI_MAX_LAYERS; i++) {
     if (s->layers[i].used) present_layer(s, c, &s->layers[i]);
   }
