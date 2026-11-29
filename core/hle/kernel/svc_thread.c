@@ -488,7 +488,7 @@ void hle_svc_signal_process_wide_key(HLE_Context *c, CPU_State *s) {
       continue;
     }
     scheduler_note_sync(c->scheduler, t, SYNC_COND_TO_LOCK, t->mutex_address, value);
-    t->wait = WAIT_ARBITER_LOCK; /* now waiting for the mutex, forever */
+    scheduler_rewait(c->scheduler, t, WAIT_ARBITER_LOCK); /* now waiting for the mutex, forever */
     t->wait_address = t->mutex_address;
     t->wake_at = SCHEDULER_WAIT_FOREVER;
   }

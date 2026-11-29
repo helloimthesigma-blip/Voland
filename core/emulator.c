@@ -2027,7 +2027,7 @@ void emulator_dump_threads(Emulator *emulator, bool backtrace) {
       }
       for (uint32_t h = 0; h < SCHEDULER_WAITED_HANDLES && n >= 0 && (size_t)n < sizeof(line); h++) {
         if (!th->waited_lock_count[h]) continue;
-        n += snprintf(line + n, sizeof(line) - (size_t)n, "%s 0x%llx %.0f (%u)", h ? "," : "; locks",
+        n += snprintf(line + n, sizeof(line) - (size_t)n, "%s 0x%llx %.0f (%u)", h ? "," : "; on words",
                       (unsigned long long)th->waited_lock[h], (double)th->waited_lock_ticks[h] / ticks_per_ms,
                       th->waited_lock_count[h]);
       }

@@ -245,7 +245,9 @@ static void note_wait(const Scheduler *sched, Sched_Thread *thread) {
   const uint64_t ticks = sched->ticks - thread->wait_began;
   thread->waited[thread->wait] += ticks;
   thread->waits[thread->wait]++;
-  if (thread->wait == WAIT_ARBITER_LOCK) { /* the word, or a free slot, or the least waited on gives way */
+  /* Mutex words and condition variable keys, by address: the word, or a
+   * free slot, or the least waited on gives way. */
+  if (thread->wait == WAIT_ARBITER_LOCK || thread->wait == WAIT_CONDITION) {
     uint32_t slot = SCHEDULER_WAITED_HANDLES;
     for (uint32_t i = 0; i < SCHEDULER_WAITED_HANDLES && slot == SCHEDULER_WAITED_HANDLES; i++)
       if (thread->waited_lock[i] == thread->wait_address || thread->waited_lock_count[i] == 0) slot = i;
@@ -269,6 +271,12 @@ static void note_wait(const Scheduler *sched, Sched_Thread *thread) {
     thread->waited_handle_ticks[i] += ticks;
     return;
   }
+}
+
+void scheduler_rewait(Scheduler *sched, Sched_Thread *thread, Wait_Kind kind) {
+  note_wait(sched, thread);
+  thread->wait = kind;
+  thread->wait_began = sched->ticks;
 }
 
 void scheduler_wake(Scheduler *sched, Sched_Thread *thread, uint32_t result) {

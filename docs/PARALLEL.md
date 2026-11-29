@@ -774,12 +774,19 @@ installed them (every wasm thread has its own table). So:
 What each guest thread waits on: the `[threads]` dump (perf.mjs drive
 `threads`, `--log-match "\[threads\]"`) prints per thread the virtual
 milliseconds and number of waits since the last dump by kind, the
-WaitSynchronization handles and the ArbitrateLock mutex words most waited
-on (`Sched_Thread.waited`, reset by each dump). Mario Kart 8 Deluxe in a
-race (2026-11-28): the main thread's waits are ~60 a second on one mutex
-of ~11.6 ms each - the frame gate - so in virtual time its frame's work is
-~5 ms, which the JIT runs in ~13 ms of host time: it is bound by its own
-code's speed, not by its workers or by lock hand-offs.
+WaitSynchronization handles and the mutex words and condition variable
+keys most waited on ("on words"; `Sched_Thread.waited`, reset by each
+dump). A condition variable's waiter that SignalProcessWideKey moves on to
+its contended mutex closes its condvar wait there and starts a lock wait
+(`scheduler_rewait`); until 2026-11-29 the whole wait was counted as the
+mutex's, so the Mario Kart 8 Deluxe reading below (2026-11-28: the main
+thread's waits ~60 a second on one "mutex" of ~11.6 ms each - the frame
+gate - so ~5 ms of frame work in virtual time, run by the JIT in ~13 ms
+of host time) was a condition variable wait. Super Mario Odyssey's
+Tostarena (2026-11-29) showed what such a wait can hide: its main thread
+waited ~16 ms every other frame on a condition variable whose signaller,
+an SDK thread, was waiting for the binder's buffer-release event (vi's
+GetNativeHandle) - for vsyncs handled late (see "Idle cores keep time").
 
 On a busy machine, wall time says little: the cores compete with
 everything else. `voland-cli --host-cores N` therefore ends with the

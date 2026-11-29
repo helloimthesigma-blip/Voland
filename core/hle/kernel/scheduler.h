@@ -101,7 +101,7 @@ typedef struct Sched_Thread {
   uint64_t wait_began;
   uint64_t waited[WAIT_KINDS];
   uint32_t waits[WAIT_KINDS];
-  uint64_t waited_lock[SCHEDULER_WAITED_HANDLES]; /* ArbitrateLock's mutex words, likewise */
+  uint64_t waited_lock[SCHEDULER_WAITED_HANDLES]; /* mutex words and condvar keys, likewise */
   uint64_t waited_lock_ticks[SCHEDULER_WAITED_HANDLES];
   uint32_t waited_lock_count[SCHEDULER_WAITED_HANDLES];
   uint32_t waited_handle[SCHEDULER_WAITED_HANDLES];
@@ -216,6 +216,11 @@ void scheduler_block(Scheduler *sched, Sched_Thread *thread, Wait_Kind kind, uin
 /* Wakes `thread` with `result` in W0 (and leaves the rest of its
  * registers to the caller, who sets e.g. the WaitSynchronization index). */
 void scheduler_wake(Scheduler *sched, Sched_Thread *thread, uint32_t result);
+
+/* A blocked thread's wait becomes one of `kind` (a condition variable's
+ * waiter moved to its mutex): the wait accounting closes the old wait and
+ * starts the new one now. Its wake_at is left to the caller. */
+void scheduler_rewait(Scheduler *sched, Sched_Thread *thread, Wait_Kind kind);
 
 /* Diagnostics for freezes: each thread's latest kernel mutex and condvar
  * events (svc_thread.c), printed by the thread dump for threads stuck on
