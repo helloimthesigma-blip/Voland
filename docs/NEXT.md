@@ -267,3 +267,9 @@ single hotspot. Levers, biggest expected first:
    bindings, shader id and pool offsets.
 2. **Split the GPU thread.** Methods and state on one thread; record
    building (textures, pool, emit) on a second, pipelined a draw behind.
+
+Measure the ceiling first. On 2026-11-20 a timer build that never
+re-checked textures or vertex-pool pages once synced gained only +5% in
+the cave, and frame-skip tests there showed the guest CPU as the bound.
+A build that skips the GPU thread's work for repeated draws, even
+incorrectly, shows what either lever can give before building it.
