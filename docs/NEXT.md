@@ -225,3 +225,45 @@ Built (2026-11), then reshaped by what the games did:
 - Constant buffers are read once per submission and again only after a
   GPU-side write (raster3d_note_gpu_write). This is the same idea for
   constants: SMO read ~10.7 GB of them per 600 frames, mostly unchanged.
+
+## 4. Tears of the Kingdom's GPU thread (measured 2026-11-29, not started)
+
+Gerudo Town is TOTK's slowest region (11.4 fps on the mini). There the C
+GPU thread, which turns the game's methods into stream records, is 72-76%
+busy. The guest cores are 60-68% busy and the WebGPU executor 39%, so
+the GPU thread is the closest to a limit.
+
+Browser profile (profile-all, 15 s), self time on the GPU thread:
+`run_draw` (raster3d_draw inlined) 17.9%, `vmm_read_block` 6.3%,
+`gpu_pool_put` 5.8%, `assemble` 4.5%, `gpu_vs_primitive_ids` 4.2%,
+`vpool_window` 3.0%, `gpu_prepare_textures` 2.6%, `engine3d_method` 2.3%,
+`env_setup` 2.3%.
+
+Three timer builds (not committed) split raster3d_draw. The figures are
+cumulative over one session; timers add ~15%.
+
+| What | Share of raster3d_draw | Per draw |
+|---|---|---|
+| gpu_prepare_textures (bindings, shader lookup, constant buffers to the pool) | 28% | 1.8 us |
+| gpu_draw_end (mostly gpu_emit_draw) | 14% | 0.9 us |
+| gpu_draw_begin | 6% | 0.4 us |
+| The rest: program lookup, env_setup, setup_state, the first triangle, index batches | ~50% | ~3 us |
+
+What it rules out:
+
+- **A bulk path for triangle strips.** Indexed triangle lists take 63 s
+  of the draw time and strips 9 s, so strips are ~3% of the GPU thread
+  (Lookout Landing ~5%).
+- **Memoizing the index-range scan.** gpu_index_fast scans 6.9 M of the
+  15 M list draws but takes only 2.3 s of 63 s, although 92% of their
+  (buffer, first, count) keys repeat.
+
+The cost is per draw: ~3,000 list draws a frame at ~4-6 us each, with no
+single hotspot. Levers, biggest expected first:
+
+1. **Skip translation for a draw whose state is unchanged.** Key the draw
+   by the method state it reads (programs, bindings, render state
+   registers, constant-buffer reads) and reuse the last record's
+   bindings, shader id and pool offsets.
+2. **Split the GPU thread.** Methods and state on one thread; record
+   building (textures, pool, emit) on a second, pipelined a draw behind.
