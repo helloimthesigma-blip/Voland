@@ -40,6 +40,7 @@ import {
 import { type MemoryLayout, toByteOffset } from "@bindings/layout";
 import type { GPUToMainMessage, GpuReadbackSurface, MainToGPUMessage } from "@bindings/protocol";
 import { GpuExecutor } from "./gpu-executor";
+import { PassTimer } from "./gpu-pass-timer";
 import { ShaderCacheStore } from "./shader-cache";
 
 const self: DedicatedWorkerGlobalScope =
@@ -468,6 +469,7 @@ function resizeCanvas(canvas: OffscreenCanvas, width: number, height: number): v
 
 /* Pacing (init; ?framepace=0 turns it off) and the stream's pacer, for debug-shown-frames. */
 let framePace = true;
+let gpuTime = false; /* ?gputime=1 */
 let pacer: FramePacer | null = null;
 
 async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, headerBase: number): Promise<void> {
@@ -498,6 +500,10 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
     log,
   });
   activeExecutor = executor;
+  if (gpuTime && renderer.device.features.has("timestamp-query")) {
+    executor.timePasses(new PassTimer(renderer.device));
+    log("info", "GPU time per pass on (timestamp queries)");
+  }
   attachShaderCache();
   let yielded = performance.now();
   const ring = new DataView(buffer); /* record headers, read in place */
@@ -698,6 +704,7 @@ async function init(canvas: OffscreenCanvas, memory: WebAssembly.Memory, layout:
   const requiredFeatures: GPUFeatureName[] = [
     ...OPTIONAL_FEATURES.filter((f) => adapter.features.has(f)),
     ...(warpSubgroups ? ["subgroups" as GPUFeatureName] : []),
+    ...(gpuTime && adapter.features.has("timestamp-query") ? ["timestamp-query" as GPUFeatureName] : []),
   ];
   // Wider G-buffers than the default 32 bytes per sample: MK8DX binds six
   // RG11B10 targets (48 bytes). Take what the adapter offers.
@@ -801,7 +808,9 @@ self.addEventListener("message", (event: MessageEvent<MainToGPUMessage>) => {
   }
   if (event.data.type === "debug-shown-frames") {
     const reply: GPUToMainMessage = {
-      type: "debug-shown-frames", report: pacer?.report(event.data.reset) ?? "shown frames: no WebGPU stream yet",
+      type: "debug-shown-frames",
+      report: (pacer?.report(event.data.reset) ?? "shown frames: no WebGPU stream yet") +
+        (gpuTime ? `\n${activeExecutor?.passTimeReport(event.data.reset) ?? ""}` : ""),
     };
     self.postMessage(reply);
     return;
@@ -836,6 +845,7 @@ self.addEventListener("message", (event: MessageEvent<MainToGPUMessage>) => {
     if (event.data.noWriteStaging) (globalThis as { NO_WRITE_STAGING?: boolean }).NO_WRITE_STAGING = true;
     lookAhead = !event.data.noLookAhead;
     framePace = event.data.framePace;
+    gpuTime = event.data.gpuTime;
     if (event.data.busyYieldMs > 0) streamBusyYieldMs = event.data.busyYieldMs;
     if (event.data.skipBuilding) (globalThis as { SKIP_BUILDING?: number }).SKIP_BUILDING = event.data.skipBuilding;
     if (event.data.shaderSalt) {

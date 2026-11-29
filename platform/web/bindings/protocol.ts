@@ -242,6 +242,9 @@ export type MainToGPUMessage =
       /* Guest frames reach the screen on an even cadence (gpu.worker.ts
        * FramePacer); ?framepace=0: at the first refresh after each is drawn. */
       readonly framePace: boolean;
+      /* ?gputime=1: GPU time per pass (timestamp queries,
+       * workers/gpu-pass-timer.ts), reported with the shown frames. */
+      readonly gpuTime: boolean;
     }
   | { readonly type: "resize"; readonly width: number; readonly height: number }
   /* The title that just loaded (lifecycle): its persistent shader cache

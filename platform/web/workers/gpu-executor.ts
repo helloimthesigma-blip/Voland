@@ -24,6 +24,7 @@
  */
 
 import type { GpuReadbackSurface } from "@bindings/protocol";
+import type { PassTimer } from "./gpu-pass-timer";
 import { type CacheContents, type PipelineSpec, type ShaderCacheStore, roundBiasSlope, specKey, wgslHash } from "./shader-cache";
 import {
   BIND_DATA,
@@ -559,6 +560,8 @@ export class GpuExecutor {
   private vertexUsed = 0;
   private dataUsed = 0;
   private encoder: GPUCommandEncoder | null = null;
+  /** GPU time per pass (?gputime=1), or null. */
+  private passTimer: PassTimer | null = null;
   /** Buffer writes over contents pending commands still read: staged here
    * and copied in command order (bufferWrite), reset once submitted. */
   private readonly writeStaging: GPUBuffer;
@@ -848,6 +851,16 @@ export class GpuExecutor {
     return out;
   }
 
+  /** Times every pass from now on (diagnostics). */
+  timePasses(timer: PassTimer): void {
+    this.passTimer = timer;
+  }
+
+  /** The pass timer's report, or "" without one. */
+  passTimeReport(reset: boolean): string {
+    return this.passTimer?.report(reset) ?? "";
+  }
+
   flush(): void {
     this.endPass("flush");
     this.writePoolGather();
@@ -859,11 +872,13 @@ export class GpuExecutor {
     this.vertexBytes += this.vertexUsed;
     this.dataBytes += this.dataUsed;
     this.submits++;
+    const timed = this.passTimer?.resolve(this.encoder) ?? null;
     const t1 = performance.now();
     const cb = this.encoder.finish();
     const t2 = performance.now();
     this.device.queue.submit([cb]);
     const t3 = performance.now();
+    timed?.();
     this.prof.write += t1 - t0; this.prof.finish += t2 - t1; this.prof.submit += t3 - t2;
     this.stats.submits++;
     this.encoder = null;
@@ -951,7 +966,11 @@ export class GpuExecutor {
         const view = (mip: number): GPUTextureView => t.texture.createView({
           dimension: "2d", baseMipLevel: mip, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1,
         });
-        const pass = encoder.beginRenderPass({ colorAttachments: [{ view: view(level), loadOp: "clear", storeOp: "store" }] });
+        const timestampWrites = this.passTimer?.writes(`mips ${t.width}x${t.height}`);
+        const pass = encoder.beginRenderPass({
+          colorAttachments: [{ view: view(level), loadOp: "clear", storeOp: "store" }],
+          ...(timestampWrites ? { timestampWrites } : {}),
+        });
         pass.setPipeline(pipeline);
         pass.setBindGroup(0, this.device.createBindGroup({ layout, entries: [{ binding: 0, resource: view(level - 1) }] }));
         pass.draw(3);
@@ -1175,7 +1194,8 @@ export class GpuExecutor {
         ...[...samplerStates].map(([binding, state]) => ({ binding, resource: this.sampler(state) })),
       ],
     });
-    const pass = this.ensureEncoder().beginComputePass();
+    const timestampWrites = this.passTimer?.writes(`cs ${c.shaderId} ${c.grid.join("x")}`);
+    const pass = this.ensureEncoder().beginComputePass(timestampWrites ? { timestampWrites } : undefined);
     pass.setPipeline(cached.pipeline);
     pass.setBindGroup(0, group, [dataOffset]);
     pass.dispatchWorkgroups(c.grid[0], c.grid[1], c.grid[2]);
@@ -1609,6 +1629,8 @@ export class GpuExecutor {
     this.endPass("targets");
     const desc: GPURenderPassDescriptor = { colorAttachments: [...colors] };
     if (depth) desc.depthStencilAttachment = depth;
+    const timestampWrites = this.passTimer?.writes(`${size[0]}x${size[1]} ${key}`);
+    if (timestampWrites) desc.timestampWrites = timestampWrites;
     this.pass = this.ensureEncoder().beginRenderPass(desc);
     this.passKey = key;
     this.passBuffers.clear();
@@ -2300,6 +2322,7 @@ export class GpuExecutor {
     }
     const pass = this.passFor(colorIds, depthId);
     if (!pass) return;
+    this.passTimer?.draw(d.shaderId);
     for (let i = 0; i < windows.length; i++) {
       const w = windows[i] as ScratchWindow;
       this.passBuffers.set(w.buffer, w.writable || (this.passBuffers.get(w.buffer) ?? false));

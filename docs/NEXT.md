@@ -52,6 +52,22 @@ roughly 3x.
    make frame skip keep game logic at full speed (render every other frame)
    - check how MK8DX's logic follows vsync first.
 
+7. **Fewer render-pass splits (2026-11-29).** The race now runs at 59-60
+   fps, but frames shown per second (57.5-58.7) are bounded by refresh
+   ticks: the compositor holds the next tick until the shown copy is done,
+   and that copy waits ~6 ms behind guest GPU work (the mini's GPU is
+   ~61% busy, more on an M1). `?gputime=1` (timestamp queries per pass,
+   `workers/gpu-pass-timer.ts`, reported after each measure; on Apple GPUs
+   passes overlap, so the times rank passes but do not add up) and the
+   executor's "passes ended by" line show ~88 passes a frame. Per frame:
+   ~62 are target changes, mostly 32x32 and 16x16 probe renders. ~15 are
+   `buffer-write`: the vertex pool rewrites a page that the submission
+   already used, through a copy, and a copy cannot be recorded inside a
+   render pass. On a tile-based GPU each split stores the attachments and
+   loads them again; for the 1280x720 G-buffer (six RG11B10 targets and
+   depth) that is ~25 MB a split. The idea: write such a page to a fresh
+   place and point the later draws there instead of splitting the pass.
+
 Measure with: `~/WORKSPACE/bot2-work/mk8web/race.sh` (serial is
 deterministic; `CORES=3` for multicore, but multicore runs differ run to
 run - A/B multicore in the CLI with env toggles instead), `--profile 10`
