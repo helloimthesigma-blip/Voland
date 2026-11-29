@@ -328,6 +328,45 @@ reaches its title in 33-34 s instead of 37.
   and work epoch, the exclusive monitor, SVCs under the kernel lock, and
   affinity.
 
+### Idle cores keep time (2026-11-29)
+
+A busy core moves virtual time only when its run ends (`start + cycles`).
+While one core ran, the other idle cores used to wait on the core
+condition variable without moving time, so a device event that fell due
+during the run waited for the run to end. A vsync, and the framebuffer it
+releases, were handled late. In Super Mario Odyssey's Tostarena, 70-75%
+of vsyncs were handled more than 2 ms late: 8 ms on average and up to
+26 ms. The SDK's present thread waits for the binder's buffer-release
+event, and the main thread waits for the present thread, so the main
+thread lost ~16 ms every other frame.
+
+Now one idle core is the **pacer** (`Parallel.pacer`) while other cores
+run:
+
+- It calls the pace hook (virtual time up to the wall clock, as on the
+  idle path).
+- It runs the device updates when they are due or poked.
+- It then waits at most `PARALLEL_PACE_POLL_NS` before doing so again.
+
+The other idle cores wait as before. A core gives up the role, with a
+broadcast so another idle core takes it over, whenever it does anything
+else: running a thread, the idle step, or waiting for work that only
+another core may run.
+
+Measured on the mini, three browser pairs each, against the old wait:
+
+| Scene | Old wait | One pacer |
+|---|---|---|
+| Super Mario Odyssey, Tostarena | 50.4-50.9 fps | 51.6-52.7 fps (3 of 3) |
+| Vsync lateness there | avg 8 ms, 70-75% over 2 ms | avg 0.4 ms |
+| Mario Kart 8 Deluxe race | 58.2 fps, 56.2 shown/s | 58.2 fps, 56.7 shown/s |
+| The Legend of Zelda: Tears of the Kingdom, Lookout Landing | 13.9 fps | 13.7 fps (level: 13.85 vs 13.97 in the first A/B) |
+
+The first version had every idle core pacing. It was a little faster in
+Tostarena (52.0-53.1 fps), but Mario Kart 8 Deluxe showed fewer frames
+(55.3 against 56.4 a second): two idle cores each took the kernel lock
+every millisecond.
+
 ### Status
 
 `emulator_set_free_running`; on by default in the browser since

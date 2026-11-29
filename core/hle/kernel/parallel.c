@@ -187,6 +187,7 @@ struct Parallel {
   void (*devices)(void *ctx);  /* the emulator's device updates, under the kernel lock */
   void *devices_ctx;
   void (*pace)(void *ctx);     /* the emulator's pacing (parallel_set_pace_hook), ctx = devices_ctx */
+  Core *pacer;                 /* the idle core keeping time while others run (free-running), or NULL */
   void (*ran)(void *ctx, uint32_t thread); /* after every guest run (parallel_set_run_hook), ctx = devices_ctx */
   uint64_t free_gen;           /* a new value starts a free run */
   bool free_running;           /* cores keep running; cleared to pause them */
@@ -385,6 +386,14 @@ static bool devices_poked(Scheduler *sched) {
   return __atomic_load_n(&sched->device_poke, __ATOMIC_RELAXED) && __atomic_exchange_n(&sched->device_poke, 0u, __ATOMIC_ACQ_REL);
 }
 
+/* Core `core` stops keeping time for the others (run_free_on_core): an idle
+ * core takes over. */
+static void leave_pacing(Parallel *p, Core *core) {
+  if (p->pacer != core) return;
+  p->pacer = NULL;
+  pthread_cond_broadcast(&p->core_cv);
+}
+
 static void run_free_on_core(Parallel *p, Core *core) {
   Scheduler *sched = p->sched;
   const CPU_Backend *backend = p->backend;
@@ -409,6 +418,7 @@ static void run_free_on_core(Parallel *p, Core *core) {
           core->nudged = sched->run_counter + 1u;
           pthread_cond_broadcast(&p->core_cv);
         }
+        leave_pacing(p, core);
         core_at(core, "idle (runnable elsewhere)");
         wait_core_cv(p, &core->time.idle_ns);
         continue;
@@ -416,6 +426,7 @@ static void run_free_on_core(Parallel *p, Core *core) {
       if (p->busy == 0 && p->free_status == SCHEDULER_RAN) {
         /* Nothing runnable anywhere: virtual time up to the wall clock,
          * the serial idle step, then devices. */
+        leave_pacing(p, core);
         core_at(core, "pace");
         if (p->pace) p->pace(p->devices_ctx);
         core_at(core, "idle step");
@@ -437,10 +448,28 @@ static void run_free_on_core(Parallel *p, Core *core) {
         }
         continue;
       }
+      /* Other cores are running: virtual time still follows the wall clock
+       * here, and devices due meanwhile are updated, every
+       * PARALLEL_PACE_POLL_NS. A busy core moves time only when its run
+       * ends, so a vsync (and the framebuffer it releases) used to wait
+       * for that: Super Mario Odyssey's Tostarena handled 70-75% of its
+       * vsyncs over 2 ms late, 8 ms on average, up to 26. */
+      if (p->pace && (!p->pacer || p->pacer == core)) {
+        p->pacer = core; /* one is enough; the others wait as before */
+        core_at(core, "idle (pacing)");
+        p->pace(p->devices_ctx);
+        if (p->devices && (sched->ticks >= sched->device_wake_at || devices_poked(sched))) {
+          p->devices(p->devices_ctx);
+          pthread_cond_broadcast(&p->core_cv);
+        }
+        if (scheduler_pick(sched) < 0) wait_core_cv_paced(p, &core->time.idle_ns);
+        continue;
+      }
       core_at(core, "idle");
       wait_core_cv(p, &core->time.idle_ns);
       continue;
     }
+    leave_pacing(p, core);
     Sched_Thread *thread = &sched->threads[index];
     thread->on_core = true;
     thread->last_core = core->index;
@@ -844,6 +873,7 @@ Scheduler_Status parallel_run_for(Parallel *p, uint64_t host_ns, uint64_t budget
   p->free_status = SCHEDULER_RAN;
   p->free_running = true;
   p->free_active = p->core_count;
+  p->pacer = NULL;
   p->free_parked = false;
   p->free_gen++;
   pthread_cond_broadcast(&p->core_cv);
