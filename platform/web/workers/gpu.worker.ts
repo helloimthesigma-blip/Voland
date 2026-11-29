@@ -86,8 +86,11 @@ const STREAM_IDLE_POLL_MS = 50;
  * the frame pacer's refreshes - only run between tasks. At the 500 ms it
  * was, a stream that never drained kept them waiting: Mario Kart 8
  * Deluxe's races measured a refresh of 18.6-22.9 ms, and frames the game
- * made in time were shown a refresh late. */
-const STREAM_BUSY_YIELD_MS = 4;
+ * made in time were shown a refresh late. A tick that runs a few ms
+ * after its frame's time can still miss the compositor: at 4 ms, 40-113
+ * of ~1100 ticks in a race came a refresh late; at 1 ms, 23-65, and
+ * 56.3 frames/s were shown against 55.0 (three alternating pairs). */
+const STREAM_BUSY_YIELD_MS = 1;
 let streamBusyYieldMs = STREAM_BUSY_YIELD_MS;
 
 /* A yield with no timer clamp (setTimeout(0) waits 4 ms once timers nest):
@@ -322,6 +325,11 @@ class FramePacer {
   private windowTicks = 0;
   private missedTicks = 0;
   private tickLateMaxMs = 0;
+  /* How long the GPU took to finish each shown frame's copy (it queues
+   * behind the guest's work already submitted). */
+  private copies = 0;
+  private copyDoneSumMs = 0;
+  private copyDoneMaxMs = 0;
 
   constructor(private readonly renderer: Renderer, private readonly paced: boolean) {
     const tick = (t: number): void => {
@@ -401,6 +409,13 @@ class FramePacer {
     encoder.copyTextureToTexture({ texture }, { texture: renderer.context.getCurrentTexture() },
       [texture.width, texture.height]);
     renderer.device.queue.submit([encoder.finish()]);
+    const submitted = performance.now();
+    void renderer.device.queue.onSubmittedWorkDone().then(() => {
+      const ms = performance.now() - submitted;
+      this.copies++;
+      this.copyDoneSumMs += ms;
+      this.copyDoneMaxMs = Math.max(this.copyDoneMaxMs, ms);
+    });
     this.shownTick = this.ticks;
     this.record(t);
   }
@@ -425,8 +440,12 @@ class FramePacer {
       ` | gaps > ${SHOWN_GAP_MS} ms: ${this.gaps} (max ${this.maxGapMs.toFixed(0)} ms)` +
       ` | shown frame times <24/24-40/40-60/60-100/100-250/250+ ms: ${this.histogram.join("/")}` +
       ` | refresh ${this.refreshMs.toFixed(1)} ms, guest frame ${this.frameMs.toFixed(1)} ms, cadence ${this.cadence()}` +
-      ` | ticks ${this.windowTicks}, ${this.missedTicks} late, callback late max ${this.tickLateMaxMs.toFixed(1)} ms`;
+      ` | ticks ${this.windowTicks}, ${this.missedTicks} late, callback late max ${this.tickLateMaxMs.toFixed(1)} ms` +
+      ` | copy done after ${(this.copyDoneSumMs / Math.max(this.copies, 1)).toFixed(1)} ms (max ${this.copyDoneMaxMs.toFixed(1)})`;
     if (reset) {
+      this.copies = 0;
+      this.copyDoneSumMs = 0;
+      this.copyDoneMaxMs = 0;
       this.windowTicks = 0;
       this.missedTicks = 0;
       this.tickLateMaxMs = 0;
