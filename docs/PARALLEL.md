@@ -410,20 +410,20 @@ run in 4: main spins in NVN's sync wait (sdk+0x429220) on a semaphore one
 short of its target (`[x26]` 0x46e, waiting for 0x46f) while every other
 thread waits.
 
-## Open: a rare stall in the wasm parallel test (2026-11-27)
+## Thread exits one at a time (fixed 2026-11-28)
 
-`parallel_test.js` under Node (Emscripten pthreads, lockstep slices) stops
-making progress in about 2% of runs (4 of 200), at different places: just
-after a program's `ExitProcess`, or as a program starts on 2-3 cores
-(once right after the backend switch to the A32 JIT). Inspector stacks of
-a stuck run: the driver keeps running slices (`emulator_run_slice`,
-`update_devices`, the slice wait), every core thread waits on `core_cv`
-in `core_main`, the pixel workers on their own condition variable; a
-32-thread pthread pool changes nothing, and native builds have not shown
-it. The driver's slice wait now logs, after 5 s, each core's state
-(`parallel_log_cores`, as the free-running park wait does), so a stall
-in the browser says where the cores are. With extra logging the stall
-did not reproduce in ~1.7 hours of back-to-back runs; not found yet.
+`parallel_test.js` under Node (Emscripten pthreads) used to stop for good
+in about 2% of runs, always where threads are made or ended: after a
+program's `ExitProcess`, or as the next one starts or switches backend.
+Inspector stacks of a stuck run (`HANG_MS` past a whole run, not 30 s,
+which had caught healthy runs): the driver in `pthread_join` from
+`parallel_destroy`, one core thread inside `_emscripten_thread_exit`
+waiting for the C library's thread list lock (`__tl_lock`). With the
+cores leaving one at a time it moved to the pixel workers' pool
+(`workers_stop`, the joiner in `pthread_join`'s `__tl_sync`). Both now
+quit and join their threads one by one, so no two threads ever exit at
+once: about 200 back-to-back runs clean (it stalled within 18-124 before).
+Why the lock is lost when several exit together was not pinned down.
 
 ## Free placement (opt-in)
 

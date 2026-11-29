@@ -134,6 +134,7 @@ typedef struct Core {
   uint64_t stall_rng;       /* VOLAND_CORE_STALL's draws */
   uint64_t nudged;          /* Scheduler.run_counter + 1 at its last "runnable elsewhere" broadcast */
   const char *where;        /* what it is doing (core_at; diagnostics: parallel_log_cores) */
+  bool quit;                /* leave core_main (parallel_destroy, one core at a time) */
 } Core;
 
 /* A host call waiting for the driver. */
@@ -484,8 +485,8 @@ static void *core_main(void *arg) {
   pthread_mutex_lock(&p->kernel);
   for (;;) {
     core_at(core, "parked");
-    while (p->slice == seen && p->free_gen == seen_free && !p->quit) wait_core_cv(p, &core->time.park_ns);
-    if (p->quit) break;
+    while (p->slice == seen && p->free_gen == seen_free && !core->quit) wait_core_cv(p, &core->time.park_ns);
+    if (core->quit) break;
     if (p->free_gen != seen_free) {
       seen_free = p->free_gen;
       run_free_on_core(p, core);
@@ -542,13 +543,23 @@ Parallel *parallel_create(Scheduler *sched, const CPU_Backend *backend, uint32_t
   return p;
 }
 
+/* The cores leave one at a time: each exit takes the C library's thread
+ * list lock, and under Node (Emscripten 6.0.10) three exiting at once
+ * stalled about 1 run in 50 of parallel_test - one core waiting on that
+ * lock in its exit for good, the driver in pthread_join (inspector stacks,
+ * 2026-11-28; docs/PARALLEL.md). */
 void parallel_destroy(Parallel *p) {
   if (!p) return;
   pthread_mutex_lock(&p->kernel);
   p->quit = true;
-  pthread_cond_broadcast(&p->core_cv);
   pthread_mutex_unlock(&p->kernel);
-  for (uint32_t i = 0; i < p->core_count; i++) pthread_join(p->cores[i].thread, NULL);
+  for (uint32_t i = 0; i < p->core_count; i++) {
+    pthread_mutex_lock(&p->kernel);
+    p->cores[i].quit = true;
+    pthread_cond_broadcast(&p->core_cv);
+    pthread_mutex_unlock(&p->kernel);
+    pthread_join(p->cores[i].thread, NULL);
+  }
   if (p->sched && p->sched->parallel == p) {
     p->sched->parallel = NULL;
     p->sched->host_cores = 0;

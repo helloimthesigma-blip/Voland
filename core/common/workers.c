@@ -68,7 +68,7 @@ struct Workers_Impl {
   uint64_t generation;
   uint32_t active;        /* workers taking part in this generation */
   uint32_t pending;       /* helpers of this generation still running */
-  bool quit;
+  uint32_t quit_below;     /* helpers whose index is below this leave (workers_stop, one at a time) */
   Workers_Task task;
   void *user;
   pthread_mutex_t user_lock; /* workers_lock */
@@ -91,8 +91,8 @@ static void *helper_main(void *arg) {
   uint64_t seen = 0;
   pthread_mutex_lock(&p->mutex);
   for (;;) {
-    while (p->generation == seen && !p->quit) pthread_cond_wait(&p->go, &p->mutex);
-    if (p->quit) break;
+    while (p->generation == seen && h->index >= p->quit_below) pthread_cond_wait(&p->go, &p->mutex);
+    if (h->index < p->quit_below) break;
     seen = p->generation;
     if (h->index >= p->active) continue;
     const Workers_Task task = p->task;
@@ -170,11 +170,17 @@ void workers_stop(Workers *w) {
   w->impl = NULL;
   w->count = 1u;
   if (!p) return;
-  pthread_mutex_lock(&p->mutex);
-  p->quit = true;
-  pthread_cond_broadcast(&p->go);
-  pthread_mutex_unlock(&p->mutex);
-  for (uint32_t i = 0; i < p->helper_count; i++) pthread_join(p->helpers[i].thread, NULL);
+  /* One helper at a time: each exit takes the C library's thread list
+   * lock, and under Node (Emscripten 6.0.10) helpers exiting together
+   * stalled parallel_test about 1 run in 50 - one left waiting on that
+   * lock in its exit, the joiner for good (docs/PARALLEL.md). */
+  for (uint32_t i = 0; i < p->helper_count; i++) {
+    pthread_mutex_lock(&p->mutex);
+    p->quit_below = p->helpers[i].index + 1u;
+    pthread_cond_broadcast(&p->go);
+    pthread_mutex_unlock(&p->mutex);
+    pthread_join(p->helpers[i].thread, NULL);
+  }
   pthread_mutex_destroy(&p->mutex);
   pthread_mutex_destroy(&p->user_lock);
   pthread_cond_destroy(&p->go);
