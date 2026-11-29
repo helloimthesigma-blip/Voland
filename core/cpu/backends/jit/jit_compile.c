@@ -6422,8 +6422,11 @@ static void emit_exclusive_release(Ctx *c, bool stored_from_pass) {
  * (state->exclusive_value) - one host compare-and-swap, seq_cst, so a
  * store by another core in between makes it fail rather than be lost.
  * Unmapped or read-only pages leave through the interpreter, which faults
- * precisely; a failing store still probes translation, as serially. */
-static void emit_store_exclusive_shared(Ctx *c, uint32_t element, uint32_t t, uint32_t rs) {
+ * precisely; a failing store still probes translation, as serially
+ * (`probe`; the A32 interpreter does not). A32 doublewords store x[t] in
+ * the low and x[t2] in the high word (`t2` = NO_PAIR otherwise). */
+#define NO_PAIR 0xFFFFFFFFu
+static void emit_store_exclusive_shared(Ctx *c, uint32_t element, uint32_t t, uint32_t t2, uint32_t rs, bool probe) {
   lget(c, L_STATE);
   mem(c, WASM_OP_I32_LOAD8_U, ALIGN_1, OFF_EXCLUSIVE_VALID);
   state_load64(c, OFF_EXCLUSIVE_ADDRESS);
@@ -6467,6 +6470,13 @@ static void emit_store_exclusive_shared(Ctx *c, uint32_t element, uint32_t t, ui
     lget(c, L_STATE);
     mem(c, load_opcode(ACCESS_LOAD_ZERO, element), ALIGN_1, OFF_EXCLUSIVE_VALUE);
     get_x(c, t);
+    if (t2 != NO_PAIR) {
+      mask32(c);
+      get_x(c, t2);
+      i64c(c, 32);
+      op(c, WASM_OP_I64_SHL);
+      op(c, WASM_OP_I64_OR);
+    }
     op(c, WASM_ATOMIC_PREFIX);
     wasm_uleb(c->b, cmpxchg_opcode(element));
     wasm_uleb(c->b, log2_size(element)); /* atomics need natural alignment */
@@ -6485,12 +6495,12 @@ static void emit_store_exclusive_shared(Ctx *c, uint32_t element, uint32_t t, ui
   else_(c); /* another store-exclusive got there first */
   i32c(c, 0);
   lset(c, L_PASS);
-  emit_load_address(c, 1u);
+  if (probe) emit_load_address(c, 1u);
   end_(c);
   else_(c);
   i32c(c, 0);
   lset(c, L_PASS);
-  emit_load_address(c, 1u);
+  if (probe) emit_load_address(c, 1u);
   end_(c);
   lget(c, L_STATE);
   i32c(c, 0);
@@ -6561,7 +6571,7 @@ static bool c_exclusive(Ctx *c, uint32_t insn) {
     return true;
   }
   if (cpu_multicore()) { /* STXR / STLXR: a compare-and-swap */
-    emit_store_exclusive_shared(c, element, t, rs);
+    emit_store_exclusive_shared(c, element, t, NO_PAIR, rs, true);
     return true;
   }
   /* STXR / STLXR: stores iff the monitor holds this address and size

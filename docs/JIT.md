@@ -1141,6 +1141,23 @@ shows it next to the backend name.
   Landing, four alternating pairs against 0.6.4: direct SIMD&FP calls
   ~5.4 M -> ~3.7 M per 20 s measure, but 13.78 -> 13.68 fps (no change:
   the helper is no longer where TOTK's time goes).
+- **0.6.6** (2026-11-28) - A32 on several cores: LDREX/STREX,
+  LDAEX/STLEX (byte to doubleword), LDA/STL, CLREX and DMB/DSB/ISB are
+  compiled instead of going through the helper. The store-exclusive is
+  the A64 one's compare-and-swap with the granule's sequence
+  (`emit_store_exclusive_shared`, now taking an A32 register pair and
+  skipping the A64-only translation probe), followed by a full fence as
+  in the A32 interpreter. Register-shifted logical S forms (TST r0, r1,
+  LSL r2 and kin) compute the shifter's carry. The JIT's environment
+  knobs (`VOLAND_JIT_FALLBACKS` & co) are now read for A32 threads too:
+  Mario Kart 8 Deluxe's fallback profile was empty before. In a race it
+  sent ~16 M exclusives and barriers and ~4 M register-shifted TSTs
+  through the helper per profile window. Mushroom Cup, three alternating
+  rounds of three 20 s measures (`JIT_A32_SYNC_HELPER=1` restores the
+  helper; measured before the TST change): 57.18 -> 57.56 fps, 8 of 9
+  segments faster.
+  `tests/a32_parallel_test.c` (3 threads x 400k increments, 5 runs) and
+  the A32 diff test cover it; a mutated LSR carry was caught.
 
 ## What a region costs on V8
 

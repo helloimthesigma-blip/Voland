@@ -1404,7 +1404,10 @@ static void jit_request_stop(CPU_State *state) {
   __atomic_store_n(&j->cycle_budget, 0u, __ATOMIC_RELAXED);
 }
 
-static CPU_State *jit_create(VMM_Context *vmm, void *userdata) {
+/* The diagnostics and tuning the environment sets (?env= in the browser,
+ * which arrives after the emulator's first CPU state is made): read at
+ * every guest thread's creation, A64 or A32. */
+static void read_jit_environment(void) {
   /* VOLAND_JIT_THRESHOLD=N (diagnostics; ?env= in the browser): the hot
    * threshold, as voland-cli's --jit-threshold. */
   const char *threshold = getenv("VOLAND_JIT_THRESHOLD");
@@ -1424,6 +1427,10 @@ static CPU_State *jit_create(VMM_Context *vmm, void *userdata) {
   /* VOLAND_JIT_ENTRIES=1 (diagnostics): count region entries and
    * translation-cache misses per guest thread (the [threads] dump). */
   if (getenv("VOLAND_JIT_ENTRIES")) jit_set_hot_profile(true);
+}
+
+static CPU_State *jit_create(VMM_Context *vmm, void *userdata) {
+  read_jit_environment();
   Jit_State *j = (Jit_State *)calloc(1, sizeof(Jit_State));
   if (!j) return NULL;
   j->interp.vmm = vmm;
@@ -1508,6 +1515,7 @@ const CPU_Backend CPU_BACKEND_JIT = {
 /* ------------------------------------------------------------------ */
 
 static CPU_State *a32_jit_create(VMM_Context *vmm, void *userdata) {
+  read_jit_environment();
   CPU_State *state = CPU_BACKEND_A32.create(vmm, userdata);
   if (state) ((A32_State *)(void *)state)->j.isa = JIT_ISA_A32;
   return state;

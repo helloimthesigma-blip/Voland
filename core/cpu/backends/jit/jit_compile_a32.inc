@@ -97,6 +97,64 @@ static void a32_shift_imm_carry(Ctx *c, uint32_t rm, uint32_t type, uint32_t imm
   op(c, WASM_OP_I32_AND);
 }
 
+/* The carry-out of a32_shift_reg's shift (its amount in L_T3), as an i32
+ * 0/1: by 0 the C flag unchanged; LSL the last bit shifted out (0 past
+ * 32), LSR likewise, ASR bit 31 from 32 on, ROR bit (amount - 1) mod 32. */
+static void a32_shift_reg_carry(Ctx *c, uint32_t rm, uint32_t type) {
+  load_flags(c);
+  i32c(c, NZCV_SHIFT_C);
+  op(c, WASM_OP_I32_SHR_U);
+  i32c(c, 1);
+  op(c, WASM_OP_I32_AND); /* the old C, for a shift by 0 */
+  a32_get(c, rm);
+  switch (type) {
+  case 0: /* LSL: bit 32 of Rm << n */
+    lget(c, L_T3);
+    op(c, WASM_OP_I64_SHL);
+    i64c(c, 32);
+    op(c, WASM_OP_I64_SHR_U);
+    break;
+  case 1: /* LSR: bit n - 1 */
+    lget(c, L_T3);
+    i64c(c, 1);
+    op(c, WASM_OP_I64_SUB);
+    op(c, WASM_OP_I64_SHR_U);
+    break;
+  case 2: /* ASR: bit min(n, 32) - 1 */
+    lget(c, L_T3);
+    i64c(c, 32);
+    lget(c, L_T3);
+    i64c(c, 32);
+    op(c, WASM_OP_I64_LT_U);
+    op(c, WASM_OP_SELECT);
+    i64c(c, 1);
+    op(c, WASM_OP_I64_SUB);
+    op(c, WASM_OP_I64_SHR_U);
+    break;
+  default: /* ROR: bit (n - 1) mod 32 */
+    lget(c, L_T3);
+    i64c(c, 1);
+    op(c, WASM_OP_I64_SUB);
+    i64c(c, 31);
+    op(c, WASM_OP_I64_AND);
+    op(c, WASM_OP_I64_SHR_U);
+    break;
+  }
+  op(c, WASM_OP_I32_WRAP_I64);
+  i32c(c, 1);
+  op(c, WASM_OP_I32_AND);
+  if (type <= 1u) { /* LSL / LSR: 0 from 33 on */
+    i32c(c, 0);
+    lget(c, L_T3);
+    i64c(c, 33);
+    op(c, WASM_OP_I64_LT_U);
+    op(c, WASM_OP_SELECT);
+  }
+  lget(c, L_T3);
+  op(c, WASM_OP_I64_EQZ);
+  op(c, WASM_OP_SELECT); /* by 0: the old C */
+}
+
 /* Shift by Rs's low byte (register-shifted forms), 32-bit result. */
 static void a32_shift_reg(Ctx *c, uint32_t rm, uint32_t type, uint32_t rs) {
   a32_get(c, rs);
@@ -313,11 +371,15 @@ static bool a32_data_processing(Ctx *c, uint32_t insn) {
       carry_known = true;
     }
   } else {
-    if (logical && s) return false; /* register-shifted carry: the interpreter */
     const uint32_t rs = bits(insn, 11, 8), type = bits(insn, 6, 5), rm = bits(insn, 3, 0);
     if (rn == A32_REG_PC || rm == A32_REG_PC || rs == A32_REG_PC || rd == A32_REG_PC) return false;
     a32_shift_reg(c, rm, type, rs);
     lset(c, L_T1);
+    if (logical && s) { /* TST r0, r1, LSL r2 & co: Mario Kart 8 Deluxe ran ~4 M a cup through the helper */
+      a32_shift_reg_carry(c, rm, type);
+      lset(c, L_PASS);
+      carry_known = true;
+    }
   }
   const bool wants_n = opcode != A32_MOV && opcode != A32_MVN;
   if (wants_n) {
@@ -2195,36 +2257,95 @@ static Outcome a32_direct(Ctx *c, uint32_t insn) {
 
 /* ---- exclusives, acquire/release, the thread registers ---------------------- */
 
-/* LDREX/STREX/LDAEX/STLEX (byte, halfword, word) and LDA/STL, as the
- * interpreter's synchronization(): one monitor per thread (this backend
- * never runs multicore), exact address and size. Doublewords: the
- * interpreter. */
+/* LDREX/STREX/LDAEX/STLEX and LDA/STL, as the interpreter's
+ * synchronization(): one monitor per thread, exact address and size.
+ * Serially (byte, halfword, word) the monitor alone decides; on several
+ * cores (cpu_multicore(), doublewords too) the store-exclusive is the A64
+ * one's compare-and-swap against what the load read (with the granule's
+ * sequence, emit_store_exclusive_shared), the ordered forms are fenced,
+ * and every store-exclusive ends with a full fence, all as the
+ * interpreter. Mario Kart 8 Deluxe ran ~16 M of these a cup through the
+ * helper on three cores. */
+/* JIT_A32_SYNC_HELPER=1 (A/B runs): on several cores these and the
+ * barriers go through the helper again, as before 2026-11-28. */
+static bool a32_sync_helper(void) {
+  static int on = -1;
+  if (on < 0) on = getenv("JIT_A32_SYNC_HELPER") != NULL;
+  return on != 0 && cpu_multicore();
+}
+
 static bool a32_synchronization(Ctx *c, uint32_t insn) {
   static const uint32_t k_size[4] = {4u, 8u, 1u, 2u};
+  if (a32_sync_helper()) return false;
   const uint32_t size = k_size[bits(insn, 22, 21)], ordered = bits(insn, 9, 8), load = bit(insn, 20);
   const uint32_t rn = bits(insn, 19, 16), rd = bits(insn, 15, 12), rt = bits(insn, 3, 0);
-  if (!bit(insn, 23) || size == 8u || ordered == 1u || cpu_multicore()) return false;
+  const bool multicore = cpu_multicore();
+  if (!bit(insn, 23) || ordered == 1u) return false;
+  if (size == 8u && (!multicore || ordered == 0u)) return false;
   if (rn == A32_REG_PC || ((load || ordered) && rd == A32_REG_PC) || (!load && rt == A32_REG_PC)) return false;
+  if (size == 8u && ((load ? rd : rt) & 1u)) return false; /* odd first register: unpredictable, the interpreter */
   get_x(c, rn);
   lset(c, L_ADDR);
-  if (load) {
-    emit_load_address(c, size);
-    emit_host_load(c, ACCESS_LOAD_ZERO, size, 0, L_VAL);
-    if (ordered) { /* arm the monitor */
-      lget(c, L_STATE);
-      i32c(c, 1);
-      mem(c, WASM_OP_I32_STORE8, ALIGN_1, OFF_EXCLUSIVE_VALID);
-      state_store64_local(c, OFF_EXCLUSIVE_ADDRESS, L_ADDR);
-      lget(c, L_STATE);
-      i32c(c, size);
-      mem(c, WASM_OP_I32_STORE, ALIGN_4, OFF_EXCLUSIVE_SIZE);
+  if (ordered == 0u) { /* LDA / STL: fenced on both sides */
+    emit_multicore_fence(c);
+    if (load) {
+      emit_load_address(c, size);
+      emit_host_load(c, ACCESS_LOAD_ZERO, size, 0, L_VAL);
+      lget(c, L_VAL);
+      set_x(c, rd);
+    } else {
+      emit_store(c, size, rt, false, 0);
     }
-    lget(c, L_VAL);
-    set_x(c, rd);
+    emit_multicore_fence(c);
     return true;
   }
-  if (!ordered) { /* STL */
-    emit_store(c, size, rt, false, 0);
+  if (multicore) { /* misaligned: the interpreter's alignment fault */
+    lget(c, L_ADDR);
+    i64c(c, size - 1u);
+    op(c, WASM_OP_I64_AND);
+    op(c, WASM_OP_I64_EQZ);
+    op(c, WASM_OP_I32_EQZ);
+    hint(c, false);
+    open_if(c, WASM_BLOCK_VOID);
+    leave_via_interpreter(c);
+    end_(c);
+  }
+  if (load) { /* arm the monitor */
+    if (multicore) { /* the granule's sequence before the data (ABA) */
+      lget(c, L_STATE);
+      emit_exclusive_seq_address(c);
+      emit_atomic_i32(c, WASM_ATOMIC_I32_LOAD);
+      mem(c, WASM_OP_I32_STORE, ALIGN_4, OFF_EXCLUSIVE_SEQ);
+    }
+    emit_load_address(c, size);
+    emit_host_load(c, ACCESS_LOAD_ZERO, size, 0, L_VAL);
+    lget(c, L_STATE);
+    i32c(c, 1);
+    mem(c, WASM_OP_I32_STORE8, ALIGN_1, OFF_EXCLUSIVE_VALID);
+    state_store64_local(c, OFF_EXCLUSIVE_ADDRESS, L_ADDR);
+    lget(c, L_STATE);
+    i32c(c, size);
+    mem(c, WASM_OP_I32_STORE, ALIGN_4, OFF_EXCLUSIVE_SIZE);
+    if (multicore) { /* what was read, for the compare-and-swap */
+      lget(c, L_STATE);
+      lget(c, L_VAL);
+      mem(c, store_opcode(size), ALIGN_1, OFF_EXCLUSIVE_VALUE);
+    }
+    lget(c, L_VAL);
+    if (size == 8u) mask32(c);
+    set_x(c, rd);
+    if (size == 8u) {
+      lget(c, L_VAL);
+      i64c(c, 32);
+      op(c, WASM_OP_I64_SHR_U);
+      set_x(c, rd + 1u);
+    }
+    if (ordered == 2u) emit_multicore_fence(c); /* LDAEX: acquire */
+    return true;
+  }
+  if (multicore) {
+    emit_store_exclusive_shared(c, size, rt, size == 8u ? rt + 1u : NO_PAIR, rd, false);
+    emit_multicore_fence(c);
     return true;
   }
   /* STREX: stores iff the monitor holds this address and size; Rd = 0 on
@@ -2251,6 +2372,21 @@ static bool a32_synchronization(Ctx *c, uint32_t insn) {
   op(c, WASM_OP_I32_EQZ);
   op(c, WASM_OP_I64_EXTEND_I32_U);
   set_x(c, rd);
+  return true;
+}
+
+/* CLREX, DSB, DMB, ISB (cond 1111, 0x57), as the interpreter's
+ * unconditional(): CLREX clears the monitor, DSB and DMB are full fences
+ * on several cores, the rest do nothing. */
+static bool a32_barrier(Ctx *c, uint32_t insn) {
+  const uint32_t op = bits(insn, 7, 4);
+  if (bits(insn, 27, 20) != 0x57u || op > 6u || a32_sync_helper()) return false;
+  if (op == 1u) {
+    lget(c, L_STATE);
+    i32c(c, 0);
+    mem(c, WASM_OP_I32_STORE8, ALIGN_1, OFF_EXCLUSIVE_VALID);
+  }
+  if (op == 4u || op == 5u) emit_multicore_fence(c);
   return true;
 }
 
@@ -2428,6 +2564,7 @@ static Outcome a32_compile_instruction_unpredicted(Ctx *c, uint32_t insn) {
     if (bits(insn, 27, 24) == 4u && a32_neon_load_store(c, insn)) return OUTCOME_NEXT;
     if (bits(insn, 27, 25) == 1u && a32_neon_data_processing(c, insn)) return OUTCOME_NEXT;
     if (a32_jit_vfp_v8(c, insn)) return OUTCOME_NEXT;
+    if (a32_barrier(c, insn)) return OUTCOME_NEXT;
     return a32_direct(c, insn);
   }
   if (bits(insn, 27, 25) == 5u) { /* B, BL */
