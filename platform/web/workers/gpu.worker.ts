@@ -296,6 +296,7 @@ const DEFAULT_REFRESH_MS = 1000 / 60;
 const REFRESH_SANE_MS = 50; /* longer ticks are stalls, not the display's period */
 const SHOWN_BUCKETS_MS = [24, 40, 60, 100, 250]; /* as tools/perf.mjs */
 const SHOWN_GAP_MS = 50;
+const TICK_MISSED_RATIO = 1.5; /* a tick more than this many refreshes after the last one: a refresh skipped */
 
 class FramePacer {
   private readonly held: (GPUTexture | null)[] = new Array<GPUTexture | null>(PACE_HELD).fill(null);
@@ -315,6 +316,12 @@ class FramePacer {
   private gaps = 0;
   private maxGapMs = 0;
   private histogram = new Array<number>(SHOWN_BUCKETS_MS.length + 1).fill(0);
+  /* Refresh ticks in the window: how many, how many came a refresh or more
+   * late (the worker busy, or no frame from the compositor), and how long
+   * after its frame's time a tick's callback ran at most. */
+  private windowTicks = 0;
+  private missedTicks = 0;
+  private tickLateMaxMs = 0;
 
   constructor(private readonly renderer: Renderer, private readonly paced: boolean) {
     const tick = (t: number): void => {
@@ -370,9 +377,12 @@ class FramePacer {
     if (this.lastTick) {
       const period = t - this.lastTick;
       if (period > 0 && period < REFRESH_SANE_MS) this.refreshMs += PACE_EMA * (period - this.refreshMs);
+      if (period > TICK_MISSED_RATIO * DEFAULT_REFRESH_MS) this.missedTicks++;
     }
     this.lastTick = t;
     this.ticks++;
+    this.windowTicks++;
+    this.tickLateMaxMs = Math.max(this.tickLateMaxMs, performance.now() - t);
     if (!this.paced) {
       if (this.presents !== this.seenPresents) {
         this.seenPresents = this.presents;
@@ -414,8 +424,12 @@ class FramePacer {
     const text = `shown frames (${this.paced ? "paced" : "unpaced"}): ${(this.shown / Math.max(seconds, 1e-3)).toFixed(2)}/s` +
       ` | gaps > ${SHOWN_GAP_MS} ms: ${this.gaps} (max ${this.maxGapMs.toFixed(0)} ms)` +
       ` | shown frame times <24/24-40/40-60/60-100/100-250/250+ ms: ${this.histogram.join("/")}` +
-      ` | refresh ${this.refreshMs.toFixed(1)} ms, guest frame ${this.frameMs.toFixed(1)} ms, cadence ${this.cadence()}`;
+      ` | refresh ${this.refreshMs.toFixed(1)} ms, guest frame ${this.frameMs.toFixed(1)} ms, cadence ${this.cadence()}` +
+      ` | ticks ${this.windowTicks}, ${this.missedTicks} late, callback late max ${this.tickLateMaxMs.toFixed(1)} ms`;
     if (reset) {
+      this.windowTicks = 0;
+      this.missedTicks = 0;
+      this.tickLateMaxMs = 0;
       this.windowStart = performance.now();
       this.shown = 0;
       this.gaps = 0;
