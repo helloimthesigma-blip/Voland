@@ -720,11 +720,13 @@ static void triangle(float ax, float ay, float bx, float by, float cx, float cy)
 /* Texture change detection: a 64x64 texture (past the size hashed whole
  * each frame) changed everywhere between frames is caught by its sampled
  * hash at once; a change in bytes between the samples, by the whole hash
- * within RASTER_TEXTURE_FULL_EVERY frames. */
+ * within RASTER_TEXTURE_FULL_EVERY frames, and after that by its stripes
+ * within RASTER_TEXTURE_STRIPES. */
 #define TEX_CHANGE (GPU_BASE + 0xF0000u)
 #define TEX_CHANGE_SIZE 64u
 #define TEX_CHANGE_ROW_BYTES (TEX_CHANGE_SIZE * 4u)
 #define TEX_CHANGE_ROW 2u /* its bytes [512, 768) lie between two samples */
+#define TEX_CHANGE_ROW2 6u /* [1536, 1792): between two samples too */
 static void fill_rows(uint32_t first, uint32_t count, uint32_t rgba) {
   for (uint32_t y = first; y < first + count; y++)
     for (uint32_t x = 0; x < TEX_CHANGE_SIZE; x++) put32(TEX_CHANGE + y * TEX_CHANGE_ROW_BYTES + x * 4u, rgba);
@@ -769,6 +771,18 @@ static void test_texture_change(Raster3d *r) {
   }
   CHECK(seen, "texture change: a row between the samples shows within %u frames", RASTER_TEXTURE_FULL_EVERY);
   CHECK(rgba_is(pixel(RT, false, 30, 30), 0, 255, 0, 255), "texture change: the other rows stay green");
+  /* Its samples missed that change, so it is watched: the next one between
+   * the samples shows within RASTER_TEXTURE_STRIPES frames, before the next
+   * whole hash (a font atlas the game writes glyphs into). */
+  _Static_assert(RASTER_TEXTURE_STRIPES < RASTER_TEXTURE_FULL_EVERY, "a watched texture's stripes come round first");
+  fill_rows(TEX_CHANGE_ROW2, 1, red);
+  seen = false;
+  for (uint32_t f = 0; f < RASTER_TEXTURE_STRIPES && !seen; f++) {
+    raster3d_end_frame(r);
+    draw_textured_quad(r);
+    seen = rgba_is(pixel(RT, false, 30, TEX_CHANGE_ROW2), 255, 0, 0, 255);
+  }
+  CHECK(seen, "texture change: watched, a second row between the samples shows within %u frames", RASTER_TEXTURE_STRIPES);
   CHECK(r->stats.texture_misses == 0, "texture change: no misses");
   texture_state(); /* the 2x2 texture again for later tests */
 }

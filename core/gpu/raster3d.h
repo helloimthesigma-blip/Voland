@@ -81,6 +81,12 @@ struct Gpu_Stream;
  * loads together came due together every 30th frame: Super Mario
  * Odyssey's ~70 MB took one frame. */
 #define RASTER_TEXTURE_PERIODIC_BYTES ((uint64_t)4 * 1024 * 1024)
+/* A texture whose whole hash once found a change its samples missed (a
+ * font atlas the game writes glyphs into) is watched: each frame one of
+ * RASTER_TEXTURE_STRIPES stripes is hashed too, so a change shows within
+ * that many frames, not when the periodic budget comes round (Tears of the
+ * Kingdom's 8 MB atlas, drawn after the scene: up to 141 frames). */
+#define RASTER_TEXTURE_STRIPES 16u
 #define RASTER_TEXTURE_RAW_BYTES ((size_t)64 * 1024 * 1024) /* a 4096x4096 RGBA8 texture */
 #define RASTER_INLINE_INDICES 0x10000u
 #define RASTER_STREAMS 32u
@@ -182,6 +188,8 @@ typedef struct Raster3d_Texture {
   uint32_t full_epoch;   /* epoch of its last whole-texture hash (between those, a sampled hash) */
   bool forced;           /* textures_invalidate asked for a whole hash */
   uint64_t sample_hash;  /* hash of RASTER_TEXTURE_SAMPLES spans of its guest bytes */
+  bool watched;          /* its samples once missed a change: a stripe is hashed each frame */
+  uint64_t stripe_hash[RASTER_TEXTURE_STRIPES]; /* watched: each stripe's hash when it was decoded */
   uint64_t address;      /* guest bytes it was decoded from */
   uint64_t raw_bytes;
   size_t pool_offset;    /* its decoded texels' block in the texture pool */
@@ -258,8 +266,9 @@ typedef struct Raster3d_Gpu_Stats {
   uint64_t hashed_bytes; /* guest texture bytes re-hashed to detect changes */
   /* ...by reason: first sight (or evicted), too small or unreadable to
    * sample, the sampled hash changed, the periodic whole hash, forced by
-   * a write over it (textures_invalidate); and the whole hashes done. */
-  uint64_t hashed_new, hashed_unsampled, hashed_changed, hashed_periodic, hashed_forced;
+   * a write over it (textures_invalidate); and the whole hashes done.
+   * Stripes: watched textures' per-frame stripe hashes (RASTER_TEXTURE_STRIPES). */
+  uint64_t hashed_new, hashed_unsampled, hashed_changed, hashed_periodic, hashed_forced, hashed_stripes;
   uint64_t full_hashes;
   /* Draw record bytes by part: per-draw data (constants and constant
    * buffers), pulled vertex streams, vertices, indices. */

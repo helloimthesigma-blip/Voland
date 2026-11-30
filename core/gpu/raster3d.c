@@ -1315,6 +1315,14 @@ static bool guest_hash(const Gpu_Memory *mem, uint64_t va, uint64_t n, uint64_t 
   return true;
 }
 
+/* Stripe `k` of RASTER_TEXTURE_STRIPES over `n` bytes at `va` (the last
+ * takes the remainder). */
+static bool guest_stripe_hash(const Gpu_Memory *mem, uint64_t va, uint64_t n, uint32_t k, uint64_t *out) {
+  const uint64_t stripe = n / RASTER_TEXTURE_STRIPES;
+  const uint64_t len = k + 1u == RASTER_TEXTURE_STRIPES ? n - stripe * k : stripe;
+  return guest_hash(mem, va + stripe * k, len, out);
+}
+
 /* Diagnostics (VOLAND_VERTEX_PAGE_STATS; docs/NEXT.md 3, "measure first"):
  * each guest page a vertex stream or index buffer is read from, hashed
  * once per frame and compared with the frame it was last read in. */
@@ -1733,7 +1741,15 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
    * decides (most frames); a sample that differs, or none, falls through. */
   uint64_t sample = 0;
   const bool sampled = guest_sample_hash(mem, h.address, raw_bytes, &sample);
-  if (usable && sampled && t->raw_bytes == raw_bytes && t->sample_hash == sample &&
+  /* Watched: this frame's stripe too. */
+  bool stripe_changed = false;
+  if (usable && t->watched && sampled && t->raw_bytes == raw_bytes && t->sample_hash == sample) {
+    const uint32_t k = r->texture_epoch % RASTER_TEXTURE_STRIPES;
+    uint64_t stripe = 0;
+    stripe_changed = !guest_stripe_hash(mem, h.address, raw_bytes, k, &stripe) || stripe != t->stripe_hash[k];
+    r->gpu_stats.hashed_stripes += raw_bytes / RASTER_TEXTURE_STRIPES;
+  }
+  if (usable && sampled && t->raw_bytes == raw_bytes && t->sample_hash == sample && !stripe_changed &&
       (r->texture_epoch - t->full_epoch < RASTER_TEXTURE_FULL_EVERY || (!t->forced && !periodic_room(r, raw_bytes)))) {
     t->validated = r->texture_epoch;
     return t;
@@ -1746,13 +1762,13 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
   if (!usable) gs->hashed_new += raw_bytes;
   else if (t->forced) gs->hashed_forced += raw_bytes;
   else if (!sampled || t->raw_bytes != raw_bytes) gs->hashed_unsampled += raw_bytes;
-  else if (t->sample_hash != sample) gs->hashed_changed += raw_bytes;
+  else if (t->sample_hash != sample || stripe_changed) gs->hashed_changed += raw_bytes;
   else gs->hashed_periodic += raw_bytes;
   if (raw_bytes >= RASTER_REHASH_LOG_BYTES)
     log_debug("[gpu] texture @%llx: whole hash of %llu KB (%s)", (unsigned long long)h.address,
               (unsigned long long)(raw_bytes >> 10),
               !usable ? "new" : t->forced ? "forced" : (!sampled || t->raw_bytes != raw_bytes) ? "unsampled"
-                      : t->sample_hash != sample ? "sample changed" : "periodic");
+                      : t->sample_hash != sample ? "sample changed" : stripe_changed ? "stripe changed" : "periodic");
   if (t) t->forced = false;
   if (!guest_hash(mem, h.address, raw_bytes, &hash)) {
     texture_miss(r, &h, "unreadable");
@@ -1764,6 +1780,8 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
     t->sample_hash = sample;
     return t;
   }
+  /* Changed where its samples did not look: watch it from now on. */
+  const bool watch = usable && (t->watched || (sampled && t->raw_bytes == raw_bytes && t->sample_hash == sample));
   if (native) {
     /* Uploaded as it is: no decoded copy, no pool block. */
     if (!t) {
@@ -1846,6 +1864,9 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
   t->sample_hash = sample;
   t->full_epoch = r->texture_epoch;
   t->validated = r->texture_epoch;
+  t->watched = watch;
+  for (uint32_t k = 0; watch && k < RASTER_TEXTURE_STRIPES; k++)
+    if (!guest_stripe_hash(mem, h.address, raw_bytes, k, &t->stripe_hash[k])) t->watched = false;
   t->last_used = r->draw_serial;
   t->valid = true;
   if (!indexed) texture_index_add(r, (uint32_t)(t - r->textures));

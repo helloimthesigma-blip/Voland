@@ -2700,7 +2700,7 @@ The format of this register is "what could go wrong," not "what will go wrong." 
   - Boot to gameplay: 609 s of worker time (interpreter: about 1,300–1,600 s).
   - Under Node the same build is 1.72× faster with identical virtual time and SVC counts.
   - Parallel guest threads (`parallel.c`, 3 cores by default with the interpreter) are gated by `CPU_Backend.supports_multicore`; the JIT runs serial until its code cache is per-thread.
-- **Texture change detection:** a sampled hash each frame, the whole hash every 30 frames or after copy-engine writes. GPU mode releases decoded copies after upload. Gameplay with the interpreter went from 0.78 to 3.12 fps, because the 512 MB web texture pool no longer thrashes.
+- **Texture change detection:** a sampled hash each frame, the whole hash every 30 frames or after copy-engine writes. GPU mode releases decoded copies after upload. Gameplay with the interpreter went from 0.78 to 3.12 fps, because the 512 MB web texture pool no longer thrashes. A texture whose whole hash finds a change its samples missed is then *watched*: one of 16 stripes is hashed every frame as well (`RASTER_TEXTURE_STRIPES`). Tears of the Kingdom writes glyphs into an 8 MB font atlas between the samples. The periodic whole hashes, 4 MB a frame in draw order, reached that atlas up to 141 frames late, so place-name banners showed with letters missing. Super Mario Odyssey and Mario Kart 8 Deluxe watch no texture. Tears of the Kingdom (its atlas), Super Smash Bros. Ultimate and Animal Crossing watch a few, 0.3-0.5 GB of stripe hashes a session, with no fps change in the suite (2026-11-30).
 - **Also landed:**
   - Mipmaps.
   - Executor pass and bind-group batching.
