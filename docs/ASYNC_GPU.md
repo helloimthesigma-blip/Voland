@@ -109,10 +109,21 @@ zero submissions; only the two together avoided it.
 So every queued submission records its virtual time and the GPU thread's
 call count after it (`note_submission`, `nvdrv.c`). Each slice,
 `nvdrv_bound_gpu_latency` waits in host time for the oldest submission
-still queued once it is one 60 Hz frame (`EMULATOR_GPU_MAX_LATENCY_TICKS`)
-old. A frame of overlap stays, and that is where the async speedup comes
-from: an SSBU fight still runs at 18.5 fps (18.2 before), and an MK8DX
-race in the browser at 12.7 fps against 9.2 synchronous.
+still queued once it is `EMULATOR_GPU_LATENCY_FRAMES` 60 Hz frames old
+(`emulator.c`; `VOLAND_GPU_LATENCY_FRAMES=N` tunes it). The overlap that
+stays is where the async speedup comes from: at one frame an SSBU fight
+still ran at 18.5 fps (18.2 before), and an MK8DX race in the browser at
+12.7 fps against 9.2 synchronous. One frame serialized Super Mario
+Odyssey, so the bound has been three frames since 4783d5a.
+
+The wait runs in `update_devices`, under the kernel lock, so every guest
+core stops until the GPU thread catches up. Tears of the Kingdom's Gerudo
+Town reaches the bound ~4 times a second (perf.mjs "latency stalls").
+Five frames there gave 11.6-12.2 -> 12.9-13.1 fps, 3 of 3 pairs
+(2026-11-29). A wider bound eats into the margin under MK8DX's 100 ms
+timeout above: three frames leave 50 ms, five only ~17 ms. It is not
+changed until race starts with a lagging GPU thread (fresh profiles) are
+shown safe.
 
 ## Host-side flow control
 
