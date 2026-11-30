@@ -420,7 +420,8 @@ The CPU profile of the busiest core worker shows a flat profile:
 - Compiled regions are 78% of its busy time, spread over 2,432
   functions. The top 20 together are only 10% of that.
 - The interpreter is 8%, even though it ran 62% of block runs; those
-  blocks are cold and short.
+  blocks are cold and short. `VOLAND_JIT_FALLBACKS` shows a long tail:
+  the busiest cold block was ~0.01% of interpreted block starts.
 - `jit_run` itself is 5%.
 
 No single loop is worth tuning by hand. Speed here has to come from the
