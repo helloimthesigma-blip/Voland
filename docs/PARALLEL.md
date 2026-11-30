@@ -398,6 +398,24 @@ forks and joins. Lookout Landing, 4 alternating pairs: 13.47 fps against
 Odyssey running in Tostarena 49.9 against 50.5 (3/3 pairs lost: the
 spinning cores take host time from its one busy thread).
 
+Animal Crossing on an M1 (4 performance cores; 2026-11-30, island, 20 s
+each, single runs, noise ~0.6 fps) shows the same shape. It ran 17.6-18.2
+fps at full speed, against ~31 on the mini; the game asks for 30.
+- `?pacing=0` still gave 18.4 fps, with virtual time at 31% of real time:
+  a frame is ~54 ms of guest work, not a frame that just misses a vsync.
+- `?trivialshaders=1` took the GPU from 80-99% busy to ~35% and left fps
+  the same.
+- Two cores gave 16.0, four 17.5 (the fourth idle), `?placement=free`
+  18.6 and `?pincores=1` 18.4.
+
+The `[threads]` dumps show a three-thread job system: the main thread
+and two workers (all priority 44, one per core) meet at address-wait
+barriers ~820 times a second and share one contended mutex. The main
+thread runs 70% of the time. It waits 24%: barriers 18%, the mutex 6%.
+Every one of the three runs at ~7.5-8.3 ns of host time per guest cycle,
+against 3-4 for the game's other busy threads. The M1's slower cores
+make the job threads' own code the bound, as on Tears of the Kingdom.
+
 ## Affinity in the browser (fixed 2026-10-29)
 
 Until 2026-10-29 the web build enforced no thread affinity at all. The
