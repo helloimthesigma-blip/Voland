@@ -6148,14 +6148,12 @@ static void gpu_emit_draw(Raster_State *rs) {
   d.depth_id = g->depth_id;
   d.depth_test = rs->depth_test ? 1u : 0u;
   d.depth_write = rs->depth_write ? 1u : 0u;
+  /* EQUAL stays EQUAL. Tears of the Kingdom sorts its lighting tiles by
+   * depth: one pass writes each pixel's material class as its depth, and
+   * each lighting variant draws its tiles at its own class's depth with
+   * EQUAL. LESS_EQUAL let a variant light every pixel of a higher class -
+   * a white sky and a black horizon band high above Hyrule. */
   d.depth_compare = rs->depth_test ? gpu_compare(rs->depth_func) : GPU_CMP_ALWAYS;
-  /* EQUAL against a depth pre-pass, without writing: the GPU's depths for
-   * the two passes can differ in the last bit (another translated vertex
-   * program, or another vertex path), and EQUAL then rejects the whole
-   * surface - MK8DX's race view lost its track and karts. LESS_EQUAL
-   * passes the same nearest surfaces (the pre-pass already kept the
-   * nearest depth) and tolerates the rounding. */
-  if (d.depth_compare == GPU_CMP_EQUAL && !d.depth_write) d.depth_compare = GPU_CMP_LESS_EQUAL;
   if (rs->depth_bias && rs->depth) {
     d.depth_bias = (int32_t)lroundf(rs->bias_units);
     d.depth_bias_slope = u32f(rs->bias_slope);

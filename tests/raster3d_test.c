@@ -701,6 +701,7 @@ static void test_render_to_texture(Raster3d *r) {
 #define OP_ZERO 0x0u
 #define OP_INCR_WRAP 0x8507u
 #define OP_DECR_WRAP 0x8508u
+#define FUNC_EQUAL 0x202u
 #define FUNC_ALWAYS 0x207u
 #define FUNC_NOTEQUAL 0x205u
 
@@ -1302,6 +1303,7 @@ static bool g_masked_targets;    /* gpu_draw_topology: every colour channel mask
 static uint32_t g_clip_control;  /* gpu_draw_topology: SET_VIEW_VOLUME_CLIP_CONTROL */
 static float g_point_size;       /* gpu_draw_topology: POINT_SIZE */
 static uint32_t g_index_size;    /* gpu_draw_topology: an indexed draw of ids 0..count-1 this wide (0: arrays) */
+static uint32_t g_depth_func;    /* gpu_draw_topology: a depth target, tested with this function, not written (0: none) */
 static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_t topology, uint32_t count) {
   static Gpu_Stream stream;
   Seen_Draw seen;
@@ -1329,6 +1331,16 @@ static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_
   g_regs[REG_CULL_ENABLE_TEST] = 1;
   g_regs[REG_CULL_FACE_TEST] = CULL_BACK_REG;
   g_regs[REG_FRONT_FACE_TEST] = front_face_reg;
+  if (g_depth_func) {
+    g_regs[0x3f8] = (uint32_t)(ZT >> 32);
+    g_regs[0x3f9] = (uint32_t)ZT;
+    g_regs[0x3fa] = ZT_Z24S8;
+    g_regs[0x48a] = RT_SIZE;
+    g_regs[0x48b] = RT_SIZE;
+    g_regs[0x54e] = 1;              /* zeta enabled */
+    g_regs[0x4b3] = 1;              /* depth test on */
+    g_regs[0x4c3] = g_depth_func;
+  }
   /* Clockwise on screen (y down): (0,0) -> (64,0) -> (0,64). */
   vertex(0, -1.0f, -1.0f, 1, 0, 0, 1);
   vertex(1, 1.0f, -1.0f, 1, 0, 0, 1);
@@ -1529,6 +1541,19 @@ static void test_gpu_unexported_target(Raster3d *r) {
   g_ps_override = 0;
   g_unexported_rt0 = false;
   g_gpu_rt_bl = false;
+}
+
+/* GPU mode: a depth test of EQUAL without depth writes goes to the GPU as
+ * EQUAL. Tears of the Kingdom writes each pixel's material class as its
+ * depth and draws each lighting variant's tiles at its class's depth with
+ * EQUAL; as LESS_EQUAL, a variant lit every higher class too (a white sky
+ * and a black horizon band high above Hyrule). */
+static void test_gpu_depth_equal(Raster3d *r) {
+  g_depth_func = FUNC_EQUAL;
+  const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.count == 1 && seen.last.depth_test == 1u && seen.last.depth_write == 0u, "depth EQUAL: drawn, tested, not written");
+  CHECK(seen.last.depth_compare == GPU_CMP_EQUAL, "depth EQUAL without writes stays EQUAL (%u)", seen.last.depth_compare);
+  g_depth_func = 0;
 }
 
 /* GPU mode: a block-linear target sampled narrower than its GOB-padded
@@ -2444,6 +2469,7 @@ int main(void) {
   test_gpu_float32_filter(&r);
   test_gpu_padded_target(&r);
   test_gpu_unexported_target(&r);
+  test_gpu_depth_equal(&r);
   test_gpu_gathered_cube(&r);
   test_gpu_reinterpret(&r);
   test_gpu_upload_keeps_bytes(&r);
