@@ -416,6 +416,17 @@ Every one of the three runs at ~7.5-8.3 ns of host time per guest cycle,
 against 3-4 for the game's other busy threads. The M1's slower cores
 make the job threads' own code the bound, as on Tears of the Kingdom.
 
+The CPU profile of the busiest core worker shows a flat profile:
+- Compiled regions are 78% of its busy time, spread over 2,432
+  functions. The top 20 together are only 10% of that.
+- The interpreter is 8%, even though it ran 62% of block runs; those
+  blocks are cold and short.
+- `jit_run` itself is 5%.
+
+No single loop is worth tuning by hand. Speed here has to come from the
+cost of every compiled guest instruction (see JIT.md, "What a region
+costs on V8").
+
 ## Affinity in the browser (fixed 2026-10-29)
 
 Until 2026-10-29 the web build enforced no thread affinity at all. The
