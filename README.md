@@ -26,7 +26,7 @@ cap is 60 unless noted.
 | Animal Crossing: New Horizons | arrival on the island | 100% | 29 (the game's cap is 30) | generating the island takes a few minutes |
 | Tears of the Kingdom | Great Sky Island, Lookout Landing (also visited: Kakariko, Hateno, Gerudo Town) | 100% | 13-14 (the game's cap is 30) | a new area's first visit can pause for seconds while its shaders compile |
 
-On an M1 Mac, Silksong gameplay runs at about 33 fps.
+On an M1 Mac, Silksong gameplay runs at about 33 fps, and Animal Crossing's island at full speed but about 18 fps (the M1's slower CPU cores are the limit, not its GPU).
 Only macOS has been tested. Phones: Chrome on Android (64-bit, with WebGPU) should run it - the page fits a phone and plays with a paired controller (there are no touch controls) - but it has only been checked in Chrome's phone emulation, and a phone must grant the fixed 5.25 GB of memory. iPhones and iPads cannot run it yet, in Safari or Chrome: every iOS browser, Chrome included, uses Safari's engine, which lacks the 64-bit WebAssembly memory Voland needs, and iOS allows a tab far less than 5.25 GB. The numbers come from `platform/web/tools/perf.mjs`,
 which loads a game in Chrome, plays a scripted input sequence and reports fps,
 so you can rerun them with your own game files.
