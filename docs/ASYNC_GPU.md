@@ -123,7 +123,11 @@ Five frames there gave 11.6-12.2 -> 12.9-13.1 fps, 3 of 3 pairs
 (2026-11-29). A wider bound eats into the margin under MK8DX's 100 ms
 timeout above: three frames leave 50 ms, five only ~17 ms. It is not
 changed until race starts with a lagging GPU thread (fresh profiles) are
-shown safe.
+shown safe. On the Mac mini (2026-11-30), five cold race starts at five
+frames (`?shadersalt`, 575 shader modules built in the first) ran at
+56.9-59.9 fps with no latency stall at all. The GPU thread was 31-35% busy
+and never three frames behind; pipeline builds wait in the GPU worker,
+not on it. A slower host is where the margin would matter.
 
 ## Host-side flow control
 
