@@ -696,6 +696,7 @@ static void surface_load(Raster3d *r, Raster3d_Surface *s, const Gpu_Memory *mem
 static void textures_invalidate(Raster3d *r, uint64_t address, uint64_t bytes) {
   static uint32_t logged;
   for (uint32_t i = 0; i < RASTER_TEXTURES; i++) {
+    if (r->texture_span[i][0] >= address + bytes || address >= r->texture_span[i][1]) continue;
     Raster3d_Texture *t = &r->textures[i];
     if (t->valid && t->address < address + bytes && address < t->address + t->raw_bytes) {
       if (r->gpu && !t->forced && logged < INVALIDATE_LOG_LIMIT) {
@@ -787,7 +788,8 @@ void raster3d_sync_range(Raster3d *r, const Gpu_Memory *mem, uint64_t address, u
      * next use. */
     if (!write) return;
     gpu_mirror_cpu_wrote(address, bytes); /* mirrors take the guest's copy again */
-    for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) {
+    for (uint32_t i = 0; i < r->gpu_surface_end; i++) {
+      if (r->gpu_surface_span[i][0] >= address + bytes || address >= r->gpu_surface_span[i][1]) continue;
       Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
       if (!s->in_use || s->address >= address + bytes || address >= s->address + s->guest_bytes) continue;
       /* Only the rows written re-upload: the rest of the target holds what
@@ -1873,6 +1875,8 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
     if (!guest_stripe_hash(mem, h.address, raw_bytes, k, &t->stripe_hash[k])) t->watched = false;
   t->last_used = r->draw_serial;
   t->valid = true;
+  r->texture_span[t - r->textures][0] = h.address;
+  r->texture_span[t - r->textures][1] = h.address + raw_bytes;
   if (!indexed) texture_index_add(r, (uint32_t)(t - r->textures));
   if (r->on_texture_decoded && t->image.texels) r->on_texture_decoded(r->on_texture_user, &t->image, h.address);
   /* The CPU samples what the GPU drew (CPU compute, CPU vertices, probes):
@@ -4507,6 +4511,9 @@ static Raster3d_Gpu_Surface *gpu_surface_get(Raster3d *r, const Surface_Desc *d,
   victim->block_height_log2 = d->block_height_log2;
   victim->pitch = d->pitch;
   victim->guest_bytes = surface_guest_bytes(d);
+  r->gpu_surface_span[victim_slot][0] = victim->address;
+  r->gpu_surface_span[victim_slot][1] = victim->address + victim->guest_bytes;
+  if (victim_slot >= r->gpu_surface_end) r->gpu_surface_end = victim_slot + 1u;
   victim->last_used = victim->written = r->tick;
   victim->last_frame = r->texture_epoch;
   r->gpu_surface_bytes += gpu_surface_size(victim);

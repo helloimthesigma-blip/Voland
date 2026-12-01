@@ -321,6 +321,10 @@ typedef struct Raster3d {
   uint16_t program_index[RASTER_PROGRAM_INDEX];
   uint8_t *program_bytes;   /* RASTER_PROGRAM_READ_BYTES */
   Raster3d_Texture textures[RASTER_TEXTURES];
+  /* Each texture slot's guest bytes [lo, hi) when it last became valid:
+   * the write-invalidation scan reads these instead of the large slots
+   * (a slot no longer valid keeps a stale range, which the scan checks). */
+  uint64_t texture_span[RASTER_TEXTURES][2];
   uint16_t texture_buckets[RASTER_TEXTURE_BUCKETS]; /* slot + 1 by descriptor hash; 0 empty; may be stale */
   uint32_t texture_bucket_count;                     /* filled buckets, stale ones included */
   size_t pool_starts[RASTER_TEXTURES], pool_sizes[RASTER_TEXTURES]; /* pool_allocate's scratch */
@@ -382,6 +386,11 @@ typedef struct Raster3d {
    * (0 ends a chain). Texture bindings look up every draw. */
   uint16_t gpu_surface_head[RASTER_GPU_SURFACE_BUCKETS];
   uint16_t gpu_surface_next[RASTER_GPU_SURFACES];
+  /* The same for gpu_surfaces, and one past the highest slot ever used
+   * (slots are taken lowest first): raster3d_sync_range's scan of every
+   * slot per guest write was ~4% of Tears of the Kingdom's GPU thread. */
+  uint64_t gpu_surface_span[RASTER_GPU_SURFACES][2];
+  uint32_t gpu_surface_end;
   /* A 3D texture whose slices, or a cube map whose faces and levels, the
    * guest drew as separate render targets (raster3d.c gpu_gather): copied
    * into one layered GPU texture before a draw samples it, again when a
