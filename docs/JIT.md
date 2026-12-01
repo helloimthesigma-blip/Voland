@@ -749,6 +749,21 @@ so a region that fails to compile, or is evicted later, goes back to the
 threshold, and other cores find it through `g_compiled_somewhere` as
 usual. Offsets outside the code region (ldr:ro's NROs) are not kept.
 
+A save state moves the code to the base of the session that saved it,
+since every boot picks its own ASLR layout. The offsets the list already
+compiled at this boot's base are not marked again, so after a load they
+wait for the threshold like new code:
+- Re-arming them all was tried on a Super Smash Bros. Ultimate fight
+  from a saved state, on an M1 (2026-11-30).
+- It cut the first 10 s's interpreted block runs from ~17 M to ~2 M, but
+  compiled ~10,000 regions at once.
+- It was not faster. 3-13 s after the load it ran 7.6/7.7 fps against
+  10.1/7.4, 13-23 s 25.8/25.8 against 27.7/25.5, and 23-33 s 35.6/34.3
+  against 33.2/32.7. 35-55 s it ran 31.8/30.3/32.0 against
+  30.9/30.8/30.9.
+- The extra regions are code that was hot at the menus and is lukewarm
+  in the fight.
+
 Why not simply a lower threshold: in Super Mario Odyssey's Mushroom
 Kingdom (browser, steady state, every worker profiled) 4096 cut core 0's
 interpreter time from 9.0% to 5.7%, but compiled code took 17% more

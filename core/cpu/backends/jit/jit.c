@@ -309,6 +309,8 @@ static bool hot_take(uint64_t pc) {
 
 void jit_hot_set_code(uint64_t base, uint64_t size) {
   if (size && size == g_hot_size) { /* the same program at another base (a save state's) */
+    /* Marks this session used up stay used: re-arming them all compiled
+     * code that is lukewarm here, for no gain (docs/JIT.md). */
     g_hot_base = base;
     return;
   }
