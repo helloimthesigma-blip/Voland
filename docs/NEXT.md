@@ -300,3 +300,10 @@ thread). Such a primitive now goes alone into a record of fetched
 inputs and the draw pulls again (at most 16 a draw): 5.07-5.31 ->
 4.14-4.54 us a draw over 200k slices (3 rounds); a cap of 64 or none
 measured the same.
+
+In the browser on the M1 (TOTK save, a cave, Chrome, 15 s after 60 s,
+alternated): the core before these two changes 6.08 / 6.31 fps, after
+8.89 / 8.99 (+44%). The guest waits on syncpoints the GPU thread must
+reach (latency stalls), so the GPU thread's time is on the frame's
+critical path even at ~56% busy; `trivialshaders=1` was no faster, so
+the M1's GPU is not the bound there.
