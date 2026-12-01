@@ -307,3 +307,20 @@ alternated): the core before these two changes 6.08 / 6.31 fps, after
 reach (latency stalls), so the GPU thread's time is on the frame's
 critical path even at ~56% busy; `trivialshaders=1` was no faster, so
 the M1's GPU is not the bound there.
+
+**2026-12-01, TOTK areas on the M1 (browser, the owner's saves, warm).**
+Game speed (virtual time) was 99-100% everywhere once shaders were
+cached: Lookout Landing 6.4-7.3 fps, Gerudo 5.8, Goron City 7.7, Rito
+7.2, Hebra 7.8, the cave 9-10. Runs that read 87-97% coincided with the
+owner's own Chrome busy on the same machine. First visits stall for
+seconds: flushes of up to 6.8 s, all inside `queue.writeBuffer` (Chrome's
+GPU process busy compiling).
+
+Hebra went white for minutes: its vertex programs with a BRX were
+dispatch loops with a case per instruction word (~2,500 cases, 297 KB
+of WGSL), 152 s for Apple's compiler; one case per bundle (2a520cd)
+made it 14 s. Still open: in 2 of 5 later runs, ~4 min into the hebra2
+save (Link gliding), frames took ~5 s each on the GPU for minutes
+(white screen, game speed ~52%); runs with `gputime=1` and two plain
+runs did not show it. Next: catch an episode with `gpurecord` and replay
+it to find the pass.
