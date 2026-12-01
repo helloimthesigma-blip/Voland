@@ -576,7 +576,11 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
     executor.flush();
     const flushed = performance.now() - flushBegan;
     times.flush += flushed;
-    if (flushed >= SLOW_RECORD_MS) log("warn", `[gpu] a flush took the GPU worker ${flushed.toFixed(0)} ms`);
+    if (flushed >= SLOW_RECORD_MS) {
+      const f = executor.lastFlush;
+      log("warn", `[gpu] a flush took the GPU worker ${flushed.toFixed(0)} ms (pass end ${f.endPass.toFixed(0)}, ` +
+        `writes ${f.write.toFixed(0)} for ${(f.bytes / 1048576).toFixed(1)} MiB, finish ${f.finish.toFixed(0)}, submit ${f.submit.toFixed(0)})`);
+    }
     if (Number(Atomics.load(wide, OFF_WRITE / 8)) === write) {
       const idleBegan = performance.now();
       await waitForChange(words, OFF_WRITE_SIGNAL / 4, seen);

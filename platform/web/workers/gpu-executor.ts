@@ -758,6 +758,8 @@ export class GpuExecutor {
 
   /** Submits everything recorded so far. */
   readonly prof = { write: 0, finish: 0, submit: 0 };
+  /** The last flush's parts (ms) and the bytes it wrote, for the GPU worker's slow-flush warning. */
+  lastFlush = { endPass: 0, write: 0, finish: 0, submit: 0, bytes: 0 };
   /** Debugging (perf.mjs --dump-targets-at): every colour render target as
    * RGBA8 (float formats clamped to [0, 1]), then every cube texture,
    * one image per mip level with its faces stacked (format "FORMAT-cube-mL").
@@ -870,10 +872,12 @@ export class GpuExecutor {
   }
 
   flush(): void {
+    const began = performance.now();
     this.endPass("flush");
     this.writePoolGather();
     if (!this.encoder) return;
     const t0 = performance.now();
+    const bytes = this.vertexUsed + this.dataUsed;
     if (this.vertexUsed) this.writeBuffer(this.vertexBuffer, 0, this.vertexStaging, 0, this.vertexUsed);
     if (this.dataUsed) this.writeBuffer(this.dataBuffer, 0, this.dataStaging, 0, this.dataUsed);
     this.bufferBytes += this.vertexUsed + this.dataUsed;
@@ -888,6 +892,7 @@ export class GpuExecutor {
     const t3 = performance.now();
     timed?.();
     this.prof.write += t1 - t0; this.prof.finish += t2 - t1; this.prof.submit += t3 - t2;
+    this.lastFlush = { endPass: t0 - began, write: t1 - t0, finish: t2 - t1, submit: t3 - t2, bytes };
     this.stats.submits++;
     this.encoder = null;
     this.writeStagingUsed = 0; /* the queue orders later writes after this submission's copies */
