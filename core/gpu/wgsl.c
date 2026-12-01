@@ -3155,6 +3155,20 @@ static bool candidate_buffers(const Sm_Program *p, uint32_t pc, uint32_t lo, Wgs
   return true;
 }
 
+/* The write that register r holds at `pc` (under `pred`): the block's last
+ * write, else the program's only one, else one every path runs; -1 none. */
+static int32_t traced_def(const Sm_Program *program, const bool *targeted, uint32_t pc, uint32_t r, uint32_t pred) {
+  int32_t at = last_def_pred(program, targeted, pc, r, pred);
+  if (at < 0) at = sole_def(program, r);
+  if (at < 0) at = dominating_def(program, pc, r);
+  return at;
+}
+
+/* Register copies an address may pass through before its LDG: MOV Rlo = Rx,
+ * MOV Rhi = Ry (Super Smash Bros. Ultimate's Donkey Kong and Pikachu
+ * vertex programs). Each is followed back to the write of Rx / Ry. */
+#define GLOBALS_MOV_HOPS 4u
+
 static bool find_globals(const Sm_Program *program, bool allow_stg, Wgsl_Globals *out) {
   memset(out, 0, sizeof(*out));
   memset(out->buffer_of, 0xff, sizeof(out->buffer_of));
@@ -3189,6 +3203,14 @@ static bool find_globals(const Sm_Program *program, bool allow_stg, Wgsl_Globals
     if (hi_at < 0) hi_at = sole_def(program, (ra + 1u) & 0xffu);
     if (lo_at < 0) lo_at = dominating_def(program, pc, ra);
     if (hi_at < 0) hi_at = dominating_def(program, pc, (ra + 1u) & 0xffu);
+    for (uint32_t hop = 0; hop < GLOBALS_MOV_HOPS && lo_at >= 0 && hi_at >= 0; hop++) {
+      const Sm_Insn *l = &program->insns[lo_at], *h = &program->insns[hi_at];
+      if (l->op != SM_OP_MOV || h->op != SM_OP_MOV || l->form != SM_FORM_REG || h->form != SM_FORM_REG) break;
+      const uint32_t rl = REG_B(l->raw), rh = REG_B(h->raw);
+      if (rl == SM_RZ || rh == SM_RZ) break;
+      lo_at = traced_def(program, targeted, (uint32_t)lo_at, rl, l->pred);
+      hi_at = traced_def(program, targeted, (uint32_t)hi_at, rh, h->pred);
+    }
     if ((lo_at < 0 || hi_at < 0) && candidate_buffers(program, pc, ra, out)) continue;
     if (lo_at < 0 || hi_at < 0)
       GLOBALS_FAIL("LDG at %u: R%u/R%u not defined in the same block (%d, %d)", pc, ra, (ra + 1u) & 0xffu, lo_at, hi_at);

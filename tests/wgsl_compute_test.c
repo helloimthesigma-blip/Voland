@@ -637,6 +637,34 @@ static void texture_writes_and_globals(void) {
   CHECK(g_prog.insns[3].op == SM_OP_KIL);
 }
 
+/* An address copied before its LDG (MOV Rlo = Rx, MOV Rhi = Ry: SSBU's
+ * fighter vertex programs) is traced through the copies to the IADD pair
+ * that read its descriptor; a copy of an untraced register still fails. */
+static uint64_t MOV_R(uint32_t d, uint32_t b) { return (0x5c98ull << 48) | GUARD | (0xfull << 39) | ((uint64_t)b << 20) | d; }
+static void globals_through_copies(void) {
+  uint64_t code[8];
+  uint32_t n = 0;
+  code[n++] = IADD_C_CC(2, (uint32_t)RZ, 0, TEX_GLOBALS_DESC);
+  code[n++] = IADD_C_X(3, 0, TEX_GLOBALS_DESC + 4u);
+  code[n++] = MOV_R(8, 2);
+  code[n++] = MOV_R(9, 3);
+  code[n++] = LDG_E(LDST_32, 10, 8, 0);
+  code[n++] = EXIT();
+  build(code, n);
+  CHECK(g_prog.insns[3].op == SM_OP_MOV && g_prog.insns[3].form == SM_FORM_REG);
+  Wgsl_Globals globals;
+  CHECK(wgsl_find_globals(&g_prog, &globals) && globals.count == 1u && globals.offset[0] == TEX_GLOBALS_DESC);
+  n = 0;
+  code[n++] = S2R(2, SR_TID_X); /* not a descriptor */
+  code[n++] = S2R(3, SR_TID_X);
+  code[n++] = MOV_R(8, 2);
+  code[n++] = MOV_R(9, 3);
+  code[n++] = LDG_E(LDST_32, 10, 8, 0);
+  code[n++] = EXIT();
+  build(code, n);
+  CHECK(!wgsl_find_globals(&g_prog, &globals));
+}
+
 /* A dumped program (voland-cli --dump-shaders): "N OP ... raw HEX" lines
  * after a "stage 6 words N" line. */
 static bool load_dump(const char *path) {
@@ -815,6 +843,7 @@ int main(int argc, char **argv) {
   g_dir = argc > 1 ? argv[1] : NULL;
   structural();
   texture_writes_and_globals();
+  globals_through_copies();
   vector_global();
   vector_wide();
   vector_shared_barrier();
