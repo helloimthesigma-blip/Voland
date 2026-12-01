@@ -821,6 +821,10 @@ static void vector_brx_bundle(void) {
   memcpy(b.bytes + SM_SPH_BYTES + 8u * mov, &w, 8);
   finish(&b, "brx_bundle", false);
   CHECK(g_thread.r[0][0] == 0x22u); /* the bundle's first instruction ran, the skipped MOV did not */
+  /* Only bundle starts are blocks: word 2 runs on from word 1 (one case
+   * per word made switches Apple's compiler took minutes over). */
+  CHECK(strstr(g_text, "case 1u: {\n") != NULL);
+  CHECK(strstr(g_text, "case 2u: {\n") == NULL);
 }
 
 /* ---- structural ---------------------------------------------------- */

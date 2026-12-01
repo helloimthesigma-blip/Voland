@@ -2060,12 +2060,17 @@ static void find_blocks(Tr *t) {
 }
 
 /* BRX targets come from a jump table in a constant buffer, unknown here:
- * once one is reachable, every instruction word becomes a block. */
+ * once one is reachable, every bundle's first instruction becomes a block
+ * (the tables point at bundle starts, emit_control). Its other two run on
+ * from it: one block per instruction word made Tears of the Kingdom's
+ * Hebra vertex programs switches of ~2,500 cases, 152 s to compile on an
+ * M1 (one per bundle: 14 s). */
+#define BUNDLE_WORDS 4u
 static void find_indirect_blocks(Tr *t) {
   if (!t->indirect) return;
   for (uint32_t pc = 0; pc < t->p->word_count; pc++) {
-    if (pc % 4u == 0) continue; /* scheduling words */
-    t->leader[pc] = true;
+    if (pc % BUNDLE_WORDS == 0) continue; /* scheduling words */
+    if (pc % BUNDLE_WORDS == 1u) t->leader[pc] = true;
     t->reached[pc] = true;
   }
 }
