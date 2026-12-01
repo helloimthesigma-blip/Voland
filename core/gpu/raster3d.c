@@ -3866,11 +3866,28 @@ static void gpu_pool_reserve(Raster3d *r) {
 
 /* The pool word offset of `n` words: where key's last chunk is when they
  * are the same, else appended (a POOL_WRITE; the first of an epoch wraps). */
+/* Whether `n` words are equal, eight at a time (a vector compare under
+ * wasm SIMD): Emscripten's memcmp goes a byte at a time, and the compare
+ * of each draw's constant buffers with the last chunk was ~15% of Tears
+ * of the Kingdom's GPU thread in the browser. */
+#define WORDS_EQUAL_STEP 8u
+static bool words_equal(const uint32_t *a, const uint32_t *b, uint32_t n) {
+  uint32_t i = 0;
+  for (; i + WORDS_EQUAL_STEP <= n; i += WORDS_EQUAL_STEP) {
+    uint32_t diff = 0;
+    for (uint32_t k = 0; k < WORDS_EQUAL_STEP; k++) diff |= a[i + k] ^ b[i + k];
+    if (diff) return false;
+  }
+  for (; i < n; i++)
+    if (a[i] != b[i]) return false;
+  return true;
+}
+
 static uint32_t gpu_pool_put(Raster3d *r, uint32_t key, const uint32_t *words, uint32_t n) {
   Raster3d_Gpu_Stats *st = &r->gpu_stats;
   const uint64_t bytes = (uint64_t)n * 4u;
   if (r->gpu_pool_last[key].epoch == r->gpu_pool_epoch && r->gpu_pool_last[key].words == n &&
-      !memcmp(r->gpu_pool + r->gpu_pool_last[key].at, words, (size_t)bytes)) {
+      words_equal(r->gpu_pool + r->gpu_pool_last[key].at, words, n)) {
     st->pool_reused_bytes += bytes;
     return r->gpu_pool_last[key].at;
   }
