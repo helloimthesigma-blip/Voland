@@ -557,6 +557,8 @@ static void vector_loop_exit(void) {
   emit(&b, BRA(offset_to(bra, loop), (uint32_t)PT, false));
   finish(&b, "loop_exit", false);
   CHECK(strstr(g_text, "switch (pc)") == NULL && strstr(g_text, "xd = true;") != NULL);
+  /* The step guard leaves only its own loop (macOS 13's Metal compiler). */
+  CHECK(strstr(g_text, "if (steps > 1048576u) { xf = true; break; }") != NULL);
 }
 
 /* KIL inside an if: the pixel is discarded. */

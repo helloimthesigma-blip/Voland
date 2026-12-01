@@ -1574,7 +1574,7 @@ export class GpuExecutor {
 
   /** Pipeline `key` is not valid on this device: its draws are skipped from
    * now on. Each refusal is logged with the device's message, the first also
-   * with the vertex program's WGSL (a compiler bug to work around). */
+   * with its programs' WGSL (a compiler bug to work around). */
   private refuse(key: string, wgslHash: string, vsHash: string, message: string): void {
     if (this.refusedPipelines.has(key)) return;
     this.refusedPipelines.add(key);
@@ -1585,7 +1585,10 @@ export class GpuExecutor {
     const code = this.codeByHash.get(vsHash || wgslHash) ?? "";
     this.host.log("warn", `[gpu] pipeline refused by the device, its draws skipped (vertex program ${code.length} B): ` +
       message.slice(0, REFUSAL_MESSAGE_CHARS));
-    if (this.stats.pipelinesRefused === 1) this.host.log("warn", `[gpu] refused vertex program:\n${code}`);
+    if (this.stats.pipelinesRefused === 1) {
+      this.host.log("warn", `[gpu] refused vertex program:\n${code}`);
+      if (vsHash) this.host.log("warn", `[gpu] refused pixel program:\n${this.codeByHash.get(wgslHash) ?? ""}`);
+    }
   }
 
   /** Resolves when one more pipeline may build ahead (AHEAD_IN_FLIGHT at a time). */

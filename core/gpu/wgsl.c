@@ -2728,9 +2728,12 @@ static bool sc_emit_seq(Tr *t, uint16_t ctx, uint16_t id, uint16_t stop);
 static bool sc_emit_loop(Tr *t, uint16_t l) {
   Sc *s = t->sc;
   s->loop_depth++;
-  EMIT("loop {\n      steps = steps + 1u; if (steps > %uu) { ", MAX_BLOCK_STEPS);
-  sc_emit_end(t, SC_TO_FAULT);
-  EMIT("}\n      ");
+  /* The step guard leaves only this loop: the count is shared, so every
+   * enclosing loop's guard fires at once too. Setting xd here as well (out
+   * of every loop) made the M1's Metal compiler fail under macOS 13 on a
+   * Tears of the Kingdom title-screen program. */
+  EMIT("loop {\n      steps = steps + 1u; if (steps > %uu) { %sbreak; }\n      ", MAX_BLOCK_STEPS,
+       t->vertex ? "" : "xf = true; ");
   if (!sc_emit_seq(t, l, s->loops[l].header, (uint16_t)SC_SINK(1u + l))) return false;
   EMIT("}\n      ");
   s->loop_depth--;
