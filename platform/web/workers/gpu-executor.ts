@@ -142,6 +142,8 @@ const HISTORY_BITS = 32;
 const PREWARM_MAX = 1000;
 /** Live render pipelines kept (least recently used go first). */
 const PIPELINE_LIMIT = 1200;
+/** How much of a refused pipeline's error the log keeps (Metal's compiler output follows its first line). */
+const REFUSAL_MESSAGE_CHARS = 32768;
 /** Shader modules kept alive (least recently used go first). Chrome's GPU
  * process holds ~115 bytes per byte of WGSL for each live module (TOTK's
  * 1085 Lookout Landing shaders: 6.3 GB), and frees it once the module is
@@ -299,6 +301,8 @@ export interface ExecutorStats {
   ahead: number;
   /** Live pipelines dropped to stay under PIPELINE_LIMIT. */
   pipelinesEvicted: number;
+  /** Pipelines the device refused (their draws skipped). */
+  pipelinesRefused: number;
   /** Shader modules made again for a shader whose module had been dropped (LIVE_MODULE_LIMIT). */
   modulesRemade: number;
   presents: number;
@@ -505,7 +509,7 @@ function sameNumbers(a: readonly number[], b: readonly number[]): boolean {
 }
 
 export class GpuExecutor {
-  readonly stats: ExecutorStats = { draws: 0, dispatches: 0, passes: 0, submits: 0, pipelines: 0, prewarmed: 0, ahead: 0, pipelinesEvicted: 0, modulesRemade: 0, presents: 0, errors: 0, shadows: 0, shadowsReused: 0, copies: 0 };
+  readonly stats: ExecutorStats = { draws: 0, dispatches: 0, passes: 0, submits: 0, pipelines: 0, prewarmed: 0, ahead: 0, pipelinesEvicted: 0, pipelinesRefused: 0, modulesRemade: 0, presents: 0, errors: 0, shadows: 0, shadowsReused: 0, copies: 0 };
   private readonly textures = new Map<number, Tex>();
   /* Per-session shader ids -> WGSL content hash; modules shared by hash. */
   private readonly shaderHashes = new Map<number, string>();
@@ -636,6 +640,10 @@ export class GpuExecutor {
   private readonly aheadShaders = new Map<number, AheadShader>();
   private readonly aheadTextures = new Map<number, TexKind | null>(); /* null: destroyed, or not creatable */
   private readonly aheadPending = new Map<string, Promise<void>>();
+  /** Pipelines the device refused (the M1's Metal compiler fails on some
+   * vertex programs under macOS 13): their draws are skipped, since one
+   * invalid pipeline voids the whole command buffer, and so the frame. */
+  private readonly refusedPipelines = new Set<string>();
   private readonly aheadSpecs = new Map<string, PipelineSpec>(); /* built ahead, not drawn with yet */
   private aheadRunning = 0;
   private readonly aheadWaiters: (() => void)[] = [];
@@ -1386,8 +1394,12 @@ export class GpuExecutor {
       if (!module || !vsModule) return;
       const { desc, layout } = this.pipelineDescriptor(spec, module, vsModule);
       this.device.pushErrorScope("validation");
+      this.device.pushErrorScope("internal");
       this.pipelines.set(key, { pipeline: this.device.createRenderPipeline(desc), layout });
       this.stats.prewarmed++;
+      void this.device.popErrorScope().then((error) => {
+        if (error) this.refuse(key, spec.wgsl, spec.vs?.wgsl ?? "", error.message);
+      });
       void this.device.popErrorScope().then((error) => {
         if (!error) return;
         const p = this.pipelines.get(key);
@@ -1532,7 +1544,18 @@ export class GpuExecutor {
     const built = this.aheadSlot().then(() => {
       const module = this.moduleFor(wgsl);
       const { desc, layout } = this.pipelineDescriptor(spec, module, vsWgsl ? this.moduleFor(vsWgsl) : module);
-      return this.device.createRenderPipelineAsync(desc).then((pipeline) => {
+      /* Chrome on macOS 13 resolved an M1 Metal compiler failure with an
+       * invalid pipeline (the error uncaptured): the scopes catch that. */
+      this.device.pushErrorScope("validation");
+      this.device.pushErrorScope("internal");
+      const made = this.device.createRenderPipelineAsync(desc);
+      const errors = Promise.all([this.device.popErrorScope(), this.device.popErrorScope()]);
+      return Promise.all([made, errors]).then(([pipeline, [internal, validation]]) => {
+        const error = internal ?? validation;
+        if (error) {
+          this.refuse(key, wgsl, vsWgsl, error.message);
+          return;
+        }
         this.pipelines.set(key, { pipeline, layout });
         this.evictPipelines();
         this.aheadSpecs.set(key, spec);
@@ -1540,13 +1563,29 @@ export class GpuExecutor {
         this.stats.ahead++;
         this.newPipelines++;
         this.aheadBuilt++;
-      });
-    }).catch(() => undefined) /* not a valid pipeline: the draw builds it, and the device says why */
+      }, (error: unknown) => this.refuse(key, wgsl, vsWgsl, error instanceof Error ? error.message : String(error)));
+    }).catch(() => undefined) /* no module: the draw builds it, and the device says why */
       .then(() => {
         this.aheadPending.delete(key);
         this.aheadRelease();
       });
     this.aheadPending.set(key, built);
+  }
+
+  /** Pipeline `key` is not valid on this device: its draws are skipped from
+   * now on. Each refusal is logged with the device's message, the first also
+   * with the vertex program's WGSL (a compiler bug to work around). */
+  private refuse(key: string, wgslHash: string, vsHash: string, message: string): void {
+    if (this.refusedPipelines.has(key)) return;
+    this.refusedPipelines.add(key);
+    this.stats.pipelinesRefused++;
+    const p = this.pipelines.get(key);
+    if (p) p.evicted = true; /* the fast lookup no longer finds it */
+    this.pipelines.delete(key);
+    const code = this.codeByHash.get(vsHash || wgslHash) ?? "";
+    this.host.log("warn", `[gpu] pipeline refused by the device, its draws skipped (vertex program ${code.length} B): ` +
+      message.slice(0, REFUSAL_MESSAGE_CHARS));
+    if (this.stats.pipelinesRefused === 1) this.host.log("warn", `[gpu] refused vertex program:\n${code}`);
   }
 
   /** Resolves when one more pipeline may build ahead (AHEAD_IN_FLIGHT at a time). */
@@ -1938,6 +1977,7 @@ export class GpuExecutor {
     }
     const spec = this.drawSpec(d, textures, filtered, colorFormats, depth, windows);
     const key = specKey(spec);
+    if (this.refusedPipelines.has(key)) return null;
     const pending = this.aheadPending.get(key);
     if (pending) { /* being built (scanAhead): the caller waits rather than have it built twice */
       if (this.skipBuilding && this.drawRedrawn(d, depth)) {
@@ -1971,7 +2011,16 @@ export class GpuExecutor {
       if (d.vsShaderId && vsHash === undefined) throw new Error(`draw uses unknown vertex shader ${d.vsShaderId}`);
       const module = this.moduleFor(this.shaderHashes.get(d.shaderId) ?? "");
       const { desc, layout } = this.pipelineDescriptor(spec, module, vsHash === undefined ? module : this.moduleFor(vsHash));
-      const made = { pipeline: this.device.createRenderPipeline(desc), layout };
+      this.device.pushErrorScope("validation");
+      this.device.pushErrorScope("internal");
+      const made: CachedPipeline = { pipeline: this.device.createRenderPipeline(desc), layout };
+      const refused = (error: GPUError | null): void => {
+        if (!error) return;
+        made.evicted = true;
+        this.refuse(key, this.shaderHashes.get(d.shaderId) ?? "", vsHash ?? "", error.message);
+      };
+      void this.device.popErrorScope().then(refused);
+      void this.device.popErrorScope().then(refused);
       if (this.shaderHashes.has(d.shaderId) && (!d.vsShaderId || this.shaderHashes.has(d.vsShaderId))) {
         this.cacheStore?.recordPipeline(spec);
       }
@@ -2695,7 +2744,7 @@ export class GpuExecutor {
     this.host.log("info", `GPU memory: render targets ${mb(render)} MB (${renderCount}; most: ${commonShapes}; largest: ${largestShapes}; ` +
       `${this.renderCreates} made, ${this.renderDestroys} destroyed, ${this.unknownDestroys} unknown of ${this.destroysSeen} destroys), textures ${mb(sampled)} MB ` +
       `(${sampledCount}), storage buffers ${mb(buffers)} MB (${this.buffers.size}), shadows ${this.shadows.size}, ` +
-      `${this.pipelines.size} pipelines (${this.stats.pipelinesEvicted} evicted), ${this.codeByHash.size} shaders (${mb(this.shaderBytes)} MB of WGSL, ${this.liveModules.size} live modules, ${this.stats.modulesRemade} made again); in the last ${MEMORY_REPORT_PRESENTS} ` +
+      `${this.pipelines.size} pipelines (${this.stats.pipelinesEvicted} evicted, ${this.stats.pipelinesRefused} refused), ${this.codeByHash.size} shaders (${mb(this.shaderBytes)} MB of WGSL, ${this.liveModules.size} live modules, ${this.stats.modulesRemade} made again); in the last ${MEMORY_REPORT_PRESENTS} ` +
       `presents ${mb(this.uploadedBytes)} MB texture uploads, ${mb(this.bufferBytes)} MB buffer uploads (vertices ${mb(this.vertexBytes)}, data ${mb(this.dataBytes)}, ` +
       `pool ${mb(this.poolBytes)}; ${this.bufferWrites} writes), ${this.submits} submits, ${this.bindGroupsMade} bind groups made, ` +
       `${this.stats.draws - this.reportedStats.draws} draws, ${this.stats.passes - this.reportedStats.passes} passes, ` +
