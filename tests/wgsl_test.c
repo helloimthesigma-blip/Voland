@@ -111,8 +111,9 @@ static uint64_t SHFL_RR(uint32_t d, uint32_t a, uint32_t b, uint32_t c, uint32_t
   return op_top(0xef10) | GUARD | ((uint64_t)pd << 48) | rc(c) | ((uint64_t)mode << 30) | rb(b) | ra(a) | rd(d);
 }
 
+#define BUILDER_WORDS 1024u /* room for brx_nested's ~200 bundles */
 typedef struct Builder {
-  uint8_t bytes[SM_SPH_BYTES + 8u * 256u];
+  uint8_t bytes[SM_SPH_BYTES + 8u * BUILDER_WORDS];
   uint32_t words;
 } Builder;
 
@@ -827,6 +828,27 @@ static void vector_brx_bundle(void) {
   CHECK(strstr(g_text, "case 2u: {\n") == NULL);
 }
 
+/* A BRX past ~200 bundles still lands on its bundle (a nested dispatch
+ * switch for such programs ran wrong on an M1's Metal, wgsl.c). */
+#define BRX_MANY_SKIPPED 600u
+static void vector_brx_nested(void) {
+  Builder b;
+  begin(&b);
+  const uint32_t mov = next_index(&b);
+  emit(&b, MOV32I(4, 0)); /* patched: the target's offset */
+  const uint32_t brx = next_index(&b);
+  emit(&b, BRX(4, 0));
+  for (uint32_t i = 0; i < BRX_MANY_SKIPPED; i++) emit(&b, MOV32I(0, 0x11)); /* skipped */
+  while (b.words % 4u != 0) emit(&b, MOV32I(0, 0x11));
+  const uint32_t bundle = b.words;
+  emit(&b, MOV32I(0, 0x33));
+  emit(&b, EXIT());
+  const uint64_t w = MOV32I(4, (uint32_t)offset_to(brx, bundle));
+  memcpy(b.bytes + SM_SPH_BYTES + 8u * mov, &w, 8);
+  finish(&b, "brx_nested", false);
+  CHECK(g_thread.r[0][0] == 0x33u);
+}
+
 /* ---- structural ---------------------------------------------------- */
 
 static void structural(void) {
@@ -1112,6 +1134,7 @@ int main(int argc, char **argv) {
   vector_kill();
   vector_ldc();
   vector_brx_bundle();
+  vector_brx_nested();
   vector_nested_ifs();
   vector_short_circuit();
   vector_loop_exit();

@@ -74,7 +74,7 @@ typedef struct Tr {
   uint32_t textures_used;
   uint32_t textures_shadow; /* ... sampled against a depth reference somewhere */
   bool uses_local;
-  bool indirect;    /* a reachable BRX: every word is a block (find_indirect_blocks) */
+  bool indirect;    /* a reachable BRX: every bundle start is a block (find_indirect_blocks) */
   bool straight;    /* no branches or flow stacks: blocks run in order, no dispatch loop */
   bool straight_live; /* straight: the blocks so far can fall through to the next */
   /* Implicit texture LODs need derivatives in uniform control flow: a
@@ -2199,6 +2199,11 @@ static void emit_plain(Tr *t, const Sm_Insn *in, uint32_t pc) {
   EMIT("\n      ");
 }
 
+/* The dispatch loop is one flat switch. Nested by groups of 64 pcs
+ * (switch (pc >> 6u), then on pc or pc & 63u) Apple's compiler took a
+ * third less time over a ~900-case program, but under macOS 13 on an M1
+ * it miscompiled the result (wgsl_test's brx_nested faults on Metal and
+ * passes on SwiftShader), so it stays flat. */
 static void emit_block(Tr *t, uint32_t start) {
   const Sm_Program *p = t->p;
   if (t->straight) EMIT("    ");
