@@ -286,6 +286,9 @@ typedef struct Raster3d_Gpu_Stats {
    * lines, bindless textures in the vertex program, unplannable global
    * buffers, constants large for the vertex count, the data window. */
   uint64_t cpu_vs_topology, cpu_vs_bindless, cpu_vs_globals, cpu_vs_small, cpu_vs_window;
+  /* GPU vertex-stage draws whose inputs the CPU fetched into the record:
+   * no pull plan for their streams, or their ids spread too far apart. */
+  uint64_t unpulled_draws, pull_offs;
   uint64_t surface_drops, surface_carries; /* surfaces destroyed (evicted / re-described), diagnostics */
 } Raster3d_Gpu_Stats;
 

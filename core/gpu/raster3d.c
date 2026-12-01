@@ -463,9 +463,13 @@ static uint64_t bits_at(const uint8_t *p, uint32_t bit, uint32_t n) {
     default: break;
     }
   }
+  /* Byte by byte over the bytes the field touches (at most five), not bit
+   * by bit: 10:10:10:2 normals took 32 steps each. */
+  const uint8_t *b = p + bit / 8u;
+  const uint32_t shift = bit % 8u, bytes = (shift + n + 7u) / 8u;
   uint64_t v = 0;
-  for (uint32_t k = 0; k < n; k++) v |= (uint64_t)((p[(bit + k) / 8u] >> ((bit + k) % 8u)) & 1u) << k;
-  return v;
+  for (uint32_t k = 0; k < bytes; k++) v |= (uint64_t)b[k] << (8u * k);
+  return (v >> shift) & ((1ull << n) - 1ull);
 }
 
 static void put_bits(uint8_t *p, uint32_t bit, uint32_t n, uint64_t v) {
@@ -3637,6 +3641,24 @@ typedef struct Assembler {
 
 static void gpu_vs_primitive_ids(Raster_State *rs, const uint32_t *ids, uint32_t count, uint32_t provoking);
 
+/* `n` guest indices of `size` bytes (1, 2 or 4) widened into `out`. One
+ * loop per size: a memcpy of a variable size per index was a call and a
+ * stalled reload each, about a sixth of Tears of the Kingdom's GPU
+ * thread. */
+static void read_indices(const uint8_t *batch, uint32_t n, uint32_t size, uint32_t *out) {
+  if (size == 1u) {
+    for (uint32_t i = 0; i < n; i++) out[i] = batch[i];
+  } else if (size == 2u) {
+    for (uint32_t i = 0; i < n; i++) {
+      uint16_t v;
+      memcpy(&v, batch + (size_t)i * 2u, sizeof(v));
+      out[i] = v;
+    }
+  } else {
+    memcpy(out, batch, (size_t)n * sizeof(uint32_t));
+  }
+}
+
 static void emit_triangle(Raster_State *rs, Vertex_Cache *cache, uint32_t i0, uint32_t i1, uint32_t i2, uint32_t prov) {
   if (gpu_raw_vertices()) { /* the GPU vertex stage needs only the ids */
     const uint32_t ids[3] = {i0, i1, i2};
@@ -5538,6 +5560,7 @@ static void gpu_choose_vertex_stage(Draw_Context *ctx, Raster_State *rs, uint32_
   if (!g->pull) {
     d->vertex_pull = false;
     id = gpu_shader_for(ctx->r, ctx->vs, d);
+    st->unpulled_draws++;
   }
   if (id == GPU_SHADER_FAILED) return;
   g->vs_mode = true;
@@ -6344,6 +6367,7 @@ static uint64_t pull_budget(const Gpu_Draw *g) {
 static void gpu_pull_off(Raster_State *rs) {
   Gpu_Draw *g = &g_gpu_draw;
   g->pull = false;
+  rs->ctx->r->gpu_stats.pull_offs++;
   Wgsl_Program_Desc d = g->vs_desc;
   d.vertex_pull = false;
   g->vs_shader_id = gpu_shader_for(rs->ctx->r, rs->ctx->vs, &d);
@@ -6536,11 +6560,8 @@ static void gpu_index_materialize(const Gpu_Memory *mem) {
   for (uint32_t at = g->ids_from; at < g->index_count;) {
     const uint32_t n = g->index_count - at < INDEX_SCAN_BATCH ? g->index_count - at : INDEX_SCAN_BATCH;
     if (!mem->read(mem->user, g->index_va + (uint64_t)at * size, bytes, (uint64_t)n * size)) memset(bytes, 0, sizeof(bytes));
-    for (uint32_t i = 0; i < n; i++) {
-      uint32_t index = 0;
-      memcpy(&index, bytes + (size_t)i * size, size);
-      g_gpu_indices[at + i] = index + (uint32_t)g->base_vertex;
-    }
+    read_indices(bytes, n, size, g_gpu_indices + at);
+    for (uint32_t i = 0; i < n; i++) g_gpu_indices[at + i] += (uint32_t)g->base_vertex;
     at += n;
   }
   g->ids_from = g->index_count;
@@ -6906,6 +6927,7 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
   default: {
     const bool inline_indices = draw->kind == RASTER_DRAW_INLINE;
     const uint32_t size = inline_indices ? 4u : draw->index_size;
+    if (size != 1u && size != 2u && size != 4u) break; /* the invalid fourth format: no draw */
     const uint64_t base = addr40(regs[REG_INDEX_BUFFER], regs[REG_INDEX_BUFFER + 1u]) + (uint64_t)draw->first * size;
     if (r->gpu && !inline_indices) vertex_pages_note(r, mem, base, (uint64_t)draw->count * size);
     /* A whole triangle list the record can take from the guest's index
@@ -6934,10 +6956,10 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
       if (bulk && n < draw->count - done) n -= n % 3u; /* whole triangles, so the next batch starts on one */
       if (inline_indices) memcpy(batch, draw->inline_indices + done, (size_t)n * 4u);
       else if (!mem->read(mem->user, base + (uint64_t)done * size, batch, (uint64_t)n * size)) break;
+      read_indices(batch, n, size, chunk);
       uint32_t vertex_count = 0;
       for (uint32_t i = 0; i < n; i++) {
-        uint32_t index = 0;
-        memcpy(&index, batch + (size_t)i * size, size);
+        const uint32_t index = chunk[i];
         chunk[i] = (restart && index == restart_value) ? RESTART : index + base_vertex;
         if (chunk[i] != RESTART) vertices[vertex_count++] = chunk[i];
       }

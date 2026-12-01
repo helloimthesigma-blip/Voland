@@ -88,6 +88,7 @@
 #include "audio/audio_ring.h"
 #include "common/input_region.h"
 #include "common/layout.h"
+#include "common/log.h"
 #include "emulator.h"
 #include "gpu/gpu_mirror.h"
 #include "hle/kernel/parallel.h"
@@ -1455,6 +1456,17 @@ static void vertex_capture(void *user, const Sm_Program *program, const Sm_Env *
 static Emulator *g_dump_emu;
 static void dump_threads_at_pc(void) { emulator_dump_threads(g_dump_emu, false); }
 
+/* VOLAND_LOG_LEVEL=trace|debug|info|warn|error: the least severe line
+ * logged. Read again in each snapshot job (its "env" lines): a benchmark
+ * job without the debug lines' formatting and stderr lock. */
+static void apply_log_level(void) {
+  static const char *const names[] = {"trace", "debug", "info", "warn", "error"};
+  const char *want = getenv("VOLAND_LOG_LEVEL");
+  if (!want) return;
+  for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    if (!strcmp(want, names[i])) log_set_minimum_level((Log_Level)i);
+}
+
 static int run(int argc, char **argv) {
   if (argc < 1) return EXIT_USAGE;
   const char *path = argv[0];
@@ -1473,6 +1485,7 @@ static int run(int argc, char **argv) {
   /* --free-running-from N; --measure-from N --measure-seconds S */
   uint64_t free_from = 0, measure_from = 0, measure_seconds = 0;
   bool gpu_async = false, no_gpu_compute = false;
+  uint64_t gpu_thread_draws_from = 0; /* the draw count when the GPU thread (re)started: its per-draw cost */
   static uint64_t measure_cycles[SCHEDULER_MAX_THREADS];
   bool poll_coalescing = true, pin_ideal_cores = false, free_placement = false, pacing = false;
   const char *mods_dir = NULL;
@@ -1745,6 +1758,7 @@ static int run(int argc, char **argv) {
     if (getenv("VOLAND_CPU_VERTICES")) emu.renderer.cpu_vertices = true;
     if (no_vertex_pull || getenv("VOLAND_NO_VERTEX_PULL")) emu.renderer.no_vertex_pull = true;
   }
+  apply_log_level();
   const bool pc_profile = getenv("VOLAND_PC_PROFILE") != NULL;
   const uint64_t stats_from = getenv("VOLAND_STATS_FROM") ? strtoull(getenv("VOLAND_STATS_FROM"), NULL, 0) : 0;
   if (stats_from && getenv("VOLAND_PC_SAMPLES")) g_pc_samples = fopen(getenv("VOLAND_PC_SAMPLES"), "wb");
@@ -1786,7 +1800,14 @@ static int run(int argc, char **argv) {
       job.host_cores = -1;
       job.poll_coalescing = -1;
       (void)emulator_set_host_cores(&emu, 0); /* fork() keeps no other thread */
+      /* --gpu-async: drained and stopped here, started again in each job. */
+      if (gpu_async) (void)emulator_set_gpu_async(&emu, false);
       snapshot_serve(snapshot_dir, &job); /* returns in a job's child */
+      apply_log_level();
+      gpu_thread_draws_from = emu.renderer.stats.draws;
+      memset(&emu.renderer.gpu_stats, 0, sizeof(emu.renderer.gpu_stats)); /* the job's GPU summary covers the job */
+      if (gpu_async && !emulator_set_gpu_async(&emu, true))
+        fprintf(stderr, "voland-cli: snapshot job: the GPU thread did not start; GPU work runs synchronously\n");
 #ifdef VOLAND_CLI_VIDEO
       video_vt_forked(); /* Apple frameworks cannot start in a forked child */
 #endif
@@ -2009,6 +2030,8 @@ static int run(int argc, char **argv) {
     fprintf(stderr, "voland-cli: GPU CPU-vertex draws: topology %llu, bindless %llu, globals %llu, small %llu, window %llu\n",
             (unsigned long long)gs->cpu_vs_topology, (unsigned long long)gs->cpu_vs_bindless,
             (unsigned long long)gs->cpu_vs_globals, (unsigned long long)gs->cpu_vs_small, (unsigned long long)gs->cpu_vs_window);
+    fprintf(stderr, "voland-cli: GPU unpulled vertex inputs: %llu draws without a pull plan, %llu that stopped pulling\n",
+            (unsigned long long)gs->unpulled_draws, (unsigned long long)gs->pull_offs);
     fprintf(stderr, "voland-cli: GPU compute output read by draws: %llu vertex streams (%llu MB), %llu constant buffers\n",
             (unsigned long long)gs->compute_fed_streams, (unsigned long long)(gs->compute_fed_stream_bytes >> 20),
             (unsigned long long)gs->compute_fed_cbufs);
@@ -2263,6 +2286,12 @@ static int run(int argc, char **argv) {
               (unsigned long long)g->clears, (unsigned long long)g->draws, (unsigned long long)g->skipped_draws,
               (unsigned long long)g->stores_only_draws, (unsigned long long)g->triangles, (unsigned long long)g->pixels, (unsigned long long)g->shader_faults,
               (unsigned long long)g->unknown_ops, (unsigned long long)g->texture_misses);
+    if (gpu_thread_async(&emu.gpu_thread)) { /* --gpu-async: what the GPU thread's command processing cost */
+      const uint64_t draws = g->draws - gpu_thread_draws_from;
+      fprintf(stderr, "voland-cli: gpu thread ran %.3f s for %llu draws (%.2f us a draw)\n",
+              (double)gpu_thread_run_ns(&emu.gpu_thread) / 1e9, (unsigned long long)draws,
+              draws ? (double)gpu_thread_run_ns(&emu.gpu_thread) / 1e3 / (double)draws : 0.0);
+    }
     if (emu.nvdrv.mm_video.frames)
       fprintf(stderr, "voland-cli: video %llu pictures decoded, %llu VIC conversions\n",
               (unsigned long long)emu.nvdrv.mm_video.frames, (unsigned long long)emu.nvdrv.mm_video.conversions);

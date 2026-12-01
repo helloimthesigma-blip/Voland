@@ -273,3 +273,21 @@ re-checked textures or vertex-pool pages once synced gained only +5% in
 the cave, and frame-skip tests there showed the guest CPU as the bound.
 A build that skips the GPU thread's work for repeated draws, even
 incorrectly, shows what either lever can give before building it.
+
+**2026-12-01, the M1 (native bench).** A snapshot server at the cave
+(slice 2.5M, `VOLAND_GPU_COMPRESSION=3`, `VOLAND_LOG_LEVEL=warn`, job
+`max_slices 2560000`) replays the same 175,876 draws in each job, and
+`--gpu-async` prints the GPU thread's microseconds a draw. macOS
+`sample` on a job then splits raster3d_draw, which the browser profile
+cannot because wasm inlines it. Two finds, one change, with A/B
+(3 rounds each, same server): 6.19-6.22 -> 5.33-5.71 us a draw (-12%).
+
+- The index widening loop of non-bulk draws did a variable-size
+  `memcpy` per index (a call and a stalled reload): about a sixth of
+  the GPU thread. Now one loop per index size.
+- `bits_at` took unaligned fields bit by bit, 32 steps for each
+  10:10:10:2 normal of raw vertex inputs. Now byte by byte.
+
+Debug logging was most of a native run's time: the cave snapshot took
+~60 min at debug and 11 min at warn, and the GPU thread waited on the
+stderr lock for 20% of its samples.
