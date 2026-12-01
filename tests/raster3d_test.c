@@ -32,7 +32,7 @@ static int g_failures;
 /* ---- synthetic GPU memory: one flat window at GPU_BASE ------------- */
 
 #define GPU_BASE 0x100000ull
-#define GPU_BYTES 0x101000u /* past 2 MiB: a vertex stream across a 1 MiB boundary */
+#define GPU_BYTES 0x281000u /* past 2 MiB: a vertex stream across a 1 MiB boundary; a triangle wider than a data window */
 #define PROGRAM_REGION GPU_BASE
 #define VS_OFFSET 0x0u
 #define PS_OFFSET 0x800u
@@ -59,6 +59,8 @@ static int g_failures;
 #define VERTICES_CROSSING (0x200000ull - 0x40u)
 #define INDICES (GPU_BASE + 0x80000u)
 #define BIG_INDEXED_DRAW 3000u /* past the first batch of indices */
+#define WIDE_STRIDE 4000u /* a vertex stride that puts WIDE_ID past a data window (2 MiB) from id 0 */
+#define WIDE_ID 600u
 #define REG_INDEX_BUFFER_TEST 0x5f2u /* raster3d.c REG_INDEX_BUFFER: address hi, lo */
 #define CBUF (GPU_BASE + 0x6000u)
 #define TIC_POOL (GPU_BASE + 0x7000u)
@@ -267,6 +269,7 @@ static uint32_t g_regs[GPU_3D_REGISTER_WORDS];
 #define REG_BASE_INSTANCE_TEST 0x50eu /* raster3d.c REG_BASE_INSTANCE */
 static uint32_t g_vs_offset = VS_OFFSET; /* base_state's vertex program */
 static uint64_t g_vertices = VERTICES;   /* base_state's vertex stream */
+static uint32_t g_vertex_stride = 32u;   /* ... its stride (vertex() writes the first 32 bytes) */
 static Raster3d_Bindings g_bindings;
 static uint32_t g_rt_format = 0xD5;      /* base_state's RT0 format (A8B8G8R8) */
 static uint32_t g_rt_width = RT_SIZE;    /* base_state's RT0 size */
@@ -306,13 +309,13 @@ static void base_state(uint64_t rt, bool block_linear, uint32_t ps_offset) {
   /* attr0: pos (4 x f32 @0), attr1: colour/uv (4 x f32 @16), stream 0 */
   g_regs[0x458] = (0x01u << 21) | (7u << 27);
   g_regs[0x459] = (16u << 7) | (0x01u << 21) | (7u << 27);
-  g_regs[0x700] = 32u | (1u << 12);
+  g_regs[0x700] = g_vertex_stride | (1u << 12);
   g_regs[0x701] = (uint32_t)(g_vertices >> 32);
   g_regs[0x702] = (uint32_t)g_vertices;
 }
 
 static void vertex(uint32_t i, float x, float y, float r, float g, float b, float a) {
-  const uint64_t at = VERTICES + 32u * i;
+  const uint64_t at = VERTICES + (uint64_t)g_vertex_stride * i;
   putf(at, x);
   putf(at + 4, y);
   putf(at + 8, 0.0f);
@@ -354,11 +357,12 @@ static void draw_arrays(Raster3d *r, uint32_t topology, uint32_t count) {
 }
 
 static uint32_t g_index_mod; /* draw_indexed: ids i % this (0: i) */
+static const uint32_t *g_index_ids; /* draw_indexed: these ids instead */
 
 /* Ids 0..count-1 (or i % g_index_mod) as `size`-byte indices at INDICES, drawn indexed. */
 static void draw_indexed(Raster3d *r, uint32_t topology, uint32_t count, uint32_t size) {
   for (uint32_t i = 0; i < count; i++) {
-    const uint32_t id = g_index_mod ? i % g_index_mod : i;
+    const uint32_t id = g_index_ids ? g_index_ids[i] : g_index_mod ? i % g_index_mod : i;
     memcpy(g_gpu + (INDICES - GPU_BASE) + (size_t)i * size, &id, size);
   }
   g_regs[REG_INDEX_BUFFER_TEST] = (uint32_t)(INDICES >> 32);
@@ -1126,6 +1130,7 @@ typedef struct Seen_Draw {
   uint32_t indices[SEEN_INDICES];
   uint32_t index_count;
   uint32_t last_index; /* the record's last index (0: none) */
+  uint32_t unpulled; /* draws of a vertex stage with fetched inputs (no GPU_DRAW_VERTEX_PULL) */
   bool vertex_shader;
   uint32_t data_bytes;          /* the data binding (constants, constant buffers, pulled streams) */
   /* Stream version 6: compute and the buffers mirroring guest memory. */
@@ -1228,6 +1233,7 @@ static void stream_drain(Seen_Draw *seen) {
     if (rec.type == GPU_REC_DRAW) {
       memcpy(&seen->last, rec.payload, sizeof(Gpu_Rec_Draw));
       seen->count++;
+      seen->unpulled += seen->last.vs_shader_id && !(seen->last.flags & GPU_DRAW_VERTEX_PULL);
       seen->pool_writes_before_last = g_pool_writes_since_draw;
       g_pool_writes_since_draw = 0;
       Gpu_Rec_Binding data;
@@ -1952,6 +1958,26 @@ static void test_gpu_vertex_stage(Raster3d *r) {
   for (uint32_t i = 0; i < list.index_count && in_order; i++) in_order = list.indices[i] == i;
   CHECK(list.count == 1 && list.last.vertex_count == 0u && list.last.index_count == 6u && in_order,
         "pulled list: %u indices, in order %d", list.last.index_count, in_order);
+
+  /* A triangle whose own ids span more than a record's data window goes
+   * alone into a record of fetched inputs, and the triangles after it are
+   * pulled again (Tears of the Kingdom's cave: stopping pulling there
+   * fetched the rest of the draw on the CPU). */
+  static const uint32_t wide_ids[] = {0u, 1u, 2u, 0u, 1u, WIDE_ID, 1u, 3u, 2u};
+  g_vertex_stride = WIDE_STRIDE;
+  vertex(WIDE_ID, -1.0f, 1.0f, 1, 0, 0, 1);
+  g_index_ids = wide_ids;
+  g_index_size = 4u;
+  const uint64_t wide_before = r->gpu_stats.wide_primitives;
+  const Seen_Draw wide = gpu_draw_topology(r, FRONT_CW_REG, 4, sizeof(wide_ids) / sizeof(wide_ids[0]));
+  CHECK(r->gpu_stats.wide_primitives - wide_before == 1u && wide.count == 3u && wide.unpulled == 1u &&
+            (wide.last.flags & GPU_DRAW_VERTEX_PULL) && wide.last.index_count == 3u && wide.indices[0] == 1u,
+        "a too-wide triangle: %llu wide, %u records (%u unpulled), last flags 0x%x with %u indices",
+        (unsigned long long)(r->gpu_stats.wide_primitives - wide_before), wide.count, wide.unpulled, wide.last.flags,
+        wide.last.index_count);
+  g_index_ids = NULL;
+  g_index_size = 0;
+  g_vertex_stride = 32u;
 
   /* A texturing pixel program (bound handle, no TEX.B): its texture comes
    * from the constant buffer without shading a first triangle on the CPU. */

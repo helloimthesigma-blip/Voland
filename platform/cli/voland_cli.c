@@ -2030,8 +2030,8 @@ static int run(int argc, char **argv) {
     fprintf(stderr, "voland-cli: GPU CPU-vertex draws: topology %llu, bindless %llu, globals %llu, small %llu, window %llu\n",
             (unsigned long long)gs->cpu_vs_topology, (unsigned long long)gs->cpu_vs_bindless,
             (unsigned long long)gs->cpu_vs_globals, (unsigned long long)gs->cpu_vs_small, (unsigned long long)gs->cpu_vs_window);
-    fprintf(stderr, "voland-cli: GPU unpulled vertex inputs: %llu draws without a pull plan, %llu that stopped pulling\n",
-            (unsigned long long)gs->unpulled_draws, (unsigned long long)gs->pull_offs);
+    fprintf(stderr, "voland-cli: GPU unpulled vertex inputs: %llu draws without a pull plan, %llu primitives too wide to pull\n",
+            (unsigned long long)gs->unpulled_draws, (unsigned long long)gs->wide_primitives);
     fprintf(stderr, "voland-cli: GPU compute output read by draws: %llu vertex streams (%llu MB), %llu constant buffers\n",
             (unsigned long long)gs->compute_fed_streams, (unsigned long long)(gs->compute_fed_stream_bytes >> 20),
             (unsigned long long)gs->compute_fed_cbufs);

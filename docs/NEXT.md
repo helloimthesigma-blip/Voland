@@ -291,3 +291,12 @@ cannot because wasm inlines it. Two finds, one change, with A/B
 Debug logging was most of a native run's time: the cave snapshot took
 ~60 min at debug and 11 min at warn, and the GPU thread waited on the
 stderr lock for 20% of its samples.
+
+The same bench then found one cave triangle whose ids span 22,680 to
+97,822 (2.1 MB at 28 bytes an id, past the 2 MiB data window).
+`gpu_pull_off` stopped pulling there and fetched the rest of its draw,
+~46k vertices, on the CPU (`fetch_attribute` + decode, ~13% of the
+thread). Such a primitive now goes alone into a record of fetched
+inputs and the draw pulls again (at most 16 a draw): 5.07-5.31 ->
+4.14-4.54 us a draw over 200k slices (3 rounds); a cap of 64 or none
+measured the same.

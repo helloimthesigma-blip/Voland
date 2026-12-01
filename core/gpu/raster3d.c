@@ -5043,6 +5043,7 @@ typedef struct Gpu_Draw {
    * stream's raw bytes over the ids' span [id_lo, id_hi]; the WGSL decodes
    * the inputs. pull_bytes_per_id and pull_fixed_bytes size that copy. */
   bool pull;
+  uint32_t wide_primitives; /* primitives too wide to pull, each sent in a record of its own (gpu_pull_primitive) */
   uint32_t id_lo, id_hi;
   uint64_t pull_bytes_per_id, pull_fixed_bytes;
   /* A pulled indexed triangle list whose one record holds every index in
@@ -6367,7 +6368,6 @@ static uint64_t pull_budget(const Gpu_Draw *g) {
 static void gpu_pull_off(Raster_State *rs) {
   Gpu_Draw *g = &g_gpu_draw;
   g->pull = false;
-  rs->ctx->r->gpu_stats.pull_offs++;
   Wgsl_Program_Desc d = g->vs_desc;
   d.vertex_pull = false;
   g->vs_shader_id = gpu_shader_for(rs->ctx->r, rs->ctx->vs, &d);
@@ -6375,8 +6375,13 @@ static void gpu_pull_off(Raster_State *rs) {
 }
 
 /* Appends a pulled primitive's `count` ids (provoking first). A record
- * ends where its ids' span would outgrow the data window; false when even
- * this primitive's does - the draw stops pulling and the caller adds it. */
+ * ends where its ids' span would outgrow the data window. A primitive
+ * whose own span does goes alone into a record of fetched inputs and the
+ * draw pulls again after it (Tears of the Kingdom's cave has a triangle
+ * spanning 75k vertices: stopping pulling there fetched the remaining 46k
+ * vertices of its draw on the CPU). Past GPU_WIDE_PRIMITIVES of them the
+ * draw stops pulling: false then, and the caller adds the primitive. */
+#define GPU_WIDE_PRIMITIVES 16u
 static bool gpu_pull_primitive(Raster_State *rs, const uint32_t *ids, uint32_t count, uint32_t provoking) {
   Gpu_Draw *g = &g_gpu_draw;
   uint32_t lo = ids[0], hi = ids[0];
@@ -6385,9 +6390,16 @@ static bool gpu_pull_primitive(Raster_State *rs, const uint32_t *ids, uint32_t c
     if (ids[k] > hi) hi = ids[k];
   }
   if (pull_copy_bytes(g, lo, hi) > pull_budget(g)) {
+    rs->ctx->r->gpu_stats.wide_primitives++;
     gpu_emit_draw(rs);
+    const uint32_t pulled_shader = g->vs_shader_id;
     gpu_pull_off(rs);
-    return !g->dead;
+    if (g->dead || ++g->wide_primitives > GPU_WIDE_PRIMITIVES) return !g->dead;
+    for (uint32_t k = 0; k < count; k++) g_gpu_indices[g->index_count++] = gpu_vertex_slot(rs, ids[(provoking + k) % count]);
+    gpu_emit_draw(rs);
+    g->pull = true;
+    g->vs_shader_id = pulled_shader;
+    return true;
   }
   if (g->index_count) {
     const uint32_t span_lo = lo < g->id_lo ? lo : g->id_lo, span_hi = hi > g->id_hi ? hi : g->id_hi;
