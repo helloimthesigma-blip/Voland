@@ -673,6 +673,14 @@ Mario Odyssey's New Donk City with a warm player profile (a warm-up pass,
 then the measured pass, each threshold on its own copy of the profile)
 ran 48.7/48.1 fps at 8192 and 44.3/43.7 at 2048 (2026-11-24, mini),
 though core 0 still spends ~9% in the interpreter there.
+The slower cores of an M1 give the same answer:
+- The test was a Super Smash Bros. Ultimate fight from a saved state,
+  with a warm profile copied for each threshold (2026-11-30, two rounds
+  alternating).
+- 8192 ran 31.5/31.2 fps, 4096 ran 27.1/27.7.
+- Compiling and installing took only ~2.6% of the cores' time in that
+  window, so the loss is the compiled lukewarm code itself.
+- Core 0 spends ~16% in the interpreter there.
 `VOLAND_JIT_THRESHOLD=N` overrides it (in the browser through
 `?env=VOLAND_JIT_THRESHOLD=N`), for A/B runs without a rebuild.
 `VOLAND_JIT_SIZES=N` adds up the wasm bytes the final pass emits for each
