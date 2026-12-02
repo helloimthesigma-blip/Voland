@@ -114,20 +114,30 @@ still queued once it is `EMULATOR_GPU_LATENCY_FRAMES` 60 Hz frames old
 stays is where the async speedup comes from: at one frame an SSBU fight
 still ran at 18.5 fps (18.2 before), and an MK8DX race in the browser at
 12.7 fps against 9.2 synchronous. One frame serialized Super Mario
-Odyssey, so the bound has been three frames since 4783d5a.
+Odyssey, so the bound was three frames from 4783d5a, and five since
+2026-12-02.
 
 The wait runs in `update_devices`, under the kernel lock, so every guest
 core stops until the GPU thread catches up. Tears of the Kingdom's Gerudo
 Town reaches the bound ~4 times a second (perf.mjs "latency stalls").
 Five frames there gave 11.6-12.2 -> 12.9-13.1 fps, 3 of 3 pairs
 (2026-11-29). A wider bound eats into the margin under MK8DX's 100 ms
-timeout above: three frames leave 50 ms, five only ~17 ms. It is not
-changed until race starts with a lagging GPU thread (fresh profiles) are
-shown safe. On the Mac mini (2026-11-30), five cold race starts at five
+timeout above: three frames leave 50 ms, five only ~17 ms. It was not changed until race starts with a lagging GPU thread (fresh
+profiles) were shown safe. On the Mac mini (2026-11-30), five cold race starts at five
 frames (`?shadersalt`, 575 shader modules built in the first) ran at
 56.9-59.9 fps with no latency stall at all. The GPU thread was 31-35% busy
 and never three frames behind; pipeline builds wait in the GPU worker,
 not on it. A slower host is where the margin would matter.
+
+The M1, the slower host, was checked on 2026-12-02. Three cold MK8DX race
+starts at five frames (`?shadersalt`, pipelines building during the
+start) raced at 22.6, 33.6 and 37.8 fps with no latency stall. Tears of
+the Kingdom at Gerudo Town gained in all four pairs:
+- three frames: 6.68/7.39, 4.63/5.23, 4.83/3.60 fps, the last two pairs
+  at 90-95% game speed;
+- five frames: 7.71/7.90, 7.16/8.15, 6.64/6.38 fps, all at 99% or more.
+
+Five frames is now the default.
 
 ## Host-side flow control
 

@@ -1117,8 +1117,14 @@ void emulator_unload_program(Emulator* emulator) {
  * a frame, so guest and GPU work alternated (15 fps, both threads part
  * idle). Measured (browser, 2 x 20 s): 1 frame 14.9-15.3 fps, 2 17.4-20.3,
  * 3 19.2-21.3, 4 20.6-21.2. Games whose GPU keeps up never reach the
- * bound. Tuning: VOLAND_GPU_LATENCY_FRAMES=N (60 Hz frames). */
-#define EMULATOR_GPU_LATENCY_FRAMES 3u
+ * bound. Five since 2026-12-02. On the M1, Tears of the Kingdom at Gerudo
+ * Town at 3 frames ran 4-7 fps and fell to 90-95% game speed; at 5 frames
+ * it ran 6.4-8.4 fps at 99% or more, in four of four pairs. Mario Kart's
+ * race start, whose 100 ms semaphore timeout limits this
+ * (docs/ASYNC_GPU.md), ran three cold starts at 5 frames on the M1
+ * without a latency stall. Tuning: VOLAND_GPU_LATENCY_FRAMES=N (60 Hz
+ * frames). */
+#define EMULATOR_GPU_LATENCY_FRAMES 5u
 
 static uint64_t gpu_max_latency_ticks(void) {
   static uint64_t ticks;
