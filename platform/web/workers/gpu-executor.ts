@@ -125,13 +125,15 @@ const POOL_GATHER_BYTES = 1024 * 1024;
 const BIND_GROUP_CACHE_LIMIT = 4096;
 /** Cached pipelines asked for at once while a title starts (usePersistentCache). */
 const PREWARM_BATCH = 8;
-/** The prewarm stops once it has run this long at fewer than
+/** The prewarm stops when a window this long built fewer than
  * PREWARM_MIN_RATE pipelines a second (usePersistentCache): the GPU
  * process is compiling them, not finding them in the system's cache. On
  * the M1, Tears of the Kingdom's 799 went at ~75 a second warm and ~4
  * cold. Judging single batches instead gave up on warm caches: the
- * game's own frames share the queue each batch waits on. */
-const PREWARM_GRACE_MS = 2000;
+ * game's own frames share the queue each batch waits on. A window, not
+ * the average since the start, so a cold stretch after warm ones stops
+ * it within seconds. */
+const PREWARM_WINDOW_MS = 2000;
 const PREWARM_MIN_RATE = 20;
 /** Presents logged after a debug target dump (which ones the screen shows). */
 const TRACE_PRESENTS = 6;
@@ -1435,13 +1437,18 @@ export class GpuExecutor {
      * frame. The rate tells which case this is; a cold cache stops the
      * prewarm and the rest are built when scenes ask (look-ahead). */
     return (async (): Promise<void> => {
-      const started = performance.now();
+      let windowStart = performance.now();
+      let windowFirst = 0;
       for (let next = 0; next < wanted.length;) {
         const end = Math.min(next + PREWARM_BATCH, wanted.length);
         for (; next < end; next++) build(wanted[next]!);
         await this.device.queue.onSubmittedWorkDone();
-        const elapsed = performance.now() - started;
-        if (elapsed > PREWARM_GRACE_MS && (next * 1000) / elapsed < PREWARM_MIN_RATE) {
+        const elapsed = performance.now() - windowStart;
+        if (elapsed < PREWARM_WINDOW_MS) continue;
+        const rate = ((next - windowFirst) * 1000) / elapsed;
+        windowStart = performance.now();
+        windowFirst = next;
+        if (rate < PREWARM_MIN_RATE) {
           this.host.log("info", `shader cache: the system's shader cache is cold; ${wanted.length - next} pipeline(s) left to build on demand`);
           return;
         }
