@@ -325,6 +325,16 @@ save (Link gliding), frames took ~5 s each on the GPU for minutes
 runs did not show it. Next: catch an episode with `gpurecord` and replay
 it to find the pass.
 
+2026-12-02: catching it with `gpurecord` first found a leak in the
+recording itself (43c340b): every mark forgot the consumer's textures
+without destroying them. Six marks took textures from ~800 MB to 3.9 GB,
+and that run went white for minutes. With the fix, six marks keep
+~500 MB and the same catch stays clean. The original episode (`x` run,
+no recording, textures ~830 MB) is a different thing: single frames of
+~5 s, spent either executing one record or in one flush, at 52% game
+speed, with no GPU error in the log. It looks like one command running
+for seconds on the GPU. Not reproduced since.
+
 **2026-12-01 evening (M1).** Super Smash Bros. Ultimate's Donkey Kong and
 Pikachu vertex programs read their storage buffer through register
 copies the tracer refused, so their vertices ran on the CPU (GPU thread
