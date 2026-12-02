@@ -1117,6 +1117,10 @@ static void test_worker_count_invariance(Raster3d *r) {
 #define GPU_RING_BYTES (1u << 20)
 #define SEEN_INDICES 12u
 #define TOPOLOGY_STRIP_TEST 5u /* Maxwell TRIANGLE_STRIP */
+#define STRIP_TEST_VERTICES 6u
+#define STRIP_TEST_TRIANGLES (STRIP_TEST_VERTICES - 2u)
+#define STRIP_TEST_INDICES (3u * STRIP_TEST_TRIANGLES)
+#define REG_PROVOKING_VERTEX_TEST 0x5a1u
 #define TOPOLOGY_POINTS_TEST 0u
 #define REG_POINT_SIZE_TEST 0x546u /* raster3d.c REG_POINT_SIZE (f32) */
 
@@ -1310,6 +1314,7 @@ static uint32_t g_clip_control;  /* gpu_draw_topology: SET_VIEW_VOLUME_CLIP_CONT
 static float g_point_size;       /* gpu_draw_topology: POINT_SIZE */
 static uint32_t g_index_size;    /* gpu_draw_topology: an indexed draw of ids 0..count-1 this wide (0: arrays) */
 static uint32_t g_depth_func;    /* gpu_draw_topology: a depth target, tested with this function, not written (0: none) */
+static uint32_t g_provoking_vertex; /* gpu_draw_topology: PROVOKING_VERTEX (1: the last) */
 static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_t topology, uint32_t count) {
   static Gpu_Stream stream;
   Seen_Draw seen;
@@ -1317,6 +1322,7 @@ static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_
   gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
   raster3d_set_gpu(r, &stream);
   base_state(g_gpu_rt_bl ? RT_BL + g_gpu_rt_offset : RT, g_gpu_rt_bl, g_ps_override ? g_ps_override : g_gpu_textured ? PS_TEX_OFFSET : PS_OFFSET);
+  g_regs[REG_PROVOKING_VERTEX_TEST] = g_provoking_vertex;
   if (g_gpu_textured) texture_state();
   if (g_unexported_rt0) { /* RT0 = RT_BL's target, RT1 = RT; separate outputs */
     g_regs[0x210] = (uint32_t)(RT >> 32);
@@ -1881,6 +1887,25 @@ static void test_gpu_vertex_stage(Raster3d *r) {
   const Seen_Draw pulled_strip = gpu_draw_topology(r, FRONT_CW_REG, TOPOLOGY_STRIP_TEST, 4);
   CHECK(pulled_strip.count == 1 && pulled_strip.last.vertex_count == 0u && pulled_strip.last.index_count == 6u,
         "pulled strip: %u vertices, %u indices", pulled_strip.last.vertex_count, pulled_strip.last.index_count);
+  /* A longer strip: its first triangle prepares the draw through the
+   * assembler, the rest go in bulk. Each comes out as the assembler would
+   * give it - every other one flipped to keep the winding - with its
+   * provoking vertex first (the first, or under PROVOKING_VERTEX 1 the
+   * last). */
+  static const uint32_t strip_first[STRIP_TEST_INDICES] = {0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5};
+  static const uint32_t strip_last[STRIP_TEST_INDICES] = {2, 0, 1, 3, 2, 1, 4, 2, 3, 5, 4, 3};
+  for (uint32_t last = 0; last < 2u; last++) {
+    g_provoking_vertex = last;
+    const uint64_t bulk_before = r->gpu_stats.bulk_triangles;
+    const Seen_Draw long_strip = gpu_draw_topology(r, FRONT_CW_REG, TOPOLOGY_STRIP_TEST, STRIP_TEST_VERTICES);
+    const uint32_t *want = last ? strip_last : strip_first;
+    bool same = long_strip.index_count == STRIP_TEST_INDICES;
+    for (uint32_t i = 0; same && i < STRIP_TEST_INDICES; i++) same = long_strip.indices[i] == want[i];
+    CHECK(same && r->gpu_stats.bulk_triangles - bulk_before == STRIP_TEST_TRIANGLES - 1u,
+          "pulled strip, provoking %s: %u indices in the assembler's order, %llu triangles in bulk", last ? "last" : "first",
+          long_strip.index_count, (unsigned long long)(r->gpu_stats.bulk_triangles - bulk_before));
+  }
+  g_provoking_vertex = 0;
 
   /* The vertex pool: the stream is read from the pool buffer (resident),
    * its page uploaded once; unchanged in the next submission, nothing is

@@ -3760,14 +3760,52 @@ static void assemble(Raster_State *rs, Vertex_Cache *cache, Assembler *as, uint3
 }
 
 static uint32_t gpu_pull_bulk(Raster_State *rs, const uint32_t *ids, uint32_t count);
+static uint32_t gpu_pull_bulk_ordered(Raster_State *rs, const uint32_t *ids, uint32_t count, uint32_t provoking);
 static bool gpu_draw_prepared(void);
 
-/* Triangles of a list from ids[0..count): the assembler until the draw is
- * prepared and at a triangle boundary, then whole triangles in bulk
- * (gpu_pull_bulk). Returns how many ids were consumed; the caller
- * assembles the rest. */
+/* A strip's triangles from ids[0..count) for the GPU vertex stage, each in
+ * the order assemble gives emit_triangle, then rotated so its provoking
+ * vertex is first, as gpu_vs_primitive_ids does: Tears of the Kingdom draws ~36%
+ * of its ids as strips, and the assembler's per-triangle path was ~10% of
+ * its GPU thread at Gerudo Town. Returns the ids consumed. */
+static uint32_t g_bulk_triangles[TRIANGLE_INDICES * INDEX_BATCH];
+static uint32_t assemble_bulk_strip(Raster_State *rs, Assembler *as, const uint32_t *ids, uint32_t count) {
+  const uint32_t provoking = rs->provoking_last ? 2u : 0u;
+  uint32_t a = as->prev[1], b = as->prev[0];
+  for (uint32_t k = 0; k < count; k++) {
+    uint32_t t[TRIANGLE_INDICES];
+    if ((as->n + k) % 2u == 0) {
+      t[0] = a;
+      t[1] = b;
+    } else {
+      t[0] = b;
+      t[1] = a;
+    }
+    t[2] = ids[k];
+    memcpy(g_bulk_triangles + TRIANGLE_INDICES * k, t, sizeof(t));
+    a = b;
+    b = ids[k];
+  }
+  const uint32_t took = gpu_pull_bulk_ordered(rs, g_bulk_triangles, TRIANGLE_INDICES * count, provoking) / TRIANGLE_INDICES;
+  for (uint32_t k = 0; k < took; k++) { /* the assembler's state after them */
+    as->prev[2] = as->prev[1];
+    as->prev[1] = as->prev[0];
+    as->prev[0] = ids[k];
+  }
+  as->n += took;
+  return took;
+}
+
+/* Triangles of a list or strip from ids[0..count): the assembler until
+ * the draw is prepared (and, for a list, at a triangle boundary; for a
+ * strip, two ids in), then whole triangles in bulk (gpu_pull_bulk).
+ * Returns how many ids were consumed; the caller assembles the rest. */
 static uint32_t assemble_bulk(Raster_State *rs, Vertex_Cache *cache, Assembler *as, const uint32_t *ids, uint32_t count) {
   uint32_t i = 0;
+  if (as->topology == TOPOLOGY_TRIANGLE_STRIP) {
+    while (i < count && (!gpu_draw_prepared() || as->n < 2u)) assemble(rs, cache, as, ids[i++]);
+    return i + assemble_bulk_strip(rs, as, ids + i, count - i);
+  }
   while (i < count && (!gpu_draw_prepared() || as->n % 3u != 0)) assemble(rs, cache, as, ids[i++]);
   const uint32_t took = gpu_pull_bulk(rs, ids + i, count - i);
   as->n += took;
@@ -6503,14 +6541,15 @@ static void gpu_vs_primitive_ids(Raster_State *rs, const uint32_t *ids, uint32_t
 
 static bool gpu_draw_prepared(void) { return g_gpu_draw.prepared; }
 
-/* Whole triangles of a pulled triangle list appended in bulk: without flat
- * varyings neither the order within a triangle nor its provoking vertex
- * matters, so the ids go into the record as they are. Returns how many
- * ids it took (whole triangles; 0 until the draw is prepared, or when it
- * does not pull) - the rest go through the assembler. */
-static uint32_t gpu_pull_bulk(Raster_State *rs, const uint32_t *ids, uint32_t count) {
+/* Whole triangles appended in bulk, each already in the order the record
+ * takes: `provoking` (0, 1 or 2) rotates each triangle's provoking vertex
+ * to the front, as gpu_vs_primitive_ids does (WebGPU's flat
+ * interpolation takes the first). Returns how many ids it took (whole
+ * triangles; 0 until the draw is prepared, or when it does not pull) -
+ * the rest go through the assembler. */
+static uint32_t gpu_pull_bulk_ordered(Raster_State *rs, const uint32_t *ids, uint32_t count, uint32_t provoking) {
   Gpu_Draw *g = &g_gpu_draw;
-  if (!g->active || g->dead || !g->pull || !g->prepared || !g->shader_id || g->flat_mask) return 0;
+  if (!g->active || g->dead || !g->pull || !g->prepared || !g->shader_id) return 0;
   count -= count % 3u;
   uint32_t taken = 0;
   while (taken < count) {
@@ -6533,7 +6572,14 @@ static uint32_t gpu_pull_bulk(Raster_State *rs, const uint32_t *ids, uint32_t co
       }
       return taken; /* the chunk's own span is too wide: triangle by triangle */
     }
-    memcpy(g_gpu_indices + g->index_count, ids + taken, (size_t)n * sizeof(uint32_t));
+    if (provoking == 0) {
+      memcpy(g_gpu_indices + g->index_count, ids + taken, (size_t)n * sizeof(uint32_t));
+    } else {
+      for (uint32_t i = 0; i < n; i += TRIANGLE_INDICES) {
+        for (uint32_t v = 0; v < TRIANGLE_INDICES; v++)
+          g_gpu_indices[g->index_count + i + v] = ids[taken + i + (provoking + v) % TRIANGLE_INDICES];
+      }
+    }
     g->index_count += n;
     g->id_lo = lo;
     g->id_hi = hi;
@@ -6542,6 +6588,15 @@ static uint32_t gpu_pull_bulk(Raster_State *rs, const uint32_t *ids, uint32_t co
     taken += n;
   }
   return taken;
+}
+
+/* A pulled triangle list's whole triangles in bulk. Without flat varyings
+ * neither the order within a triangle nor its provoking vertex matters,
+ * so the ids go into the record as they are; with them, each triangle's
+ * provoking vertex goes first. */
+static uint32_t gpu_pull_bulk(Raster_State *rs, const uint32_t *ids, uint32_t count) {
+  const uint32_t provoking = g_gpu_draw.flat_mask && rs->provoking_last ? 2u : 0u;
+  return gpu_pull_bulk_ordered(rs, ids, count, provoking);
 }
 
 /* The rest of a pooled-index triangle list, [done, count), at once: the
@@ -6959,7 +7014,9 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
 #define RESTART UINT32_MAX
   static uint32_t chunk[INDEX_BATCH], vertices[INDEX_BATCH];
   /* A pulled triangle list: whole triangles skip the assembler. */
-  const bool bulk = r->gpu && draw->topology == TOPOLOGY_TRIANGLES && gpu_raw_vertices();
+  const bool bulk =
+      r->gpu && (draw->topology == TOPOLOGY_TRIANGLES || draw->topology == TOPOLOGY_TRIANGLE_STRIP) && gpu_raw_vertices();
+  const bool list = draw->topology == TOPOLOGY_TRIANGLES;
   switch (draw->kind) {
   case RASTER_DRAW_ARRAYS:
     for (uint32_t done = 0; done < draw->count;) {
@@ -6983,7 +7040,7 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
      * gpu_index_fast the rest by range (most of Super Mario Odyssey's
      * draws have fewer indices than a batch: walking each through the
      * first batch was the largest part of its GPU thread's run_draw). */
-    bool fast = bulk && !inline_indices && (size == 2u || size == 4u) && draw->count <= GPU_MAX_INDICES;
+    bool fast = bulk && list && !inline_indices && (size == 2u || size == 4u) && draw->count <= GPU_MAX_INDICES;
     if (fast) {
       g_gpu_draw.index_va = base;
       g_gpu_draw.index_size = size;
@@ -7001,7 +7058,7 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
       }
       uint32_t n = draw->count - done < INDEX_BATCH ? draw->count - done : INDEX_BATCH;
       if (fast && !done && n > TRIANGLE_INDICES) n = TRIANGLE_INDICES;
-      if (bulk && n < draw->count - done) n -= n % 3u; /* whole triangles, so the next batch starts on one */
+      if (bulk && list && n < draw->count - done) n -= n % 3u; /* whole triangles, so the next batch starts on one */
       if (inline_indices) memcpy(batch, draw->inline_indices + done, (size_t)n * 4u);
       else if (!mem->read(mem->user, base + (uint64_t)done * size, batch, (uint64_t)n * size)) break;
       read_indices(batch, n, size, chunk);
