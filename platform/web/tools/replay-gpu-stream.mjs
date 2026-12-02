@@ -404,11 +404,11 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
           const kind = dv.getUint32(at, true);
           if (kind === 2) tex.push(dv.getUint32(at + 12, true));
           if (kind === 1 && globalThis.CB_DUMP && (globalThis.CB_DUMP.shader === dv.getUint32(0, true) || globalThis.CB_DUMP.shader === dv.getUint32(408, true))) {
-            /* The draw's data words D: constant buffer s at D[D[248 + 2s]], D[249 + 2s] words. */
+            /* The draw's data words D: constant buffer s at D[D[4 + 2s]], D[5 + 2s] words. */
             const D = new DataView(payload.buffer, payload.byteOffset + at + 16, dv.getUint32(at + 8, true));
             const w = (i) => D.getUint32(4 * i, true), f = (i) => D.getFloat32(4 * i, true);
             /* The table (WGSL_DRAW_CBUF_TABLE, CB_TABLE): each slot's first pool word and its words. */
-            const table = globalThis.CB_TABLE ?? 212, s = globalThis.CB_DUMP.slot, base = w(table + 2 * s), size = w(table + 1 + 2 * s);
+            const table = globalThis.CB_TABLE ?? 4, s = globalThis.CB_DUMP.slot, base = w(table + 2 * s), size = w(table + 1 + 2 * s);
             const P = new DataView((globalThis.CB_POOL ??= new Uint8Array(16 << 20)).buffer);
             const vals = [];
             /* CB_HEX=1: the words' bits (addresses, integers) instead of floats. */

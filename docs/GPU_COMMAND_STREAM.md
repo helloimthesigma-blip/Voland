@@ -100,7 +100,8 @@ Bindings follow the header:
 
 - **DATA** (kind 1, binding 0): its bytes follow the binding entry. They
   are the draw constants of `wgsl.h` (surface height, flags, alpha test,
-  per-texture sampler state, the constant-buffer table). Before version 9
+  the constant-buffer table, then per-texture sampler state - since
+  version 18 only for the textures bound). Before version 9
   the constant buffers the program reads followed them; they are in the
   pool now (below).
 - **TEXTURE** (kind 2, binding 1 + i): texture id. The pixel program reads
@@ -335,6 +336,16 @@ are separate render targets, one layer stride apart. TOTK's deferred
 lighting draws diffuse and specular light as two targets of one pass and
 samples them as the two layers of one array; bound alone, the first target
 served both layers and torch light washed cave walls out.
+
+### Draw constants by bound textures (version 18)
+
+The per-texture sampler state moved to the end of the draw constants
+(`WGSL_DRAW_TEXTURE_PARAMS`, after the pixel program's globals), and a
+draw's DATA carries the constants only up to its last bound texture
+(`WGSL_DRAW_CONSTANTS_FOR(texture count)`), not all `WGSL_MAX_TEXTURES`.
+Whatever follows (pulled streams, compute's constant buffers) starts
+there. Tears of the Kingdom's draws had sent 1,568 bytes of constants
+each, most of them sampler state for textures no program bound.
 
 ### Recording marks (version 17)
 

@@ -6029,9 +6029,10 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
   data[WGSL_DRAW_FLAGS] = rs->lower_left ? WGSL_DRAW_LOWER_LEFT : 0u;
   data[WGSL_DRAW_ALPHA_FUNC] = rs->alpha_test ? 1u + gpu_compare(rs->alpha_func) : 0u;
   data[WGSL_DRAW_ALPHA_REF] = u32f(rs->alpha_ref);
-  /* Constant buffers and global memory go to the pool (stream version 9). */
-  uint32_t words = WGSL_DRAW_CONSTANT_WORDS;
-  uint32_t *scratch = data + WGSL_DRAW_CONSTANT_WORDS;
+  /* Constant buffers and global memory go to the pool (stream version 9).
+   * The constants end with the textures bound (WGSL_DRAW_CONSTANTS_FOR). */
+  uint32_t words = WGSL_DRAW_CONSTANTS_FOR(g->texture_count);
+  uint32_t *scratch = data + words;
   gpu_pool_reserve(r);
   const Sm_Env *penv = &ctx->env[1];
   for (uint32_t s = 0; s < SM_CBUF_SLOTS; s++) {
@@ -7609,7 +7610,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
     w[1] = (uint32_t)(mirror_va[m] >> 32);
     w[2] = mirror_bytes[m];
   }
-  uint32_t words = WGSL_DRAW_CONSTANT_WORDS;
+  uint32_t words = WGSL_DRAW_CONSTANTS_FOR(desc.texture_count);
   for (uint32_t s = 0; s < SM_CBUF_SLOTS; s++) {
     if (!env->cbuf[s] || !env->cbuf_size[s]) continue;
     const uint32_t count = cbuf_words_read(program, env, s);

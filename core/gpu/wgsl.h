@@ -65,9 +65,7 @@
 #define WGSL_DRAW_FLAGS 1u
 #define WGSL_DRAW_ALPHA_FUNC 2u
 #define WGSL_DRAW_ALPHA_REF 3u
-#define WGSL_DRAW_TEXTURE_PARAMS 4u
-#define WGSL_TEX_PARAM_WORDS 13u
-#define WGSL_DRAW_CBUF_TABLE (WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * WGSL_MAX_TEXTURES)
+#define WGSL_DRAW_CBUF_TABLE 4u
 /* Vertex programs on the GPU (WGSL_STAGE vertex): their own constant
  * buffer table, then the viewport the CPU path applies in to_screen. */
 #define WGSL_DRAW_VS_CBUF_TABLE (WGSL_DRAW_CBUF_TABLE + 2u * SM_CBUF_SLOTS)
@@ -105,7 +103,14 @@
 #define WGSL_DRAW_GLOBALS (WGSL_DRAW_VS_INSTANCE + 2u)
 /* The pixel program's global memory, the same four words per buffer. */
 #define WGSL_DRAW_PS_GLOBALS (WGSL_DRAW_GLOBALS + WGSL_GLOBAL_WORDS * WGSL_MAX_GLOBALS)
-#define WGSL_DRAW_CONSTANT_WORDS (WGSL_DRAW_PS_GLOBALS + WGSL_GLOBAL_WORDS * WGSL_MAX_GLOBALS)
+/* Each bound texture's parameter words, last: a draw's constants end after
+ * the textures it binds (WGSL_DRAW_CONSTANTS_FOR), not after all
+ * WGSL_MAX_TEXTURES - Tears of the Kingdom sent ~1.5 KB of constants a draw,
+ * most of them for textures no program bound. */
+#define WGSL_DRAW_TEXTURE_PARAMS (WGSL_DRAW_PS_GLOBALS + WGSL_GLOBAL_WORDS * WGSL_MAX_GLOBALS)
+#define WGSL_TEX_PARAM_WORDS 13u
+#define WGSL_DRAW_CONSTANTS_FOR(textures) (WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * (textures))
+#define WGSL_DRAW_CONSTANT_WORDS WGSL_DRAW_CONSTANTS_FOR(WGSL_MAX_TEXTURES)
 /* Compute programs (desc->stage SM_STAGE_COMPUTE): global memory is a few
  * windows of GPU virtual memory, window k bound at
  * WGSL_CS_WINDOW_BINDING_BASE + k as a read-write array<u32>. Words
