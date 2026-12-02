@@ -1136,6 +1136,19 @@ static void emit_ald(Tr *t, const Sm_Insn *in) {
   const uint32_t count = BITS(w, 47, 2) + 1u, d = REG_D(w);
   const bool out = BIT(w, 32) != 0;
   if (d == SM_RZ) return;
+  if (REG_A(w) == SM_RZ) {
+    /* A constant address (most ALDs): the word, or the id, chosen here
+     * rather than at run time (shorter WGSL; Apple's compiler time grows
+     * with size, though this saves only ~1% on TOTK's largest programs). */
+    for (uint32_t i = 0; i < count; i++) {
+      const uint32_t r = (d + i) & 0xffu, a = BITS(w, 20, 10) + 4u * i;
+      if (r == SM_RZ) continue;
+      if (!out && a == SM_ATTR_VERTEX_ID) EMIT("%s = vid; ", reg_dst(t, r).s);
+      else if (!out && a == SM_ATTR_INSTANCE_ID) EMIT("%s = iid; ", reg_dst(t, r).s);
+      else EMIT("%s = %s[%uu]; ", reg_dst(t, r).s, out ? "aout" : "ain", (a >> 2u) & (SM_ATTRIBUTE_WORDS - 1u));
+    }
+    return;
+  }
   EMIT("{ let ab = %uu + %s; ", BITS(w, 20, 10), reg(t, REG_A(w)).s);
   for (uint32_t i = 0; i < count; i++) {
     const uint32_t r = (d + i) & 0xffu;
@@ -1150,6 +1163,12 @@ static void emit_ald(Tr *t, const Sm_Insn *in) {
 static void emit_ast(Tr *t, const Sm_Insn *in) {
   const uint64_t w = in->raw;
   const uint32_t count = BITS(w, 47, 2) + 1u, d = REG_D(w);
+  if (REG_A(w) == SM_RZ) { /* a constant address, as emit_ald */
+    for (uint32_t i = 0; i < count; i++)
+      EMIT("aout[%uu] = %s; ", ((BITS(w, 20, 10) >> 2u) + i) & (SM_ATTRIBUTE_WORDS - 1u),
+           d == SM_RZ ? "0u" : reg(t, (d + i) & 0xffu).s);
+    return;
+  }
   EMIT("{ let ab = (%uu + %s) >> 2u; ", BITS(w, 20, 10), reg(t, REG_A(w)).s);
   for (uint32_t i = 0; i < count; i++)
     EMIT("aout[(ab + %uu) & %uu] = %s; ", i, SM_ATTRIBUTE_WORDS - 1u, d == SM_RZ ? "0u" : reg(t, (d + i) & 0xffu).s);
