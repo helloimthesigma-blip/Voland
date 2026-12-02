@@ -345,3 +345,21 @@ Memory, MK8 race on the M1: ~5 GB in all - the renderer's linear memory
 ~1.8 GB, ~1.0 GB of small regions (JIT code and V8; not duplicated per
 guest core: one core 975 MB, three 1029 MB), Chrome's allocator ~0.9 GB
 over both processes, GPU resources ~1.0 GB.
+
+**2026-12-02 (M1): the first visit.** Tears of the Kingdom at Rito Village
+with a fresh browser profile and salted shaders (`?shadersalt`), measured
+in 20 s windows from the title's Continue:
+- The arrival ran at 17-26% game speed for ~40 s: one 17 s frame waiting
+  for 121 new pipelines, then a 14 s one. That is a freeze, not slow
+  motion.
+- After the arrival it ran at full speed (95-100%) but 4-5 fps for over
+  2 minutes, against 12-16 fps warm.
+- In that phase the guest cores were only 53-62% busy. Frames still
+  waited 0.6-3.7 s for pipelines. JIT installs cost ~3% of a core.
+- `VOLAND_JIT_THRESHOLD=2048` was worse there (1.7-4.5 fps).
+
+Apple's compiler on the M1 builds about two pipelines at once.
+`pipeline-bench --parallel` over 150 of them: 48 s one at a time,
+23-30 s at 3, 6, 8 or 12. So `AHEAD_IN_FLIGHT` is not a lever; the
+first-visit levers stay prediction and prewarm. Animal Crossing's
+island: 20-22 fps at full speed once warm (JIT.md).
