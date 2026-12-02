@@ -373,3 +373,14 @@ Apple's compiler on the M1 builds about two pipelines at once.
 23-30 s at 3, 6, 8 or 12. So `AHEAD_IN_FLIGHT` is not a lever; the
 first-visit levers stay prediction and prewarm. Animal Crossing's
 island: 20-22 fps at full speed once warm (JIT.md).
+
+Also tried on the M1 that day, none adopted:
+- Link-time optimization of the web core (`-flto`). Tears of the
+  Kingdom at Rito ran 9.60 against 9.35 fps over 8 measures, ahead in 3
+  of 4 pairs. Super Mario Odyssey's New Donk City ran 28.2 (one hitch)
+  and 33.9 against 34.6 and 34.7. LTO also drops Emscripten's FS from
+  the glue.
+- Per-core JIT hit counters instead of shared ones. TOTK Rito ran 9.39
+  against 9.40 fps.
+- An async background build of the pipelines left over when a cold
+  prewarm stops. The first frame waited 224 s.
