@@ -1207,16 +1207,16 @@ From V8's arm64 output (`node --no-liftoff --no-wasm-lazy-compilation
   (movz/movk/movk), compares and branches before the add and the load.
   Registers move in pairs for that reason, but measured gains were small
   (~1%): the checks predict well.
-- That check is V8's trap-handler form for memory64. The constant is
-  16 GiB minus the offset and the access size, not the memory's size;
-  guard pages catch the rest. Node 24 still emits it when the index is a
-  zero-extended i32, even with a static offset (2026-12-02), so the JIT
-  cannot shape addresses to drop it. Its whole cost, measured by
-  switching all checks off (`--js-flags=--no-wasm-bounds-checks`, not
-  shippable): Animal Crossing's island on the M1, two alternating pairs
-  of 2 x 20 s, 150 s after a state load, ran 19.9/21.9 and 19.5/18.9
-  fps against 19.7/19.8 and 18.5/17.9. That is ~+6% on average, within
-  the noise of single pairs.
+- In Node 24 that check is V8's trap-handler form for memory64. The
+  constant is 16 GiB minus the offset and the access size, and guard
+  pages catch the rest. It stays even when the index is a zero-extended
+  i32 with a static offset (2026-12-02). Chromium 149 emits no check at
+  all (see "Node is not the browser here" under "Region transitions").
+  Switching checks off there (`--js-flags=--no-wasm-bounds-checks`)
+  confirmed it on Animal Crossing's island on the M1: two alternating
+  pairs of 2 x 20 s, 150 s after a state load, ran 19.9/21.9 and
+  19.5/18.9 fps against 19.7/19.8 and 18.5/17.9. That is within the
+  noise of single pairs, with nothing to gain.
 - A region's machine code is large (tens of KB for a few hundred guest
   instructions), mostly out-of-line paths. Silksong's load enters a
   region every ~30 guest instructions (289 M entries in 300k slices, 8.8
