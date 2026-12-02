@@ -681,6 +681,15 @@ The slower cores of an M1 give the same answer:
 - Compiling and installing took only ~2.6% of the cores' time in that
   window, so the loss is the compiled lukewarm code itself.
 - Core 0 spends ~16% in the interpreter there.
+- Animal Crossing's island on the M1 (2026-12-02, browser, from a saved
+  state, every worker profiled for 20 s) shows that interpreter time is
+  mostly warm-up. 40 s after the load, core 0 spent 11% interpreting and
+  10% in the dispatcher (`jit_run`, `find`), while regions were still
+  compiling at ~300 a second. 150 s after, those were 4.5% and 3.1%
+  against 62% in compiled code. The game held 20-22 fps at full speed
+  throughout, with frames of 40-60 ms. Core 0's 25% idle is the wait for
+  the next 60 Hz vsync: its ~38 ms of work misses the 33 ms deadline.
+  The fps lever there is compiled code, not the threshold.
 `VOLAND_JIT_THRESHOLD=N` overrides it (in the browser through
 `?env=VOLAND_JIT_THRESHOLD=N`), for A/B runs without a rebuild.
 `VOLAND_JIT_SIZES=N` adds up the wasm bytes the final pass emits for each
