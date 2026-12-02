@@ -132,10 +132,12 @@ not on it. A slower host is where the margin would matter.
 The M1, the slower host, was checked on 2026-12-02. Three cold MK8DX race
 starts at five frames (`?shadersalt`, pipelines building during the
 start) raced at 22.6, 33.6 and 37.8 fps with no latency stall. Tears of
-the Kingdom at Gerudo Town gained in all four pairs:
-- three frames: 6.68/7.39, 4.63/5.23, 4.83/3.60 fps, the last two pairs
-  at 90-95% game speed;
-- five frames: 7.71/7.90, 7.16/8.15, 6.64/6.38 fps, all at 99% or more.
+the Kingdom at Gerudo Town gained in all five pairs (5.9 to 7.4 fps on
+average):
+- three frames: 6.68/7.39, 4.63/5.23, 4.83/3.60, 6.01/6.58, 7.07/6.88
+  fps, the second and third pairs at 90-95% game speed;
+- five frames: 7.71/7.90, 7.16/8.15, 6.64/6.38, 6.95/7.42, 7.57/7.77 fps,
+  all at 99% or more.
 
 Five frames is now the default.
 
