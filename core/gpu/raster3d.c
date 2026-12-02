@@ -4422,6 +4422,16 @@ static uint64_t gpu_surface_size(const Raster3d_Gpu_Surface *s) {
 }
 
 /* Drops surface `slot` (its GPU texture too). */
+/* Destroys every texture, render target and gathered texture the
+ * consumer holds, before raster3d_gpu_forget drops their ids: forgetting
+ * alone left them all in the GPU worker at each recording mark (Tears of
+ * the Kingdom's textures went from ~800 MB to 3.9 GB over six). */
+static void gpu_destroy_all(Raster3d *r) {
+  for (uint32_t i = 0; i < RASTER_TEXTURES; i++) gpu_destroy(r, r->textures[i].gpu_id);
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) gpu_destroy(r, r->gpu_surfaces[i].id);
+  for (uint32_t i = 0; i < RASTER_GPU_GATHERS; i++) gpu_destroy(r, r->gpu_gathers[i].id);
+}
+
 static void gpu_surface_drop(Raster3d *r, uint32_t slot) {
   Raster3d_Gpu_Surface *s = &r->gpu_surfaces[slot];
   r->gpu_stats.surface_drops++;
@@ -6777,6 +6787,7 @@ bool raster3d_gpu_present(Raster3d *r, uint64_t cpu_address, uint32_t width, uin
   if (__atomic_exchange_n(&r->gpu_record_requested, 0u, __ATOMIC_ACQ_REL)) {
     /* The old resources' destroys come before the mark, the new ones' creates after it. */
     gpu_mirror_reset(r->gpu);
+    gpu_destroy_all(r);
     raster3d_gpu_forget(r);
     vpool_reset();
     cbuf_held_reset();

@@ -2459,6 +2459,45 @@ static void test_gpu_compute(Raster3d *r) {
   raster3d_set_gpu(r, NULL);
 }
 
+/* GPU mode: a recording mark forgets what the consumer holds, so every
+ * texture and render target is destroyed before the mark. Forgetting alone
+ * left them all in the GPU worker at each recording (Tears of the
+ * Kingdom's textures: ~800 MB to 3.9 GB over six). */
+static void test_gpu_record_destroys(Raster3d *r) {
+  const Seen_Draw drawn = gpu_draw_once(r, FRONT_CW_REG);
+  const Raster3d_Gpu_Surface *rt = NULL;
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) {
+    const Raster3d_Gpu_Surface *c = &r->gpu_surfaces[i];
+    if (c->in_use && !c->depth && c->cpu_address == RT) rt = c;
+  }
+  const uint32_t rt_id = rt ? rt->id : 0;
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  raster3d_gpu_record(r);
+  const int32_t whole[4] = {0, 0, 0, 0};
+  const bool presented = rt && raster3d_gpu_present(r, RT, rt->width, rt->height, whole, 0);
+  raster3d_set_gpu(r, NULL);
+  uint32_t destroys = 0, marks = 0;
+  bool rt_destroyed = false;
+  Gpu_Stream_Record rec;
+  while (gpu_stream_read(g_stream_header, &rec)) {
+    if (rec.type == GPU_REC_TEXTURE_DESTROY && !marks) {
+      uint32_t id;
+      memcpy(&id, rec.payload, sizeof(id));
+      destroys++;
+      rt_destroyed |= id == rt_id;
+    }
+    if (rec.type == GPU_REC_MARK) marks++;
+    gpu_stream_consume(g_stream_header, &rec);
+  }
+  CHECK(drawn.count == 1 && presented && rt_id && rt_destroyed && marks == 1,
+        "record: %u destroys before the mark (render target %u %s), %u marks", destroys, rt_id,
+        rt_destroyed ? "destroyed" : "kept", marks);
+}
+
 int main(void) {
   const size_t bytes = raster3d_storage_bytes();
   uint8_t *storage = (uint8_t *)malloc(bytes + 64u);
@@ -2505,6 +2544,7 @@ int main(void) {
   test_cbuf_past_mapping(&r);
   test_compute(&r);
   test_gpu_compute(&r);
+  test_gpu_record_destroys(&r);
   test_gpu_mirror_cold_pages();
   CHECK(r.stats.shader_faults == 0, "no shader faults");
   raster3d_shutdown(&r);
