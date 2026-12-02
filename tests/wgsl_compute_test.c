@@ -572,7 +572,8 @@ static void structural(void) {
   CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
   desc.window_count = 1;
   const Wgsl_Result r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
-  CHECK(r.ok && strstr(g_text, "workgroupBarrier") != NULL && strstr(g_text, "workgroupUniformLoad") != NULL);
+  /* No barrier: one phase, structured (no dispatch loop, no meeting). */
+  CHECK(r.ok && strstr(g_text, "switch (pc)") == NULL && strstr(g_text, "workgroupBarrier") == NULL);
   /* A texture instruction binds its texture and samples level 0 (no
    * derivatives in compute); TMML stays on the CPU. */
   const uint64_t tex[] = {(0xd800ull << 48) | GUARD | (1ull << 53) | (4ull << 50), EXIT()};

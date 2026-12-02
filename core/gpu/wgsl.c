@@ -3721,6 +3721,13 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
   find_blocks(t);
   find_indirect_blocks(t);
   t->straight = !t->compute; /* compute: the barrier phases need the dispatch loop */
+  /* A compute program without a barrier has one phase: it can be
+   * structured like a graphics program (most of Tears of the Kingdom's:
+   * 10 of 11 in its opening), which Apple's compiler takes about half as
+   * long over (wgsl.c's structured flow). */
+  bool cs_bars = false;
+  for (uint32_t pc = 0; pc < program->word_count && t->compute; pc++)
+    if (t->reached[pc] && is_bar_sync(&program->insns[pc])) cs_bars = true;
   for (uint32_t pc = 0; pc < program->word_count; pc++)
     if (t->reached[pc] && is_flow(program->insns[pc].op)) t->straight = false;
   t->straight_live = true;
@@ -3728,8 +3735,8 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
   t->structured = false;
   static _Thread_local Sc sc;
   t->sc = &sc;
-  sc.why = !sc_enabled() ? "VOLAND_WGSL_DISPATCH" : (t->compute ? "a compute program" : "BRX");
-  if (!t->straight && !t->compute && !t->indirect && sc_enabled()) {
+  sc.why = !sc_enabled() ? "VOLAND_WGSL_DISPATCH" : (cs_bars ? "a compute program with a barrier" : "BRX");
+  if (!t->straight && !cs_bars && !t->indirect && sc_enabled()) {
     t->structured = sc_build(t) && sc_loops(t) && sc_regions(t);
     if (t->structured) t->structured = sc_emit(t); /* set while emitting: lod_expr reads it */
     if (!t->structured) { /* what it emitted goes: the dispatch loop instead */
@@ -3837,9 +3844,11 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
   head.len += t->body.len;
   head.cap = capacity;
   if (t->straight) out_add(&head, "%s  }\n", t->straight_live ? "    break;\n" : "");
-  else if (t->structured) out_add(&head, t->vertex ? "    break;\n  }\n" : "    break;\n  }\n  if (xf) { discard; }\n");
+  else if (t->structured) out_add(&head, t->vertex || t->compute ? "    break;\n  }\n" : "    break;\n  }\n  if (xf) { discard; }\n");
   else out_add(&head, "    default: { pc = %uu; }\n    }\n  }\n", PC_FAULT);
-  if (t->compute) {
+  if (t->compute && t->structured) {
+    /* One phase: nothing to meet for. */
+  } else if (t->compute) {
     /* Every invocation is at a barrier or done: the workgroup meets (in
      * uniform control flow), and another phase runs while any is waiting. */
     out_add(&head, "  if (bar) { atomicAdd(&cs_wait, 1u); }\n  workgroupBarrier();\n"
