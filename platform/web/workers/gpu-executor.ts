@@ -123,8 +123,16 @@ const WRITE_STAGING_BYTES = 4 * 1024 * 1024;
  * process). A chunk larger than this goes up on its own. */
 const POOL_GATHER_BYTES = 1024 * 1024;
 const BIND_GROUP_CACHE_LIMIT = 4096;
-/** Cached pipelines built per turn of the event loop while a title starts (usePersistentCache). */
+/** Cached pipelines asked for at once while a title starts (usePersistentCache). */
 const PREWARM_BATCH = 8;
+/** The prewarm stops once it has run this long at fewer than
+ * PREWARM_MIN_RATE pipelines a second (usePersistentCache): the GPU
+ * process is compiling them, not finding them in the system's cache. On
+ * the M1, Tears of the Kingdom's 799 went at ~75 a second warm and ~4
+ * cold. Judging single batches instead gave up on warm caches: the
+ * game's own frames share the queue each batch waits on. */
+const PREWARM_GRACE_MS = 2000;
+const PREWARM_MIN_RATE = 20;
 /** Presents logged after a debug target dump (which ones the screen shows). */
 const TRACE_PRESENTS = 6;
 /** ?skipbuilding=2: a target drawn in each of the last 3 frames (bits of its history). */
@@ -1412,19 +1420,31 @@ export class GpuExecutor {
         this.pipelines.delete(key); /* not valid here (another adapter's formats): built on demand */
       });
     };
-    /* Synchronous creation, a batch per turn of the event loop so the
-     * stream keeps moving: createRenderPipelineAsync took Chrome's GPU
+    /* Synchronous creation, a batch at a time so the stream keeps
+     * moving: createRenderPipelineAsync took Chrome's GPU
      * process down (exit code 5) in about one SSBU boot in three with a
      * full cache, all at once or four at a time. */
     /* The newest only: Chrome's GPU process fell over near 1,900 live
      * pipelines (and 2,000 modules), which a cache of every SSBU stage and
      * menu ever seen reaches during boot. */
     const wanted = contents.pipelines.slice(-PREWARM_MAX);
+    /* With the system's Metal cache cold (after a Chrome or macOS update)
+     * every cached pipeline is compiled again, one after another in
+     * Chrome's GPU process, and frames wait behind them:
+     * Tears of the Kingdom's 584 stalled the M1 for 227 s before its first
+     * frame. The rate tells which case this is; a cold cache stops the
+     * prewarm and the rest are built when scenes ask (look-ahead). */
     return (async (): Promise<void> => {
+      const started = performance.now();
       for (let next = 0; next < wanted.length;) {
         const end = Math.min(next + PREWARM_BATCH, wanted.length);
         for (; next < end; next++) build(wanted[next]!);
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        await this.device.queue.onSubmittedWorkDone();
+        const elapsed = performance.now() - started;
+        if (elapsed > PREWARM_GRACE_MS && (next * 1000) / elapsed < PREWARM_MIN_RATE) {
+          this.host.log("info", `shader cache: the system's shader cache is cold; ${wanted.length - next} pipeline(s) left to build on demand`);
+          return;
+        }
       }
     })();
   }
