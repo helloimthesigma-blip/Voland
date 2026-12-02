@@ -1435,7 +1435,9 @@ export class GpuExecutor {
      * Chrome's GPU process, and frames wait behind them:
      * Tears of the Kingdom's 584 stalled the M1 for 227 s before its first
      * frame. The rate tells which case this is; a cold cache stops the
-     * prewarm and the rest are built when scenes ask (look-ahead). */
+     * prewarm and the rest are built when scenes ask (look-ahead). Building
+     * the rest asynchronously, one at a time, was tried and was worse:
+     * the title's first frame waited 224 s behind them. */
     return (async (): Promise<void> => {
       let windowStart = performance.now();
       let windowFirst = 0;
