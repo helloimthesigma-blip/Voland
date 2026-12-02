@@ -324,3 +324,24 @@ save (Link gliding), frames took ~5 s each on the GPU for minutes
 (white screen, game speed ~52%); runs with `gputime=1` and two plain
 runs did not show it. Next: catch an episode with `gpurecord` and replay
 it to find the pass.
+
+**2026-12-01 evening (M1).** Super Smash Bros. Ultimate's Donkey Kong and
+Pikachu vertex programs read their storage buffer through register
+copies the tracer refused, so their vertices ran on the CPU (GPU thread
+89% busy, 27.5 fps); traced (58c7859): 31.3 fps, 28%. Draw constants
+end with the bound textures (stream v18): TOTK cave draw data -41%.
+Compute programs without a barrier are structured (4aa925f): SSBU's
+per-frame dispatches ~45% cheaper on the M1's GPU. A nested dispatch
+switch miscompiled on macOS 13's Metal (kept flat, wgsl.c).
+
+Where the main guest thread goes now (all four of SSBU, SMO, MK8, ACNH
+are bound by it on the M1): SMO's leaves its regions by returns 49%,
+indirect branches 39%, calls 13% (VOLAND_JIT_ENTRIES), the shapes
+JIT.md's tried-and-reverted ideas covered. SSBU's settled fight still
+runs ~11% interpreted: warm blocks below the hot threshold, not failed
+compiles; a threshold of 2048 was no better.
+
+Memory, MK8 race on the M1: ~5 GB in all - the renderer's linear memory
+~1.8 GB, ~1.0 GB of small regions (JIT code and V8; not duplicated per
+guest core: one core 975 MB, three 1029 MB), Chrome's allocator ~0.9 GB
+over both processes, GPU resources ~1.0 GB.
