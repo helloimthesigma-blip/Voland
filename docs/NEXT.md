@@ -389,6 +389,10 @@ Also tried on the M1 that day, none adopted:
   one, in what looks like the SDK's lock code). At Rito, three pairs ran
   10.52/10.70, 11.11/10.50, 9.09/8.94 fps against 10.66/11.43,
   10.62/10.20, 10.54/10.95.
+- Waking idle cores after an SVC only when it made a thread runnable or
+  changed where one may run (every SVC exit broadcasts now; ~2% of each
+  core in futex wakes in Mario Kart). TOTK at Rito: 10.63 against 10.59
+  fps over three pairs, with one 96.5% speed window on the new side.
 
 **2026-12-02 evening (M1): TOTK's GPU thread.** At Gerudo Town, with the
 GPU allowed five frames behind (4e9f08b), the GPU thread became the
