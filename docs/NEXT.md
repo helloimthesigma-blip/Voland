@@ -384,3 +384,21 @@ Also tried on the M1 that day, none adopted:
   against 9.40 fps.
 - An async background build of the pipelines left over when a cold
   prewarm stops. The first frame waited 224 s.
+
+**2026-12-02 evening (M1): TOTK's GPU thread.** At Gerudo Town, with the
+GPU allowed five frames behind (4e9f08b), the GPU thread became the
+busiest thread (~75%). Changes since then:
+- About a tenth of it was the assembler's per-triangle path. Strips and
+  flat triangle lists now go in bulk (6cc3497), including across
+  primitive restarts (a4c91f9): 154 M primitives went one at a time in a
+  run before, 5.8 M after.
+- Indexed strips are now drawn as strips straight from the index pool
+  (af21dc4, stream v19).
+- Rito ran 10.3-10.6 fps by the end of the day, against 8.5-9.4 that
+  morning.
+
+What the GPU thread spends its time on now: `run_draw` itself ~12%,
+`vmm_read_block` ~11% (texture loads and hashes, vertex-pool pages, index
+batches), `vpool_window` ~4%. Gerudo is not a good A/B spot: identical
+runs land at ~4-5 or ~7.5-9 fps for no reason found yet (weather is
+fixed in the save; no competing load). Rito is steadier.
