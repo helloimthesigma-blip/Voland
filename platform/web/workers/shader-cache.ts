@@ -18,10 +18,15 @@
  *    again nearly every shader. */
 export const SHADER_CACHE_VERSION = 4;
 const CACHE_DIRECTORY = "shader-cache";
-/* Bounds per title: the newest entries win. */
+/* Bounds per title: the most recently used entries win. */
 const MAX_SHADERS = 4096;
 const MAX_PIPELINES = 8192;
 const FLUSH_DELAY_MS = 5000;
+/* The journal is folded into the cache file when a title opens once it is
+ * this long. Rewriting the file is what the journal avoids during play:
+ * Super Mario Odyssey's is 148 MB (4096 shaders), ~190 ms to serialize on
+ * an M1, and each rewrite stalled the GPU worker (frames 150-600 ms). */
+const JOURNAL_FOLD_BYTES = 4 << 20;
 
 const FNV32_PRIME = 0x01000193;
 const FNV32_OFFSET_A = 0x811c9dc5;
@@ -150,33 +155,88 @@ export function parseCache(text: string): CacheContents {
   }
 }
 
-/** The file text for `contents`, keeping the newest entries within the
- * bounds (Map/array order is insertion order). Pure. */
-export function serializeCache(contents: CacheContents): string {
-  const shaders = [...contents.shaders].slice(-MAX_SHADERS);
-  const kept = new Set(shaders.map(([hash]) => hash));
-  const pipelines = contents.pipelines.filter((spec) => kept.has(spec.wgsl) && (!spec.vs || kept.has(spec.vs.wgsl)))
+/** `contents` within the bounds, keeping the newest entries (Map/array
+ * order is insertion order). Pure. */
+export function boundCache(contents: CacheContents): CacheContents {
+  const shaders = new Map([...contents.shaders].slice(-MAX_SHADERS));
+  const pipelines = contents.pipelines.filter((spec) => shaders.has(spec.wgsl) && (!spec.vs || shaders.has(spec.vs.wgsl)))
     .slice(-MAX_PIPELINES);
+  return { shaders, pipelines };
+}
+
+/** The file text for `contents`, within the bounds (boundCache). Pure. */
+export function serializeCache(contents: CacheContents): string {
+  const { shaders, pipelines } = boundCache(contents);
   return JSON.stringify({ version: SHADER_CACHE_VERSION, shaders: Object.fromEntries(shaders), pipelines });
 }
 
-/** A title's cache file in OPFS; additions are written back in batches. */
+/* Journal lines (one JSON object each): {"s": hash, "c": code} a shader,
+ * {"u": hash} a stored shader used again, {"p": spec} a pipeline recorded
+ * or used again. Each moves its entry to the newest end. */
+
+/** `contents` with the journal `text` applied in order (a torn or damaged
+ * line is skipped). Pure. */
+export function applyJournal(contents: CacheContents, text: string): CacheContents {
+  const shaders = new Map(contents.shaders);
+  const pipelines = new Map(contents.pipelines.map((spec) => [specKey(spec), spec]));
+  for (const line of text.split("\n")) {
+    if (line === "") continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof entry !== "object" || entry === null) continue;
+    const e = entry as Record<string, unknown>;
+    const s = e["s"], c = e["c"], u = e["u"], p = e["p"];
+    if (typeof s === "string" && typeof c === "string") {
+      shaders.delete(s);
+      shaders.set(s, c);
+    } else if (typeof u === "string") {
+      const code = shaders.get(u);
+      if (code === undefined) continue;
+      shaders.delete(u);
+      shaders.set(u, code);
+    } else if (isSpec(p)) {
+      const spec: PipelineSpec = { ...p, vs: p.vs ?? null };
+      const key = specKey(spec);
+      pipelines.delete(key);
+      pipelines.set(key, spec);
+    }
+  }
+  const kept = [...pipelines.values()].filter((spec) => shaders.has(spec.wgsl) && (!spec.vs || shaders.has(spec.vs.wgsl)));
+  return { shaders, pipelines: kept };
+}
+
+/** A title's cache in OPFS: the cache file, plus a journal that this
+ * session's additions and uses are appended to in batches. */
 export class ShaderCacheStore {
   private shaders = new Map<string, string>();
-  private pipelines = new Map<string, PipelineSpec>();
-  private dirty = false;
+  private pipelines = new Set<string>();
+  /* Entries this session used: journalled once each, which moves them to
+   * the newest end, so the bounds drop what has gone unused longest and
+   * the prewarm starts with what the last session drew (first-seen order
+   * dropped shaders the title draws every session, and prewarmed other
+   * places first). */
+  private readonly usedShaders = new Set<string>();
+  private readonly usedPipelines = new Set<string>();
+  private pending: string[] = [];
   private timer: ReturnType<typeof setTimeout> | null = null;
 
   private readonly fileName: string;
+  private readonly journalName: string;
 
-  private constructor(fileName: string) {
-    this.fileName = fileName;
+  private constructor(titleId: string) {
+    this.fileName = `${titleId}.json`;
+    this.journalName = `${titleId}.journal`;
   }
 
-  /** Opens (and reads) the cache of `titleId`; null without OPFS. */
+  /** Opens (and reads) the cache of `titleId`, folding a long journal into
+   * the cache file; null without OPFS. */
   static async open(titleId: string): Promise<{ store: ShaderCacheStore; contents: CacheContents } | null> {
     if (!/^[0-9A-F]{16}$/i.test(titleId)) return null;
-    const store = new ShaderCacheStore(`${titleId.toUpperCase()}.json`);
+    const store = new ShaderCacheStore(titleId.toUpperCase());
     const dir = await store.directory();
     if (!dir) return null;
     let contents: CacheContents = { shaders: new Map(), pipelines: [] };
@@ -186,8 +246,26 @@ export class ShaderCacheStore {
     } catch {
       /* no cache yet */
     }
+    let journal = "";
+    try {
+      journal = await (await (await dir.getFileHandle(store.journalName)).getFile()).text();
+    } catch {
+      /* no journal yet */
+    }
+    if (journal !== "") contents = applyJournal(contents, journal);
+    if (journal.length >= JOURNAL_FOLD_BYTES) {
+      try {
+        contents = boundCache(contents);
+        const writable = await (await dir.getFileHandle(store.fileName, { create: true })).createWritable();
+        await writable.write(serializeCache(contents));
+        await writable.close();
+        await (await (await dir.getFileHandle(store.journalName, { create: true })).createWritable()).close();
+      } catch {
+        /* kept as it was: folded again next time */
+      }
+    }
     store.shaders = new Map(contents.shaders);
-    store.pipelines = new Map(contents.pipelines.map((spec) => [specKey(spec), spec]));
+    store.pipelines = new Set(contents.pipelines.map(specKey));
     return { store, contents };
   }
 
@@ -201,40 +279,51 @@ export class ShaderCacheStore {
     }
   }
 
+  /** Keeps `code` as the newest shader (journalled once a session). */
   recordShader(hash: string, code: string): void {
-    if (this.shaders.has(hash)) return;
-    this.shaders.set(hash, code);
-    this.markDirty();
+    if (this.usedShaders.has(hash)) return;
+    this.usedShaders.add(hash);
+    const known = this.shaders.has(hash);
+    if (!known) this.shaders.set(hash, code);
+    this.append(JSON.stringify(known ? { u: hash } : { s: hash, c: code }));
   }
 
+  /** Keeps `spec` as the newest pipeline (journalled once a session). */
   recordPipeline(spec: PipelineSpec): void {
     const key = specKey(spec);
-    if (this.pipelines.has(key)) return;
-    this.pipelines.set(key, spec);
-    this.markDirty();
+    if (this.usedPipelines.has(key)) return;
+    this.usedPipelines.add(key);
+    this.pipelines.add(key);
+    this.append(`{"p":${key}}`);
   }
 
   get size(): { readonly shaders: number; readonly pipelines: number } {
     return { shaders: this.shaders.size, pipelines: this.pipelines.size };
   }
 
-  private markDirty(): void {
-    this.dirty = true;
+  private append(line: string): void {
+    this.pending.push(line);
     if (this.timer === null) this.timer = setTimeout(() => void this.flush(), FLUSH_DELAY_MS);
   }
 
+  /** Appends the lines waiting to the journal. */
   async flush(): Promise<void> {
+    if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
-    if (!this.dirty) return;
-    this.dirty = false;
+    if (this.pending.length === 0) return;
+    const lines = this.pending;
+    this.pending = [];
     const dir = await this.directory();
     if (!dir) return;
     try {
-      const writable = await (await dir.getFileHandle(this.fileName, { create: true })).createWritable();
-      await writable.write(serializeCache({ shaders: this.shaders, pipelines: [...this.pipelines.values()] }));
+      const handle = await dir.getFileHandle(this.journalName, { create: true });
+      const at = (await handle.getFile()).size;
+      const writable = await handle.createWritable({ keepExistingData: true });
+      await writable.seek(at);
+      await writable.write("\n" + lines.join("\n")); /* a line torn by a closed tab ends here */
       await writable.close();
     } catch {
-      this.dirty = true; /* try again with the next addition */
+      this.pending = [...lines, ...this.pending]; /* try again with the next addition */
     }
   }
 }

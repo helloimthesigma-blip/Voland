@@ -178,7 +178,7 @@ const AHEAD_PENDING_LIMIT = 256;
 const AHEAD_SHADER_PRESENTS = 3;
 /** ... and this many of its draws: their pipelines are the ones not built yet. */
 const AHEAD_SHADER_DRAWS = 64;
-/** What the scan remembers (textures made ahead, pipelines not yet drawn with) is dropped past this. */
+/** What the scan remembers (textures made ahead) is dropped past this. */
 const AHEAD_STATE_LIMIT = 4096;
 const MAX_TEXTURES = 16; /* core/gpu/wgsl.h WGSL_MAX_TEXTURES: samplers bind at 1 + MAX_TEXTURES + i */
 
@@ -655,7 +655,6 @@ export class GpuExecutor {
    * vertex programs under macOS 13): their draws are skipped, since one
    * invalid pipeline voids the whole command buffer, and so the frame. */
   private readonly refusedPipelines = new Set<string>();
-  private readonly aheadSpecs = new Map<string, PipelineSpec>(); /* built ahead, not drawn with yet */
   private aheadRunning = 0;
   private readonly aheadWaiters: (() => void)[] = [];
   private readonly aheadScratch = createDrawScratch();
@@ -1393,7 +1392,7 @@ export class GpuExecutor {
   /* ---- persistent pipeline cache (shader-cache.ts) ---- */
 
   /** From now on, new shaders and pipelines are recorded in `store`; the
-   * ones it already holds are built in the background, oldest first, so
+   * ones it already holds are built in the background, newest first, so
    * they are ready before the title draws with them. */
   usePersistentCache(store: ShaderCacheStore, contents: CacheContents): Promise<void> {
     this.cacheStore = store;
@@ -1430,7 +1429,9 @@ export class GpuExecutor {
     /* The newest only: Chrome's GPU process fell over near 1,900 live
      * pipelines (and 2,000 modules), which a cache of every SSBU stage and
      * menu ever seen reaches during boot. */
-    const wanted = contents.pipelines.slice(-PREWARM_MAX);
+    /* Newest (most recently used) first: when the system's cache is warm
+     * for only some of them, those are the ones the last session drew. */
+    const wanted = contents.pipelines.slice(-PREWARM_MAX).reverse();
     /* With the system's Metal cache cold (after a Chrome or macOS update)
      * every cached pipeline is compiled again, one after another in
      * Chrome's GPU process, and frames wait behind them:
@@ -1475,7 +1476,6 @@ export class GpuExecutor {
       this.aheadTextures.clear();
     }
     if (this.aheadTextures.size > AHEAD_STATE_LIMIT) this.aheadTextures.clear();
-    if (this.aheadSpecs.size > AHEAD_STATE_LIMIT) this.aheadSpecs.clear();
     if (!this.aheadRing || this.aheadRing.buffer !== buffer) this.aheadRing = new DataView(buffer);
     const ring = this.aheadRing;
     let at = this.aheadAt;
@@ -1593,7 +1593,6 @@ export class GpuExecutor {
         }
         this.pipelines.set(key, { pipeline, layout });
         this.evictPipelines();
-        this.aheadSpecs.set(key, spec);
         this.stats.pipelines++;
         this.stats.ahead++;
         this.newPipelines++;
@@ -2037,7 +2036,10 @@ export class GpuExecutor {
       }
     }
     const made = this.slowDrawPipeline(d, spec, key);
-    if (this.aheadSpecs.delete(key)) this.cacheStore?.recordPipeline(spec); /* built ahead and now used: worth keeping */
+    /* Used (built now, ahead or by the prewarm): kept as the newest. */
+    if (this.shaderHashes.has(d.shaderId) && (!d.vsShaderId || this.shaderHashes.has(d.vsShaderId))) {
+      this.cacheStore?.recordPipeline(spec);
+    }
     if (fast !== null) {
       if (this.fastPipelines.size >= FAST_PIPELINE_LIMIT) this.fastPipelines.clear();
       this.fastPipelines.set(fast, { key, made });
@@ -2061,9 +2063,6 @@ export class GpuExecutor {
       };
       void this.device.popErrorScope().then(refused);
       void this.device.popErrorScope().then(refused);
-      if (this.shaderHashes.has(d.shaderId) && (!d.vsShaderId || this.shaderHashes.has(d.vsShaderId))) {
-        this.cacheStore?.recordPipeline(spec);
-      }
       return made;
     });
   }
