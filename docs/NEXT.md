@@ -384,6 +384,11 @@ Also tried on the M1 that day, none adopted:
   against 9.40 fps.
 - An async background build of the pipelines left over when a cold
   prewarm stops. The first frame waited 224 s.
+- WFE ending the guest thread's run, so a spin-wait would give its core
+  to the thread it waits on. TOTK has WFE loops (33 compiled regions hold
+  one, in what looks like the SDK's lock code). At Rito, three pairs ran
+  10.52/10.70, 11.11/10.50, 9.09/8.94 fps against 10.66/11.43,
+  10.62/10.20, 10.54/10.95.
 
 **2026-12-02 evening (M1): TOTK's GPU thread.** At Gerudo Town, with the
 GPU allowed five frames behind (4e9f08b), the GPU thread became the
