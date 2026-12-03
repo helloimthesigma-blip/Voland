@@ -32,6 +32,17 @@ target_link_options(jit_bench_wasm PRIVATE
   -sPTHREAD_POOL_SIZE=0 -sNODERAWFS=1 "-sEXPORTED_FUNCTIONS=['_main']")
 set_target_properties(jit_bench_wasm PROPERTIES OUTPUT_NAME "jit_bench" SUFFIX ".js")
 
+# The same benchmark for a browser worker: Node bounds-checks memory64
+# and Chromium does not, so JIT costs are measured here
+# (platform/web/tools/jit-bench.mjs runs it in headless Chromium).
+add_executable(jit_bench_web EXCLUDE_FROM_ALL ../jit_bench.c)
+target_link_libraries(jit_bench_web PRIVATE switch_core)
+target_include_directories(jit_bench_web PRIVATE ..)
+target_link_options(jit_bench_web PRIVATE
+  -sENVIRONMENT=worker -sIMPORTED_MEMORY=0 -sMODULARIZE=0 -sEXPORT_ES6=0 -sEXIT_RUNTIME=1
+  -sPTHREAD_POOL_SIZE=0 "-sEXPORTED_FUNCTIONS=['_main']")
+set_target_properties(jit_bench_web PROPERTIES OUTPUT_NAME "jit_bench_web" SUFFIX ".js")
+
 add_test(NAME jit_diff_test_node
   COMMAND ${VOLAND_NODE} $<TARGET_FILE:jit_diff_test_wasm> 20000)
 
