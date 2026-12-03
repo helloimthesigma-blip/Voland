@@ -43,3 +43,22 @@ test("a draw names its shaders where DRAW_SHADER_AT and DRAW_VS_SHADER_AT say", 
   assert.equal(v.getUint32(DRAW_VS_SHADER_AT, true), d.vsShaderId);
   assert.notEqual(d.shaderId, d.vsShaderId);
 });
+
+/* The TS bindings were a version behind the C headers once (17 against
+ * 18): the version and the draw flags are read from both and compared. */
+test("the stream version and draw flags match the C headers", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const records = await import("../../bindings/gpu-records.ts");
+  const root = new URL("../../../../core/gpu/", import.meta.url);
+  const text = (await readFile(new URL("gpu_stream.h", root), "utf8")) + (await readFile(new URL("gpu_records.h", root), "utf8"));
+  const define = (name: string): number => {
+    const m = new RegExp(`#define ${name} (\\d+)u`).exec(text);
+    assert.ok(m, `${name} is defined in the C headers`);
+    return Number(m[1]);
+  };
+  assert.equal(records.GPU_STREAM_VERSION, define("GPU_STREAM_VERSION"));
+  const flags = { DRAW_VERTEX_PULL: "GPU_DRAW_VERTEX_PULL", DRAW_UNCLIPPED_DEPTH: "GPU_DRAW_UNCLIPPED_DEPTH",
+    DRAW_POINTS: "GPU_DRAW_POINTS", DRAW_POOLED_INDICES: "GPU_DRAW_POOLED_INDICES", DRAW_INDEX16: "GPU_DRAW_INDEX16",
+    DRAW_STRIP: "GPU_DRAW_STRIP" } as const;
+  for (const [ts, c] of Object.entries(flags)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
+});
