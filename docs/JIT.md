@@ -526,6 +526,21 @@ region, 117 M indirect branches (BR/BLR), next to nothing for the budget
 or the interpreter. Silksong's busiest thread: 380 M of 796 M returns
 (48%), 241 M branches and calls, 175 M indirect.
 
+**How much of a busy main thread transitions are** (2026-12-03, M1,
+Chromium, `VOLAND_JIT_ENTRIES=1`, Super Mario Odyssey in New Donk City,
+two `[threads]` dumps 20 s apart):
+- The main thread entered ~6.4 M regions a second, one per ~29 guest
+  instructions. Its exits were 46% indirect branches, 38% returns, 16%
+  calls and almost no direct branches.
+- At the ~8-11 ns a transition costs in `tools/jit-bench.mjs`'s cases,
+  that is ~6% of the core.
+- It also missed the translation cache ~16 M times a second (2.7 per
+  entry, one per ~10 instructions); at a few ns per inline walk, another
+  ~5-8%.
+- Everything else, ~80% of the thread, is the regions' own straight-line
+  code at ~5 host instructions per guest instruction. That is where a
+  faster main thread has to come from.
+
 **Tried: calls that return.** A BL to a callee outside the region made a
 wasm call (not a tail call) through a shared handler, with the return
 address pushed on a small stack in `Jit_State`; a RET to the top of that
