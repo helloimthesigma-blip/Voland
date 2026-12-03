@@ -26,6 +26,7 @@
 import type { GpuReadbackSurface } from "@bindings/protocol";
 import type { PassTimer } from "./gpu-pass-timer";
 import { type CacheContents, type PipelineSpec, type ShaderCacheStore, roundBiasSlope, specKey, wgslHash } from "./shader-cache";
+import { SKIP_HISTORY_MASK, skipAllowed } from "./skip-building";
 import {
   BIND_DATA,
   BIND_FILTERED,
@@ -138,13 +139,6 @@ const PREWARM_WINDOW_MS = 2000;
 const PREWARM_MIN_RATE = 20;
 /** Presents logged after a debug target dump (which ones the screen shows). */
 const TRACE_PRESENTS = 6;
-/** ?skipbuilding=2: a target drawn in each of the last 3 frames (bits of its history). */
-const SKIP_EVERY_FRAME = 0b111;
-/** ?skipbuilding=3: a target drawn in at least half of the last 8 frames (every other frame too). */
-const SKIP_HISTORY_MASK = 0xff;
-const SKIP_HISTORY_MIN = 4;
-/** ?skipbuilding=4: a target drawn in each of the last 2 frames. */
-const SKIP_LAST_TWO = 0b11;
 const HISTORY_BITS = 32;
 /** At most this many cached pipelines are prewarmed (the newest): under
  * PIPELINE_LIMIT, and far from the ~1,900 live pipelines that took
@@ -490,12 +484,7 @@ interface CachedBindGroup {
   readonly group: GPUBindGroup;
 }
 
-/** Set bits in a 32-bit `x`. Pure. */
-function popcount(x: number): number {
-  let n = 0;
-  for (let v = x >>> 0; v; v &= v - 1) n++;
-  return n;
-}
+
 
 /* Debugging: texture k's parameter words in a draw's constants (core/gpu/wgsl.h:
  * WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * k): flags (hex), swizzle as
@@ -1801,14 +1790,7 @@ export class GpuExecutor {
         return null;
       }
       const before = this.framesDrawnBefore(id);
-      const ok = this.skipBuilding === 2 ? (before & SKIP_EVERY_FRAME) === SKIP_EVERY_FRAME
-        : this.skipBuilding === 4 ? (before & SKIP_LAST_TWO) === SKIP_LAST_TWO
-        /* 5: 4 or 3. Games leave a target out for a frame at a cut, which
-         * is when new pipelines arrive ("drawn 11111110"): 4 alone waited
-         * there (Mario Kart's race start 2.4-2.8 s against 1.4-1.6). */
-        : this.skipBuilding === 5 ? (before & SKIP_LAST_TWO) === SKIP_LAST_TWO || popcount(before & SKIP_HISTORY_MASK) >= SKIP_HISTORY_MIN
-        : popcount(before & SKIP_HISTORY_MASK) >= SKIP_HISTORY_MIN;
-      if (!ok) return `${kind} ${size} drawn ${(before & SKIP_HISTORY_MASK).toString(2).padStart(8, "0")}`;
+      if (!skipAllowed(this.skipBuilding, before)) return `${kind} ${size} drawn ${(before & SKIP_HISTORY_MASK).toString(2).padStart(8, "0")}`;
       return null;
     };
     let any = false;
