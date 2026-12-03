@@ -993,6 +993,19 @@ that point the CPU worker's profile was dominated by JIT-compiled code,
 with the remaining interpreter fallbacks mostly SIMD&FP instructions
 without a fast path.
 
+**Which compiled code a thread runs, natively sampled** (2026-12-03, M1).
+Launch the test browser with `--no-sandbox` and
+`--js-flags=--perf-basic-prof` (perf.mjs `--browser-arg`). V8 then writes
+`/tmp/perf-PID.map` for the renderer, naming each region `j<pc>` with
+its tier (`-liftoff` or `-turbofan`). Sample that process with macOS
+`sample PID SECONDS` and map each self sample's address through the map.
+This gives per-thread shares of each JIT region and tier, of the core's
+wasm functions, and of V8 builtins. Super Mario Odyssey's main thread in
+New Donk City: regions 57% TurboFan and 6% Liftoff, the interpreter 4%,
+waiting 27%. Turning Liftoff off (`--js-flags=--no-liftoff`) made it
+slower overall, 30.8-32.1 fps against 36.7-37.0 over three pairs: eager
+TurboFan compiles cost more than the time spent in Liftoff code.
+
 ## AArch32
 
 32-bit titles (Mario Kart 8 Deluxe) run on `CPU_BACKEND_A32_JIT` (`jit.c`), which is this runtime over the A32 interpreter (`cpu/backends/a32`).
