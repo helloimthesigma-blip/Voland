@@ -7070,11 +7070,17 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
       }
       if (!gpu_raw_vertices()) vertex_prefetch(ctx, &cache, vertices, vertex_count);
       if (vertex_count != n) g_gpu_draw.index_va = 0; /* restarts: the guest's list is not a triangle list */
-      uint32_t first_left = 0;
-      if (bulk && vertex_count == n) first_left = assemble_bulk(&rs, &cache, &as, chunk, n); /* no restarts here */
-      for (uint32_t i = first_left; i < n; i++) {
-        if (chunk[i] == RESTART) assemble_end(&rs, &cache, &as);
-        else assemble(&rs, &cache, &as, chunk[i]);
+      /* In bulk, each run of ids between restarts (strips restart a lot:
+       * Tears of the Kingdom's went triangle by triangle without this). */
+      for (uint32_t i = 0; i < n;) {
+        uint32_t end = i;
+        while (end < n && chunk[end] != RESTART) end++;
+        if (bulk) i += assemble_bulk(&rs, &cache, &as, chunk + i, end - i);
+        for (; i < end; i++) assemble(&rs, &cache, &as, chunk[i]);
+        if (end < n) {
+          assemble_end(&rs, &cache, &as);
+          i = end + 1u;
+        }
       }
       done += n;
     }

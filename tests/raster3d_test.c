@@ -1121,6 +1121,8 @@ static void test_worker_count_invariance(Raster3d *r) {
 #define STRIP_TEST_TRIANGLES (STRIP_TEST_VERTICES - 2u)
 #define STRIP_TEST_INDICES (3u * STRIP_TEST_TRIANGLES)
 #define REG_PROVOKING_VERTEX_TEST 0x5a1u
+#define REG_PRIMITIVE_RESTART_TEST 0x591u /* ... and the restart index after it */
+#define RESTART_TEST_INDEX 0xFFFFu
 #define TOPOLOGY_POINTS_TEST 0u
 #define REG_POINT_SIZE_TEST 0x546u /* raster3d.c REG_POINT_SIZE (f32) */
 
@@ -1315,6 +1317,7 @@ static float g_point_size;       /* gpu_draw_topology: POINT_SIZE */
 static uint32_t g_index_size;    /* gpu_draw_topology: an indexed draw of ids 0..count-1 this wide (0: arrays) */
 static uint32_t g_depth_func;    /* gpu_draw_topology: a depth target, tested with this function, not written (0: none) */
 static uint32_t g_provoking_vertex; /* gpu_draw_topology: PROVOKING_VERTEX (1: the last) */
+static uint32_t g_restart_index;    /* gpu_draw_topology: primitive restart on, at this index (0: off) */
 static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_t topology, uint32_t count) {
   static Gpu_Stream stream;
   Seen_Draw seen;
@@ -1323,6 +1326,8 @@ static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_
   raster3d_set_gpu(r, &stream);
   base_state(g_gpu_rt_bl ? RT_BL + g_gpu_rt_offset : RT, g_gpu_rt_bl, g_ps_override ? g_ps_override : g_gpu_textured ? PS_TEX_OFFSET : PS_OFFSET);
   g_regs[REG_PROVOKING_VERTEX_TEST] = g_provoking_vertex;
+  g_regs[REG_PRIMITIVE_RESTART_TEST] = g_restart_index != 0;
+  g_regs[REG_PRIMITIVE_RESTART_TEST + 1u] = g_restart_index;
   if (g_gpu_textured) texture_state();
   if (g_unexported_rt0) { /* RT0 = RT_BL's target, RT1 = RT; separate outputs */
     g_regs[0x210] = (uint32_t)(RT >> 32);
@@ -1906,6 +1911,26 @@ static void test_gpu_vertex_stage(Raster3d *r) {
           long_strip.index_count, (unsigned long long)(r->gpu_stats.bulk_triangles - bulk_before));
   }
   g_provoking_vertex = 0;
+  /* An indexed strip with a primitive restart: each run between restarts
+   * goes in bulk after its first two ids (before, any restart in a batch
+   * sent all of it triangle by triangle). */
+  static const uint32_t restart_ids[] = {0, 1, 2, 3, RESTART_TEST_INDEX, 2, 3, 4, 5};
+  static const uint32_t restart_want[] = {0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5};
+  const uint32_t restart_count = (uint32_t)(sizeof(restart_ids) / sizeof(restart_ids[0]));
+  const uint32_t restart_wanted = (uint32_t)(sizeof(restart_want) / sizeof(restart_want[0]));
+  g_index_ids = restart_ids;
+  g_index_size = 2u;
+  g_restart_index = RESTART_TEST_INDEX;
+  const uint64_t restart_bulk_before = r->gpu_stats.bulk_triangles;
+  const Seen_Draw restarted = gpu_draw_topology(r, FRONT_CW_REG, TOPOLOGY_STRIP_TEST, restart_count);
+  g_restart_index = 0;
+  g_index_size = 0;
+  g_index_ids = NULL;
+  bool restart_same = restarted.index_count == restart_wanted;
+  for (uint32_t i = 0; restart_same && i < restart_wanted; i++) restart_same = restarted.indices[i] == restart_want[i];
+  CHECK(restart_same && r->gpu_stats.bulk_triangles - restart_bulk_before == 3u,
+        "restarted strip: %u indices in the assembler's order, %llu triangles in bulk", restarted.index_count,
+        (unsigned long long)(r->gpu_stats.bulk_triangles - restart_bulk_before));
 
   /* The vertex pool: the stream is read from the pool buffer (resident),
    * its page uploaded once; unchanged in the next submission, nothing is
