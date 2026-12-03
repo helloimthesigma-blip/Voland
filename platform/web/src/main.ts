@@ -50,11 +50,12 @@ const TOTAL_MEMORY_PAGES = TOTAL_MEMORY_BYTES / WASM_PAGE_BYTES; // 86016n
 
 const WORKER_READY_TIMEOUT_MS = 10_000;
 const MS_PER_SECOND = 1000;
-/* A draw into targets drawn in each of the last 2 frames skips a pipeline
- * still being built instead of freezing the game for it (gpu-executor.ts;
- * ?skipbuilding=0 waits for every pipeline, 2 asks for 3 frames, 1 and 3
- * are other rules). */
-const DEFAULT_SKIP_BUILDING = "4";
+/* A draw into targets drawn in each of the last 2 frames, or in half of
+ * the last 8, skips a pipeline still being built instead of freezing the
+ * game for it (gpu-executor.ts; ?skipbuilding=0 waits for every pipeline,
+ * 4 asks for the last 2 frames only, 2 for 3 frames, 1 and 3 are other
+ * rules). */
+const DEFAULT_SKIP_BUILDING = "5";
 
 function fatal(reason: string): void {
   setStatus(`fatal: ${reason}`);

@@ -661,12 +661,13 @@ export class GpuExecutor {
   private aheadRing: DataView | null = null;
   private aheadBuilt = 0; /* since the last present, for the log */
   private aheadWaitMs = 0;
-  /* ?skipbuilding=N (main.ts default 2; 0 off): a draw whose pipeline is still being
+  /* ?skipbuilding=N (main.ts default 5; 0 off): a draw whose pipeline is still being
    * built is left out, rather than waited for, when every target it draws
    * into is redrawn each frame, so the loss is one frame of that draw.
    * 1: cleared whole this frame and drawn the frame before; 2: drawn in
    * each of the last 3 frames (cleared or not: a skipped draw leaves the
-   * last frame's pixels); 3: drawn in half of the last 8. Draws into anything else (a lookup
+   * last frame's pixels); 3: drawn in half of the last 8; 4: drawn in
+   * each of the last 2; 5: 4 or 3. Draws into anything else (a lookup
    * table baked once) wait as before: skipping those left Mario Kart's
    * race black for good. Per texture id: */
   private readonly skipBuilding = (globalThis as { SKIP_BUILDING?: number }).SKIP_BUILDING ?? 0;
@@ -1802,6 +1803,10 @@ export class GpuExecutor {
       const before = this.framesDrawnBefore(id);
       const ok = this.skipBuilding === 2 ? (before & SKIP_EVERY_FRAME) === SKIP_EVERY_FRAME
         : this.skipBuilding === 4 ? (before & SKIP_LAST_TWO) === SKIP_LAST_TWO
+        /* 5: 4 or 3. Games leave a target out for a frame at a cut, which
+         * is when new pipelines arrive ("drawn 11111110"): 4 alone waited
+         * there (Mario Kart's race start 2.4-2.8 s against 1.4-1.6). */
+        : this.skipBuilding === 5 ? (before & SKIP_LAST_TWO) === SKIP_LAST_TWO || popcount(before & SKIP_HISTORY_MASK) >= SKIP_HISTORY_MIN
         : popcount(before & SKIP_HISTORY_MASK) >= SKIP_HISTORY_MIN;
       if (!ok) return `${kind} ${size} drawn ${(before & SKIP_HISTORY_MASK).toString(2).padStart(8, "0")}`;
       return null;
@@ -1820,6 +1825,18 @@ export class GpuExecutor {
       any = true;
     }
     return any || this.noteUnskippable("no target");
+  }
+
+  /** Draw `d` was skipped while its pipeline builds: its targets count as
+   * drawn this frame. A pass whose draws were all skipped never begins
+   * (passFor notes its targets), so the next frame found them "not drawn
+   * last frame" and waited for the same pipeline: the skip bought one
+   * frame (Smash Bros.' 960x540 effect target, "drawn 11111110", stalls
+   * of 1.2-2.2 s). */
+  private noteSkipped(d: Draw, depth: Tex | undefined): void {
+    this.skippedDraws++;
+    for (let i = 0; i < d.targets.length; i++) this.noteDrawn((d.targets[i] as Target).id);
+    if (depth) this.noteDrawn(d.depthId);
   }
 
   private noteUnskippable(why: string): false {
@@ -2020,7 +2037,7 @@ export class GpuExecutor {
     const pending = this.aheadPending.get(key);
     if (pending) { /* being built (scanAhead): the caller waits rather than have it built twice */
       if (this.skipBuilding && this.drawRedrawn(d, depth)) {
-        this.skippedDraws++;
+        this.noteSkipped(d, depth);
         return null;
       }
       this.awaiting = pending;
@@ -2031,7 +2048,7 @@ export class GpuExecutor {
       const vsWgsl = d.vsShaderId ? this.shaderHashes.get(d.vsShaderId) : "";
       if (wgsl !== undefined && vsWgsl !== undefined) {
         this.buildAhead(key, spec, wgsl, vsWgsl);
-        this.skippedDraws++;
+        this.noteSkipped(d, depth);
         return null;
       }
     }
