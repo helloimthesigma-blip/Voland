@@ -212,7 +212,9 @@ export function applyJournal(contents: CacheContents, text: string): CacheConten
 /** A title's cache in OPFS: the cache file, plus a journal that this
  * session's additions and uses are appended to in batches. */
 export class ShaderCacheStore {
-  private shaders = new Map<string, string>();
+  /* Hashes and keys only: the shaders' text (SMO's 148 MB) stays with the
+   * contents open() returns, which the prewarm drops when it is done. */
+  private shaders = new Set<string>();
   private pipelines = new Set<string>();
   /* Entries this session used: journalled once each, which moves them to
    * the newest end, so the bounds drop what has gone unused longest and
@@ -264,7 +266,7 @@ export class ShaderCacheStore {
         /* kept as it was: folded again next time */
       }
     }
-    store.shaders = new Map(contents.shaders);
+    store.shaders = new Set(contents.shaders.keys());
     store.pipelines = new Set(contents.pipelines.map(specKey));
     return { store, contents };
   }
@@ -284,7 +286,7 @@ export class ShaderCacheStore {
     if (this.usedShaders.has(hash)) return;
     this.usedShaders.add(hash);
     const known = this.shaders.has(hash);
-    if (!known) this.shaders.set(hash, code);
+    this.shaders.add(hash);
     this.append(JSON.stringify(known ? { u: hash } : { s: hash, c: code }));
   }
 
