@@ -1123,6 +1123,12 @@ static void test_worker_count_invariance(Raster3d *r) {
 #define REG_PROVOKING_VERTEX_TEST 0x5a1u
 #define REG_PRIMITIVE_RESTART_TEST 0x591u /* ... and the restart index after it */
 #define RESTART_TEST_INDEX 0xFFFFu
+/* An indexed strip with a restart, and its triangles as the assembler
+ * gives them (every other one flipped). */
+#define STRIP_RESTART_IDS 9u
+#define STRIP_RESTART_LIST 12u
+static const uint32_t g_strip_restart_ids[STRIP_RESTART_IDS] = {0, 1, 2, 3, RESTART_TEST_INDEX, 2, 3, 4, 5};
+static const uint32_t g_strip_restart_list[STRIP_RESTART_LIST] = {0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5};
 #define TOPOLOGY_POINTS_TEST 0u
 #define REG_POINT_SIZE_TEST 0x546u /* raster3d.c REG_POINT_SIZE (f32) */
 
@@ -1914,11 +1920,9 @@ static void test_gpu_vertex_stage(Raster3d *r) {
   /* An indexed strip with a primitive restart: each run between restarts
    * goes in bulk after its first two ids (before, any restart in a batch
    * sent all of it triangle by triangle). */
-  static const uint32_t restart_ids[] = {0, 1, 2, 3, RESTART_TEST_INDEX, 2, 3, 4, 5};
-  static const uint32_t restart_want[] = {0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5};
-  const uint32_t restart_count = (uint32_t)(sizeof(restart_ids) / sizeof(restart_ids[0]));
-  const uint32_t restart_wanted = (uint32_t)(sizeof(restart_want) / sizeof(restart_want[0]));
-  g_index_ids = restart_ids;
+  const uint32_t *restart_want = g_strip_restart_list;
+  const uint32_t restart_count = STRIP_RESTART_IDS, restart_wanted = STRIP_RESTART_LIST;
+  g_index_ids = g_strip_restart_ids;
   g_index_size = 2u;
   g_restart_index = RESTART_TEST_INDEX;
   const uint64_t restart_bulk_before = r->gpu_stats.bulk_triangles;
@@ -1983,6 +1987,26 @@ static void test_gpu_vertex_stage(Raster3d *r) {
             r->gpu_stats.fast_index_draws == fast_before + 1u,
         "big pooled draw: flags 0x%x, %u indices, %llu fast", pooled.last.flags, pooled.last.index_count,
         (unsigned long long)(r->gpu_stats.fast_index_draws - fast_before));
+  /* An indexed strip restarting at 0xFFFF, as WebGPU's 16-bit strips do:
+   * the record draws the guest's indices as a strip from the pool; without
+   * the pool they come back as the assembler's triangle list. */
+  g_index_mod = 0;
+  g_index_ids = g_strip_restart_ids;
+  g_restart_index = RESTART_TEST_INDEX;
+  pooled = gpu_draw_topology(r, FRONT_CW_REG, TOPOLOGY_STRIP_TEST, STRIP_RESTART_IDS);
+  CHECK(pooled.count == 1 && (pooled.last.flags & GPU_DRAW_POOLED_INDICES) && (pooled.last.flags & GPU_DRAW_STRIP) &&
+            (pooled.last.flags & GPU_DRAW_INDEX16) && pooled.last.index_count == STRIP_RESTART_IDS,
+        "pooled strip: flags 0x%x, %u indices", pooled.last.flags, pooled.last.index_count);
+  r->no_vertex_pool = true;
+  pooled = gpu_draw_topology(r, FRONT_CW_REG, TOPOLOGY_STRIP_TEST, STRIP_RESTART_IDS);
+  bool strip_list = !(pooled.last.flags & GPU_DRAW_STRIP) && pooled.index_count == STRIP_RESTART_LIST;
+  for (uint32_t i = 0; strip_list && i < STRIP_RESTART_LIST; i++) strip_list = pooled.indices[i] == g_strip_restart_list[i];
+  CHECK(strip_list, "strip without the pool: flags 0x%x, %u indices as the assembler's list", pooled.last.flags,
+        pooled.index_count);
+  r->no_vertex_pool = false;
+  g_restart_index = 0;
+  g_index_ids = NULL;
+  g_index_mod = 3u;
   r->no_vertex_pool = true;
   pooled = gpu_draw_topology(r, FRONT_CW_REG, 4, BIG_INDEXED_DRAW);
   bool ids_ok = pooled.index_count == SEEN_INDICES;

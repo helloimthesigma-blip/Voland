@@ -5126,6 +5126,12 @@ typedef struct Gpu_Draw {
   uint32_t index_size, index_total, records;
   int32_t base_vertex;
   uint32_t ids_from; /* g_gpu_indices holds ids up to here; the rest only in guest memory (gpu_index_fast) */
+  /* The record is the guest's indexed triangle strip as it is
+   * (gpu_index_fast_strip, GPU_DRAW_STRIP): index_count strip indices,
+   * none in g_gpu_indices; strip_provoking is the provoking corner they
+   * would take as a list (gpu_index_materialize). */
+  bool strip;
+  uint32_t strip_provoking;
   /* The vertex program's global memory (wgsl_find_globals): copied whole. */
   uint32_t global_count;
   uint64_t global_base[WGSL_MAX_GLOBALS];
@@ -6287,7 +6293,7 @@ static void gpu_emit_draw(Raster_State *rs) {
     if (g->pull) d.flags = GPU_DRAW_VERTEX_PULL;
     if (g->points) d.flags |= GPU_DRAW_POINTS;
     if (pooled_indices) {
-      d.flags |= GPU_DRAW_POOLED_INDICES | (g->index_size == 2u ? GPU_DRAW_INDEX16 : 0u);
+      d.flags |= GPU_DRAW_POOLED_INDICES | (g->index_size == 2u ? GPU_DRAW_INDEX16 : 0u) | (g->strip ? GPU_DRAW_STRIP : 0u);
       d.index_buffer = IPOOL_BUFFER_ID;
       d.index_offset = index_offset;
       d.base_vertex = g->base_vertex;
@@ -6372,6 +6378,7 @@ static void gpu_emit_draw(Raster_State *rs) {
   g->vertex_bytes = 0;
   g->index_count = 0;
   g->ids_from = UINT32_MAX;
+  g->strip = false;
   gpu_vertex_map_reset();
 }
 
@@ -6653,10 +6660,103 @@ static bool gpu_index_fast(Raster_State *rs, const Gpu_Memory *mem, uint32_t don
   return true;
 }
 
+/* The all-ones index a strip of this index format restarts at in WebGPU
+ * (stripIndexFormat). */
+static uint32_t strip_restart_index(uint32_t size) { return size == 2u ? 0xFFFFu : 0xFFFFFFFFu; }
+
+/* A whole pulled indexed triangle strip as the guest's own indices, drawn
+ * as a strip (GPU_DRAW_STRIP): Tears of the Kingdom's strips are 16-bit
+ * and restart at 0xFFFF, as WebGPU's do, so nothing is read into
+ * triangles here and the record carries no indices. Its first triangle
+ * prepared the draw through the assembler (done == 3). Without flat
+ * varyings: a strip's triangles start at another corner than the
+ * assembler's. False when the record cannot take it so; the caller goes
+ * on as for any strip. */
+static bool gpu_index_fast_strip(Raster_State *rs, const Gpu_Memory *mem, uint32_t done, uint32_t count, bool restart,
+                                 uint32_t restart_value) {
+  Gpu_Draw *g = &g_gpu_draw;
+  const uint32_t size = g->index_size;
+  const uint32_t all_ones = strip_restart_index(size);
+  if (!g->index_va || !g->active || g->dead || !g->pull || !g->prepared || !g->shader_id || g->flat_mask || g->records ||
+      done != TRIANGLE_INDICES || g->index_count != TRIANGLE_INDICES || count != g->index_total ||
+      (uint64_t)count * TRIANGLE_INDICES > GPU_MAX_INDICES || (restart && restart_value != all_ones))
+    return false;
+  static uint8_t bytes[INDEX_SCAN_BATCH * 4u];
+  uint32_t lo = UINT32_MAX, hi = 0, triangles = 0, run = 0;
+  for (uint32_t at = 0; at < count;) {
+    const uint32_t n = count - at < INDEX_SCAN_BATCH ? count - at : INDEX_SCAN_BATCH;
+    if (!mem->read(mem->user, g->index_va + (uint64_t)at * size, bytes, (uint64_t)n * size)) return false;
+    for (uint32_t i = 0; i < n; i++) {
+      const uint32_t v = size == 2u ? ((const uint16_t *)(const void *)bytes)[i] : ((const uint32_t *)(const void *)bytes)[i];
+      if (v == all_ones) {
+        if (!restart) return false; /* WebGPU would restart there; the guest does not */
+        run = 0;
+        continue;
+      }
+      lo = v < lo ? v : lo;
+      hi = v > hi ? v : hi;
+      if (++run >= TRIANGLE_INDICES) triangles++;
+    }
+    at += n;
+  }
+  if (lo > hi) return false; /* restarts only */
+  lo += (uint32_t)g->base_vertex;
+  hi += (uint32_t)g->base_vertex;
+  lo = g->id_lo < lo ? g->id_lo : lo;
+  hi = g->id_hi > hi ? g->id_hi : hi;
+  if (pull_copy_bytes(g, lo, hi) > pull_budget(g)) return false;
+  g->id_lo = lo;
+  g->id_hi = hi;
+  g->ids_from = 0;
+  g->index_count = count;
+  g->strip = true;
+  g->strip_provoking = rs->provoking_last ? 2u : 0u;
+  rs->ctx->r->gpu_stats.triangles += triangles - 1u; /* the first one was counted as it prepared the draw */
+  rs->ctx->r->gpu_stats.bulk_triangles += triangles - 1u;
+  rs->ctx->r->gpu_stats.fast_index_draws++;
+  return true;
+}
+
+/* gpu_index_fast_strip's strip into g_gpu_indices as a triangle list, as
+ * the assembler would have given it: the record carries it after all. */
+static void gpu_index_materialize_strip(const Gpu_Memory *mem) {
+  Gpu_Draw *g = &g_gpu_draw;
+  static uint8_t bytes[INDEX_SCAN_BATCH * 4u];
+  const uint32_t size = g->index_size, all_ones = strip_restart_index(size);
+  uint32_t out = 0, run = 0, a = 0, b = 0;
+  for (uint32_t at = 0; at < g->index_count;) {
+    const uint32_t n = g->index_count - at < INDEX_SCAN_BATCH ? g->index_count - at : INDEX_SCAN_BATCH;
+    if (!mem->read(mem->user, g->index_va + (uint64_t)at * size, bytes, (uint64_t)n * size)) memset(bytes, 0, sizeof(bytes));
+    for (uint32_t i = 0; i < n; i++) {
+      const uint32_t v = size == 2u ? ((const uint16_t *)(const void *)bytes)[i] : ((const uint32_t *)(const void *)bytes)[i];
+      if (v == all_ones) {
+        run = 0;
+        continue;
+      }
+      const uint32_t id = v + (uint32_t)g->base_vertex;
+      if (run >= 2u) {
+        const uint32_t t[TRIANGLE_INDICES] = {run % 2u ? b : a, run % 2u ? a : b, id};
+        for (uint32_t k = 0; k < TRIANGLE_INDICES; k++) g_gpu_indices[out++] = t[(g->strip_provoking + k) % TRIANGLE_INDICES];
+      }
+      a = b;
+      b = id;
+      run++;
+    }
+    at += n;
+  }
+  g->index_count = out;
+  g->ids_from = out;
+  g->strip = false;
+}
+
 /* The ids gpu_index_fast left in guest memory, into g_gpu_indices: the
  * record carries them after all (the index pool could not take them). */
 static void gpu_index_materialize(const Gpu_Memory *mem) {
   Gpu_Draw *g = &g_gpu_draw;
+  if (g->strip) {
+    gpu_index_materialize_strip(mem);
+    return;
+  }
   static uint8_t bytes[INDEX_SCAN_BATCH * 4u];
   const uint32_t size = g->index_size;
   for (uint32_t at = g->ids_from; at < g->index_count;) {
@@ -7040,7 +7140,8 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
      * gpu_index_fast the rest by range (most of Super Mario Odyssey's
      * draws have fewer indices than a batch: walking each through the
      * first batch was the largest part of its GPU thread's run_draw). */
-    bool fast = bulk && list && !inline_indices && (size == 2u || size == 4u) && draw->count <= GPU_MAX_INDICES;
+    bool fast = bulk && !inline_indices && (size == 2u || size == 4u) &&
+                (uint64_t)draw->count * (list ? 1u : TRIANGLE_INDICES) <= GPU_MAX_INDICES;
     if (fast) {
       g_gpu_draw.index_va = base;
       g_gpu_draw.index_size = size;
@@ -7053,7 +7154,9 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
       /* After the first triangle prepared the draw: the rest by range
        * alone (after a failure, batch by batch). */
       if (done && fast) {
-        if (gpu_index_fast(&rs, mem, done, draw->count, restart, restart_value)) break;
+        if (list ? gpu_index_fast(&rs, mem, done, draw->count, restart, restart_value)
+                 : gpu_index_fast_strip(&rs, mem, done, draw->count, restart, restart_value))
+          break;
         fast = false;
       }
       uint32_t n = draw->count - done < INDEX_BATCH ? draw->count - done : INDEX_BATCH;

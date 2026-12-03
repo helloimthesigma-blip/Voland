@@ -347,6 +347,29 @@ Whatever follows (pulled streams, compute's constant buffers) starts
 there. Tears of the Kingdom's draws had sent 1,568 bytes of constants
 each, most of them sampler state for textures no program bound.
 
+### Triangle strips from the index pool (version 19)
+
+`GPU_DRAW_STRIP` (flag 32) is only set together with
+`GPU_DRAW_POOLED_INDICES`. It means the draw's `index_count` pooled
+indices are a triangle strip, which the consumer draws with WebGPU's
+`triangle-strip` topology and the matching `stripIndexFormat`, so the
+format's all-ones index (0xFFFF or 0xFFFFFFFF) restarts the strip.
+
+The producer sets it for a pulled, indexed strip under these conditions:
+- the indices are 16 or 32 bits;
+- primitive restart is off, or restarts at exactly that all-ones value;
+- no all-ones index appears when restart is off;
+- the pixel program has no flat varyings (a strip's triangles start at
+  another corner than the assembler's).
+
+Any other strip goes as before, as a triangle list in the assembler's
+order with each triangle's provoking vertex first.
+
+At Tears of the Kingdom's Gerudo Town, 99% of the strip indices were
+16-bit with restart at 0xFFFF, and ~36% of all assembled ids were strips.
+Each strip index used to become about three u32 list indices in the
+stream.
+
 ### Recording marks (version 17)
 
 MARK is a record the consumer skips. `raster3d_gpu_record` asks for

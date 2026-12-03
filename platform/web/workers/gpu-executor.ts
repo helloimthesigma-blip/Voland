@@ -62,6 +62,7 @@ import {
   CULL_NONE,
   DRAW_POINTS,
   DRAW_POOLED_INDICES,
+  DRAW_STRIP,
   DRAW_INDEX16,
   DRAW_UNCLIPPED_DEPTH,
   DRAW_VERTEX_PULL,
@@ -1932,6 +1933,7 @@ export class GpuExecutor {
       } : null,
       ...((d.flags & DRAW_UNCLIPPED_DEPTH) !== 0 && this.device.features.has("depth-clip-control") ? { unclippedDepth: true } : {}),
       ...((d.flags & DRAW_POINTS) !== 0 ? { points: true } : {}),
+      ...((d.flags & DRAW_STRIP) !== 0 ? { strip: (d.flags & DRAW_INDEX16) !== 0 ? "uint16" as const : "uint32" as const } : {}),
       ...(windows.length ? { windows: windows.map((w) => `${w.binding}${w.writable ? "w" : ""}`) } : {}),
     };
   }
@@ -1990,6 +1992,7 @@ export class GpuExecutor {
     }
     this.keyMix((d.flags & DRAW_UNCLIPPED_DEPTH) !== 0 && this.device.features.has("depth-clip-control") ? 1 : 0);
     this.keyMix((d.flags & DRAW_POINTS) !== 0 ? 1 : 0);
+    this.keyMix((d.flags & DRAW_STRIP) !== 0 ? ((d.flags & DRAW_INDEX16) !== 0 ? 1 : 2) : 0);
     this.keyMix(windows.length);
     for (let i = 0; i < windows.length; i++) {
       const w = windows[i];
@@ -2138,7 +2141,8 @@ export class GpuExecutor {
       vertex: { module: vsModule, entryPoint: "vs", buffers: spec.vs?.pull ? [] : [{ arrayStride: stride, attributes }] },
       fragment: { module, entryPoint: "fs", targets },
       primitive: {
-        topology: spec.points ? "point-list" : "triangle-list",
+        topology: spec.points ? "point-list" : spec.strip ? "triangle-strip" : "triangle-list",
+        ...(spec.strip ? { stripIndexFormat: spec.strip } : {}),
         frontFace: spec.vs && spec.vs.front !== FRONT_CCW ? "cw" : "ccw",
         cullMode: !spec.vs || spec.vs.cull === CULL_NONE || (globalThis as { NO_CULL?: boolean }).NO_CULL ? "none" : spec.vs.cull === CULL_FRONT ? "front" : "back",
         ...(spec.unclippedDepth ? { unclippedDepth: true } : {}),

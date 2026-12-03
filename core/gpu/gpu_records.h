@@ -268,6 +268,10 @@ _Static_assert(sizeof(Gpu_Rec_Draw) % 8u == 0u, "a draw's tail data starts align
 /* Version 16: the indices are read from a buffer (index_buffer). */
 #define GPU_DRAW_POOLED_INDICES 8u
 #define GPU_DRAW_INDEX16 16u
+/* Version 19: with GPU_DRAW_POOLED_INDICES, the indices are a triangle
+ * strip (WebGPU's triangle-strip), restarted at the index format's
+ * all-ones value (stripIndexFormat) - not a triangle list. */
+#define GPU_DRAW_STRIP 32u
 
 #define GPU_CULL_NONE 0u
 #define GPU_CULL_FRONT 1u

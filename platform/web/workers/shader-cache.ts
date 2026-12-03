@@ -88,6 +88,8 @@ export interface PipelineSpec {
   readonly unclippedDepth?: boolean;
   /** A point list (one-pixel points). Absent: a triangle list. */
   readonly points?: boolean;
+  /** A triangle strip of indices in this format (its all-ones index restarts it). Absent: a list. */
+  readonly strip?: "uint16" | "uint32";
   /** GPU mirrors bound as global memory (version 14): binding number, "w" when written. Absent: none. */
   readonly windows?: readonly string[];
 }

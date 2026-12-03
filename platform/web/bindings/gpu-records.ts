@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 17;
+export const GPU_STREAM_VERSION = 19;
 export const GPU_STREAM_HEADER_BYTES = 56;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -208,6 +208,9 @@ export const DRAW_POINTS = 4;
 /* Version 16: the indices are read from a buffer (Draw.indexBuffer), u16 with DRAW_INDEX16. */
 export const DRAW_POOLED_INDICES = 8;
 export const DRAW_INDEX16 = 16;
+/* Version 19: with DRAW_POOLED_INDICES, the indices are a triangle strip,
+ * restarted at the index format's all-ones value (stripIndexFormat). */
+export const DRAW_STRIP = 32;
 export const CULL_NONE = 0;
 export const CULL_FRONT = 1;
 export const CULL_BACK = 2;
