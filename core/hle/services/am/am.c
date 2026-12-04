@@ -716,6 +716,43 @@ static HLE_ServiceResult cmd_applet_interactive_event(HLE_Context *c, Service_Ob
   return service_push_event(c, res, &applet->interactive_out_event);
 }
 
+/* Web and offline web (News, a game's help and manual): there is no
+ * browser, so the page is closed at once, as if by its exit button. A
+ * game that reads no reply stops (Super Smash Bros. Ultimate's News and
+ * Help ended in svcBreak). The reply is the applet's TLV form: a header
+ * {u16 entries, u16 pad, u32 shim kind - the input's} and entries
+ * {u16 type, u16 size, u32 pad, data}: exit reason (u32) and last URL
+ * size (u64, no URL). */
+#define WEB_HEADER_BYTES 8u
+#define WEB_TLV_HEADER_BYTES 8u
+#define WEB_REPLY_EXIT_REASON 1u
+#define WEB_REPLY_LAST_URL_SIZE 3u
+#define WEB_EXIT_BUTTON 0u
+#define WEB_ARGS_STORAGE 1u /* after the common arguments */
+static uint32_t web_put(uint8_t *out, uint32_t at, uint16_t type, const void *value, uint16_t size) {
+  memcpy(out + at, &type, sizeof(type));
+  memcpy(out + at + 2u, &size, sizeof(size));
+  memcpy(out + at + WEB_TLV_HEADER_BYTES, value, size);
+  return at + WEB_TLV_HEADER_BYTES + size;
+}
+
+static void web_closed(Am_State *s, HLE_Context *c, Am_Applet *applet) {
+  static uint8_t out[AM_WEB_REPLY_BYTES];
+  memset(out, 0, sizeof(out));
+  uint32_t shim_kind = 0;
+  if (applet->in_count > WEB_ARGS_STORAGE)
+    (void)storage_read(c, &s->storages[applet->in[WEB_ARGS_STORAGE]], 4, &shim_kind, sizeof(shim_kind));
+  const uint16_t entries = 2;
+  memcpy(out, &entries, sizeof(entries));
+  memcpy(out + 4, &shim_kind, sizeof(shim_kind));
+  const uint32_t reason = WEB_EXIT_BUTTON;
+  const uint64_t url_size = 0;
+  uint32_t at = web_put(out, WEB_HEADER_BYTES, WEB_REPLY_EXIT_REASON, &reason, sizeof(reason));
+  (void)web_put(out, at, WEB_REPLY_LAST_URL_SIZE, &url_size, sizeof(url_size));
+  (void)applet_push_out(s, c, applet, out, sizeof(out));
+  log_info("[am] web applet 0x%x (shim kind %u): closed at once (no browser)", applet->applet_id, shim_kind);
+}
+
 static HLE_ServiceResult cmd_applet_start(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                           IPC_Response *res) {
   (void)req;
@@ -728,7 +765,9 @@ static HLE_ServiceResult cmd_applet_start(HLE_Context *c, Service_Object *self, 
     const char *what = applet->applet_id == AM_APPLET_SWKBD ? "the on-screen keyboard"
                      : applet->applet_id == AM_APPLET_CONTROLLER ? "controller setup"
                      : applet->applet_id == AM_APPLET_PLAYER_SELECT ? "the user picker"
-                     : applet->applet_id == AM_APPLET_MII_EDIT ? "the Mii editor" : NULL;
+                     : applet->applet_id == AM_APPLET_MII_EDIT ? "the Mii editor"
+                     : applet->applet_id == AM_APPLET_WEB || applet->applet_id == AM_APPLET_OFFLINE_WEB
+                         ? "a web page (Voland closes it: there is no browser)" : NULL;
     if (what) log_notice("the game opened %s", what);
     else log_notice("the game opened system applet 0x%x (Voland answers it as cancelled or with defaults)", applet->applet_id);
   }
@@ -784,6 +823,10 @@ static HLE_ServiceResult cmd_applet_start(HLE_Context *c, Service_Object *self, 
              result == AM_MII_EDIT_SUCCESS ? "a generated Mii was added" : "cancelled (no editor)");
     break;
   }
+  case AM_APPLET_WEB:
+  case AM_APPLET_OFFLINE_WEB:
+    web_closed(s, c, applet);
+    break;
   default:
     log_info("[am] library applet 0x%x completes at once (no UI)", applet->applet_id);
     break;

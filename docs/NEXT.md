@@ -165,6 +165,12 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
   exposes (IP addresses; the other game's wireless messages). STUN/TURN
   servers are the player's own (none by default: same network or public
   IPv6 only). e2e/wireless.spec.ts connects two pages through the codes.
+- Super Smash Bros. Ultimate (2026-12-04, one tab): Local Wireless
+  crashed (svcBreak) because it opens an offline web page first and the
+  web applets answered with nothing; they now close at once with a
+  proper reply (am.c web_closed), and SSBU reaches its Rooms List
+  ("Create a Room", scanning). News no longer crashes it either. A
+  two-tab SSBU session is still to do.
 - Next: a real two-machine test (needs a second machine with the game);
   a room-code companion server (DESIGN.md §20, user-hosted) for more
   than a few players; then other wireless games (SSBU, ACNH local play).

@@ -70,6 +70,9 @@
 #define AM_APPLET_CONTROLLER 0x0Cu
 #define AM_APPLET_PLAYER_SELECT 0x10u
 #define AM_APPLET_MII_EDIT 0x12u
+#define AM_APPLET_WEB 0x13u         /* News, a game's web pages */
+#define AM_APPLET_OFFLINE_WEB 0x17u /* manuals and help pages shipped in the game */
+#define AM_WEB_REPLY_BYTES 0x2000u
 
 typedef struct Am_Storage {
   bool in_use;

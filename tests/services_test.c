@@ -1483,6 +1483,61 @@ static void test_mii_edit_append(void) {
   CHECK(name[0] == 'P' && name[5] == 'r');
 }
 
+/* Web and offline web (News, help, manuals): closed at once with a reply
+ * of the applet's TLV form - its size the web arguments', the input's
+ * shim kind, exit reason 0 - since a game that reads no reply stops
+ * (Super Smash Bros. Ultimate's News and Local Wireless help did). */
+static void test_web_applet_closes(void) {
+  const uint32_t oe = service("appletOE");
+  Test_Ipc_Message control;
+  memset(&control, 0, sizeof(control));
+  control.framing = TEST_IPC_CONTROL;
+  control.command_id = IPC_CONTROL_CONVERT_CURRENT_OBJECT_TO_DOMAIN;
+  CHECK(ipc_fixture_send(&g_emu, oe, &control, g_reply) == 0);
+  const uint64_t pid = 0;
+  Test_Ipc_Message pid_msg;
+  memset(&pid_msg, 0, sizeof(pid_msg));
+  pid_msg.send_pid = true;
+  Test_Ipc_Reply r = dom(oe, 1, 0, &pid, sizeof(pid), &pid_msg, 0);
+  const uint32_t proxy = r.object_ids[0];
+  r = dom(oe, proxy, 11, NULL, 0, NULL, 0);
+  const uint32_t creator = r.object_ids[0];
+  const uint32_t create_in[2] = {AM_APPLET_OFFLINE_WEB, 0};
+  r = dom(oe, creator, 0, create_in, sizeof(create_in), NULL, 0);
+  CHECK(r.result == 0 && r.object_count == 1);
+  const uint32_t applet = r.object_ids[0];
+  static uint8_t common[0x20], web[0x2000];
+  memset(common, 0, sizeof(common));
+  memset(web, 0, sizeof(web));
+  const uint32_t shim_offline = 3;
+  memcpy(web + 4, &shim_offline, sizeof(shim_offline));
+  Test_Ipc_Message push;
+  memset(&push, 0, sizeof(push));
+  push.in_objects[0] = dom_storage(oe, creator, common, sizeof(common));
+  push.in_object_count = 1;
+  CHECK(dom(oe, applet, 100, NULL, 0, &push, 0).result == 0);
+  push.in_objects[0] = dom_storage(oe, creator, web, sizeof(web));
+  CHECK(dom(oe, applet, 100, NULL, 0, &push, 0).result == 0);
+  CHECK(dom(oe, applet, 10, NULL, 0, NULL, 0).result == 0); /* Start */
+  r = dom(oe, applet, 1, NULL, 0, NULL, 4);
+  CHECK(test_le32(r.data) == 1); /* completed */
+  r = dom(oe, applet, 101, NULL, 0, NULL, 0);                /* PopOutData */
+  CHECK(r.result == 0 && r.object_count == 1);
+  r = dom(oe, r.object_ids[0], 0, NULL, 0, NULL, 0);         /* Open */
+  const uint32_t accessor = r.object_ids[0];
+  r = dom(oe, accessor, 0, NULL, 0, NULL, 8);                /* GetSize */
+  CHECK(test_le64(r.data) == sizeof(web));
+  Test_Ipc_Message rd;
+  memset(&rd, 0, sizeof(rd));
+  rd.receives[0] = (Test_Ipc_Buffer){SCRATCH(0xB800), 0x30, 0};
+  rd.receive_count = 1;
+  const uint64_t offset = 0;
+  CHECK(dom(oe, accessor, 11, &offset, sizeof(offset), &rd, 0).result == 0);
+  CHECK(rd32(SCRATCH(0xB800)) == 2 && rd32(SCRATCH(0xB804)) == shim_offline); /* two entries */
+  CHECK(rd32(SCRATCH(0xB808)) == (1u | 4u << 16) && rd32(SCRATCH(0xB810)) == 0); /* exit reason: exit button */
+  CHECK(rd32(SCRATCH(0xB814)) == (3u | 8u << 16));                               /* last URL size */
+}
+
 /* unmixed: the voice names a mix the renderer does not have (a splitter's);
  * it is not heard but still plays, and reports its buffer consumed. */
 static void test_audren(bool unmixed) {
@@ -1789,6 +1844,7 @@ int main(void) {
   test_software_keyboard();
   test_controller_applet();
   test_mii_edit_append();
+  test_web_applet_closes();
   test_acc();
   emulator_destroy(&g_emu);
   printf("[services_test] passed\n");
