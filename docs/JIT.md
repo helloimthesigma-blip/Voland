@@ -1285,3 +1285,35 @@ From V8's arm64 output (`node --no-liftoff --no-wasm-lazy-compilation
   multiplies compiles and evictions. Sharing the compiled code is
   possible because the bytes are identical, but the tables are per
   thread.
+
+**Proposal: structured regions (not started, 2026-12-04).** Every
+remaining lever measured so far points at one structural cost. A region
+is one wasm `loop` around a `br_table` over all of its blocks, so to V8
+every block follows every other. Anything a block might need on entry
+is live across the whole region: guest registers in locals, the
+translation caches, and the lazy flags. A loop back edge is an indirect
+jump through the table. Two consequences were measured on 2026-12-04:
+
+- Keeping the flags lazy across edges doubled a call loop's speed but
+  slowed loops that walk the page table, because the operands then
+  stayed live everywhere (see "Lazy flags").
+- At Animal Crossing's island, Super Mario Odyssey's New Donk City and
+  Tears of the Kingdom's Rito, the main thread's profile is flat: no
+  region over ~1%. Compiled code is 60-80% of the thread, so only a
+  change to all generated code moves these games.
+
+The shader translator already solved the same problem (`wgsl.c`, the
+structured mode: `if`/`loop` along immediate post-dominators instead
+of a `pc` dispatch loop, -26% compile wait in Mario Kart). The same
+analysis over a region's blocks would emit natural loops as wasm
+`loop`s, forward edges as nested `block`s, and keep the `br_table`
+dispatch only for what does not structure (irreducible flow, return
+sites). Expected effects: back edges become direct branches; liveness
+follows the real control flow, so V8 can keep more in registers and
+the lazy-flags idea works without its cost. The interpreter stays the
+reference: `jit_diff_test` checks every compiled block against it.
+
+Not measured yet. A first step would emit structured code only for
+regions whose blocks form a single natural loop (the hot inner loops),
+behind an environment switch, and compare `tools/jit-bench.mjs` and
+the three games above.
