@@ -180,9 +180,14 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
   fault. Recipe: host Create a Room, OK (+), dismiss the prompt, pick a
   stage; guest joins once the host is at fighter select; both pick
   (+ readies, the host starts with L+R).
-- Next: a real two-machine test (needs a second machine with the game);
-  a room-code companion server (DESIGN.md §20, user-hosted) for more
-  than a few players; then other wireless games (SSBU, ACNH local play).
+- **Companion server** (2026-12-05, `companion/server.mjs`,
+  docs/COMPANION_API.md): room codes on a server a player runs; the
+  Play together tab creates or joins a room, and everyone in it connects
+  to everyone (e2e/wireless-room.spec.ts: three pages, one code, a full
+  mesh). In memory, no dependencies; TLS via a proxy for now.
+- Next: a real two-machine test (needs a second machine with a game);
+  the companion's cert utility; ACNH local play (two ACNH tabs need more
+  memory than the one-ACNH-run rule on the M1 allows).
 - DESIGN.md §20 already describes the design (LDN transport, room codes,
   signalling, optional TURN, the first-use disclosure).
 

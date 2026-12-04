@@ -10,11 +10,13 @@
  * Messages cross the core through the layout's network region
  * (bindings/net-ring.ts), never postMessage (rule 6).
  *
- * Signalling, two ways and no server of Voland's (hard rule 9):
+ * Signalling, three ways and no server of Voland's (hard rule 9):
  * - tabs of this browser in one room meet over a BroadcastChannel
  *   (?wireless=ROOM; tools/wireless-pair.mjs);
  * - across machines, codes the players pass each other however they
- *   like: the host's invite, the guest's reply (wireless-codes.ts).
+ *   like: the host's invite, the guest's reply (wireless-codes.ts);
+ * - or a room code on a companion server a player runs
+ *   (companion/server.mjs, src/net/companion.ts).
  * Without a STUN or TURN server (the player's own; none by default) only
  * players who can reach each other directly connect: the same network,
  * or public IPv6.
@@ -22,6 +24,8 @@
 import { NET_RING_RX_OFFSET, NET_RING_TX_OFFSET, netRing, netRingRead, netRingWrite } from "../../bindings/net-ring.ts";
 import { appendLogLine } from "../log.ts";
 import { decodeWirelessCode, encodeWirelessCode } from "./wireless-codes.ts";
+import { companionBus } from "./companion.ts";
+import type { CompanionServer, SignalBus } from "./companion.ts";
 
 /* How often the page moves messages between the rings and the peers. */
 const PUMP_MS = 4;
@@ -44,6 +48,8 @@ export interface WirelessPeer {
 export interface WirelessLink {
   /** Tabs of this browser in `room` find each other (BroadcastChannel). */
   readonly joinLocalRoom: (room: string) => void;
+  /** Players in `room` on the player's own companion server find each other. */
+  readonly joinServerRoom: (server: CompanionServer, room: string) => void;
   /** Host: a new invitation's code, to send to one player. */
   readonly createInvite: () => Promise<string>;
   /** Host: a player's reply to one of this tab's invitations. */
@@ -157,12 +163,14 @@ export function createWirelessLink(options: WirelessOptions): WirelessLink {
     for (let record = netRingRead(tx); record; record = netRingRead(tx)) send(record.payload, null);
   }, PUMP_MS);
 
-  const joinLocalRoom = (room: string): void => {
+  /* Room signalling over a bus (the tabs' BroadcastChannel, or the
+   * player's companion server): every tab says hello, the smaller id of
+   * each pair offers, offers / answers / candidates go to one tab. */
+  const joinRoom = (bus: SignalBus, label: string): void => {
     const known = new Set<string>(); /* tabs that said hello */
     const pendingIce = new Map<string, RTCIceCandidateInit[]>(); /* until the remote description is set */
-    const signals = new BroadcastChannel(SIGNAL_CHANNEL_PREFIX + room);
-    const post = (signal: Signal): void => signals.postMessage(signal);
-    const localConnect = (id: string, initiator: boolean): RTCPeerConnection => {
+    const post = (signal: Signal): void => bus.post(signal);
+    const roomConnect = (id: string, initiator: boolean): RTCPeerConnection => {
       pendingIce.set(id, []);
       return connect(id, initiator, (candidate) => post({ kind: "ice", from: self, to: id, candidate }));
     };
@@ -180,8 +188,8 @@ export function createWirelessLink(options: WirelessOptions): WirelessLink {
         if (known.has(signal.from)) return;
         known.add(signal.from);
         post({ kind: "hello", from: self }); /* so a newcomer learns of this tab */
-        if (self < signal.from) { /* one side offers: the smaller id */
-          const connection = localConnect(signal.from, true);
+        if (self < signal.from) {
+          const connection = roomConnect(signal.from, true);
           await connection.setLocalDescription(await connection.createOffer());
           post({ kind: "offer", from: self, to: signal.from, sdp: connection.localDescription?.sdp ?? "" });
         }
@@ -195,7 +203,7 @@ export function createWirelessLink(options: WirelessOptions): WirelessLink {
       if (signal.to !== self) return;
       if (signal.kind === "offer") {
         known.add(signal.from);
-        const connection = localConnect(signal.from, false);
+        const connection = roomConnect(signal.from, false);
         await setRemote(signal.from, { type: "offer", sdp: signal.sdp });
         await connection.setLocalDescription(await connection.createAnswer());
         post({ kind: "answer", from: self, to: signal.from, sdp: connection.localDescription?.sdp ?? "" });
@@ -209,13 +217,25 @@ export function createWirelessLink(options: WirelessOptions): WirelessLink {
       if (connection?.remoteDescription) await connection.addIceCandidate(signal.candidate);
       else pendingIce.get(signal.from)?.push(signal.candidate);
     };
-    signals.onmessage = (event: MessageEvent<unknown>) => {
-      if (!isSignal(event.data)) return;
-      onSignal(event.data).catch((error: unknown) => appendLogLine("warn", `[wireless] signalling: ${String(error)}`));
-    };
+    bus.listen((value) => {
+      if (!isSignal(value)) return;
+      onSignal(value).catch((error: unknown) => appendLogLine("warn", `[wireless] signalling: ${String(error)}`));
+    });
     window.addEventListener("pagehide", () => post({ kind: "bye", from: self }), { once: true });
     post({ kind: "hello", from: self });
-    appendLogLine("info", `[wireless] in room "${room}" (tabs of this browser only)`);
+    appendLogLine("info", `[wireless] in ${label}`);
+  };
+
+  const joinLocalRoom = (room: string): void => {
+    const channel = new BroadcastChannel(SIGNAL_CHANNEL_PREFIX + room);
+    joinRoom({
+      post: (signal) => channel.postMessage(signal),
+      listen: (handler) => { channel.onmessage = (event: MessageEvent<unknown>) => handler(event.data); },
+    }, `room "${room}" (tabs of this browser only)`);
+  };
+
+  const joinServerRoom = (server: CompanionServer, room: string): void => {
+    joinRoom(companionBus(server, room, self), `room ${room} on ${server.url}`);
   };
 
   const createInvite = async (): Promise<string> => {
@@ -257,5 +277,5 @@ export function createWirelessLink(options: WirelessOptions): WirelessLink {
     return () => listeners.delete(listener);
   };
 
-  return { joinLocalRoom, createInvite, acceptReply, answerInvite, peers, subscribe };
+  return { joinLocalRoom, joinServerRoom, createInvite, acceptReply, answerInvite, peers, subscribe };
 }
