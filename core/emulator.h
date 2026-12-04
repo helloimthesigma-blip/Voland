@@ -198,6 +198,8 @@ typedef struct Emulator
   uint32_t content_node;    /* ramfs node of a chain-loaded NRO */
   int64_t rtc;       /* Unix seconds the next process boots at (emulator_set_rtc) */
   int32_t utc_offset; /* emulator_set_utc_offset; survives process reloads */
+  uint64_t console_id; /* emulator_set_console_id; survives process reloads and save states */
+  bool network_rings_ready; /* the network region's rings were cleared (once: the page reads them) */
   uint32_t frame_skip; /* emulator_set_frame_skip; survives process reloads */
   Parallel *parallel;  /* emulator_set_host_cores; NULL = serial */
   bool no_poll_coalescing; /* emulator_set_poll_coalescing(false); survives reloads */
@@ -357,6 +359,10 @@ void emulator_set_rtc(Emulator *emulator, int64_t unix_seconds);
 /* The device location's offset from UTC (seconds east) that the time
  * zone service converts with; default 0 (UTC) for deterministic runs. */
 void emulator_set_utc_offset(Emulator *emulator, int32_t seconds_east);
+
+/* Names this emulator to the others in wireless play (§20): each browser
+ * tab picks a random one. 0 keeps network.h's default. */
+void emulator_set_console_id(Emulator *emulator, uint64_t console_id);
 
 /* Frame skip (a speed setting, 0 = off): of every n + 1 frames the guest
  * presents, only one is rasterised and shown; game logic, audio and every

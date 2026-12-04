@@ -1,7 +1,7 @@
 /**
  * Mirrors core/common/layout.h field-for-field. The core exports a single
  * pointer (`layout_get_ffi()`) into the shared WebAssembly.Memory; every
- * JS-side consumer reads the same ten uint64 fields back out of linear
+ * JS-side consumer reads the same uint64 fields back out of linear
  * memory rather than allocating its own shared buffers (§4).
  *
  * wasm64 (`-m64`) makes every C `uint64_t` field and the pointer itself 64-bit;
@@ -22,10 +22,11 @@ export interface MemoryLayout {
   readonly traceBufferBase: bigint;
   readonly breakpointRegionBase: bigint;
   readonly videoRegionBase: bigint;
+  readonly networkRegionBase: bigint;
 }
 
 /* Field order and width must match Memory_Layout in core/common/layout.h. */
-const FIELD_COUNT = 11;
+const FIELD_COUNT = 12;
 const FIELD_BYTES = 8;
 export const MEMORY_LAYOUT_STRUCT_SIZE = FIELD_COUNT * FIELD_BYTES;
 
@@ -48,6 +49,7 @@ export function readMemoryLayout(memory: WebAssembly.Memory, layoutPtr: bigint):
     traceBufferBase:       view.getBigUint64(8 * FIELD_BYTES, little),
     breakpointRegionBase:  view.getBigUint64(9 * FIELD_BYTES, little),
     videoRegionBase:       view.getBigUint64(10 * FIELD_BYTES, little),
+    networkRegionBase:     view.getBigUint64(11 * FIELD_BYTES, little),
   };
 }
 

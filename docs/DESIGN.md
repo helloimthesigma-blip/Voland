@@ -439,7 +439,8 @@ WebAssembly.Memory (shared, address: i64, initial == maximum ≈ 5.25 GB)
                ├─ GPU command ring (§13)
                ├─ input region (§18)
                ├─ trace buffer (§23)
-               └─ video region: decode requests + decoded NV12 frames (§13)
+               ├─ video region: decode requests + decoded NV12 frames (§13)
+               └─ network region: wireless-play messages, a ring each way (§20)
   GUEST_RAM_BASE                       ┐
                guest physical RAM, 4GB │ arena-carved at boot,
   GUEST_RAM_BASE + 4GB                 ┘ page-aligned
@@ -462,7 +463,8 @@ typedef struct {
   uint64_t input_region_base;     // §18
   uint64_t trace_buffer_base;     // §23
   uint64_t breakpoint_region_base;// §23
-  uint64_t video_region_base;     // §13: NVDEC requests out, decoded frames back (appended last)
+  uint64_t video_region_base;     // §13: NVDEC requests out, decoded frames back
+  uint64_t network_region_base;   // §20: wireless-play messages, a ring each way (appended last)
 } Memory_Layout;
 
 const Memory_Layout* layout_get(void);

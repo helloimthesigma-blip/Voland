@@ -80,6 +80,7 @@ EXPORT void emulator_set_program_path_ffi(uint64_t path);
 EXPORT void emulator_setenv_ffi(uint64_t name, uint64_t value);
 EXPORT void emulator_set_rtc_ffi(int64_t unix_seconds);
 EXPORT void emulator_set_utc_offset_ffi(int32_t seconds_east);
+EXPORT void emulator_set_console_id_ffi(uint64_t console_id);
 EXPORT void emulator_set_frame_skip_ffi(uint32_t frames);
 EXPORT void emulator_set_docked_ffi(int docked);
 EXPORT void emulator_set_gpu_mode_ffi(uint32_t on);
@@ -609,6 +610,12 @@ EXPORT void emulator_setenv_ffi(uint64_t name, uint64_t value)
 EXPORT void emulator_set_rtc_ffi(int64_t unix_seconds)
 {
   if (g_initialised) emulator_set_rtc(&g_emulator, unix_seconds);
+}
+
+/* This tab's name to the others in wireless play (a random u64). */
+EXPORT void emulator_set_console_id_ffi(uint64_t console_id)
+{
+  if (g_initialised) emulator_set_console_id(&g_emulator, console_id);
 }
 
 /* The host's time zone for the time service's one location. */

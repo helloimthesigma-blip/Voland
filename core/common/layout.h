@@ -96,13 +96,19 @@
  * fits): a 4 MiB request ring + six 1920x1088 NV12 frame slots. */
 #define LAYOUT_VIDEO_REGION_SIZE ((uint64_t)24 * 1024 * 1024)
 
+/* Network region: wireless-play messages to and from the page's
+ * transport, a ring each way (§20; hle/services/network/net_ring.h lays
+ * it out and asserts it fits): 2 x (16-byte header + 64 KiB). */
+#define LAYOUT_NETWORK_REGION_SIZE ((uint64_t)2 * (16 + 64 * 1024))
+
 /* Every region except guest RAM, summed for the one arena_create() call
- * that backs all of them (layout.c). +64 covers alignment padding across
- * the individual arena_allocate() calls (9 regions x <=7 bytes each). */
+ * that backs all of them (layout.c). +80 covers alignment padding across
+ * the individual arena_allocate() calls (10 regions x <=7 bytes each). */
 #define LAYOUT_SMALL_REGIONS_SIZE \
   (LAYOUT_PAGE_TABLE_L1_SIZE + LAYOUT_FRAMEBUFFER_REGION_SIZE + LAYOUT_AUDIO_RING_SIZE + \
    LAYOUT_GPU_RING_SIZE + LAYOUT_GPU_COMPLETION_RING_SIZE + LAYOUT_INPUT_REGION_SIZE + \
-   LAYOUT_TRACE_BUFFER_SIZE + LAYOUT_BREAKPOINT_REGION_SIZE + LAYOUT_VIDEO_REGION_SIZE + (uint64_t)72)
+   LAYOUT_TRACE_BUFFER_SIZE + LAYOUT_BREAKPOINT_REGION_SIZE + LAYOUT_VIDEO_REGION_SIZE + \
+   LAYOUT_NETWORK_REGION_SIZE + (uint64_t)80)
 
 typedef struct Memory_Layout {
   uint64_t guest_ram_base;         /* linear-memory offset of guest physical RAM */
@@ -116,6 +122,7 @@ typedef struct Memory_Layout {
   uint64_t trace_buffer_base;      /* §23 */
   uint64_t breakpoint_region_base; /* §23 */
   uint64_t video_region_base;      /* §13: video decode requests and frames */
+  uint64_t network_region_base;    /* §20: wireless-play messages, a ring each way */
 } Memory_Layout;
 
 /* Reserves every region in one pass. Idempotent: calling this while a

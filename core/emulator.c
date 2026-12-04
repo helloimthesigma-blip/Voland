@@ -492,6 +492,10 @@ static void reset_process_services(Emulator* emulator) {
   vi_init(&emulator->vi, &emulator->nvdrv, emulator->vi_scratch);
   emulator->vi.frame_skip = emulator->frame_skip;
   network_init(&emulator->network);
+  if (emulator->console_id) network_set_console_id(&emulator->network, emulator->console_id);
+  network_attach_region(&emulator->network, (uint8_t *)(uintptr_t)layout_get()->network_region_base,
+                        !emulator->network_rings_ready);
+  emulator->network_rings_ready = true;
   misc_init(&emulator->misc);
   social_init(&emulator->social);
   am_set_social(&emulator->am, &emulator->social);
@@ -2229,6 +2233,12 @@ void emulator_set_rtc(Emulator* emulator, int64_t unix_seconds) {
   if (!emulator->program_loaded) emulator->time.rtc_at_boot = unix_seconds;
 }
 
+void emulator_set_console_id(Emulator* emulator, uint64_t console_id) {
+  if (!emulator || !console_id) return;
+  emulator->console_id = console_id;
+  network_set_console_id(&emulator->network, console_id);
+}
+
 void emulator_set_utc_offset(Emulator* emulator, int32_t seconds_east) {
   if (!emulator) return;
   emulator->utc_offset = seconds_east;
@@ -2446,6 +2456,8 @@ Error emulator_savestate_finish_restore(Emulator* emulator, bool applied) {
   emulator->free_placement = before->free_placement;
   emulator->scheduler.free_placement = before->free_placement;
   emulator->frame_skip = before->frame_skip;
+  emulator->console_id = before->console_id;
+  if (before->console_id) network_set_console_id(&emulator->network, before->console_id);
   /* The user's operation mode wins over the state's: a different one
    * waits for the next process (the state's title has its mode). */
   emulator->dock_request = before->dock_request;

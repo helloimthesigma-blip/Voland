@@ -465,6 +465,8 @@ typedef struct Data_Header {
 } Data_Header;
 _Static_assert(sizeof(Data_Header) == LDN_NET_DATA_HEADER_BYTES, "DATA header");
 
+static void exchange(Network_State *s, uint64_t now);
+
 void network_pump(Network_State *s, uint64_t now) {
   ldn_net_tick(&s->ldn.net, now);
   uint32_t own = 0, mask = 0;
@@ -480,9 +482,28 @@ void network_pump(Network_State *s, uint64_t now) {
     (void)ldn_net_send(&s->ldn.net, broadcast ? LDN_NET_TO_ALL : d.dst_ip, LDN_MSG_DATA, body,
                        (uint32_t)sizeof(h) + d.length);
   }
+  if (s->tx.base) exchange(s, now);
 }
 
 static void pump_callback(void *user, uint64_t now) { network_pump((Network_State *)user, now); }
+
+void network_attach_region(Network_State *s, uint8_t *region, bool reset) {
+  s->tx.base = region + NET_RING_TX_OFFSET;
+  s->rx.base = region + NET_RING_RX_OFFSET;
+  if (reset) {
+    net_ring_reset(s->tx);
+    net_ring_reset(s->rx);
+  }
+}
+
+/* With the page's transport attached: queued messages out to it, and
+ * what it received in. */
+static void exchange(Network_State *s, uint64_t now) {
+  static uint8_t message[LDN_NET_MESSAGE_MAX + BSD_UDP_PAYLOAD_MAX];
+  uint32_t to = 0, n = 0;
+  while ((n = ldn_net_take(&s->ldn.net, &to, message, sizeof(message))) != 0) (void)net_ring_write(s->tx, to, message, n);
+  while ((n = net_ring_read(s->rx, &to, message, sizeof(message))) != 0) network_link_deliver(s, message, n, now);
+}
 
 uint32_t network_link_take(Network_State *s, uint32_t *to, void *out, uint32_t capacity) {
   return ldn_net_take(&s->ldn.net, to, out, capacity);

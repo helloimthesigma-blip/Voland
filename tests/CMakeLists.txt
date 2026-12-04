@@ -272,6 +272,10 @@ add_executable(ldn_net_test ldn_net_test.c)
 target_link_libraries(ldn_net_test PRIVATE switch_core)
 add_test(NAME ldn_net_test COMMAND ldn_net_test)
 
+add_executable(net_ring_test net_ring_test.c)
+target_link_libraries(net_ring_test PRIVATE switch_core)
+add_test(NAME net_ring_test COMMAND net_ring_test)
+
 add_executable(hid_test hid_test.c)
 target_link_libraries(hid_test PRIVATE switch_core ipc_fixtures loader_fixtures)
 add_test(NAME hid_test COMMAND hid_test)

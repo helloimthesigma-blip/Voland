@@ -50,6 +50,7 @@ set(SWITCH_CORE_SOURCES
   hle/services/network/bsd_udp.c
   hle/services/network/ldn.c
   hle/services/network/ldn_net.c
+  hle/services/network/net_ring.c
   hle/services/network/network.c
   hle/services/pl/pl.c
   hle/services/misc/misc.c

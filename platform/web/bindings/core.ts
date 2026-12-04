@@ -53,6 +53,7 @@ export interface SwitchCoreExports {
   readonly _emulator_setenv_ffi: (name: bigint, value: bigint) => void;
   readonly _emulator_set_rtc_ffi:          (unixSeconds: bigint) => void;
   readonly _emulator_set_utc_offset_ffi:   (secondsEast: number) => void;
+  readonly _emulator_set_console_id_ffi:   (consoleId: bigint) => void;
   readonly _emulator_set_frame_skip_ffi:   (frames: number) => void;
   readonly _emulator_set_docked_ffi:       (docked: number) => void;
   readonly _emulator_recent_problems_ffi: () => bigint;

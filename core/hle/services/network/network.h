@@ -28,6 +28,7 @@
 #include "hle/kernel/ipc.h"
 #include "hle/services/network/bsd_udp.h"
 #include "hle/services/network/ldn.h"
+#include "hle/services/network/net_ring.h"
 #include "hle/services/sm/sm.h"
 
 #define NIFM_MODULE 110u
@@ -47,6 +48,7 @@ typedef struct Network_State {
   Kernel_Event *request_event;
   Ldn_State ldn; /* ldn:u (local wireless) */
   Bsd_Udp udp;   /* bsd: sockets on the ldn network */
+  Net_Ring tx, rx; /* the page's transport (net_ring.h); base NULL: none attached */
 } Network_State;
 
 void network_init(Network_State *state);
@@ -61,6 +63,12 @@ void network_set_console_id(Network_State *state, uint64_t console_id);
  * oldest for `*to` (an IPv4 on the network, or LDN_NET_TO_ALL; 0: none
  * left), link_deliver takes one from another console. */
 void network_pump(Network_State *state, uint64_t now);
+
+/* The layout's network region (NET_REGION_BYTES): from now on the pump
+ * moves messages through its rings instead of leaving them for
+ * network_link_take. `reset`: clear the rings (once, before the page
+ * reads them). */
+void network_attach_region(Network_State *state, uint8_t *region, bool reset);
 uint32_t network_link_take(Network_State *state, uint32_t *to, void *out, uint32_t capacity);
 void network_link_deliver(Network_State *state, const void *message, uint32_t bytes, uint64_t now);
 Error network_register(Network_State *state, SM_Registry *registry);
