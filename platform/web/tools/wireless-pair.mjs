@@ -8,7 +8,10 @@
  * FILE, go), read as the file grows, so a session can be steered live.
  *
  *   node tools/wireless-pair.mjs --game G.nca --drive-a A.txt --drive-b B.txt
- *        [--system-file F]... [--room NAME] [--url-params a=1&b=2] [--no-build] [--headed]
+ *        [--system-file F]... [--room NAME] [--codes] [--url-params a=1&b=2] [--no-build] [--headed]
+ *
+ * --codes: no room; the tabs connect as players on two machines would,
+ * through the Play together tab's invitation and reply codes (A hosts).
  *
  * Prints each tab's [wireless]/[ldn] lines and its errors, prefixed A or B.
  * Ends when both drive files reached "go".
@@ -30,7 +33,8 @@ const LOAD_TIMEOUT_MS = 600_000;
 const SERVER_TIMEOUT_MS = 60_000;
 
 function parseArgs(argv) {
-  const opts = { game: "", driveA: "", driveB: "", systemFiles: [], room: "pair", urlParams: "", build: true, headed: false };
+  const opts = { game: "", driveA: "", driveB: "", systemFiles: [], room: "pair", codes: false, urlParams: "", build: true,
+                 headed: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i], next = () => argv[++i];
     if (a === "--game") opts.game = next();
@@ -38,6 +42,7 @@ function parseArgs(argv) {
     else if (a === "--drive-b") opts.driveB = next();
     else if (a === "--system-file") opts.systemFiles.push(next());
     else if (a === "--room") opts.room = next();
+    else if (a === "--codes") opts.codes = true;
     else if (a === "--url-params") opts.urlParams = next();
     else if (a === "--no-build") opts.build = false;
     else if (a === "--headed") opts.headed = true;
@@ -95,6 +100,25 @@ async function loadGame(page, label, url, opts) {
   console.log(`${label}: game loaded`);
 }
 
+/* The Play together tab's codes: A invites, B replies, A connects. */
+async function exchangeCodes(host, guest) {
+  for (const page of [host, guest]) await page.getByTestId("tab-wireless").click();
+  await host.getByTestId("wireless-invite").click();
+  const invite = await host.getByTestId("wireless-invite-code").inputValue({ timeout: SERVER_TIMEOUT_MS });
+  await guest.getByTestId("wireless-invite-in").fill(invite);
+  await guest.getByTestId("wireless-answer").click();
+  const reply = await guest.getByTestId("wireless-reply-code").inputValue({ timeout: SERVER_TIMEOUT_MS });
+  await host.getByTestId("wireless-reply-in").fill(reply);
+  await host.getByTestId("wireless-connect").click();
+  await host.locator('[data-testid="wireless-peers"] li[data-state="open"]').waitFor({ timeout: SERVER_TIMEOUT_MS });
+  console.log(`codes: connected (invitation ${invite.length} chars, reply ${reply.length})`);
+  /* Back to the game: its tab, and keys to it rather than a focused field. */
+  for (const page of [host, guest]) {
+    await page.getByTestId("tab-games").click();
+    await page.evaluate(() => document.activeElement?.blur?.());
+  }
+}
+
 /* Follows a drive file as it grows; resolves at "go". */
 async function drive(page, label, file) {
   let done = 0;
@@ -120,6 +144,7 @@ async function drive(page, label, file) {
     } else if (cmd === "sleep") {
       await sleep(Number(arg));
     } else if (cmd === "shot") {
+      await page.getByTestId("screen").scrollIntoViewIfNeeded();
       const box = await page.getByTestId("screen").boundingBox();
       if (box) await page.screenshot({ clip: box, path: arg });
     }
@@ -135,10 +160,12 @@ const browser = await chromium.launch({ channel: "chromium", headless: !opts.hea
 try {
   const base = `http://localhost:${port}/`;
   await waitForUrl(base, SERVER_TIMEOUT_MS);
-  const url = `${base}?wireless=${encodeURIComponent(opts.room)}${opts.urlParams ? `&${opts.urlParams}` : ""}`;
+  const params = [opts.codes ? "" : `wireless=${encodeURIComponent(opts.room)}`, opts.urlParams].filter(Boolean).join("&");
+  const url = `${base}${params ? `?${params}` : ""}`;
   const context = await browser.newContext({ viewport: VIEWPORT }); /* one context: the tabs share BroadcastChannel */
   const a = await context.newPage(), b = await context.newPage();
   await Promise.all([loadGame(a, "A", url, opts), loadGame(b, "B", url, opts)]);
+  if (opts.codes) await exchangeCodes(a, b);
   await Promise.all([drive(a, "A", opts.driveA), drive(b, "B", opts.driveB)]);
 } finally {
   await browser.close();
