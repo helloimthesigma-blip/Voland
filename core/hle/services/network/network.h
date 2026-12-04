@@ -33,7 +33,7 @@
 
 #define NIFM_MODULE 110u
 #define NIFM_RESULT_NOT_CONNECTED ((300u << 9) | NIFM_MODULE)
-#define BSD_ENETDOWN 50
+#define BSD_ENETDOWN 100 /* Linux numbering, like the socket errnos in bsd_udp.h (MK8DX: EAGAIN is 11) */
 #define BSD_ERRNO_NONE 0u
 #define NETWORK_DEFAULT_CONSOLE_ID 1u
 #define NETWORK_REPORT_TICKS (5ull * 19200000ull) /* five seconds of virtual time */

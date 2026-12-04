@@ -46,7 +46,7 @@
 #define BSD_BIND_CMD 13u
 #define BSD_SET_SOCK_OPT_CMD 21u
 #define BSD_CLOSE_CMD 26u
-#define BSD_ENETDOWN_VALUE 50
+#define BSD_ENETDOWN_VALUE 100 /* Linux numbering */
 #define BSD_EAGAIN_VALUE 11 /* Linux numbering (bsd_udp.h) */
 #define TEST_PORT 12345u
 #define JOIN_BODY_BYTES 38u /* ldn_net.h: u8 node, u8, u16 version, char user_name[0x21], u8 pad */

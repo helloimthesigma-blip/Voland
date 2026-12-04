@@ -148,7 +148,8 @@ function WirelessPanel(props: WirelessPanelProps) {
           <p>
             A server a player runs (<code>node companion/server.mjs</code>, see Voland's docs) gives rooms short codes:
             everyone who enters the code connects, no codes to pass back. The server learns your IP address and who is in
-            the room; the game's messages go browser to browser.
+            the room; the game's messages go browser to browser. A server at a LAN address needs HTTPS:{" "}
+            <code>node companion/cert.mjs</code> makes its certificate and says how to trust it.
           </p>
           <label class="voland-wireless-field">
             <span>Server address</span>
