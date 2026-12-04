@@ -238,6 +238,7 @@ void network_init(Network_State *s) {
   s->ssl = SERVICE_INTERFACE("ssl", k_ssl_commands, 0, s);
   s->ssl_context = SERVICE_INTERFACE("ISslContext", k_ssl_context_commands, 0, s);
   s->ssl_connection = SERVICE_INTERFACE("ISslConnection", k_ssl_connection_commands, 0, s);
+  ldn_init(&s->ldn);
 }
 
 Error network_register(Network_State *s, SM_Registry *registry) {
@@ -253,5 +254,6 @@ Error network_register(Network_State *s, SM_Registry *registry) {
   }
   Error err = sm_registry_add(registry, "ssl", &s->ssl);
   if (error_is_ok(err)) err = sm_registry_add(registry, "ssl:s", &s->ssl);
+  if (error_is_ok(err)) err = ldn_register(&s->ldn, registry);
   return err;
 }

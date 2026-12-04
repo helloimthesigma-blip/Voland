@@ -16,12 +16,14 @@
  *   ssl: 0 CreateContext -> ISslContext (options, PKI imports accepted;
  *        CreateConnection -> ISslConnection whose I/O fails "not
  *        connected"), 5 SetInterfaceVersion and the other setup calls.
+ *   ldn:u: local wireless (ldn.h).
  */
 #ifndef SWITCH_HLE_SERVICES_NETWORK_NETWORK_H
 #define SWITCH_HLE_SERVICES_NETWORK_NETWORK_H
 
 #include "hle/kernel/event.h"
 #include "hle/kernel/ipc.h"
+#include "hle/services/network/ldn.h"
 #include "hle/services/sm/sm.h"
 
 #define NIFM_MODULE 110u
@@ -38,6 +40,7 @@ typedef struct Network_State {
   Service_Interface ssl_context;
   Service_Interface ssl_connection;
   Kernel_Event *request_event;
+  Ldn_State ldn; /* ldn:u (local wireless) */
 } Network_State;
 
 void network_init(Network_State *state);

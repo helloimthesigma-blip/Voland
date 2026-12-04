@@ -2142,7 +2142,7 @@ sequenceDiagram
     A<<->>B: LDN packets over DataChannel
 ```
 
-LDN packets are intercepted at the service boundary (`ldn_on_send_packet` / `ldn_deliver_packet` in `core/hle/services/network/ldn.c`); the game never knows it isn't on local WiFi. Symmetric NAT breaks P2P; users can configure their own TURN server (recommended: Coturn) in Settings — default is P2P-only. Known limitation: WebRTC timing differs from WiFi LDN; frame-perfect fighting games may behave differently (§28).
+The `ldn:` service (`core/hle/services/network/ldn.c`) only forms the network: the title opens an access point or a station, creates or joins a network and reads its node list and its own address. Game traffic then goes over ordinary `bsd:` UDP sockets bound to that network's address (observed 2026-12-04: Mario Kart 8 Deluxe calls CreateNetwork, GetIpv4Address, then Socket(AF_INET, SOCK_DGRAM, UDP)). **Deviation from the first design**, which intercepted packets inside `ldn:`: the packets are intercepted at the socket layer, for sockets on the LDN network, and carried over the DataChannel; the game never knows it isn't on local WiFi. Symmetric NAT breaks P2P; users can configure their own TURN server (recommended: Coturn) in Settings — default is P2P-only. Known limitation: WebRTC timing differs from WiFi LDN; frame-perfect fighting games may behave differently (§28).
 
 ### The companion server (`companion/`, user-hosted, optional)
 

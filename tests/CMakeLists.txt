@@ -260,6 +260,10 @@ add_executable(network_test network_test.c)
 target_link_libraries(network_test PRIVATE switch_core ipc_fixtures loader_fixtures)
 add_test(NAME network_test COMMAND network_test)
 
+add_executable(ldn_test ldn_test.c)
+target_link_libraries(ldn_test PRIVATE switch_core ipc_fixtures loader_fixtures)
+add_test(NAME ldn_test COMMAND ldn_test)
+
 add_executable(hid_test hid_test.c)
 target_link_libraries(hid_test PRIVATE switch_core ipc_fixtures loader_fixtures)
 add_test(NAME hid_test COMMAND hid_test)

@@ -115,8 +115,17 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
 
 ### Where it stands
 
-- `core/hle/services/network/network.c`: stubs for `bsd:` and `nifm:` only.
-- No `ldn:` service yet; nothing on the web side (no WebRTC).
+- `core/hle/services/network/network.c`: stubs for `bsd:` and `nifm:`;
+  every socket call fails with ENETDOWN.
+- `core/hle/services/network/ldn.c` (2026-12-04): `ldn:u` with the
+  state machine, a hosted network listing this console alone, scans that
+  find nothing (tests/ldn_test.c). Before it, MK8DX's Wireless Play
+  crashed (svcBreak after sm refused "ldn:u"); now its lobby opens
+  ("Create Room", empty lobby, scanning every few frames). Create Room
+  gets as far as CreateNetwork + GetIpv4Address, then
+  Socket(AF_INET, SOCK_DGRAM, UDP) fails and the game says "A
+  communication error has occurred".
+- Nothing on the web side yet (no WebRTC).
 - DESIGN.md §20 already describes the design (LDN transport, room codes,
   signalling, optional TURN, the first-use disclosure).
 
@@ -127,7 +136,13 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
    scan, connect, node list, disconnect), with packets in and out through
    one linear-memory ring (§6: no per-frame postMessage). Test with two
    emulator instances in one process first (the ring wired back to back).
-2. **`nifm:` honesty**: report "connected" only while an LDN session is
+2. **UDP sockets on the LDN network** (`bsd:`): the game's traffic
+   is not inside `ldn:` but on ordinary UDP sockets bound to the
+   network's address (DESIGN.md §20). Sockets on 169.254.x.x get a real
+   implementation (bind, sendto/recvfrom, poll/select, non-blocking,
+   broadcast) whose packets go to the same ring; everything else keeps
+   failing with ENETDOWN. Test: two emulator instances back to back.
+   **`nifm:` honesty**: report "connected" only while an LDN session is
    active.
 3. **WebRTC transport** in a worker: unreliable, unordered DataChannel;
    one peer connection per other player; packets copied between the ring
