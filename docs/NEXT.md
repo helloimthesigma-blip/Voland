@@ -170,18 +170,16 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
   web applets answered with nothing; they now close at once with a
   proper reply (am.c web_closed), and SSBU reaches its Rooms List
   ("Create a Room", scanning). News no longer crashes it either.
-  Two tabs (2026-12-04): the guest sees the host's room and joins
-  (ldn Connect, UDP :12345 like MK8DX, packets both ways with both
-  sides' sequence numbers advancing, none lost), shows "Waiting for a
-  response from the host...", and ~25 s later closes its socket,
-  Disconnects and says "Unable to join room". The host meanwhile sits at
-  its first-time "Vote for the stage you want to play." prompt (or the
-  stage select after it) and never shows the guest; joining 8 s or 40 s
-  after the room appeared made no difference. So the game-level join
-  is refused, not lost. Not tried yet: the host waiting in another
-  screen; per-node details SSBU may check (MAC addresses - ours are
-  02:00:00:00:00:NN - and the node list's other fields); what a
-  real console's NetworkInfo carries.
+  **Two tabs, 2026-12-04: a wireless fight works** (Fox vs Fox at Wily
+  Castle, the same damage and timer on both consoles, ~35 datagrams
+  each way per second, none lost). The host must be at its fighter
+  select when the guest joins: there it shows "A challenger named ...
+  approaches!" and accepts with OK. Joining while the host sat at its
+  stage-vote prompt ended in "Unable to join room" after ~25 s (the
+  guest waits for the host's answer) - game behaviour, not a transport
+  fault. Recipe: host Create a Room, OK (+), dismiss the prompt, pick a
+  stage; guest joins once the host is at fighter select; both pick
+  (+ readies, the host starts with L+R).
 - Next: a real two-machine test (needs a second machine with the game);
   a room-code companion server (DESIGN.md §20, user-hosted) for more
   than a few players; then other wireless games (SSBU, ACNH local play).
