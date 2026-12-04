@@ -655,6 +655,7 @@ void am_text_respond(Am_State *s, HLE_Context *c, const char *utf8, bool accepte
   }
   (void)applet_push_out(s, c, applet, out, sizeof(out));
   applet_complete(c, applet, 0);
+  am_push_message(s, c, AM_MESSAGE_FOCUS_STATE_CHANGED); /* the title is in front again */
 }
 
 void am_controller_available(Am_State *s, HLE_Context *c) {
@@ -832,6 +833,10 @@ static HLE_ServiceResult cmd_applet_start(HLE_Context *c, Service_Object *self, 
     break;
   }
   applet_complete(c, applet, 0);
+  /* The title is in front again, as when a console's applet closes:
+   * Mario Kart 8 Deluxe keeps its pause menu shut after its Mii editor
+   * until it hears this. */
+  am_push_message(s, c, AM_MESSAGE_FOCUS_STATE_CHANGED);
   return HLE_RESULT_SUCCESS;
 }
 

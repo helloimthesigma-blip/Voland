@@ -1415,8 +1415,10 @@ static void test_controller_applet(void) {
 }
 
 /* MiiEdit's AppendMii ("Create a Mii") over a domain session: the applet
- * reports a created Mii at database index 0, and the Mii database then
- * lists it (SourceFlag_Database) before the six default Miis. */
+ * reports a created Mii at database index 0, the title is told it is in
+ * front again (Mario Kart 8 Deluxe's pause menu waits for that), and the
+ * Mii database then lists it (SourceFlag_Database) before the six default
+ * Miis. */
 static void test_mii_edit_append(void) {
   const uint32_t oe = service("appletOE");
   Test_Ipc_Message control;
@@ -1432,10 +1434,13 @@ static void test_mii_edit_append(void) {
   const uint32_t proxy = r.object_ids[0];
   r = dom(oe, proxy, 11, NULL, 0, NULL, 0);
   const uint32_t creator = r.object_ids[0];
+  r = dom(oe, proxy, 0, NULL, 0, NULL, 0);
+  const uint32_t getter = r.object_ids[0];
   const uint32_t create_in[2] = {AM_APPLET_MII_EDIT, 0};
   r = dom(oe, creator, 0, create_in, sizeof(create_in), NULL, 0);
   CHECK(r.result == 0 && r.object_count == 1);
   const uint32_t applet = r.object_ids[0];
+  while (dom(oe, getter, 1, NULL, 0, NULL, 4).result == 0) {} /* drain the messages */
   static uint8_t input[0x100];
   memset(input, 0, sizeof(input));
   const uint32_t version = 3, append_mii = 1;
@@ -1449,6 +1454,10 @@ static void test_mii_edit_append(void) {
   CHECK(dom(oe, applet, 10, NULL, 0, NULL, 0).result == 0); /* Start */
   r = dom(oe, applet, 1, NULL, 0, NULL, 4);
   CHECK(test_le32(r.data) == 1); /* completed */
+  r = dom(oe, getter, 1, NULL, 0, NULL, 4); /* ReceiveMessage */
+  CHECK(r.result == 0 && test_le32(r.data) == AM_MESSAGE_FOCUS_STATE_CHANGED);
+  r = dom(oe, getter, 9, NULL, 0, NULL, 4); /* GetCurrentFocusState */
+  CHECK(r.data[0] == AM_FOCUS_IN_FOCUS);
   r = dom(oe, applet, 101, NULL, 0, NULL, 0);
   CHECK(r.result == 0 && r.object_count == 1);
   r = dom(oe, r.object_ids[0], 0, NULL, 0, NULL, 0);
