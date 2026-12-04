@@ -5,7 +5,7 @@
  * CPU_BACKEND_JIT's run(). Reports nanoseconds per guest instruction.
  * Only meaningful under Emscripten (natively nothing is compiled).
  *
- *   jit_bench [iterations]
+ *   jit_bench [iterations]   (JIT_BENCH_ONLY=SUBSTRING: only the loops so named)
  */
 #define _POSIX_C_SOURCE 199309L /* clock_gettime */
 #define CHECK_NAME "jit_bench"
@@ -18,6 +18,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #define CODE_GVA 0x100000ull
@@ -66,6 +67,8 @@ static double bench_once(VMM_Context *vmm, const uint32_t *code, uint32_t words,
 
 /* The best of BENCH_REPEATS runs (the machine is shared). */
 static double bench(VMM_Context *vmm, const char *name, const uint32_t *code, uint32_t words, uint64_t x0) {
+  const char *only = getenv("JIT_BENCH_ONLY"); /* one loop (its modules alone in JIT_BENCH_DUMP) */
+  if (only && !strstr(name, only)) return 0;
   double best = 0;
   uint64_t instructions = 0;
   for (uint32_t i = 0; i < BENCH_REPEATS; i++) {

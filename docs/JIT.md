@@ -161,6 +161,22 @@ NZCV build. NZCV is built only where it can be observed: exits, the
 interpreter, and edges into region blocks that may read the flags
 before writing them.
 
+A block counts as reading them when it may leave before writing them,
+and most blocks may: a memory access's slow path leaves through the
+interpreter. So a loop whose body loads before its CMP builds NZCV on
+every back edge. Keeping the flags lazy across such edges was tried on
+2026-12-04 and not adopted. In that version an i32 local said which
+lazy form held, and the shared exit handlers built NZCV from it at run
+time. Edges into blocks that only *leave* before writing the flags set
+that local and nothing else. In Chromium (`tools/jit-bench.mjs`) a
+bl/ret loop went from 0.39 to 0.19 ns per instruction and the two-base
+loop from 0.30 to 0.27. But the operands then stay live across the
+whole dispatch loop. The one-base loop, which walks the page table on
+every access, went from 1.28 to 1.54, the array-length helper from 0.67
+to 0.74, and the ALU loop from 0.09 to 0.11. Super Mario Odyssey's New
+Donk City showed no difference (four alternating pairs on the M1 under
+other load, 23-31 fps on both sides).
+
 **Loads and stores.** The softmmu walk of `vmm_translate_inline()`
 (DESIGN.md §5) runs against the same page tables: the L1 index, the L2
 entry, the permission bits, the host offset. No pointer arithmetic into
@@ -947,8 +963,11 @@ show the size of an effect, not a promise.
 
 - **`tests/jit_bench.c`**: a micro-benchmark of region transitions (a
   call through a PLT-style stub into a tiny function and back) and of
-  straight-line ALU work, in nanoseconds per guest instruction. It is
-  only meaningful under Emscripten:
+  straight-line ALU work, in nanoseconds per guest instruction.
+  `JIT_BENCH_ONLY=SUBSTRING` runs only the loops so named, and
+  `JIT_BENCH_DUMP=DIR` writes their modules (to read V8's code for them
+  with `node --print-wasm-code`). It is only meaningful under
+  Emscripten:
 
   ```
   cmake --build --preset web-jit --target jit_bench_wasm
