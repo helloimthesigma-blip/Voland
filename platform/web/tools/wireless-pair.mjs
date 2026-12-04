@@ -9,14 +9,21 @@
  *
  *   node tools/wireless-pair.mjs --game G.nca --drive-a A.txt --drive-b B.txt
  *        [--system-file F]... [--room NAME] [--codes] [--url-params a=1&b=2] [--no-build] [--headed]
+ *        [--server URL [--token T] [--server-cert server.crt]]
  *
  * --codes: no room; the tabs connect as players on two machines would,
  * through the Play together tab's invitation and reply codes (A hosts).
+ * --server: two separate browsers (processes, profiles) meet in a room on
+ * that companion server (companion/server.mjs): A creates it, B enters
+ * its code. --server-cert pins an HTTPS server's certificate in both
+ * (Chromium's --ignore-certificate-errors-spki-list), standing in for a
+ * player trusting companion/cert.mjs's CA.
  *
  * Prints each tab's [wireless]/[ldn] lines and its errors, prefixed A or B.
  * Ends when both drive files reached "go".
  */
 import { spawn } from "node:child_process";
+import { createHash, X509Certificate } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
@@ -34,7 +41,7 @@ const SERVER_TIMEOUT_MS = 60_000;
 
 function parseArgs(argv) {
   const opts = { game: "", driveA: "", driveB: "", systemFiles: [], room: "pair", codes: false, urlParams: "", build: true,
-                 headed: false };
+                 headed: false, server: "", token: "", serverCert: "" };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i], next = () => argv[++i];
     if (a === "--game") opts.game = next();
@@ -46,6 +53,9 @@ function parseArgs(argv) {
     else if (a === "--url-params") opts.urlParams = next();
     else if (a === "--no-build") opts.build = false;
     else if (a === "--headed") opts.headed = true;
+    else if (a === "--server") opts.server = next();
+    else if (a === "--token") opts.token = next();
+    else if (a === "--server-cert") opts.serverCert = next();
     else throw new Error(`unknown argument ${a}`);
   }
   if (!opts.game || !opts.driveA || !opts.driveB) throw new Error("--game, --drive-a and --drive-b are required");
@@ -119,6 +129,32 @@ async function exchangeCodes(host, guest) {
   }
 }
 
+/* A companion room: A creates it, B enters its code. */
+async function joinServerRoom(host, guest, opts) {
+  for (const page of [host, guest]) {
+    await page.getByTestId("tab-wireless").click();
+    await page.getByTestId("wireless-server").locator("summary").click();
+    await page.getByTestId("wireless-server-url").fill(opts.server);
+    await page.getByTestId("wireless-server-token").fill(opts.token);
+  }
+  await host.getByTestId("wireless-room-create").click();
+  const room = (await host.getByTestId("wireless-room").locator("b").textContent({ timeout: SERVER_TIMEOUT_MS })) ?? "";
+  await guest.getByTestId("wireless-room-in").fill(room);
+  await guest.getByTestId("wireless-room-join").click();
+  await host.locator('[data-testid="wireless-peers"] li[data-state="open"]').waitFor({ timeout: SERVER_TIMEOUT_MS });
+  console.log(`server: both in room ${room}, connected`);
+  for (const page of [host, guest]) {
+    await page.getByTestId("tab-games").click();
+    await page.evaluate(() => document.activeElement?.blur?.());
+  }
+}
+
+/* Chromium's pin for a certificate: base64 SHA-256 of its public key's DER. */
+function spkiPin(file) {
+  const der = new X509Certificate(readFileSync(file)).publicKey.export({ type: "spki", format: "der" });
+  return createHash("sha256").update(der).digest("base64");
+}
+
 /* Follows a drive file as it grows; resolves at "go". */
 async function drive(page, label, file) {
   let done = 0;
@@ -156,18 +192,23 @@ const opts = parseArgs(process.argv.slice(2));
 if (opts.build) await run("npx", ["vite", "build", "--logLevel", "warn"]);
 const port = await freePort();
 const preview = spawn("npx", ["vite", "preview", "--port", String(port), "--strictPort"], { cwd: WEB_DIR, stdio: "ignore" });
-const browser = await chromium.launch({ channel: "chromium", headless: !opts.headed, args: GPU_ARGS });
+const args = opts.serverCert ? [...GPU_ARGS, `--ignore-certificate-errors-spki-list=${spkiPin(opts.serverCert)}`] : GPU_ARGS;
+const launch = () => chromium.launch({ channel: "chromium", headless: !opts.headed, args });
+/* Two machines' worth: a browser each. Otherwise one context, whose tabs share BroadcastChannel. */
+const browsers = opts.server ? [await launch(), await launch()] : [await launch()];
 try {
   const base = `http://localhost:${port}/`;
   await waitForUrl(base, SERVER_TIMEOUT_MS);
-  const params = [opts.codes ? "" : `wireless=${encodeURIComponent(opts.room)}`, opts.urlParams].filter(Boolean).join("&");
+  const room = opts.codes || opts.server ? "" : `wireless=${encodeURIComponent(opts.room)}`;
+  const params = [room, opts.urlParams].filter(Boolean).join("&");
   const url = `${base}${params ? `?${params}` : ""}`;
-  const context = await browser.newContext({ viewport: VIEWPORT }); /* one context: the tabs share BroadcastChannel */
-  const a = await context.newPage(), b = await context.newPage();
+  const contexts = await Promise.all(browsers.map((b) => b.newContext({ viewport: VIEWPORT })));
+  const a = await contexts[0].newPage(), b = await (contexts[1] ?? contexts[0]).newPage();
   await Promise.all([loadGame(a, "A", url, opts), loadGame(b, "B", url, opts)]);
-  if (opts.codes) await exchangeCodes(a, b);
+  if (opts.server) await joinServerRoom(a, b, opts);
+  else if (opts.codes) await exchangeCodes(a, b);
   await Promise.all([drive(a, "A", opts.driveA), drive(b, "B", opts.driveB)]);
 } finally {
-  await browser.close();
+  for (const browser of browsers) await browser.close();
   preview.kill();
 }

@@ -191,6 +191,15 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
   --cert --key` serves HTTPS. Tested with Node's TLS and LibreSSL
   (a rogue certificate from the same CA fails the constraints); not yet
   with a browser trusting the CA (that needs the system trust store).
+- **Two browsers, one room** (2026-12-05): `tools/wireless-pair.mjs
+  --server URL --token T --server-cert server.crt` runs each player in
+  its own browser (process and profile) and joins them through the
+  Play together tab's companion room. Mario Kart 8 Deluxe on the M1,
+  `companion/server.mjs` over HTTPS with `companion/cert.mjs`'s
+  certificate (pinned in both browsers): host room, guest joined from
+  the lobby, rules, course vote and a race at Mario Kart Stadium, each
+  seeing the other's kart; ~40 datagrams a second each way, none
+  dropped.
 - Next: a real two-machine test (needs a second machine with a game);
   ACNH local play (two ACNH tabs need more
   memory than the one-ACNH-run rule on the M1 allows).
