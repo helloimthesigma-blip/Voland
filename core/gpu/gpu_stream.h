@@ -13,6 +13,9 @@
  *     +40 i32 write signal (bumped + notified on publish: the consumer waits on it)
  *     +44 i32 read signal (bumped + notified by the consumer: a full producer waits on it)
  *     +48 u32 presents (PRESENT records written so far; read by the frame-rate meter)
+ *     +52 i32 readback signal (version 20: the last GPU_REC_READBACK sequence the
+ *         consumer answered; stored + notified by it)
+ *     +56 u32 consumer features (GPU_CONSUMER_*: set by the consumer when it attaches)
  *   Record: u32 type, u32 size (header included, a multiple of 8), payload.
  *   A record never straddles the ring's end: the producer pads to it with
  *   GPU_REC_PAD and continues at offset 0.
@@ -28,8 +31,8 @@
 #include <stdint.h>
 
 #define GPU_STREAM_MAGIC 0x55504756u /* "VGPU" */
-#define GPU_STREAM_VERSION 19u
-#define GPU_STREAM_HEADER_BYTES 56u
+#define GPU_STREAM_VERSION 20u
+#define GPU_STREAM_HEADER_BYTES 64u
 #define GPU_STREAM_RECORD_HEADER_BYTES 8u
 #define GPU_STREAM_ALIGN 8u
 #define GPU_STREAM_RING_OFFSET 64u /* where the ring starts when it shares a region with its header */
@@ -43,6 +46,12 @@
 #define GPU_STREAM_OFF_WRITE_SIGNAL 40u
 #define GPU_STREAM_OFF_READ_SIGNAL 44u
 #define GPU_STREAM_OFF_PRESENTS 48u /* u32: PRESENT records written (the platform's frame-rate meter) */
+#define GPU_STREAM_OFF_READBACK_SIGNAL 52u /* i32: the last readback sequence answered */
+#define GPU_STREAM_OFF_CONSUMER 56u        /* u32: GPU_CONSUMER_* */
+
+/* Consumer features. READBACK: it answers GPU_REC_READBACK (a native run
+ * writing the stream to a file has no consumer, and must not wait for one). */
+#define GPU_CONSUMER_READBACK 1u
 
 #define GPU_REC_PAD 0u /* skip to the ring's start */
 
@@ -90,6 +99,14 @@ void gpu_stream_publish(Gpu_Stream *s);
 
 /* A whole record from a buffer: begin, copy, end. */
 void gpu_stream_write(Gpu_Stream *s, uint32_t type, const void *payload, uint32_t payload_bytes);
+
+/* Whether the attached consumer offers GPU_CONSUMER_* `feature`. */
+bool gpu_stream_consumer_has(const Gpu_Stream *s, uint32_t feature);
+
+/* Publishes, then waits until the consumer has answered the readback
+ * record numbered `sequence`: true, or false after `max_waits` waits
+ * (each the wait function's, a few milliseconds) without its answer. */
+bool gpu_stream_wait_readback(Gpu_Stream *s, int32_t sequence, uint32_t max_waits);
 
 /* Consumer side (tests; the GPU worker reimplements it in TypeScript):
  * the next published record, or false. Advances past PAD records. */

@@ -45,7 +45,26 @@ enum {
   /* Version 17: a point in the stream the consumer does nothing at
    * (GPU_MARK_*), for tools that watch the stream. */
   GPU_REC_MARK, /* u32 GPU_MARK_* */
+  /* Version 20: a render target's texels back into linear memory, for a
+   * copy the guest reads on the CPU (Tears of the Kingdom's weapon icons:
+   * drawn, copied by the DMA engine, saved as PNGs). The producer waits
+   * for the answer (gpu_stream_wait_readback). */
+  GPU_REC_READBACK, /* Gpu_Rec_Readback */
 };
+
+/* The texture `id`'s texels (rows of width * bytes_per_pixel, no padding)
+ * at linear-memory offset dest + GPU_READBACK_PIXELS, a GPU_READBACK_*
+ * status at dest, then the stream header's readback signal = sequence. */
+typedef struct Gpu_Rec_Readback {
+  uint32_t id, width, height, bytes_per_pixel;
+  uint64_t dest;
+  int32_t sequence;
+  uint32_t reserved;
+} Gpu_Rec_Readback;
+_Static_assert(sizeof(Gpu_Rec_Readback) == 32u, "Gpu_Rec_Readback layout");
+#define GPU_READBACK_PIXELS 8u /* the texels' offset from dest */
+#define GPU_READBACK_OK 1u
+#define GPU_READBACK_FAILED 2u
 
 /* GPU_REC_MARK kinds. RECORDING: what follows creates again everything it
  * uses, so the stream from here replays on its own (a browser recording

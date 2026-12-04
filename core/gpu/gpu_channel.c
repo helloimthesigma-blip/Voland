@@ -329,12 +329,29 @@ uint64_t gpu_channel_dma_dst_span(const Gpu_Channel *ch, uint32_t launch) {
                            BLOCK_HEIGHT_LOG2(ch->dma[DMA_DST_BLOCK_SIZE]));
 }
 
+/* The source's bytes, from its base (the destination's, mirrored). */
+static uint64_t dma_src_span(const Gpu_Channel *ch, uint32_t launch) {
+  uint32_t src_elem, dst_elem;
+  dma_elements(ch, launch, &src_elem, &dst_elem);
+  const uint64_t lines = (launch & LAUNCH_MULTI_LINE) ? ch->dma[DMA_LINE_COUNT] : 1u;
+  if (launch & LAUNCH_SRC_PITCH)
+    return (uint64_t)ch->dma[DMA_PITCH_IN] * (lines ? lines - 1u : 0u) + (uint64_t)ch->dma[DMA_LINE_LENGTH_IN] * src_elem;
+  return block_linear_size(ch->dma[DMA_SRC_WIDTH] * src_elem, ch->dma[DMA_SRC_HEIGHT],
+                           BLOCK_HEIGHT_LOG2(ch->dma[DMA_SRC_BLOCK_SIZE]));
+}
+
 static void dma_launch(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t launch) {
   if (mem->renderer) {
     /* The copy may read what the 3D engine drew, or overwrite what it
      * cached (textures, render targets, shader code). */
     raster3d_flush(mem->renderer, mem);
     raster3d_begin_submission(mem->renderer);
+  }
+  if (mem->renderer && (launch & LAUNCH_TRANSFER_MASK)) {
+    /* GPU mode: a copy out of a render target reads what the GPU drew
+     * (Tears of the Kingdom copies its weapon icons out to save them). */
+    raster3d_gpu_read_back(mem->renderer, mem, addr40(ch->dma[DMA_OFFSET_IN_UPPER], ch->dma[DMA_OFFSET_IN_LOWER]),
+                           dma_src_span(ch, launch));
   }
   if (mem->renderer && (launch & LAUNCH_TRANSFER_MASK)) {
     /* Decoded textures over the destination re-validate. */

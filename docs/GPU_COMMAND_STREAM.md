@@ -41,6 +41,8 @@ the header is at its base and the ring starts at +64. In `voland-cli
 | +40 | i32 write signal (bumped + `memory.atomic.notify` on publish) |
 | +44 | i32 read signal (bumped + `Atomics.notify` by the consumer) |
 | +48 | u32 presents (PRESENT records written; the frame-rate meter reads it) |
+| +52 | i32 readback signal: the last READBACK sequence answered (stored + `Atomics.notify` by the consumer; version 20) |
+| +56 | u32 consumer features: 1 = it answers READBACK (set by the consumer when it attaches; version 20) |
 
 - **Records.** Each record is `u32 type, u32 size` (header included, a
   multiple of 8), then the payload. A record never straddles the ring's
@@ -78,6 +80,7 @@ means none.
 | 14 | POOL_WRITE | byte offset, bytes, flags (`GPU_POOL_WRAP`), reserved; then the bytes, appended to the pool (version 9) |
 | 15 | TEXTURE_REINTERPRET | source id, destination id: the destination takes the source's texels bit for bit (version 11) |
 | 16 | MARK | u32 kind: the consumer does nothing; MARK_RECORDING (1) = everything used after it is created again after it (version 17) |
+| 17 | READBACK | texture id, width, height, bytes per pixel, u64 dest, i32 sequence, reserved: the texels to linear memory, the producer waiting (version 20) |
 
 ### DRAW
 
@@ -381,6 +384,25 @@ again everything they use. The browser's GPU worker records from there
 server in pieces) into the file layout `tools/replay-gpu-stream.mjs`
 replays - a recording of the browser's own run, with whatever the guest
 read back from the GPU, where a native recording runs without a GPU.
+
+### Readbacks (version 20)
+
+In GPU mode render targets live on the GPU: guest memory never sees what
+is drawn into them. A guest that copies a target out with the DMA engine
+and reads the copy on the CPU - Tears of the Kingdom renders each fused
+weapon into a 256x144 target, copies it out and saves it as the
+inventory's icon PNG - would copy stale bytes. `dma_launch` calls
+`raster3d_gpu_read_back` on its source first: each GPU surface there that
+was drawn since its last readback, at most `RASTER_READBACK_BYTES`, gets a
+READBACK record, and the producer waits (`gpu_stream_wait_readback`,
+bounded) for the answer. The consumer executes everything before it,
+copies the texture to a buffer, maps it, writes the texels (rows of width
+x bytes per pixel, no padding) to `dest + 8` and a status to `dest` (1
+ok, 2 failed), then stores the sequence in the header's readback signal
+and notifies. The producer writes the texels into guest memory in the
+target's layout (`write_surface_texels`, the save states' writeback) and
+the copy proceeds. A consumer that does not set feature bit 1 is never
+asked: a native run writing the stream to a file has none.
 
 ### Draws on GPU mirrors (version 14)
 

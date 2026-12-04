@@ -1524,6 +1524,79 @@ static void test_gpu_writeback(Raster3d *r) {
   CHECK(same, "guest memory holds the written-back texels, block linear");
 }
 
+/* GPU mode, copies out of a render target (raster3d_gpu_read_back, stream
+ * version 20): with a consumer that answers readbacks, a target drawn
+ * since its last readback is read back once - its texels land in guest
+ * memory in its own layout - and not again until drawn again; without
+ * such a consumer nothing is asked. The consumer here answers each
+ * GPU_REC_READBACK with a known pattern. */
+#define READBACK_RT_OFFSET 0x50000u /* RT_BL + this: bytes no earlier test drew */
+static uint32_t g_readbacks;
+static void readback_consumer(void *user, volatile int32_t *word, int32_t expected) {
+  (void)user;
+  (void)word;
+  (void)expected;
+  Gpu_Stream_Record rec;
+  while (gpu_stream_read(g_stream_header, &rec)) {
+    if (rec.type == GPU_REC_READBACK && rec.payload_bytes >= sizeof(Gpu_Rec_Readback)) {
+      Gpu_Rec_Readback rb;
+      memcpy(&rb, rec.payload, sizeof(rb));
+      uint8_t *dest = (uint8_t *)(uintptr_t)rb.dest;
+      for (uint32_t y = 0; y < rb.height; y++)
+        for (uint32_t x = 0; x < rb.width; x++) {
+          uint8_t *t = dest + GPU_READBACK_PIXELS + ((uint64_t)y * rb.width + x) * rb.bytes_per_pixel;
+          t[0] = (uint8_t)x; t[1] = (uint8_t)y; t[2] = 0x5a; t[3] = (uint8_t)(0x70u + g_readbacks);
+        }
+      const uint32_t ok = GPU_READBACK_OK;
+      memcpy(dest, &ok, sizeof(ok));
+      __atomic_store_n((int32_t *)(void *)(g_stream_header + GPU_STREAM_OFF_READBACK_SIGNAL), rb.sequence, __ATOMIC_RELEASE);
+      g_readbacks++;
+    }
+    gpu_stream_consume(g_stream_header, &rec);
+  }
+}
+
+static bool readback_pattern(uint64_t at, uint32_t generation) {
+  for (uint32_t y = 0; y < RT_SIZE; y++)
+    for (uint32_t x = 0; x < RT_SIZE; x++) {
+      const uint8_t *g = pixel(at, true, x, y);
+      if (g[0] != x || g[1] != y || g[2] != 0x5a || g[3] != 0x70u + generation) return false;
+    }
+  return true;
+}
+
+static void test_gpu_read_back(Raster3d *r) {
+  g_gpu_rt_bl = true;
+  g_gpu_rt_offset = READBACK_RT_OFFSET;
+  (void)gpu_draw_once(r, FRONT_CW_REG);
+  const uint64_t at = RT_BL + READBACK_RT_OFFSET, bytes = RT_SIZE * RT_SIZE * 4u;
+  static Gpu_Stream stream;
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, readback_consumer, NULL);
+  raster3d_set_gpu(r, &stream);
+  g_readbacks = 0;
+  raster3d_gpu_read_back(r, &k_mem, at, bytes);
+  CHECK(g_readbacks == 0, "no readback without a consumer that offers it (%u)", g_readbacks);
+  const uint32_t features = GPU_CONSUMER_READBACK;
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_gpu_read_back(r, &k_mem, at + 64u, 16u); /* any byte of the target */
+  CHECK(g_readbacks == 1 && readback_pattern(at, 0), "the drawn target is read back into guest memory, block linear (%u)",
+        g_readbacks);
+  raster3d_gpu_read_back(r, &k_mem, at, bytes);
+  CHECK(g_readbacks == 1, "not read back again while not drawn (%u)", g_readbacks);
+  raster3d_set_gpu(r, NULL);
+  (void)gpu_draw_once(r, FRONT_CW_REG); /* drawn again (gpu_draw_once makes its own stream) */
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, readback_consumer, NULL);
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, &stream);
+  raster3d_gpu_read_back(r, &k_mem, at, bytes);
+  CHECK(g_readbacks == 2 && readback_pattern(at, 1), "drawn again: read back again (%u)", g_readbacks);
+  raster3d_gpu_read_back(r, &k_mem, at + bytes + 0x10000u, 16u);
+  CHECK(g_readbacks == 2, "bytes past the target ask for nothing (%u)", g_readbacks);
+  raster3d_set_gpu(r, NULL);
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+}
+
 /* GPU mode: a render target re-described over the same bytes in another
  * format with the same texel size starts from the old view's texels
  * (REINTERPRET, stream version 11), not from guest memory - GPU drawing
@@ -2635,6 +2708,7 @@ int main(void) {
   test_gpu_reinterpret(&r);
   test_gpu_upload_keeps_bytes(&r);
   test_gpu_writeback(&r);
+  test_gpu_read_back(&r);
   test_gpu_surface_budget(&r);
   test_gpu_surface_views_kept(&r);
   test_cbuf_past_mapping(&r);

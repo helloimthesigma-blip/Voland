@@ -188,7 +188,8 @@ static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); 
   (((size_t)WGSL_DRAW_CONSTANT_WORDS + (size_t)2u * SM_CBUF_SLOTS * (CBUF_SLOT_BYTES / 4u) + 2u) * 4u +            \
    GPU_GLOBAL_BYTES + 2u * 4u * WGSL_MAX_GLOBALS * 4u)
 #define GPU_POOL_OFFSET ((GPU_DATA_OFFSET + GPU_DATA_STORAGE + 63u) & ~(size_t)63u)
-#define STORAGE_BYTES (GPU_POOL_OFFSET + GPU_POOL_BYTES + 64u)
+#define READBACK_OFFSET ((GPU_POOL_OFFSET + GPU_POOL_BYTES + 63u) & ~(size_t)63u)
+#define STORAGE_BYTES (READBACK_OFFSET + GPU_READBACK_PIXELS + RASTER_READBACK_BYTES + 64u)
 
 size_t raster3d_storage_bytes(void) { return STORAGE_BYTES; }
 
@@ -219,6 +220,7 @@ void raster3d_init(Raster3d *r, uint8_t *storage, size_t bytes) {
   r->gpu_vertices = s + GPU_VERTICES_OFFSET;
   r->gpu_data = (uint32_t *)(void *)(s + GPU_DATA_OFFSET);
   r->gpu_pool = (uint32_t *)(void *)(s + GPU_POOL_OFFSET);
+  r->readback = s + READBACK_OFFSET;
   for (uint32_t i = 0; i < 256u; i++) g_unorm8[i] = (float)i / 255.0f;
   tex_init_tables(); /* before any worker samples */
   workers_start(&r->workers, workers_default_count());
@@ -4408,24 +4410,62 @@ uint32_t raster3d_writeback_list(const Raster3d *r, Raster3d_Writeback *out, uin
   return count;
 }
 
+/* Texels (rows of width * bytes_per_pixel, top first) into `s`'s guest
+ * memory, laid out as the guest reads it. */
+static bool write_surface_texels(Raster3d *r, const Gpu_Memory *mem, const Raster3d_Gpu_Surface *s,
+                                 const uint8_t *pixels, uint64_t bytes) {
+  const uint32_t row = s->width * s->bytes_per_pixel;
+  if (bytes != (uint64_t)row * s->height) return false;
+  if (!s->block_linear) {
+    for (uint32_t y = 0; y < s->height; y++)
+      if (!mem->write(mem->user, s->address + (uint64_t)y * s->pitch, pixels + (uint64_t)y * row, row)) return false;
+    return true;
+  }
+  /* The guest's own bytes first: block padding past the image keeps them. */
+  if (s->guest_bytes > RASTER_MAX_SURFACE_BYTES || !mem->read(mem->user, s->address, r->staging, s->guest_bytes))
+    return false;
+  pitch_to_block_linear(pixels, row, r->staging, row, s->height, s->block_height_log2);
+  return mem->write(mem->user, s->address, r->staging, s->guest_bytes);
+}
+
 bool raster3d_writeback(Raster3d *r, const Gpu_Memory *mem, uint32_t id, const uint8_t *pixels, uint64_t bytes) {
   for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) {
     const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
     if (s->id != id || !gpu_surface_writes_back(s)) continue;
-    const uint32_t row = s->width * s->bytes_per_pixel;
-    if (bytes != (uint64_t)row * s->height) return false;
-    if (!s->block_linear) {
-      for (uint32_t y = 0; y < s->height; y++)
-        if (!mem->write(mem->user, s->address + (uint64_t)y * s->pitch, pixels + (uint64_t)y * row, row)) return false;
-      return true;
-    }
-    /* The guest's own bytes first: block padding past the image keeps them. */
-    if (s->guest_bytes > RASTER_MAX_SURFACE_BYTES || !mem->read(mem->user, s->address, r->staging, s->guest_bytes))
-      return false;
-    pitch_to_block_linear(pixels, row, r->staging, row, s->height, s->block_height_log2);
-    return mem->write(mem->user, s->address, r->staging, s->guest_bytes);
+    return write_surface_texels(r, mem, s, pixels, bytes);
   }
   return false;
+}
+
+/* How many waits (the stream's, ~20 ms each on the web) a readback gets:
+ * past that the GPU worker is taken to be gone and the copy goes on with
+ * what guest memory holds. */
+#define READBACK_MAX_WAITS 100u
+
+void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes) {
+  if (!r || !r->gpu || !bytes || !gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK)) return;
+  for (uint32_t i = 0; i < r->gpu_surface_end; i++) {
+    if (r->gpu_surface_span[i][0] >= address + bytes || address >= r->gpu_surface_span[i][1]) continue;
+    Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
+    if (!s->in_use || s->read_back == s->written || !gpu_surface_writes_back(s)) continue;
+    const uint64_t texel_bytes = (uint64_t)s->width * s->height * s->bytes_per_pixel;
+    if (texel_bytes > RASTER_READBACK_BYTES) continue;
+    const Gpu_Rec_Readback rec = {s->id, s->width, s->height, s->bytes_per_pixel,
+                                  (uint64_t)(uintptr_t)r->readback, ++r->readback_sequence, 0u};
+    const uint32_t pending = 0u;
+    memcpy(r->readback, &pending, sizeof(pending));
+    gpu_stream_write(r->gpu, GPU_REC_READBACK, &rec, sizeof(rec));
+    uint32_t status = 0;
+    if (gpu_stream_wait_readback(r->gpu, rec.sequence, READBACK_MAX_WAITS)) memcpy(&status, r->readback, sizeof(status));
+    if (status != GPU_READBACK_OK ||
+        !write_surface_texels(r, mem, s, r->readback + GPU_READBACK_PIXELS, texel_bytes)) {
+      r->gpu_stats.readback_failures++;
+      continue;
+    }
+    s->read_back = s->written;
+    r->gpu_stats.readbacks++;
+    r->gpu_stats.readback_bytes += texel_bytes;
+  }
 }
 
 #define SURFACE_DROP_LOG_LIMIT 16u /* "table full" warnings (a title cycling targets drops old ones steadily) */

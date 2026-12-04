@@ -5,8 +5,8 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 19;
-export const GPU_STREAM_HEADER_BYTES = 56;
+export const GPU_STREAM_VERSION = 20;
+export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
 export const OFF_VERSION = 4;
@@ -17,6 +17,11 @@ export const OFF_READ = 32;
 export const OFF_WRITE_SIGNAL = 40;
 export const OFF_READ_SIGNAL = 44;
 export const OFF_PRESENTS = 48;
+/* Version 20: the last READBACK sequence answered (i32, notified), and the
+ * consumer's features (CONSUMER_*), set when it attaches. */
+export const OFF_READBACK_SIGNAL = 52;
+export const OFF_CONSUMER = 56;
+export const CONSUMER_READBACK = 1;
 /* Device support (gpu_records.h GPU_COMPRESSION_*, GPU_DEVICE_SUBGROUPS):
  * the mask the GPU worker reports and raster3d_set_gpu_compression takes. */
 export const COMPRESSION_BC = 1;
@@ -62,6 +67,15 @@ export const REC_TEXTURE_REINTERPRET = 15;
  * browser recording starts at MARK_RECORDING (gpu.worker.ts). */
 export const REC_MARK = 16;
 export const MARK_RECORDING = 1;
+/* Version 20: a render target's texels into linear memory, for a copy the
+ * guest reads on the CPU; the producer waits for the answer. Payload:
+ * u32 id, width, height, bytes per pixel; u64 dest; i32 sequence. The
+ * texels (rows, no padding) go to dest + READBACK_PIXELS, a READBACK_*
+ * status to dest, then the header's readback signal = sequence. */
+export const REC_READBACK = 17;
+export const READBACK_PIXELS = 8;
+export const READBACK_OK = 1;
+export const READBACK_FAILED = 2;
 
 /* GPU_FMT_* by index. */
 export const FORMATS: readonly (GPUTextureFormat | null)[] = [

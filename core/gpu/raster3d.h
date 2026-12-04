@@ -40,6 +40,10 @@ struct Gpu_Stream;
 #define RASTER_BIND_GROUPS 5u
 #define RASTER_SURFACES 12u
 #define RASTER_MAX_SURFACE_BYTES ((size_t)2048 * 1280 * 4)
+/* A render target read back for the guest's copies (raster3d_gpu_read_back)
+ * is at most this big: 1280x720 RGBA8 fits; larger ones keep what guest
+ * memory holds. */
+#define RASTER_READBACK_BYTES ((size_t)4 << 20)
 /* Decoded shader programs (~100 KB each; a slot costs memory only once
  * used). Super Mario Odyssey's levels use ~600: at 160 the cache thrashed,
  * decoding a program in about one draw in five. */
@@ -225,6 +229,7 @@ typedef struct Raster3d_Gpu_Surface {
   uint64_t guest_bytes;
   uint32_t last_used;
   uint32_t written;     /* tick when last bound as a target or uploaded (gpu_gather copies again after) */
+  uint32_t read_back;   /* `written` when its texels were last read back into guest memory */
   uint32_t last_frame;  /* texture_epoch when last drawn or read (budget eviction: idle frames) */
 } Raster3d_Gpu_Surface;
 
@@ -252,6 +257,7 @@ typedef struct Raster3d_Gpu_Stats {
   uint64_t fast_index_draws;   /* of those, the indices past the first batch taken by range alone */
   uint64_t cbuf_read_bytes, cbuf_texture_slot_bytes; /* constant buffers read per draw (env_setup); of those, the bindless texture slot */
   uint64_t cbuf_held_bytes; /* bytes a draw found already read this submission (not read again) */
+  uint64_t readbacks, readback_bytes, readback_failures; /* raster3d_gpu_read_back */
   uint64_t globals_held_bytes; /* storage-buffer bytes likewise (gpu_copy_globals) */
   /* Texture bindings by how they are filtered: the device's sampler, or the
    * shader's taps because the sample is integer, a cube, padded, the
@@ -318,6 +324,8 @@ typedef struct Raster3d {
   uint32_t tick;
   Raster3d_Surface surfaces[RASTER_SURFACES];
   uint8_t *staging;         /* RASTER_MAX_SURFACE_BYTES, guest-layout copy */
+  uint8_t *readback;        /* GPU_READBACK_PIXELS + RASTER_READBACK_BYTES: the consumer's answers */
+  int32_t readback_sequence; /* the last GPU_REC_READBACK sent */
   Raster3d_Program *programs; /* RASTER_PROGRAMS */
   uint16_t program_index[RASTER_PROGRAM_INDEX];
   uint8_t *program_bytes;   /* RASTER_PROGRAM_READ_BYTES */
@@ -512,6 +520,14 @@ uint32_t raster3d_writeback_list(const Raster3d *r, Raster3d_Writeback *out, uin
  * first) into its guest memory, laid out as the guest reads it. False
  * when `id` is no such surface or the bytes do not fit it. */
 bool raster3d_writeback(Raster3d *r, const struct Gpu_Memory *mem, uint32_t id, const uint8_t *pixels, uint64_t bytes);
+
+/* GPU mode, before something reads guest memory [address, address +
+ * bytes) - the DMA engine copying out of a render target: every GPU
+ * surface there drawn since its last readback, up to RASTER_READBACK_BYTES,
+ * is read back from the consumer (GPU_REC_READBACK; the caller waits) and
+ * written into guest memory, so the reader sees what the GPU drew. Nothing
+ * without a consumer that offers GPU_CONSUMER_READBACK. */
+void raster3d_gpu_read_back(Raster3d *r, const struct Gpu_Memory *mem, uint64_t address, uint64_t bytes);
 
 /* Writes every dirty render target back to guest memory (GPU mode:
  * publishes the stream). */

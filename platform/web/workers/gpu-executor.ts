@@ -41,6 +41,7 @@ import {
   REC_POOL_WRITE,
   REC_TEXTURE_REINTERPRET,
   REC_MARK,
+  REC_READBACK,
   BIND_SAMPLER,
   BIND_TEXTURE,
   BUFFER_WRITE_BYTES,
@@ -749,6 +750,7 @@ export class GpuExecutor {
       case REC_POOL_WRITE: this.poolWrite(view, payload); break;
       case REC_TEXTURE_REINTERPRET: this.textureReinterpret(view.getUint32(0, true), view.getUint32(4, true)); break;
       case REC_MARK: break; /* for the stream's watchers (a recording's start) */
+      case REC_READBACK: break; /* answered by the GPU worker (gpu.worker.ts answerReadback) */
       default: this.warnOnce(`record ${type}`, `unknown GPU record type ${type}`); break;
     }
     const wait = this.awaiting;

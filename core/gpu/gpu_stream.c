@@ -111,6 +111,22 @@ void gpu_stream_write(Gpu_Stream *s, uint32_t type, const void *payload, uint32_
   gpu_stream_end(s);
 }
 
+bool gpu_stream_consumer_has(const Gpu_Stream *s, uint32_t feature) {
+  return (__atomic_load_n((const volatile uint32_t *)(const void *)(s->header + GPU_STREAM_OFF_CONSUMER), __ATOMIC_ACQUIRE) &
+          feature) != 0;
+}
+
+bool gpu_stream_wait_readback(Gpu_Stream *s, int32_t sequence, uint32_t max_waits) {
+  gpu_stream_publish(s);
+  volatile int32_t *word = signal_word(s->header, GPU_STREAM_OFF_READBACK_SIGNAL);
+  for (uint32_t i = 0;; i++) {
+    const int32_t seen = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+    if (seen == sequence) return true;
+    if (i >= max_waits || !s->wait) return false;
+    s->wait(s->wait_user, word, seen);
+  }
+}
+
 bool gpu_stream_read(const uint8_t *header, Gpu_Stream_Record *out) {
   uint64_t base = 0, capacity = 0;
   memcpy(&base, header + GPU_STREAM_OFF_RING_BASE, 8);

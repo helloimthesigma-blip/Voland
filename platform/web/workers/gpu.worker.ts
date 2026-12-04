@@ -18,6 +18,7 @@ import {
 import {
   COMPRESSION_ASTC,
   COMPRESSION_BC,
+  CONSUMER_READBACK,
   DEVICE_SUBGROUPS,
   DEVICE_FLOAT32_FILTERABLE,
   DEVICE_LARGE_BUFFERS,
@@ -26,16 +27,22 @@ import {
   LARGE_BUFFER_BYTES,
   WIDE_VARYINGS_LIMIT,
   OFF_CAPACITY,
+  OFF_CONSUMER,
   OFF_MAGIC,
   OFF_READ,
+  OFF_READBACK_SIGNAL,
   OFF_READ_SIGNAL,
   OFF_RING_BASE,
   OFF_WRITE,
   OFF_WRITE_SIGNAL,
   MARK_RECORDING,
+  READBACK_FAILED,
+  READBACK_OK,
+  READBACK_PIXELS,
   REC_MARK,
   REC_PAD,
   REC_PRESENT,
+  REC_READBACK,
 } from "@bindings/gpu-records";
 import { type MemoryLayout, toByteOffset } from "@bindings/layout";
 import type { GPUToMainMessage, GpuReadbackSurface, MainToGPUMessage } from "@bindings/protocol";
@@ -472,9 +479,32 @@ let framePace = true;
 let gpuTime = false; /* ?gputime=1 */
 let pacer: FramePacer | null = null;
 
+/* READBACK (stream version 20): the texture's texels into linear memory,
+ * then the answer to the producer, which waits for it (a copy out of a
+ * render target that the guest reads on the CPU). */
+async function answerReadback(executor: GpuExecutor, buffer: ArrayBufferLike, words: Int32Array,
+                              payload: Uint8Array): Promise<void> {
+  const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const surface = { id: v.getUint32(0, true), width: v.getUint32(4, true), height: v.getUint32(8, true),
+                    bytesPerPixel: v.getUint32(12, true) };
+  const dest = Number(v.getBigUint64(16, true));
+  const sequence = v.getInt32(24, true);
+  const bytes = surface.width * surface.height * surface.bytesPerPixel;
+  const [pixels] = await executor.readbackSurfaces([surface]);
+  const status = new DataView(buffer, dest, READBACK_PIXELS);
+  if (pixels && pixels.byteLength === bytes) {
+    new Uint8Array(buffer, dest + READBACK_PIXELS, bytes).set(new Uint8Array(pixels));
+    status.setUint32(0, READBACK_OK, true);
+  } else {
+    status.setUint32(0, READBACK_FAILED, true);
+  }
+  Atomics.store(words, OFF_READBACK_SIGNAL / 4, sequence);
+  Atomics.notify(words, OFF_READBACK_SIGNAL / 4);
+}
+
 async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, headerBase: number): Promise<void> {
   const buffer = memory.buffer;
-  const words = new Int32Array(buffer, headerBase, 12);
+  const words = new Int32Array(buffer, headerBase, 16);
   const wide = new BigInt64Array(buffer, headerBase, 6);
   streamRead = () => Number(Atomics.load(wide, OFF_READ / 8));
   while (Atomics.load(words, OFF_MAGIC / 4) !== GPU_STREAM_MAGIC) {
@@ -500,6 +530,7 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
     log,
   });
   activeExecutor = executor;
+  Atomics.or(words, OFF_CONSUMER / 4, CONSUMER_READBACK); /* this consumer answers READBACK records */
   if (gpuTime && renderer.device.features.has("timestamp-query")) {
     executor.timePasses(new PassTimer(renderer.device));
     log("info", "GPU time per pass on (timestamp queries)");
@@ -524,6 +555,7 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
       if (type !== REC_PAD) {
         const payload = new Uint8Array(buffer, at + 8, size - 8);
         if (recorder?.take(type, payload)) recorder = null;
+        if (type === REC_READBACK) await answerReadback(executor, buffer, words, payload);
         let began = performance.now(), spent = 0;
         for (let wait = executor.execute(type, payload); wait; wait = executor.execute(type, payload)) {
           spent += performance.now() - began;
