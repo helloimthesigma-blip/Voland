@@ -34,7 +34,14 @@
  * vertices whole and the raw binding list of draws without a vertex stage;
  * TEX_NAN=record:id,... counts NaN / Inf texels per layer and level of
  * those textures just before that record; UPLOAD_HEX=id,... prints the
- * first 64 bytes of every upload to those textures.
+ * first 64 bytes of every upload to those textures. PASS_TIMES=1 times
+ * every pass with timestamp queries (workers/gpu-pass-timer.ts, as the
+ * page's ?gputime=1) and prints the report after each present.
+ * FLUSH_EVERY=N submits every N records (the GPU worker's mid-frame
+ * submits when it yields). LIVE_CHECK=1: after each present (and each
+ * FLUSH_EVERY submit) a known buffer copy checks the device still runs
+ * work; the first record after which it does not is printed, and the replay stops;
+ * LIVE_FROM=N starts the FLUSH_EVERY submits and checks at record N.
  */
 import { chromium } from "@playwright/test";
 import { readFileSync, statSync, createReadStream, writeFileSync } from "node:fs";
@@ -64,6 +71,7 @@ function transpile(path) {
   return js.replace(/^import[\s\S]*?from\s+"[^"]+";\s*$/gm, "").replace(/^export\s+/gm, "");
 }
 const bundle = `${transpile("bindings/gpu-records.ts")}\n${transpile("workers/shader-cache.ts")}\n` +
+  `${transpile("workers/gpu-pass-timer.ts")}\nwindow.PassTimer = PassTimer;\n` +
   `${transpile("workers/gpu-executor.ts")}\nwindow.GpuExecutor = GpuExecutor;`;
 
 const streamBytes = statSync(file).size;
@@ -104,6 +112,7 @@ if (process.env.DRAW_TRACE) await page.evaluate((n) => { globalThis.DRAW_TRACE =
 if (process.env.NO_SHADOW_COMPARE) await page.evaluate(() => { globalThis.NO_SHADOW_COMPARE = true; });
 if (process.env.TRACE_SHAPES) await page.evaluate((n) => { globalThis.TRACE_SHAPES = n; }, Number(process.env.TRACE_SHAPES));
 if (process.env.TRACE_VERTEX_WORDS) await page.evaluate(() => { globalThis.TRACE_VERTEX_WORDS = true; });
+if (process.env.TEX_NAN_STEP) await page.evaluate((t) => { globalThis.TEX_NAN_STEP = t; }, process.env.TEX_NAN_STEP.split(":").map(Number));
 if (process.env.TEX_NAN) await page.evaluate((t) => { globalThis.TEX_NAN = t; }, process.env.TEX_NAN.split(/[:,]/).map(Number));
 if (process.env.TEX_INFO) await page.evaluate((t) => { globalThis.TEX_INFO = t; }, process.env.TEX_INFO.split(",").map(Number));
 /* NAN_SCAN=P1,P2,...: after those presents, each float render target holding NaN or infinite texels (count, first texel). */
@@ -124,6 +133,12 @@ if (process.env.CB_DUMP) await page.evaluate((t) => { globalThis.CB_DUMP = { sha
 if (process.env.CB_TABLE) await page.evaluate((n) => { globalThis.CB_TABLE = n; }, Number(process.env.CB_TABLE));
 if (process.env.TRACE_WRITES) await page.evaluate((t) => { globalThis.TRACE_WRITES = t; }, process.env.TRACE_WRITES.split(",").map(Number));
 if (process.env.TRACE_SIZES) await page.evaluate(() => { globalThis.TRACE_SIZES = true; });
+if (process.env.PASS_TIMES) await page.evaluate(() => { globalThis.PASS_TIMES = true; });
+if (process.env.LIVE_CHECK) await page.evaluate(() => { globalThis.LIVE_CHECK = true; });
+if (process.env.STOP_AT) await page.evaluate((n) => { globalThis.STOP_AT = n; }, Number(process.env.STOP_AT));
+if (process.env.SKIP_RECORDS) await page.evaluate((t) => { globalThis.SKIP_RECORDS = t; }, process.env.SKIP_RECORDS.split(",").map(Number));
+if (process.env.LIVE_FROM) await page.evaluate((n) => { globalThis.LIVE_FROM = n; }, Number(process.env.LIVE_FROM));
+if (process.env.FLUSH_EVERY) await page.evaluate((n) => { globalThis.FLUSH_EVERY = n; }, Number(process.env.FLUSH_EVERY));
 if (process.env.UPLOAD_HEX) await page.evaluate((t) => { globalThis.UPLOAD_HEX = t; }, process.env.UPLOAD_HEX.split(",").map(Number));
 if (process.env.DEPTH_CMP) await page.evaluate((t) => { globalThis.DEPTH_CMP = Object.fromEntries(t.split(",").map((e) => e.split(":").map(Number))); }, process.env.DEPTH_CMP);
 if (process.env.NO_DEPTH) await page.evaluate(() => { globalThis.NO_DEPTH = true; });
@@ -134,7 +149,8 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
   const a = await navigator.gpu.requestAdapter();
   /* As gpu.worker.ts: a stream recorded with VOLAND_GPU_COMPRESSION uploads BCn / ASTC as they are. */
   const features = ["rg11b10ufloat-renderable", "depth32float-stencil8", "float32-filterable", "float32-blendable",
-    "texture-compression-bc", "texture-compression-astc", "subgroups", "depth-clip-control"].filter((f) => a.features.has(f));
+    "texture-compression-bc", "texture-compression-astc", "subgroups", "depth-clip-control",
+    ...(globalThis.PASS_TIMES ? ["timestamp-query"] : [])].filter((f) => a.features.has(f));
   const device = await a.requestDevice({
     requiredFeatures: features,
     requiredLimits: { // as gpu.worker.ts
@@ -247,6 +263,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
     },
     presented() {
       presents++;
+      if (globalThis.PASS_TIMES) ex.flush();
       if ((every && presents % every === 0) || wanted.has(presents)) readback(presents, false);
       if (targetsAt.has(presents)) dumpAll(presents);
       if (globalThis.NAN_SCAN?.includes(presents)) {
@@ -270,7 +287,26 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
     },
     log(level, message) { console.log(`${level}: ${message}`); },
   };
+  /* LIVE_CHECK: does the device still execute submissions? */
+  const alive = async () => {
+    const src = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(src, 0, new Uint32Array([0xc0ffee, 0, 0, 0]));
+    const dst = device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const e = device.createCommandEncoder();
+    e.copyBufferToBuffer(src, 0, dst, 0, 16);
+    device.queue.submit([e.finish()]);
+    await dst.mapAsync(GPUMapMode.READ);
+    const ok = new Uint32Array(dst.getMappedRange())[0] === 0xc0ffee;
+    dst.destroy();
+    src.destroy();
+    return ok;
+  };
+  let lastAlive = -1, dead = false;
   const ex = new window.GpuExecutor(device, host);
+  if (globalThis.PASS_TIMES && device.features.has("timestamp-query")) {
+    ex.timePasses(new window.PassTimer(device));
+    globalThis.PASS_TIMER_ON = true;
+  }
   /* Records never exceed half the producer's ring; a chunk buffer twice
    * the largest record plus the read size always holds the next one. */
   const reader = (await fetch("/stream")).body.getReader();
@@ -287,6 +323,10 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
       if (pos + 8 + size > have) break;
       if (globalThis.TRACE_RECORDS) console.log(`record ${records} type ${type} size ${size}`);
       const payload = buf.subarray(pos + 8, pos + 8 + size);
+      /* STOP_AT=P: the replay ends after present P (PASS_TIMES up to a fault). */
+      if (globalThis.STOP_AT && presents >= globalThis.STOP_AT) { dead = true; break; }
+      /* SKIP_RECORDS=n,...: those records are not executed (bisecting a fault). */
+      if (globalThis.SKIP_RECORDS?.includes(records)) { pos += 8 + size; records++; continue; }
       /* CB_DUMP reads constant buffers from a CPU copy of the pool (Gpu_Rec_Pool_Write: offset, bytes, flags, reserved, data). */
       if (globalThis.CB_DUMP && type === 14) {
         const pv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
@@ -295,6 +335,29 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
       /* TEX_NAN=record:id,...: just before that record, every layer and level of
        * those textures (rgba16float / rg11b10ufloat / r32float / rgba32float):
        * NaN and Inf counts and the largest finite value, per channel. */
+      /* TEX_NAN_STEP=from:step:to:id - the same check every `step` records from `from` to `to`, one line each. */
+      if (globalThis.TEX_NAN_STEP && records >= globalThis.TEX_NAN_STEP[0] && records <= globalThis.TEX_NAN_STEP[2] &&
+          (records - globalThis.TEX_NAN_STEP[0]) % globalThis.TEX_NAN_STEP[1] === 0) {
+        ex.flush();
+        const t = ex.textures.get(globalThis.TEX_NAN_STEP[3]);
+        if (t && t.format === "rg11b10ufloat") {
+          const bytesPerRow = Math.ceil((t.width * 4) / 256) * 256;
+          const buffer = device.createBuffer({ size: bytesPerRow * t.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          const enc = device.createCommandEncoder();
+          enc.copyTextureToBuffer({ texture: t.texture }, { buffer, bytesPerRow }, [t.width, t.height]);
+          device.queue.submit([enc.finish()]);
+          await buffer.mapAsync(GPUMapMode.READ);
+          const d = new DataView(buffer.getMappedRange());
+          let bad = 0;
+          for (let y = 0; y < t.height; y++)
+            for (let x = 0; x < t.width; x++) {
+              const v = d.getUint32(y * bytesPerRow + x * 4, true);
+              if ((v & 0x7c0) === 0x7c0 || ((v >> 11) & 0x7c0) === 0x7c0 || ((v >>> 22) & 0x3e0) === 0x3e0) bad++;
+            }
+          buffer.destroy();
+          console.log(`texnanstep ${records} type ${type}: ${bad} non-finite`);
+        }
+      }
       if (globalThis.TEX_NAN && records === globalThis.TEX_NAN[0]) {
         ex.flush();
         for (const id of globalThis.TEX_NAN.slice(1)) {
@@ -533,10 +596,27 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
       e.n++; e.ms += performance.now() - r0; e.bytes += size;
       pos += 8 + size;
       records++;
+      /* FLUSH_EVERY=N: submit every N records, as the GPU worker does when it
+       * yields mid-frame (the replay otherwise submits at presents). */
+      const fromOk = records >= (globalThis.LIVE_FROM ?? 0);
+      if (fromOk && globalThis.FLUSH_EVERY && records % globalThis.FLUSH_EVERY === 0) ex.flush();
+      if (globalThis.LIVE_CHECK && !dead && fromOk && (type === 8 || (globalThis.FLUSH_EVERY && records % globalThis.FLUSH_EVERY === 0))) {
+        ex.flush();
+        const t0 = performance.now();
+        const ok = await alive();
+        const ms = performance.now() - t0;
+        if (ms > 100) console.log(`live check: record ${records} (type ${type}) took the GPU ${ms.toFixed(0)} ms`);
+        if (ok) lastAlive = records;
+        else {
+          dead = true;
+          console.log(`live check: the device stopped running work between record ${lastAlive} and record ${records} (present ${presents})`);
+          break;
+        }
+      }
       /* Keep the GPU from queueing unbounded work (and frames from piling up). */
       if (type === 8 && presents % 4 === 0) { await device.queue.onSubmittedWorkDone(); await Promise.all(pending.splice(0)); }
     }
-    if (eof) break;
+    if (eof || dead) break;
     /* The executor copies what it keeps (staging arrays, writeBuffer/
      * writeTexture), so the consumed prefix can be overwritten. */
     buf.copyWithin(0, pos, have);
@@ -559,6 +639,10 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
   console.log(`prof ${JSON.stringify(ex.prof)}`); console.log(`CPU side ${cpuMs.toFixed(0)} ms; by record type ${JSON.stringify(Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, { n: v.n, ms: Math.round(v.ms), MB: +(v.bytes / 1048576).toFixed(1) }])))}`);
   if (target) readback(presents, true);
   await Promise.all(pending);
+  if (globalThis.PASS_TIMER_ON) {
+    await new Promise((resolve) => setTimeout(resolve, 1000)); /* the last timestamps' readbacks */
+    console.log(`pass times: ${ex.passTimeReport(false)}`);
+  }
   return { records, presents, elapsed, stats: ex.stats, errors, features };
 }, { every, at, dumpTargets });
 await browser.close();

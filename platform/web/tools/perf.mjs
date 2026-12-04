@@ -907,6 +907,11 @@ async function main() {
           note = arg;
         } else if (cmd === "status") {
           note = (await page.getByTestId(arg).first().textContent().catch(() => "")) ?? "";
+        } else if (cmd === "gpueval") {
+          /* gpueval EXPR: an expression in the GPU worker (diagnostics). */
+          const gw = page.workers().find((w) => /gpu\.worker/.test(w.url()));
+          note = gw ? String(await gw.evaluate(async (expr) => { try { return String(await (0, eval)(expr)); } catch (e) { return `throws ${e}`; } },
+            lines[done].slice(cmd.length).trim())).slice(0, 300) : "no GPU worker";
         } else if (cmd === "eval") {
           /* eval EXPR: a page expression's value (diagnostics, e.g. document.activeElement?.outerHTML). */
           note = String(await page.evaluate((expr) => { try { return String((0, eval)(expr)); } catch (e) { return `throws ${e}`; } }, lines[done].slice(cmd.length).trim())).slice(0, 300);

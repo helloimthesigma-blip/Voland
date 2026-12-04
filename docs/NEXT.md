@@ -542,3 +542,25 @@ only every eighth submission (stale vertices allowed) ran Rito at
 10.95/11.29/11.20 fps, GPU thread 65/66/65% busy, against 10.71/11.64/
 10.91 and 65/68/65% (3 alternating pairs, the owner's load on). Not
 worth building.
+
+**2026-12-06 (M1): fast travel kills the WebGPU device.** The owner
+warped (map, shrine, Travel) and the picture turned to colour garbage on
+Link, then black for good, while the game ran on at full speed. It
+reproduces every time but one in ~11 on the M1 (macOS 13); a 0xC0FFEE
+buffer copy before and after shows the device silently stops running any
+submission - no error, no device-lost event, so the page cannot tell.
+A recording through the warp replays the death in a fresh browser on the
+M1 (`replay-gpu-stream.mjs` LIVE_CHECK/FLUSH_EVERY/LIVE_FROM pin it to one
+record): a G-buffer draw of the warp-out dissolve, pixel shader 9032,
+which samples six textures and writes a 60 KiB storage window. Removing
+the write, or stubbing its sample of texture 0 (BC3 sRGB 128x64, 8
+levels) avoids it; removing the depth test, the derivatives, the LOD,
+the discard or the other samples does not, and ~1,400 other draws a frame
+write storage from pixel shaders without harm. The same recording
+replays on the mini (M4, macOS 26) without the device dying: an Apple
+driver or Metal compiler fault on the M1's older macOS, set off by this
+shader. Not fixed yet. Options: the owner updating the M1's macOS (a
+newer driver likely has the fix), a workaround in the generated WGSL once
+the exact trigger is known, and a liveness watchdog that rebuilds the
+device when it stops running work.
+
