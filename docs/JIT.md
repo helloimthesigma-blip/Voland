@@ -1308,7 +1308,10 @@ of a `pc` dispatch loop, -26% compile wait in Mario Kart). The same
 analysis over a region's blocks would emit natural loops as wasm
 `loop`s, forward edges as nested `block`s, and keep the `br_table`
 dispatch only for what does not structure (irreducible flow, return
-sites). Expected effects: back edges become direct branches; liveness
+sites). This differs from the acyclic regions tried on 2026-11-10 (see
+"Guest registers"), which dropped loops from regions and paid in
+transitions: here the loops stay inside the region. Expected effects:
+back edges become direct branches; liveness
 follows the real control flow, so V8 can keep more in registers and
 the lazy-flags idea works without its cost. The interpreter stays the
 reference: `jit_diff_test` checks every compiled block against it.
