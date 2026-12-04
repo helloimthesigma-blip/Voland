@@ -374,6 +374,16 @@ Apple's compiler on the M1 builds about two pipelines at once.
 first-visit levers stay prediction and prewarm. Animal Crossing's
 island: 20-22 fps at full speed once warm (JIT.md).
 
+Where that compile time goes (2026-12-04, M1, the 400 newest pipelines
+of the Rito profile, salted, one at a time): 65.7 s, 164 ms each on
+average. No family dominates: the slowest 10 take 14%, the slowest 100
+55%. Variants of one shader pair (other blend, depth or target state)
+cost almost nothing: 56 of them took 0.33 s in all, so the cost is the
+344 distinct pixel/vertex pairs. Pipelines with no colour target are
+57 of the 400 and 5.7 s (8.7%). Dropping their fragment stage would
+need to know, per draw, that nothing discards (KIL, the alpha test in
+the draw data) or writes depth: at most ~5%, not done.
+
 Also tried on the M1 that day, none adopted:
 - Link-time optimization of the web core (`-flto`). Tears of the
   Kingdom at Rito ran 9.60 against 9.35 fps over 8 measures, ahead in 3
