@@ -140,11 +140,27 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
   the latest advertisement, since Connect cannot wait for the host:
   the host's node list confirms it or a REJECT drops it).
   tests/ldn_net_test.c: three consoles through an in-test transport.
-- Nothing on the web side yet (no WebRTC). Next: a network region in
-  the layout (a message ring each way, rule 6), drained by
-  network_pump; then a worker with one RTCDataChannel per other
-  console, and BroadcastChannel signalling for two tabs on one machine.
-  Each tab needs its own console id (network_set_console_id).
+- The page side (2026-12-04): the layout's network region (a message
+  ring each way, net_ring.h / bindings/net-ring.ts, rule 6) and
+  `src/net/wireless.ts` - `?wireless=ROOM` joins the tabs of one browser
+  in that room over a BroadcastChannel and connects them with unordered,
+  unreliable RTCDataChannels; every message goes to every other tab and
+  each core keeps its own. Each tab names itself with a random console
+  id (`emulator_set_console_id_ffi`).
+- **First wireless race, 2026-12-04** (M1, `tools/wireless-pair.mjs`, two
+  tabs): host creates a room, the guest sees it in its lobby and joins,
+  both pick characters, the host sets the rules, both vote a course, and
+  they race each other at Mario Kart Stadium (~40 datagrams each way per
+  5 s, none lost). Two fixes it took: the host's game waits on the ldn
+  state event, so a join is applied (and the event signalled) from
+  socket calls and the emulator's device updates, not only from ldn:
+  calls; and a console must not hear its own broadcasts - with them the
+  host dropped the guest after ~30 s.
+- Next: a room across machines. Signalling there needs a path the user
+  chooses (copy-paste of offer and answer for two players, or a
+  self-hosted server); a lobby UI instead of the URL parameter; TURN for
+  symmetric NAT; the first-use disclosure (DESIGN.md §20). Then other
+  wireless games (SSBU, ACNH local play).
 - DESIGN.md §20 already describes the design (LDN transport, room codes,
   signalling, optional TURN, the first-use disclosure).
 

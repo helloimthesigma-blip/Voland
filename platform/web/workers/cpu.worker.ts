@@ -136,6 +136,8 @@ const readModFile: ModFileReadHook = (id, offset, destination, size) => {
 
 const NCA_PROGRAM_ID_OFFSET = 0x210;
 const SECONDS_PER_MINUTE = 60;
+/* This tab's name to the others in wireless play (§20): random, never 0. */
+const CONSOLE_ID: bigint = crypto.getRandomValues(new BigUint64Array(1))[0] || 1n;
 
 /** A decrypted NCA's program id (header field 0x210) as 16 hex digits;
  * null for anything else (NRO homebrew has no mods). */
@@ -1343,6 +1345,7 @@ function loadGame(file: File): CPUToMainMessage {
   const loadingCore = core;
   loadingCore._emulator_set_rtc_ffi(BigInt(Math.floor(Date.now() / 1000) + clockOffsetSeconds));
   loadingCore._emulator_set_utc_offset_ffi(-new Date().getTimezoneOffset() * SECONDS_PER_MINUTE);
+  loadingCore._emulator_set_console_id_ffi(CONSOLE_ID);
   loadingCore._emulator_set_frame_skip_ffi(frameSkip);
   loadingCore._emulator_set_docked_ffi(docked ? 1 : 0);
   loadingCore._emulator_set_gpu_mode_ffi(gpuMode ? 1 : 0);

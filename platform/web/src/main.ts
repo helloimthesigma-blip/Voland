@@ -35,6 +35,7 @@ import { setAudioMuted, startAudioOutput } from "./audio/audio-output";
 import { startInputLoop } from "./input/input-loop";
 import { getBindings } from "./input/bindings-store";
 import { appendLogLine, setStatus } from "./log";
+import { startWireless } from "./net/wireless.ts";
 
 /**
  * Total shared linear memory: guest RAM + every layout.h region +
@@ -592,6 +593,13 @@ async function boot(): Promise<BootResult | null> {
         cpuWorker.postMessage(msg);
       },
     });
+  }
+
+  /* Wireless play (§20): ?wireless=ROOM joins this tab to the room's
+   * other tabs; messages cross the core through the network region. */
+  const wirelessRoom = new URLSearchParams(location.search).get("wireless");
+  if (inputLayout && wirelessRoom) {
+    startWireless({ buffer: memory.buffer, regionBase: toByteOffset(inputLayout.networkRegionBase), room: wirelessRoom });
   }
 
   /* rAF stops in hidden tabs, freezing input writes (§18); auto-pause

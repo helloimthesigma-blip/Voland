@@ -1162,6 +1162,8 @@ static void update_devices(Emulator* emulator) {
                  emulator->scheduler.ticks)) {
     am_controller_available(&emulator->am, &emulator->hle);
   }
+  /* Wireless play (§20): other consoles' messages, between network calls too. */
+  network_update(&emulator->network, &emulator->hle, emulator->scheduler.ticks);
   /* Display (§13): vsync composites queued buffers into the §6 slots. */
   vi_update(&emulator->vi, &emulator->hle, emulator->scheduler.ticks);
   report_stream(emulator);

@@ -47,7 +47,13 @@ static HLE_ServiceResult cmd_register_client(HLE_Context *c, Service_Object *sel
 static HLE_ServiceResult cmd_socket_call(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                          IPC_Response *res) {
   (void)c;
-  (void)self;
+  uint32_t fd = 0;
+  static uint32_t warned; /* one bit per command */
+  if (error_is_ok(ipc_request_read_u32(req, 0, &fd)) && bsd_udp_is_socket(&state_of(self)->udp, (int32_t)fd) &&
+      req->command_id < 32u && !(warned & (1u << req->command_id))) {
+    warned |= 1u << req->command_id;
+    log_warn("[bsd] command %u on a wireless-play socket: not implemented (ENETDOWN)", (unsigned)req->command_id);
+  }
   if (req->command_id == BSD_CLOSE) {
     (void)ipc_response_push_u32(res, 0);
     (void)ipc_response_push_u32(res, 0);
@@ -71,7 +77,7 @@ static HLE_ServiceResult reply(IPC_Response *res, int32_t ret, uint32_t err) {
 /* The request's first raw word as a descriptor: a wireless-play socket's,
  * or -1. */
 static int32_t udp_fd(HLE_Context *c, Service_Object *self, const IPC_Request *req) {
-  network_pump(state_of(self), c->scheduler ? c->scheduler->ticks : 0u);
+  ldn_sync(c, &state_of(self)->ldn); /* the traffic, and the state event when it changed the network */
   uint32_t fd = 0;
   if (!error_is_ok(ipc_request_read_u32(req, 0, &fd))) return -1;
   return bsd_udp_is_socket(&state_of(self)->udp, (int32_t)fd) ? (int32_t)fd : -1;
@@ -142,7 +148,7 @@ static HLE_ServiceResult send_common(HLE_Context *c, Service_Object *self, const
   if (in && in->size > BSD_UDP_PAYLOAD_MAX) return reply(res, -1, BSD_EMSGSIZE);
   uint8_t data[BSD_UDP_PAYLOAD_MAX];
   const uint32_t length = (uint32_t)service_read_in(c, req, 0, data, sizeof(data));
-  return reply(res, bsd_udp_sendto(&s->udp, fd, own, mask, dst, port, data, length, &err), err);
+  return reply(res, bsd_udp_sendto(&s->udp, fd, own, dst, port, data, length, &err), err);
 }
 
 static HLE_ServiceResult cmd_bsd_send(HLE_Context *c, Service_Object *self, const IPC_Request *req,
@@ -187,7 +193,7 @@ static HLE_ServiceResult cmd_bsd_recv_from(HLE_Context *c, Service_Object *self,
  * not (a poll with a timeout returns at once, like one that timed out). */
 static HLE_ServiceResult cmd_bsd_poll(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                       IPC_Response *res) {
-  network_pump(state_of(self), c->scheduler ? c->scheduler->ticks : 0u);
+  ldn_sync(c, &state_of(self)->ldn);
   const Bsd_Udp *u = &state_of(self)->udp;
   struct { int32_t fd; int16_t events, revents; } fds[BSD_POLL_MAX];
   const uint64_t bytes = service_read_in(c, req, 0, fds, sizeof(fds));
@@ -481,8 +487,18 @@ void network_pump(Network_State *s, uint64_t now) {
     const bool broadcast = d.dst_ip == BSD_IPV4_BROADCAST || d.dst_ip == (own | ~mask);
     (void)ldn_net_send(&s->ldn.net, broadcast ? LDN_NET_TO_ALL : d.dst_ip, LDN_MSG_DATA, body,
                        (uint32_t)sizeof(h) + d.length);
+    s->traffic.datagrams_out++;
   }
   if (s->tx.base) exchange(s, now);
+  if (in_network && now - s->traffic.reported_at >= NETWORK_REPORT_TICKS) {
+    log_info("[ldn] node %d of %u: datagrams out %u, in %u (%u for no socket); messages out %u, in %u; "
+             "dropped: sockets %llu, outbox %llu",
+             s->ldn.net.own_node, s->ldn.net.network.node_count, s->traffic.datagrams_out, s->traffic.datagrams_in,
+             s->traffic.datagrams_unclaimed, s->traffic.messages_out, s->traffic.messages_in,
+             (unsigned long long)s->udp.dropped, (unsigned long long)s->ldn.net.outbox_dropped);
+    memset(&s->traffic, 0, sizeof(s->traffic));
+    s->traffic.reported_at = now;
+  }
 }
 
 static void pump_callback(void *user, uint64_t now) { network_pump((Network_State *)user, now); }
@@ -501,8 +517,14 @@ void network_attach_region(Network_State *s, uint8_t *region, bool reset) {
 static void exchange(Network_State *s, uint64_t now) {
   static uint8_t message[LDN_NET_MESSAGE_MAX + BSD_UDP_PAYLOAD_MAX];
   uint32_t to = 0, n = 0;
-  while ((n = ldn_net_take(&s->ldn.net, &to, message, sizeof(message))) != 0) (void)net_ring_write(s->tx, to, message, n);
-  while ((n = net_ring_read(s->rx, &to, message, sizeof(message))) != 0) network_link_deliver(s, message, n, now);
+  while ((n = ldn_net_take(&s->ldn.net, &to, message, sizeof(message))) != 0) {
+    (void)net_ring_write(s->tx, to, message, n);
+    s->traffic.messages_out++;
+  }
+  while ((n = net_ring_read(s->rx, &to, message, sizeof(message))) != 0) {
+    network_link_deliver(s, message, n, now);
+    s->traffic.messages_in++;
+  }
 }
 
 uint32_t network_link_take(Network_State *s, uint32_t *to, void *out, uint32_t capacity) {
@@ -532,10 +554,17 @@ void network_link_deliver(Network_State *s, const void *message, uint32_t bytes,
   d.dst_port = h.dst_port;
   d.length = h.length;
   memcpy(d.data, m + LDN_NET_HEADER_BYTES + sizeof(h), h.length);
-  (void)bsd_udp_deliver(&s->udp, &d);
+  if (bsd_udp_deliver(&s->udp, &d)) s->traffic.datagrams_in++;
+  else s->traffic.datagrams_unclaimed++;
 }
 
 void network_set_console_id(Network_State *s, uint64_t console_id) { s->ldn.net.console_id = console_id; }
+
+void network_update(Network_State *s, HLE_Context *c, uint64_t now) {
+  if (!s->tx.base || now - s->polled_at < NETWORK_POLL_TICKS) return;
+  s->polled_at = now;
+  ldn_sync(c, &s->ldn);
+}
 
 void network_init(Network_State *s) {
   memset(s, 0, sizeof(*s));

@@ -69,6 +69,11 @@ typedef struct Ldn_State {
 /* `console_id`: names this console to the others (unique per browser tab). */
 void ldn_init(Ldn_State *state, uint64_t console_id);
 
+/* Moves the network's traffic and applies what it changed: the state
+ * event fires on a new node list, a dropped station goes back to Station
+ * (ldn.c). Called before each ldn: command and by network_update. */
+void ldn_sync(HLE_Context *c, Ldn_State *state);
+
 /* This console's address and subnet mask while it is in a network (an
  * access point that created one, or a connected station); false
  * otherwise. bsd: opens wireless-play sockets only then. */

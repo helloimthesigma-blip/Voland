@@ -35,7 +35,7 @@ export interface NetRing {
 
 export interface NetRecord {
   readonly to: number;
-  readonly payload: Uint8Array; /* a copy */
+  readonly payload: Uint8Array<ArrayBuffer>; /* a copy (sendable: not over shared memory) */
 }
 
 /** The ring at `base` (TX or RX) in `buffer`. */
@@ -92,7 +92,8 @@ export function netRingRead(ring: NetRing): NetRecord | null {
       continue;
     }
     const to = ring.view.getUint32(at + 4, true);
-    const payload = ring.data.slice(at + RECORD_HEADER, at + RECORD_HEADER + length);
+    const payload = new Uint8Array(length);
+    payload.set(ring.data.subarray(at + RECORD_HEADER, at + RECORD_HEADER + length));
     Atomics.store(ring.words, WORD_READ, (read + padded(RECORD_HEADER + length)) & POSITION_MASK);
     return { to, payload };
   }

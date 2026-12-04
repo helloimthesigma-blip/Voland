@@ -37,10 +37,12 @@ static void set_status(HLE_Context *c, Ldn_State *s, Ldn_Status status) {
   if (s->state_event) hle_signal_event(c, s->state_event);
 }
 
-/* Before each command: the network's traffic (network.c's pump), then
- * what it changed - a node list (the state event fires) or a station
- * dropped from its network (back to Station, with the reason). */
-static void sync(HLE_Context *c, Ldn_State *s) {
+/* The network's traffic (network.c's pump), then what it changed - a
+ * node list (the state event fires) or a station dropped from its
+ * network (back to Station, with the reason). Before each command, and
+ * from network_update between them: a guest blocked on the state event
+ * must still hear a station join. */
+void ldn_sync(HLE_Context *c, Ldn_State *s) {
   if (s->pump) s->pump(s->pump_user, now_ticks(c));
   Ldn_Net *net = &s->net;
   if (s->status == LDN_STATE_STATION_CONNECTED && net->role == LDN_NET_IDLE) {
@@ -106,7 +108,7 @@ static HLE_ServiceResult cmd_get_state(HLE_Context *c, Service_Object *self, con
                                        IPC_Response *res) {
   (void)req;
   Ldn_State *s = state_of(self);
-  sync(c, s);
+  ldn_sync(c, s);
   (void)ipc_response_push_u32(res, (uint32_t)s->status);
   return HLE_RESULT_SUCCESS;
 }
@@ -115,7 +117,7 @@ static HLE_ServiceResult cmd_get_network_info(HLE_Context *c, Service_Object *se
                                               IPC_Response *res) {
   (void)res;
   Ldn_State *s = state_of(self);
-  sync(c, s);
+  ldn_sync(c, s);
   if (!has_network(s)) return LDN_RESULT_BAD_STATE;
   (void)service_write_out(c, req, 0, &s->net.network, sizeof(s->net.network));
   return HLE_RESULT_SUCCESS;
@@ -125,7 +127,7 @@ static HLE_ServiceResult cmd_get_ipv4_address(HLE_Context *c, Service_Object *se
                                               IPC_Response *res) {
   (void)req;
   Ldn_State *s = state_of(self);
-  sync(c, s);
+  ldn_sync(c, s);
   if (!has_network(s)) return LDN_RESULT_BAD_STATE;
   (void)ipc_response_push_u32(res, ldn_net_own_ip(&s->net));
   (void)ipc_response_push_u32(res, LDN_NET_SUBNET_MASK);
@@ -136,7 +138,7 @@ static HLE_ServiceResult cmd_get_disconnect_reason(HLE_Context *c, Service_Objec
                                                    IPC_Response *res) {
   (void)req;
   Ldn_State *s = state_of(self);
-  sync(c, s);
+  ldn_sync(c, s);
   (void)ipc_response_push_u32(res, s->disconnect_reason);
   return HLE_RESULT_SUCCESS;
 }
@@ -145,7 +147,7 @@ static HLE_ServiceResult cmd_get_security_parameter(HLE_Context *c, Service_Obje
                                                     IPC_Response *res) {
   (void)req;
   Ldn_State *s = state_of(self);
-  sync(c, s);
+  ldn_sync(c, s);
   if (!has_network(s)) return LDN_RESULT_BAD_STATE;
   (void)ipc_response_push_bytes(res, s->net.network.security_parameter, sizeof(s->net.network.security_parameter));
   (void)ipc_response_push_bytes(res, s->net.network.session_id, sizeof(s->net.network.session_id));
@@ -156,7 +158,7 @@ static HLE_ServiceResult cmd_get_network_config(HLE_Context *c, Service_Object *
                                                 IPC_Response *res) {
   (void)req;
   Ldn_State *s = state_of(self);
-  sync(c, s);
+  ldn_sync(c, s);
   if (!has_network(s)) return LDN_RESULT_BAD_STATE;
   Ldn_Network_Config config = s->config;
   if (s->status == LDN_STATE_STATION_CONNECTED) { /* a station knows the host's from its network */
@@ -182,7 +184,7 @@ static HLE_ServiceResult cmd_get_network_info_latest_update(HLE_Context *c, Serv
                                                             const IPC_Request *req, IPC_Response *res) {
   (void)res;
   Ldn_State *s = state_of(self);
-  sync(c, s);
+  ldn_sync(c, s);
   if (!has_network(s)) return LDN_RESULT_BAD_STATE;
   uint8_t updates[LDN_NODES_MAX * LDN_NODE_UPDATE_BYTES];
   memset(updates, 0, sizeof(updates));
@@ -196,7 +198,7 @@ static HLE_ServiceResult cmd_get_network_info_latest_update(HLE_Context *c, Serv
 /* The networks other consoles advertised lately (ldn_net). */
 static HLE_ServiceResult cmd_scan(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   Ldn_State *s = state_of(self);
-  sync(c, s);
+  ldn_sync(c, s);
   if (s->status != LDN_STATE_STATION && s->status != LDN_STATE_ACCESS_POINT) return LDN_RESULT_BAD_STATE;
   uint64_t local_id = 0;
   (void)ipc_request_read_u64(req, LDN_SCAN_FILTER_LOCAL_ID_OFFSET, &local_id);
@@ -320,7 +322,7 @@ static HLE_ServiceResult cmd_close_station(HLE_Context *c, Service_Object *self,
 static HLE_ServiceResult cmd_connect(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)res;
   Ldn_State *s = state_of(self);
-  sync(c, s);
+  ldn_sync(c, s);
   const HLE_ServiceResult result = in_state(s, LDN_STATE_STATION);
   if (result != HLE_RESULT_SUCCESS) return result;
   Ldn_User_Config user;

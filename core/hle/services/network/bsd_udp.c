@@ -125,8 +125,8 @@ int32_t bsd_udp_connect(Bsd_Udp *u, int32_t fd, uint32_t ip, uint16_t port, uint
   return 0;
 }
 
-int32_t bsd_udp_sendto(Bsd_Udp *u, int32_t fd, uint32_t own_ip, uint32_t own_mask, uint32_t dst_ip, uint16_t dst_port,
-                       const void *data, uint32_t length, uint32_t *err) {
+int32_t bsd_udp_sendto(Bsd_Udp *u, int32_t fd, uint32_t own_ip, uint32_t dst_ip, uint16_t dst_port, const void *data,
+                       uint32_t length, uint32_t *err) {
   *err = 0;
   Bsd_Udp_Socket *s = socket_at(u, fd);
   if (!s) return fail(err, BSD_EBADF);
@@ -138,7 +138,6 @@ int32_t bsd_udp_sendto(Bsd_Udp *u, int32_t fd, uint32_t own_ip, uint32_t own_mas
   if (length > BSD_UDP_PAYLOAD_MAX) return fail(err, BSD_EMSGSIZE);
   uint32_t ignored = 0;
   if (!s->port && bsd_udp_bind(u, fd, 0, &ignored) < 0) return fail(err, BSD_EADDRINUSE);
-  const bool broadcast = dst_ip == BSD_IPV4_BROADCAST || dst_ip == (own_ip | ~own_mask);
   Bsd_Datagram d;
   d.src_ip = own_ip;
   d.dst_ip = dst_ip;
@@ -146,8 +145,11 @@ int32_t bsd_udp_sendto(Bsd_Udp *u, int32_t fd, uint32_t own_ip, uint32_t own_mas
   d.dst_port = dst_port;
   d.length = (uint16_t)length;
   memcpy(d.data, data, length);
+  /* A broadcast goes to the other consoles only: Mario Kart 8 Deluxe
+   * took a guest's own broadcasts, heard back, for another player's,
+   * and the host dropped the guest after ~30 s. */
   if (dst_ip != own_ip) (void)enqueue(u, &u->outbound, &d, true);
-  if (dst_ip == own_ip || broadcast) (void)bsd_udp_deliver(u, &d);
+  else (void)bsd_udp_deliver(u, &d);
   return (int32_t)length;
 }
 

@@ -13,6 +13,7 @@
 #include "check.h"
 
 #include "hle/services/network/ldn.h"
+#include "hle/services/network/network.h"
 #include "ipc_fixtures.h"
 
 #include <string.h>
@@ -48,6 +49,9 @@
 #define BSD_ENETDOWN_VALUE 50
 #define BSD_EAGAIN_VALUE 11 /* Linux numbering (bsd_udp.h) */
 #define TEST_PORT 12345u
+#define JOIN_BODY_BYTES 38u /* ldn_net.h: u8 node, u8, u16 version, char user_name[0x21], u8 pad */
+#define JOIN_NAME_OFFSET 4u
+#define STATION_ID 0x42u
 
 static Emulator g_emu;
 static uint8_t g_reply[TEST_IPC_BUFFER_BYTES];
@@ -251,6 +255,28 @@ int main(void) {
   reply = call(ldn, CMD_GET_IPV4, NULL, 0, NULL);
   CHECK(reply.result == 0 && test_le32(reply.data) == info.nodes[0].ipv4);
   udp_round_trip(bsd, info.nodes[0].ipv4);
+
+  /* Stations join through the network region while the guest waits on
+   * the state event (MK8DX's host does): a socket call applies the first
+   * JOIN and signals the event, the emulator's device update the second. */
+  event->signaled = false;
+  uint8_t join[LDN_NET_HEADER_BYTES + JOIN_BODY_BYTES];
+  memset(join, 0, sizeof(join));
+  join[0] = LDN_MSG_JOIN;
+  join[1] = LDN_NET_VERSION;
+  join[4] = STATION_ID; /* the sender's console id */
+  join[LDN_NET_HEADER_BYTES] = 1; /* the node it takes */
+  memcpy(join + LDN_NET_HEADER_BYTES + JOIN_NAME_OFFSET, "Bee", 4);
+  CHECK(net_ring_write(g_emu.network.rx, 0, join, sizeof(join)));
+  const uint32_t no_socket = 99;
+  (void)call(bsd, BSD_CLOSE_CMD, &no_socket, sizeof(no_socket), NULL);
+  CHECK(event->signaled && g_emu.network.ldn.net.network.node_count == 2);
+  event->signaled = false;
+  join[4] = STATION_ID + 1u;
+  join[LDN_NET_HEADER_BYTES] = 2;
+  CHECK(net_ring_write(g_emu.network.rx, 0, join, sizeof(join)));
+  network_update(&g_emu.network, &g_emu.hle, g_emu.scheduler.ticks + NETWORK_POLL_TICKS);
+  CHECK(event->signaled && g_emu.network.ldn.net.network.node_count == 3);
 
   CHECK(simple(ldn, CMD_DESTROY_NETWORK) == 0 && state(ldn) == LDN_STATE_ACCESS_POINT);
   CHECK(simple(ldn, CMD_FINALIZE) == 0 && state(ldn) == LDN_STATE_NONE);

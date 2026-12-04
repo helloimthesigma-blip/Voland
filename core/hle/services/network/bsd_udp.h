@@ -8,8 +8,9 @@
  * (network.c) calls in with the console's network address, and a
  * transport (WebRTC, later) takes the datagrams bound for other consoles
  * with bsd_udp_take_outbound and hands theirs in with bsd_udp_deliver.
- * Datagrams for this console's own address, and broadcasts, also reach
- * its own sockets. Nothing blocks: a receive on an empty queue answers
+ * Datagrams for this console's own address reach its own sockets;
+ * broadcasts go to the others only (a console that heard its own made
+ * Mario Kart 8 Deluxe's host drop its guest). Nothing blocks: a receive on an empty queue answers
  * EAGAIN, as a non-blocking socket would (a blocking receive is logged
  * once - no title seen so far uses one).
  *
@@ -82,11 +83,10 @@ int32_t bsd_udp_socket(Bsd_Udp *u, uint32_t *err);
 int32_t bsd_udp_close(Bsd_Udp *u, int32_t fd, uint32_t *err);
 int32_t bsd_udp_bind(Bsd_Udp *u, int32_t fd, uint16_t port, uint32_t *err);
 int32_t bsd_udp_connect(Bsd_Udp *u, int32_t fd, uint32_t ip, uint16_t port, uint32_t *err);
-/* `own_ip` / `own_mask`: this console's address and subnet on the
- * network (a broadcast is 255.255.255.255 or the subnet's). `dst_ip` 0
- * with a connected socket: its peer. */
-int32_t bsd_udp_sendto(Bsd_Udp *u, int32_t fd, uint32_t own_ip, uint32_t own_mask, uint32_t dst_ip, uint16_t dst_port,
-                       const void *data, uint32_t length, uint32_t *err);
+/* `own_ip`: this console's address on the network. `dst_ip` 0 with a
+ * connected socket: its peer. */
+int32_t bsd_udp_sendto(Bsd_Udp *u, int32_t fd, uint32_t own_ip, uint32_t dst_ip, uint16_t dst_port, const void *data,
+                       uint32_t length, uint32_t *err);
 /* Copies the oldest datagram (truncated to `capacity`) and its source. */
 int32_t bsd_udp_recvfrom(Bsd_Udp *u, int32_t fd, uint32_t flags, void *data, uint32_t capacity, uint32_t *src_ip,
                          uint16_t *src_port, uint32_t *err);

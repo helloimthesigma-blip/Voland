@@ -36,6 +36,8 @@
 #define BSD_ENETDOWN 50
 #define BSD_ERRNO_NONE 0u
 #define NETWORK_DEFAULT_CONSOLE_ID 1u
+#define NETWORK_REPORT_TICKS (5ull * 19200000ull) /* five seconds of virtual time */
+#define NETWORK_POLL_TICKS 19200ull                   /* a millisecond of virtual time */
 
 typedef struct Network_State {
   Service_Interface bsd;
@@ -49,6 +51,13 @@ typedef struct Network_State {
   Ldn_State ldn; /* ldn:u (local wireless) */
   Bsd_Udp udp;   /* bsd: sockets on the ldn network */
   Net_Ring tx, rx; /* the page's transport (net_ring.h); base NULL: none attached */
+  /* Wireless-play traffic since the last report (network_pump logs one
+   * every NETWORK_REPORT_TICKS while in a network). */
+  struct {
+    uint32_t datagrams_out, datagrams_in, datagrams_unclaimed, messages_out, messages_in;
+    uint64_t reported_at;
+  } traffic;
+  uint64_t polled_at; /* network_update */
 } Network_State;
 
 void network_init(Network_State *state);
@@ -63,6 +72,12 @@ void network_set_console_id(Network_State *state, uint64_t console_id);
  * oldest for `*to` (an IPv4 on the network, or LDN_NET_TO_ALL; 0: none
  * left), link_deliver takes one from another console. */
 void network_pump(Network_State *state, uint64_t now);
+
+/* From the emulator's device updates: at most every NETWORK_POLL_TICKS,
+ * the traffic and its effects on the guest (ldn_sync) even while no
+ * network call is made - a host waiting on its state event must see a
+ * station join. */
+void network_update(Network_State *state, HLE_Context *c, uint64_t now);
 
 /* The layout's network region (NET_REGION_BYTES): from now on the pump
  * moves messages through its rings instead of leaving them for

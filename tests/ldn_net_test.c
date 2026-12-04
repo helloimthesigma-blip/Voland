@@ -83,7 +83,8 @@ static int32_t game_socket(Network_State *s) {
 static int32_t send_to(Network_State *s, int32_t fd, uint32_t dst, const void *data, uint32_t bytes) {
   uint32_t own = 0, mask = 0, err = 0;
   CHECK(ldn_address(&s->ldn, &own, &mask));
-  return bsd_udp_sendto(&s->udp, fd, own, mask, dst, GAME_PORT, data, bytes, &err);
+  (void)mask;
+  return bsd_udp_sendto(&s->udp, fd, own, dst, GAME_PORT, data, bytes, &err);
 }
 
 int main(void) {
@@ -131,7 +132,7 @@ int main(void) {
   CHECK(send_to(b, fb, BSD_IPV4_BROADCAST, ping, sizeof(ping)) > 0);
   (void)carry(now);
   CHECK(bsd_udp_readable(&a->udp, fa));
-  CHECK(bsd_udp_recvfrom(&b->udp, fb, BSD_MSG_DONTWAIT, buf, sizeof(buf), &src, &port, &err) > 0); /* its own copy */
+  CHECK(!bsd_udp_readable(&b->udp, fb)); /* not back to the sender */
   CHECK(bsd_udp_recvfrom(&a->udp, fa, BSD_MSG_DONTWAIT, buf, sizeof(buf), &src, &port, &err) > 0);
 
   /* C joins from an advertisement from before B joined: same node, rejected. */
