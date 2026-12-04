@@ -86,8 +86,9 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
   driven Mario Kart Stadium lap (2026-11-15) and race shots from 8 cups, ~20
   tracks (2026-11-26), were clean.
 - Occasional black blocky tiles over the track (seen in multicore runs,
-  October: for ~5 s at race start, clean afterwards). Not seen in race
-  shots since; recheck with shots every second at a race start.
+  October: for ~5 s at race start, clean afterwards). 2026-12-04 (M1,
+  3 cores, Mario Kart Stadium): 40 shots a second apart from the start
+  line on, all clean.
 - Environment reflections: MK8DX was thought to compress its env cubemap
   to BC3 on the GPU (RGBA32UI targets sampled as BC3). Checked 2026-12-04
   (M1, Mario Kart Stadium race, a log of every block-compressed texture
