@@ -23,6 +23,7 @@
 #ifndef SWITCH_HLE_SERVICES_NETWORK_LDN_H
 #define SWITCH_HLE_SERVICES_NETWORK_LDN_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "hle/kernel/event.h"
@@ -130,6 +131,11 @@ typedef struct Ldn_State {
 } Ldn_State;
 
 void ldn_init(Ldn_State *state);
+
+/* This console's address and subnet mask while it is in a network (an
+ * access point that created one, or a connected station); false
+ * otherwise. bsd: opens wireless-play sockets only then. */
+bool ldn_address(const Ldn_State *state, uint32_t *ipv4, uint32_t *mask);
 Error ldn_register(Ldn_State *state, SM_Registry *registry);
 
 #endif /* SWITCH_HLE_SERVICES_NETWORK_LDN_H */

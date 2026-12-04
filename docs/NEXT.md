@@ -121,11 +121,19 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
   state machine, a hosted network listing this console alone, scans that
   find nothing (tests/ldn_test.c). Before it, MK8DX's Wireless Play
   crashed (svcBreak after sm refused "ldn:u"); now its lobby opens
-  ("Create Room", empty lobby, scanning every few frames). Create Room
-  gets as far as CreateNetwork + GetIpv4Address, then
-  Socket(AF_INET, SOCK_DGRAM, UDP) fails and the game says "A
-  communication error has occurred".
-- Nothing on the web side yet (no WebRTC).
+  ("Create Room", empty lobby, scanning every few frames).
+- `core/hle/services/network/bsd_udp.c` (2026-12-04): UDP sockets on the
+  LDN network (tests/bsd_udp_test.c: two consoles back to back). MK8DX's
+  Create Room now reaches character and kart select and its room; the
+  race rules' OK stays greyed with one console. Its calls:
+  Socket(AF_INET, SOCK_DGRAM, UDP), SO_BROADCAST, Bind(0.0.0.0:12345),
+  RecvFrom with MSG_DONTWAIT in a loop. Flags are FreeBSD's numbers, but
+  errno is Linux's: with FreeBSD's EAGAIN (35) the game left the room it
+  had just made, with 11 it stays. The offline sockets still answer
+  ENETDOWN as FreeBSD's 50 (Linux: 100) - check with the suite before
+  changing it, every title sees it at boot.
+- Nothing on the web side yet (no WebRTC): datagrams for other consoles
+  wait in bsd_udp's outbound queue for a transport.
 - DESIGN.md §20 already describes the design (LDN transport, room codes,
   signalling, optional TURN, the first-use disclosure).
 
@@ -136,7 +144,8 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
    scan, connect, node list, disconnect), with packets in and out through
    one linear-memory ring (§6: no per-frame postMessage). Test with two
    emulator instances in one process first (the ring wired back to back).
-2. **UDP sockets on the LDN network** (`bsd:`): the game's traffic
+2. **UDP sockets on the LDN network** (`bsd:`, done 2026-12-04 for one
+   console; nifm below still open): the game's traffic
    is not inside `ldn:` but on ordinary UDP sockets bound to the
    network's address (DESIGN.md §20). Sockets on 169.254.x.x get a real
    implementation (bind, sendto/recvfrom, poll/select, non-blocking,

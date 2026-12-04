@@ -347,4 +347,11 @@ void ldn_init(Ldn_State *s) {
   s->service = SERVICE_INTERFACE("IUserLocalCommunicationService", k_service_commands, 0, s);
 }
 
+bool ldn_address(const Ldn_State *s, uint32_t *ipv4, uint32_t *mask) {
+  if (s->status != LDN_STATE_ACCESS_POINT_CREATED && s->status != LDN_STATE_STATION_CONNECTED) return false;
+  *ipv4 = LDN_HOST_IPV4;
+  *mask = LDN_SUBNET_MASK;
+  return true;
+}
+
 Error ldn_register(Ldn_State *s, SM_Registry *registry) { return sm_registry_add(registry, "ldn:u", &s->creator); }

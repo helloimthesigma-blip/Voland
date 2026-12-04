@@ -8,7 +8,10 @@
  * LDN-over-WebRTC, a separate path.
  *
  *   bsd: 0 RegisterClient (-> errno 0), 1 StartMonitoring, 2-31 socket calls
- *        -> {ret -1, errno ENETDOWN} (Close -> 0).
+ *        -> {ret -1, errno ENETDOWN} (Close -> 0). Exception: while ldn:
+ *        has this console in a network, UDP sockets work on it
+ *        (bsd_udp.h): Socket, Bind, Connect, SendTo/Send, RecvFrom/Recv,
+ *        Poll, Fcntl, Get/SetSockOpt, GetSockName/GetPeerName, Close.
  *   nifm: 4/5 CreateGeneralService(Old) -> IGeneralService: 1 GetClientId,
  *        4 CreateRequest -> IRequest (state Free, result NotConnected),
  *        12/15/18 address/status queries -> NotConnected, 17/20/21/22
@@ -23,6 +26,7 @@
 
 #include "hle/kernel/event.h"
 #include "hle/kernel/ipc.h"
+#include "hle/services/network/bsd_udp.h"
 #include "hle/services/network/ldn.h"
 #include "hle/services/sm/sm.h"
 
@@ -41,6 +45,7 @@ typedef struct Network_State {
   Service_Interface ssl_connection;
   Kernel_Event *request_event;
   Ldn_State ldn; /* ldn:u (local wireless) */
+  Bsd_Udp udp;   /* bsd: sockets on the ldn network */
 } Network_State;
 
 void network_init(Network_State *state);

@@ -4,7 +4,10 @@
  * machine follows Initialize -> OpenAccessPoint -> CreateNetwork ->
  * DestroyNetwork -> Finalize with a state-change event, the hosted
  * network lists this console as node 0, calls out of order fail with
- * BadState, and scans find nothing.
+ * BadState, and scans find nothing. bsd: opens UDP sockets only while
+ * the console is in a network, and one sent to its own address arrives
+ * (bsd_udp.h; MK8DX's calls: SO_BROADCAST, Bind :12345, RecvFrom with
+ * MSG_DONTWAIT).
  */
 #define CHECK_NAME "ldn_test"
 #include "check.h"
@@ -36,6 +39,15 @@
 #define TEST_SCENE 7u
 #define TEST_MAX_NODES 8u
 #define TEST_VERSION 3u
+#define BSD_SOCKET_CMD 2u
+#define BSD_RECV_FROM_CMD 9u
+#define BSD_SEND_TO_CMD 11u
+#define BSD_BIND_CMD 13u
+#define BSD_SET_SOCK_OPT_CMD 21u
+#define BSD_CLOSE_CMD 26u
+#define BSD_ENETDOWN_VALUE 50
+#define BSD_EAGAIN_VALUE 11 /* Linux numbering (bsd_udp.h) */
+#define TEST_PORT 12345u
 
 static Emulator g_emu;
 static uint8_t g_reply[TEST_IPC_BUFFER_BYTES];
@@ -78,6 +90,72 @@ static uint32_t state(uint32_t ldn) {
 
 static uint32_t simple(uint32_t ldn, uint32_t command) { return call(ldn, command, NULL, 0, NULL).result; }
 
+static int32_t word(const Test_Ipc_Reply *reply, uint32_t index) {
+  int32_t v = 0;
+  memcpy(&v, reply->data + index * sizeof(v), sizeof(v));
+  return v;
+}
+
+static const uint32_t k_udp_socket[3] = {2, 2, 17}; /* AF_INET, SOCK_DGRAM, IPPROTO_UDP */
+
+/* A UDP socket's round trip to this console's own address. */
+static void udp_round_trip(uint32_t bsd, uint32_t own_ip) {
+  Test_Ipc_Reply reply = call(bsd, BSD_SOCKET_CMD, k_udp_socket, sizeof(k_udp_socket), NULL);
+  const int32_t fd = word(&reply, 0);
+  CHECK(reply.result == 0 && fd >= 3 && word(&reply, 1) == 0);
+
+  const uint64_t base = g_emu.process.main_thread_stack.base + 0x3000;
+  const uint64_t opt_gva = base, addr_gva = base + 0x10, data_gva = base + 0x20, out_gva = base + 0x100,
+                 from_gva = base + 0x200;
+  const uint32_t on = 1;
+  CHECK_OK(vmm_write_block(g_emu.vmm, opt_gva, &on, sizeof(on)));
+  Test_Ipc_Message m;
+  memset(&m, 0, sizeof(m));
+  m.sends[0] = (Test_Ipc_Buffer){opt_gva, sizeof(on), 0};
+  m.send_count = 1;
+  const uint32_t opt_args[3] = {(uint32_t)fd, 0xFFFF, 0x20}; /* SOL_SOCKET, SO_BROADCAST */
+  reply = call(bsd, BSD_SET_SOCK_OPT_CMD, opt_args, sizeof(opt_args), &m);
+  CHECK(word(&reply, 0) == 0);
+
+  const uint8_t any[16] = {16, 2, TEST_PORT >> 8, TEST_PORT & 0xFF};
+  CHECK_OK(vmm_write_block(g_emu.vmm, addr_gva, any, sizeof(any)));
+  m.sends[0] = (Test_Ipc_Buffer){addr_gva, sizeof(any), 0};
+  reply = call(bsd, BSD_BIND_CMD, &fd, sizeof(fd), &m);
+  CHECK(word(&reply, 0) == 0 && word(&reply, 1) == 0);
+
+  const uint8_t to[16] = {16, 2, TEST_PORT >> 8, TEST_PORT & 0xFF, (uint8_t)(own_ip >> 24), (uint8_t)(own_ip >> 16),
+                          (uint8_t)(own_ip >> 8), (uint8_t)own_ip};
+  const char payload[] = "kart";
+  CHECK_OK(vmm_write_block(g_emu.vmm, addr_gva, to, sizeof(to)));
+  CHECK_OK(vmm_write_block(g_emu.vmm, data_gva, payload, sizeof(payload)));
+  m.sends[0] = (Test_Ipc_Buffer){data_gva, sizeof(payload), 0};
+  m.sends[1] = (Test_Ipc_Buffer){addr_gva, sizeof(to), 0};
+  m.send_count = 2;
+  const uint32_t send_args[2] = {(uint32_t)fd, 0};
+  reply = call(bsd, BSD_SEND_TO_CMD, send_args, sizeof(send_args), &m);
+  CHECK(word(&reply, 0) == (int32_t)sizeof(payload));
+
+  Test_Ipc_Message r;
+  memset(&r, 0, sizeof(r));
+  r.receives[0] = (Test_Ipc_Buffer){out_gva, 1472, 0};
+  r.receives[1] = (Test_Ipc_Buffer){from_gva, 16, 0};
+  r.receive_count = 2;
+  const uint32_t recv_args[2] = {(uint32_t)fd, 0x80}; /* MSG_DONTWAIT */
+  reply = call(bsd, BSD_RECV_FROM_CMD, recv_args, sizeof(recv_args), &r);
+  CHECK(word(&reply, 0) == (int32_t)sizeof(payload) && word(&reply, 2) == 16);
+  char got[sizeof(payload)];
+  uint8_t from[16];
+  CHECK_OK(vmm_read_block(g_emu.vmm, out_gva, got, sizeof(got)));
+  CHECK_OK(vmm_read_block(g_emu.vmm, from_gva, from, sizeof(from)));
+  CHECK(memcmp(got, payload, sizeof(payload)) == 0);
+  CHECK(from[1] == 2 && from[2] == (TEST_PORT >> 8) && from[7] == (uint8_t)own_ip);
+  reply = call(bsd, BSD_RECV_FROM_CMD, recv_args, sizeof(recv_args), &r);
+  CHECK(word(&reply, 0) == -1 && word(&reply, 1) == BSD_EAGAIN_VALUE);
+
+  reply = call(bsd, BSD_CLOSE_CMD, &fd, sizeof(fd), NULL);
+  CHECK(word(&reply, 0) == 0 && word(&reply, 1) == 0);
+}
+
 int main(void) {
   ipc_fixture_boot(&g_emu);
   const uint32_t creator = get_service("ldn:u");
@@ -87,6 +165,11 @@ int main(void) {
 
   CHECK(state(ldn) == LDN_STATE_NONE);
   CHECK(simple(ldn, CMD_OPEN_AP) == LDN_RESULT_BAD_STATE); /* not initialized */
+
+  /* No network: UDP sockets stay offline, as every socket was. */
+  const uint32_t bsd = get_service("bsd:u");
+  reply = call(bsd, BSD_SOCKET_CMD, k_udp_socket, sizeof(k_udp_socket), NULL);
+  CHECK(word(&reply, 0) == -1 && word(&reply, 1) == BSD_ENETDOWN_VALUE);
 
   reply = call(ldn, CMD_ATTACH_EVENT, NULL, 0, NULL);
   CHECK(reply.result == 0 && reply.copy_count == 1);
@@ -155,6 +238,7 @@ int main(void) {
 
   reply = call(ldn, CMD_GET_IPV4, NULL, 0, NULL);
   CHECK(reply.result == 0 && test_le32(reply.data) == info.nodes[0].ipv4);
+  udp_round_trip(bsd, info.nodes[0].ipv4);
 
   CHECK(simple(ldn, CMD_DESTROY_NETWORK) == 0 && state(ldn) == LDN_STATE_ACCESS_POINT);
   CHECK(simple(ldn, CMD_FINALIZE) == 0 && state(ldn) == LDN_STATE_NONE);
