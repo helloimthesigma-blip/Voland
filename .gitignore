@@ -40,3 +40,6 @@ BUGREPORT_*.md
 
 # Emscripten SDK installed by ./voland
 .emsdk/
+
+# companion/cert.mjs output (holds a private key)
+companion-tls/

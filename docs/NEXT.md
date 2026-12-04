@@ -184,9 +184,15 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
   docs/COMPANION_API.md): room codes on a server a player runs; the
   Play together tab creates or joins a room, and everyone in it connects
   to everyone (e2e/wireless-room.spec.ts: three pages, one code, a full
-  mesh). In memory, no dependencies; TLS via a proxy for now.
+  mesh). In memory, no dependencies.
+- **Cert utility** (2026-12-05, `companion/cert.mjs`): one command makes
+  a name-constrained CA (key discarded) and the server's certificate for
+  its LAN addresses, and prints each OS's trust steps; `server.mjs
+  --cert --key` serves HTTPS. Tested with Node's TLS and LibreSSL
+  (a rogue certificate from the same CA fails the constraints); not yet
+  with a browser trusting the CA (that needs the system trust store).
 - Next: a real two-machine test (needs a second machine with a game);
-  the companion's cert utility; ACNH local play (two ACNH tabs need more
+  ACNH local play (two ACNH tabs need more
   memory than the one-ACNH-run rule on the M1 allows).
 - DESIGN.md §20 already describes the design (LDN transport, room codes,
   signalling, optional TURN, the first-use disclosure).

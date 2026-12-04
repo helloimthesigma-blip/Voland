@@ -21,9 +21,19 @@ cross-origin isolated and may live on another origin than a LAN server.
 OPTIONS preflights answer 204.
 
 A page served over HTTPS can reach only an HTTPS server, or one on
-`localhost`. Put the server behind a TLS proxy, or serve Voland itself
-from the same machine. The cert utility DESIGN.md §20 describes is not
-built yet.
+`localhost`. For a server at a LAN address, the cert utility makes the
+certificates and prints how to trust them on each device:
+
+    node companion/cert.mjs [ADDRESS or HOSTNAME ...] [--out companion-tls]
+    node companion/server.mjs --host 0.0.0.0 --cert companion-tls/server.crt --key companion-tls/server.key
+
+With no names it uses the machine's LAN addresses. It writes `ca.crt`
+(every player's device trusts it once), `server.crt` and `server.key`.
+The CA's key is never written, and its name constraints admit only the
+names given, so the CA can vouch for this server and nothing else. The
+certificate lasts 397 days; after that, or for a new address, run it
+again (with `--force`) and trust the new `ca.crt`. A TLS proxy in front
+of the server works too.
 
 With `--token`, every request needs `Authorization: Bearer SECRET`,
 otherwise the answer is 401.

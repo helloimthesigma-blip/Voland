@@ -7,6 +7,10 @@
  * Node's standard library only; rooms live in memory.
  *
  *   node companion/server.mjs [--port 8787] [--host 127.0.0.1] [--token SECRET]
+ *                             [--cert server.crt --key server.key]
+ *
+ * --cert/--key serve HTTPS (companion/cert.mjs makes them for a LAN
+ * address); a Voland page reaches a plain-HTTP server on localhost only.
  *
  * API (docs/COMPANION_API.md), JSON over HTTP:
  *   POST /v1/rooms                          -> { room }          a new room code
@@ -17,7 +21,9 @@
  * Session metadata only: the server sees who signals whom, never game data
  * (that goes browser to browser).
  */
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createTlsServer } from "node:https";
 import { randomInt } from "node:crypto";
 
 const DEFAULT_PORT = 8787;
@@ -33,14 +39,17 @@ const ID_MAX = 64;
 const SWEEP_MS = 60_000;
 
 function parseArgs(argv) {
-  const opts = { port: DEFAULT_PORT, host: DEFAULT_HOST, token: "" };
+  const opts = { port: DEFAULT_PORT, host: DEFAULT_HOST, token: "", cert: "", key: "" };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i], next = () => argv[++i];
     if (a === "--port") opts.port = Number(next());
     else if (a === "--host") opts.host = next();
     else if (a === "--token") opts.token = next();
+    else if (a === "--cert") opts.cert = next();
+    else if (a === "--key") opts.key = next();
     else throw new Error(`unknown argument ${a}`);
   }
+  if (!opts.cert !== !opts.key) throw new Error("--cert and --key go together");
   return opts;
 }
 
@@ -169,12 +178,15 @@ const isMain = process.argv[1] && import.meta.url === new URL(`file://${process.
 if (isMain) {
   const opts = parseArgs(process.argv.slice(2));
   const { handle } = createCompanion({ token: opts.token });
-  createServer((req, res) => {
+  const listener = (req, res) => {
     handle(req, res).catch(() => {
       if (!res.headersSent) res.writeHead(500);
       res.end();
     });
-  }).listen(opts.port, opts.host, () => {
-    console.log(`Voland companion server on http://${opts.host}:${opts.port}${opts.token ? " (token required)" : ""}`);
+  };
+  const tls = opts.cert ? { cert: readFileSync(opts.cert), key: readFileSync(opts.key) } : null;
+  (tls ? createTlsServer(tls, listener) : createServer(listener)).listen(opts.port, opts.host, () => {
+    const scheme = tls ? "https" : "http";
+    console.log(`Voland companion server on ${scheme}://${opts.host}:${opts.port}${opts.token ? " (token required)" : ""}`);
   });
 }
