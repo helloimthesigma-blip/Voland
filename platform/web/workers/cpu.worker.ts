@@ -1290,13 +1290,15 @@ async function loadState(id: string): Promise<CPUToMainMessage> {
     log("info", `save state loaded in ${((performance.now() - started) / 1000).toFixed(1)} s`);
     if (code !== CoreResult.Ok) log("warn", `save state: ${coreErrorMessage()}`);
     if (!running) startRunning(); /* e.g. back from a crash */
-    else if (!paused) scheduleBurst();
     return { type: "state-loaded", ok: true, error: "" };
   } catch (e) {
     return { type: "state-loaded", ok: false, error: e instanceof Error ? e.message : String(e) };
   } finally {
     file?.close();
     stateBusy = false;
+    /* Bursts stood still while the load was busy (runBurst): a refused or
+     * failed load resumes the game as it was, as a loaded one does. */
+    if (running && !paused) scheduleBurst();
   }
 }
 
