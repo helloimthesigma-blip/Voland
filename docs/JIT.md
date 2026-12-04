@@ -1311,12 +1311,17 @@ dispatch only for what does not structure (irreducible flow, return
 sites). This differs from the acyclic regions tried on 2026-11-10 (see
 "Guest registers"), which dropped loops from regions and paid in
 transitions: here the loops stay inside the region. Expected effects:
-back edges become direct branches; liveness
-follows the real control flow, so V8 can keep more in registers and
-the lazy-flags idea works without its cost. The interpreter stays the
-reference: `jit_diff_test` checks every compiled block against it.
+back edges become direct branches, and values live only in the blocks
+that need them, not across the whole region.
 
-Not measured yet. A first step would emit structured code only for
-regions whose blocks form a single natural loop (the hot inner loops),
-behind an environment switch, and compare `tools/jit-bench.mjs` and
-the three games above.
+How much that buys is doubtful, which is why this is not started. The
+ALU loop in `jit-bench.mjs` runs at ~0.9 ns per iteration of ten guest
+instructions with its back edge through the `br_table`, so the jump
+itself is cheap. Inside a hot loop, structuring changes no liveness:
+the loop is the region. And the lazy-flags operands are needed in a
+loop whose accesses may exit, however it is structured. The gain
+would come from regions with cold code around their loops.
+
+Not measured. A first step would structure only regions with one loop
+and code before or after it, behind an environment switch, and compare
+`tools/jit-bench.mjs` and the three games above.
