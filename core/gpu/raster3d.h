@@ -252,6 +252,7 @@ typedef struct Raster3d_Gpu_Stats {
   uint64_t fast_index_draws;   /* of those, the indices past the first batch taken by range alone */
   uint64_t cbuf_read_bytes, cbuf_texture_slot_bytes; /* constant buffers read per draw (env_setup); of those, the bindless texture slot */
   uint64_t cbuf_held_bytes; /* bytes a draw found already read this submission (not read again) */
+  uint64_t globals_held_bytes; /* storage-buffer bytes likewise (gpu_copy_globals) */
   /* Texture bindings by how they are filtered: the device's sampler, or the
    * shader's taps because the sample is integer, a cube, padded, the
    * format unfilterable, or a wrap mode beyond the sampler's. */

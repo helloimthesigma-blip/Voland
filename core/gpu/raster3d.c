@@ -2089,17 +2089,29 @@ typedef struct Cbuf_Held {
   uint64_t reads; /* reads into this slot so far: its bytes are unchanged while this is */
 } Cbuf_Held;
 static Cbuf_Held g_cbuf_held[2][SM_CBUF_SLOTS];
+/* The same for the storage buffers a draw copies into the pool
+ * (gpu_copy_globals), one per pool key from GPU_POOL_KEY_VS_GLOBALS on:
+ * the bytes of `va`, `size` long, as read in `submission`. Tears of the
+ * Kingdom's cave copied ~3.5 GB of them per 600k draws, 99.6% read
+ * already in the same submission. */
+#define GLOBALS_HELD (2u * RASTER_GPU_POOL_GLOBALS)
+static Cbuf_Held g_globals_held[GLOBALS_HELD];
 
-static void cbuf_held_reset(void) { memset(g_cbuf_held, 0, sizeof(g_cbuf_held)); }
+static void cbuf_held_reset(void) {
+  memset(g_cbuf_held, 0, sizeof(g_cbuf_held));
+  memset(g_globals_held, 0, sizeof(g_globals_held));
+}
+
+static void held_drop(Cbuf_Held *h, uint64_t va, uint64_t size) {
+  const uint64_t held = __atomic_load_n(&h->va, __ATOMIC_RELAXED);
+  if (held && va < held + h->size && held < va + size) __atomic_store_n(&h->va, 0u, __ATOMIC_RELAXED);
+}
 
 void raster3d_note_gpu_write(Raster3d *r, uint64_t va, uint64_t size) {
   (void)r;
   for (uint32_t stage = 0; stage < 2u; stage++)
-    for (uint32_t slot = 0; slot < SM_CBUF_SLOTS; slot++) {
-      Cbuf_Held *h = &g_cbuf_held[stage][slot];
-      const uint64_t held = __atomic_load_n(&h->va, __ATOMIC_RELAXED);
-      if (held && va < held + h->size && held < va + size) __atomic_store_n(&h->va, 0u, __ATOMIC_RELAXED);
-    }
+    for (uint32_t slot = 0; slot < SM_CBUF_SLOTS; slot++) held_drop(&g_cbuf_held[stage][slot], va, size);
+  for (uint32_t i = 0; i < GLOBALS_HELD; i++) held_drop(&g_globals_held[i], va, size);
 }
 
 static void env_setup(Draw_Context *ctx, uint32_t stage, const Sm_Program *program, const Raster3d_Bindings *b,
@@ -5493,10 +5505,26 @@ static void gpu_copy_globals(Draw_Context *ctx, uint32_t *data, uint32_t *scratc
     at[1] = (uint32_t)(base[k] >> 32);
     at[2] = size[k];
     const uint32_t n = (size[k] + 3u) / 4u + 1u;
+    Raster3d *r = ctx->r;
+    Cbuf_Held *held = &g_globals_held[key + k - GPU_POOL_KEY_VS_GLOBALS];
+    /* Read already this submission, and the key's chunk still from that read. */
+    if (__atomic_load_n(&held->va, __ATOMIC_RELAXED) == base[k] && held->size == size[k] &&
+        held->submission == r->submission && r->gpu_pool_last[key + k].source == held->reads + 1u &&
+        r->gpu_pool_last[key + k].epoch == r->gpu_pool_epoch && r->gpu_pool_last[key + k].words == n) {
+      r->gpu_stats.globals_held_bytes += size[k];
+      at[3] = r->gpu_pool_last[key + k].at * 4u;
+      continue;
+    }
+    __atomic_store_n(&held->va, 0u, __ATOMIC_RELAXED);
+    held->reads++;
     memset(scratch, 0, (size_t)n * 4u);
     if (!ctx->mem->read(ctx->mem->user, base[k], scratch, size[k]))
       memset(scratch, 0, (size_t)n * 4u); /* unreadable: the loads read zeros */
-    at[3] = gpu_pool_put(ctx->r, key + k, scratch, n) * 4u;
+    at[3] = gpu_pool_put(r, key + k, scratch, n) * 4u;
+    r->gpu_pool_last[key + k].source = held->reads + 1u;
+    held->size = size[k];
+    held->submission = r->submission;
+    __atomic_store_n(&held->va, base[k], __ATOMIC_RELAXED);
   }
 }
 

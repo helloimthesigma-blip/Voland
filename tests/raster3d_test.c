@@ -1299,6 +1299,15 @@ static uint32_t pooled_cbuf_word(uint32_t slot, uint32_t offset) {
   return word;
 }
 
+/* Float `index` of the pixel stage's first storage buffer, as pooled. */
+static float pooled_ps_global(uint32_t index) {
+  uint32_t desc[WGSL_GLOBAL_WORDS];
+  float value = 0.0f;
+  memcpy(desc, g_seen_data + 4u * WGSL_DRAW_PS_GLOBALS, sizeof(desc));
+  if (desc[3] + 4u * (index + 1u) <= GPU_POOL_BYTES) memcpy(&value, g_seen_pool + desc[3] + 4u * index, sizeof(value));
+  return value;
+}
+
 /* One culled-state triangle in GPU mode; what the stream carries. */
 static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_t topology, uint32_t count);
 static Seen_Draw gpu_draw_once(Raster3d *r, uint32_t front_face_reg) {
@@ -2146,6 +2155,19 @@ static void test_gpu_vertex_stage(Raster3d *r) {
   put32(CBUF + SSBO_DESC, (uint32_t)SSBO);
   g_twice_noted = false;
   g_twice_word = 0;
+  /* Storage buffers likewise: held within a submission, read again after
+   * a GPU-side write to them. */
+  g_twice_poke = SSBO + 4u;
+  const Seen_Draw global_held = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(global_held.count == 2u && pooled_ps_global(1u) == 0.5f, "storage buffer held within a submission (%.2f)",
+        pooled_ps_global(1u));
+  putf(SSBO + 4u, 0.5f);
+  g_twice_noted = true;
+  const Seen_Draw global_noted = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(global_noted.count == 2u && pooled_ps_global(1u) == 7.0f,
+        "storage buffer read again after a GPU-side write (%.2f)", pooled_ps_global(1u));
+  putf(SSBO + 4u, 0.5f);
+  g_twice_noted = false;
   g_twice_poke = 0;
   g_draw_twice = false;
   const float changed = 0.75f;

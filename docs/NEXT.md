@@ -515,3 +515,16 @@ What the GPU thread spends its time on now: `run_draw` itself ~12%,
 batches), `vpool_window` ~4%. Gerudo is not a good A/B spot: identical
 runs land at ~4-5 or ~7.5-9 fps for no reason found yet (weather is
 fixed in the save; no competing load). Rito is steadier.
+
+**2026-12-05 (M1): storage buffers held per submission.** Counted in the
+native cave bench (599k draws): the draws' storage-buffer copies into
+the pool (`gpu_copy_globals`) moved 3.49 GB, ~59 KB each, and 99.6% of
+them re-read a buffer already read in the same submission. They are now
+held like constant buffers: each buffer's pool chunk is reused within a
+submission until a GPU-side write touches it. Natively the GPU thread
+did not change (3.45 us a draw both ways: on the M1 those copies stay
+in cache). In the browser cave (3 alternating pairs, the owner's load
+on): GPU thread busy 45/45/46% against 48/47/46%, fps 10.22/10.48/10.41
+against 10.14/10.46/10.20 - the cave is bound by the guest. The vertex
+pool's page checks are the next such cost: 633k page reads (2.6 GB
+copied and hashed) in the same window found 3.6k changed pages.
