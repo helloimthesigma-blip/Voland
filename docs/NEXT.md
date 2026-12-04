@@ -526,5 +526,10 @@ did not change (3.45 us a draw both ways: on the M1 those copies stay
 in cache). In the browser cave (3 alternating pairs, the owner's load
 on): GPU thread busy 45/45/46% against 48/47/46%, fps 10.22/10.48/10.41
 against 10.14/10.46/10.20 - the cave is bound by the guest. The vertex
-pool's page checks are the next such cost: 633k page reads (2.6 GB
-copied and hashed) in the same window found 3.6k changed pages.
+pool's page checks looked like the next such cost: 633k page reads (2.6
+GB copied and hashed) in the same window found 3.6k changed pages. Upper
+bound measured, no gain: a throwaway build that re-checked each page
+only every eighth submission (stale vertices allowed) ran Rito at
+10.95/11.29/11.20 fps, GPU thread 65/66/65% busy, against 10.71/11.64/
+10.91 and 65/68/65% (3 alternating pairs, the owner's load on). Not
+worth building.
