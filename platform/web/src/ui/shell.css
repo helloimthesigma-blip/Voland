@@ -489,3 +489,29 @@
 
 .voland-bindings-row.held { background: rgba(143, 168, 255, 0.18); border-radius: 6px; }
 .voland-bindings-row.held > span:first-child { color: #e6e6ea; }
+
+/* Play together: a code and its Copy button side by side. */
+.voland-wireless-code {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+}
+.voland-wireless-code textarea {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+.voland-wireless-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+}
+.voland-wireless-field textarea, [data-testid="wireless-servers"] {
+  width: 100%;
+  box-sizing: border-box;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+}

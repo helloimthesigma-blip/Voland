@@ -4,7 +4,7 @@
  * SolidJS shell mounted once the boot sequence reports all workers ready.
  * One column: the screen, the running game's controls under it, then one
  * row of tabs - Games (library, load buttons, Voland folder), Saves, Mods,
- * Controls, Settings (with the rarely needed SD card, system files, event
+ * Controls, Play together (wireless play), Settings (with the rarely needed SD card, system files, event
  * log and machine facts under Advanced). Only the chosen tab shows; the
  * others stay mounted so their state survives switching. A visit starts
  * on Games.
@@ -23,6 +23,8 @@ import DockedSetting from "./DockedSetting";
 import FrameSkipSetting from "./FrameSkipSetting";
 import ThreadsSetting from "./ThreadsSetting";
 import AutoStateSetting from "./AutoStateSetting";
+import WirelessPanel from "./WirelessPanel";
+import type { WirelessLink } from "../net/wireless";
 import { inLauncherFrame, openInBlankTab } from "../blank-launch";
 
 interface AppProps {
@@ -38,6 +40,7 @@ interface AppProps {
   readonly setDocked: (docked: boolean) => void;
   readonly setHostCores: (cores: number) => void;
   readonly respondText:  (text: string, accepted: boolean) => void;
+  readonly wireless:     WirelessLink | null;
 }
 
 const PAGE_STARTED = Date.now();
@@ -47,6 +50,7 @@ const TABS = [
   { id: "saves", label: "Saves" },
   { id: "mods", label: "Mods" },
   { id: "controls", label: "Controls" },
+  { id: "wireless", label: "Play together" },
   { id: "settings", label: "Settings" },
 ] as const;
 type TabId = (typeof TABS)[number]["id"];
@@ -118,6 +122,7 @@ function App(props: AppProps) {
           {pane("saves", <section class="voland-panel"><SavesPanel shown={() => tab() === "saves"} /></section>)}
           {pane("mods", <section class="voland-panel"><ModsPanel /></section>)}
           {pane("controls", <section class="voland-panel"><ControlsLegend /></section>)}
+          {pane("wireless", <section class="voland-panel"><WirelessPanel link={props.wireless} /></section>)}
           {pane("settings", (
             <div class="voland-tab-stack">
               <section class="voland-panel">

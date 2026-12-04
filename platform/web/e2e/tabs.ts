@@ -1,7 +1,7 @@
 import type { Page } from "@playwright/test";
 
 /** The shell shows one tab at a time under the game; open the one a test works in. */
-export async function openTab(page: Page, id: "games" | "saves" | "mods" | "controls" | "settings"): Promise<void> {
+export async function openTab(page: Page, id: "games" | "saves" | "mods" | "controls" | "wireless" | "settings"): Promise<void> {
   await page.getByTestId(`tab-${id}`).click({ timeout: 20_000 });
 }
 

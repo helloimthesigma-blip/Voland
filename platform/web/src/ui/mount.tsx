@@ -5,6 +5,7 @@
  */
 import { render } from "solid-js/web";
 import type { GameLoadOutcome, SdImportOutcome, SystemFilesApi } from "@bindings/load";
+import type { WirelessLink } from "../net/wireless";
 import App from "./App";
 import "./shell.css";
 
@@ -21,6 +22,7 @@ export interface MountOptions {
   readonly setDocked: (docked: boolean) => void;
   readonly setHostCores: (cores: number) => void;
   readonly respondText:  (text: string, accepted: boolean) => void;
+  readonly wireless:     WirelessLink | null;
 }
 
 /** The display canvas (transferred to the GPU worker as an
@@ -64,7 +66,7 @@ export function mountShell(options: MountOptions): void {
   const root = document.getElementById("app-root");
   if (!root) throw new Error("mountShell: #app-root missing from index.html");
 
-  render(() => <App adapterLabel={options.adapterLabel} cpuBackend={options.cpuBackend} guestRamMiB={options.guestRamMiB} loadGame={options.loadGame} addToSdCard={options.addToSdCard} clearSdCard={options.clearSdCard} systemFiles={options.systemFiles} setPaused={options.setPaused} setFrameSkip={options.setFrameSkip} setDocked={options.setDocked} setHostCores={options.setHostCores} respondText={options.respondText} />, root);
+  render(() => <App adapterLabel={options.adapterLabel} cpuBackend={options.cpuBackend} guestRamMiB={options.guestRamMiB} loadGame={options.loadGame} addToSdCard={options.addToSdCard} clearSdCard={options.clearSdCard} systemFiles={options.systemFiles} setPaused={options.setPaused} setFrameSkip={options.setFrameSkip} setDocked={options.setDocked} setHostCores={options.setHostCores} respondText={options.respondText} wireless={options.wireless} />, root);
 
   attachCanvasToScreen();
 

@@ -156,11 +156,18 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
   socket calls and the emulator's device updates, not only from ldn:
   calls; and a console must not hear its own broadcasts - with them the
   host dropped the guest after ~30 s.
-- Next: a room across machines. Signalling there needs a path the user
-  chooses (copy-paste of offer and answer for two players, or a
-  self-hosted server); a lobby UI instead of the URL parameter; TURN for
-  symmetric NAT; the first-use disclosure (DESIGN.md §20). Then other
-  wireless games (SSBU, ACNH local play).
+- **Play together tab** (2026-12-04, `src/ui/WirelessPanel.tsx`): across
+  machines with no server - the host makes an invitation code per player,
+  the player answers with a reply code, the host enters it (codes:
+  deflated, base64url session descriptions with their ICE candidates,
+  `src/net/wireless-codes.ts`). The host relays between its guests, so
+  three or more players form a star. The tab states what connecting
+  exposes (IP addresses; the other game's wireless messages). STUN/TURN
+  servers are the player's own (none by default: same network or public
+  IPv6 only). e2e/wireless.spec.ts connects two pages through the codes.
+- Next: a real two-machine test (needs a second machine with the game);
+  a room-code companion server (DESIGN.md §20, user-hosted) for more
+  than a few players; then other wireless games (SSBU, ACNH local play).
 - DESIGN.md §20 already describes the design (LDN transport, room codes,
   signalling, optional TURN, the first-use disclosure).
 

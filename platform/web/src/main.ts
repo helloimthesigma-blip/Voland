@@ -35,7 +35,9 @@ import { setAudioMuted, startAudioOutput } from "./audio/audio-output";
 import { startInputLoop } from "./input/input-loop";
 import { getBindings } from "./input/bindings-store";
 import { appendLogLine, setStatus } from "./log";
-import { startWireless } from "./net/wireless.ts";
+import { createWirelessLink } from "./net/wireless.ts";
+import type { WirelessLink } from "./net/wireless.ts";
+import { readIceServers } from "./net/ice-servers.ts";
 
 /**
  * Total shared linear memory: guest RAM + every layout.h region +
@@ -184,6 +186,7 @@ interface BootResult {
   readonly setHostCores: (cores: number) => void;
   readonly setPaused:    (paused: boolean) => void;
   readonly respondText:  (text: string, accepted: boolean) => void;
+  readonly wireless:     WirelessLink | null;
 }
 
 async function boot(): Promise<BootResult | null> {
@@ -595,12 +598,15 @@ async function boot(): Promise<BootResult | null> {
     });
   }
 
-  /* Wireless play (§20): ?wireless=ROOM joins this tab to the room's
-   * other tabs; messages cross the core through the network region. */
+  /* Wireless play (§20): the "Play together" tab's link to other players;
+   * ?wireless=ROOM also joins this tab to the room's other tabs. Messages
+   * cross the core through the network region. */
+  const wireless = inputLayout
+    ? createWirelessLink({ buffer: memory.buffer, regionBase: toByteOffset(inputLayout.networkRegionBase),
+                           iceServers: readIceServers })
+    : null;
   const wirelessRoom = new URLSearchParams(location.search).get("wireless");
-  if (inputLayout && wirelessRoom) {
-    startWireless({ buffer: memory.buffer, regionBase: toByteOffset(inputLayout.networkRegionBase), room: wirelessRoom });
-  }
+  if (wireless && wirelessRoom) wireless.joinLocalRoom(wirelessRoom);
 
   /* rAF stops in hidden tabs, freezing input writes (§18); auto-pause
    * keeps the policy explicit instead of leaving it as a silent symptom. */
@@ -756,6 +762,7 @@ async function boot(): Promise<BootResult | null> {
     setDocked,
     setHostCores,
     respondText,
+    wireless,
   };
 }
 
