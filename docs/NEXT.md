@@ -84,8 +84,13 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
 - Black/yellow shards around the player's kart during some item/boost
   effects (reproducible in serial runs mid race 2).
 - Occasional black blocky tiles over the track (seen in multicore runs).
-- Environment reflections: MK8DX compresses its env cubemap to BC3 on the
-  GPU (RGBA32UI targets sampled as BC3); not supported yet.
+- Environment reflections: MK8DX was thought to compress its env cubemap
+  to BC3 on the GPU (RGBA32UI targets sampled as BC3). Checked 2026-12-04
+  (M1, Mario Kart Stadium race, a log of every block-compressed texture
+  bound over a render target's bytes): none in the whole race, while 108
+  RGBA32UI 4x1 targets lived; reflections look right. Not a known bug now.
+  A texture at another GPU address mapping the same memory would not show
+  in that check.
 
 ## 2. Online play
 
