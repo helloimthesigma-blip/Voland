@@ -169,8 +169,19 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
   crashed (svcBreak) because it opens an offline web page first and the
   web applets answered with nothing; they now close at once with a
   proper reply (am.c web_closed), and SSBU reaches its Rooms List
-  ("Create a Room", scanning). News no longer crashes it either. A
-  two-tab SSBU session is still to do.
+  ("Create a Room", scanning). News no longer crashes it either.
+  Two tabs (2026-12-04): the guest sees the host's room and joins
+  (ldn Connect, UDP :12345 like MK8DX, packets both ways with both
+  sides' sequence numbers advancing, none lost), shows "Waiting for a
+  response from the host...", and ~25 s later closes its socket,
+  Disconnects and says "Unable to join room". The host meanwhile sits at
+  its first-time "Vote for the stage you want to play." prompt (or the
+  stage select after it) and never shows the guest; joining 8 s or 40 s
+  after the room appeared made no difference. So the game-level join
+  is refused, not lost. Not tried yet: the host waiting in another
+  screen; per-node details SSBU may check (MAC addresses - ours are
+  02:00:00:00:00:NN - and the node list's other fields); what a
+  real console's NetworkInfo carries.
 - Next: a real two-machine test (needs a second machine with the game);
   a room-code companion server (DESIGN.md §20, user-hosted) for more
   than a few players; then other wireless games (SSBU, ACNH local play).
