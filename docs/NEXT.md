@@ -132,8 +132,19 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
   had just made, with 11 it stays. The offline sockets still answer
   ENETDOWN as FreeBSD's 50 (Linux: 100) - check with the suite before
   changing it, every title sees it at boot.
-- Nothing on the web side yet (no WebRTC): datagrams for other consoles
-  wait in bsd_udp's outbound queue for a transport.
+- `core/hle/services/network/ldn_net.c` (2026-12-04): the messages that
+  make several emulators one network (advertise, join, node list,
+  reject, leave, data), transport-neutral; `network_link_take` /
+  `network_link_deliver` are where a transport plugs in. Scan lists
+  advertised networks, Connect joins (taking the lowest free node from
+  the latest advertisement, since Connect cannot wait for the host:
+  the host's node list confirms it or a REJECT drops it).
+  tests/ldn_net_test.c: three consoles through an in-test transport.
+- Nothing on the web side yet (no WebRTC). Next: a network region in
+  the layout (a message ring each way, rule 6), drained by
+  network_pump; then a worker with one RTCDataChannel per other
+  console, and BroadcastChannel signalling for two tabs on one machine.
+  Each tab needs its own console id (network_set_console_id).
 - DESIGN.md §20 already describes the design (LDN transport, room codes,
   signalling, optional TURN, the first-use disclosure).
 

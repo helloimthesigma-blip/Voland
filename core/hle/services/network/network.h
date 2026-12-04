@@ -34,6 +34,7 @@
 #define NIFM_RESULT_NOT_CONNECTED ((300u << 9) | NIFM_MODULE)
 #define BSD_ENETDOWN 50
 #define BSD_ERRNO_NONE 0u
+#define NETWORK_DEFAULT_CONSOLE_ID 1u
 
 typedef struct Network_State {
   Service_Interface bsd;
@@ -49,6 +50,19 @@ typedef struct Network_State {
 } Network_State;
 
 void network_init(Network_State *state);
+
+/* Names this console to the others in wireless play (each browser tab
+ * picks its own; network_init's default is the same everywhere). */
+void network_set_console_id(Network_State *state, uint64_t console_id);
+
+/* Wireless-play traffic: before each ldn:/bsd: command, the console's
+ * own work (advertising, its sockets' datagrams for other consoles into
+ * messages). A transport moves the messages: link_take hands out the
+ * oldest for `*to` (an IPv4 on the network, or LDN_NET_TO_ALL; 0: none
+ * left), link_deliver takes one from another console. */
+void network_pump(Network_State *state, uint64_t now);
+uint32_t network_link_take(Network_State *state, uint32_t *to, void *out, uint32_t capacity);
+void network_link_deliver(Network_State *state, const void *message, uint32_t bytes, uint64_t now);
 Error network_register(Network_State *state, SM_Registry *registry);
 
 #endif /* SWITCH_HLE_SERVICES_NETWORK_NETWORK_H */

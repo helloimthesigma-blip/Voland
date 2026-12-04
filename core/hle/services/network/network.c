@@ -1,5 +1,6 @@
 #include "hle/services/network/network.h"
 
+#include "hle/kernel/scheduler.h"
 #include "hle/services/service_util.h"
 
 #define BSD_FIRST_SOCKET_CALL 2u
@@ -69,7 +70,8 @@ static HLE_ServiceResult reply(IPC_Response *res, int32_t ret, uint32_t err) {
 
 /* The request's first raw word as a descriptor: a wireless-play socket's,
  * or -1. */
-static int32_t udp_fd(Service_Object *self, const IPC_Request *req) {
+static int32_t udp_fd(HLE_Context *c, Service_Object *self, const IPC_Request *req) {
+  network_pump(state_of(self), c->scheduler ? c->scheduler->ticks : 0u);
   uint32_t fd = 0;
   if (!error_is_ok(ipc_request_read_u32(req, 0, &fd))) return -1;
   return bsd_udp_is_socket(&state_of(self)->udp, (int32_t)fd) ? (int32_t)fd : -1;
@@ -109,7 +111,7 @@ static HLE_ServiceResult cmd_bsd_socket(HLE_Context *c, Service_Object *self, co
 }
 
 static HLE_ServiceResult cmd_bsd_bind(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
-  const int32_t fd = udp_fd(self, req);
+  const int32_t fd = udp_fd(c, self, req);
   if (fd < 0) return cmd_socket_call(c, self, req, res);
   uint32_t ip = 0, err = 0;
   uint16_t port = 0;
@@ -119,7 +121,7 @@ static HLE_ServiceResult cmd_bsd_bind(HLE_Context *c, Service_Object *self, cons
 
 static HLE_ServiceResult cmd_bsd_connect(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                          IPC_Response *res) {
-  const int32_t fd = udp_fd(self, req);
+  const int32_t fd = udp_fd(c, self, req);
   if (fd < 0) return cmd_socket_call(c, self, req, res);
   uint32_t ip = 0, err = 0;
   uint16_t port = 0;
@@ -130,7 +132,7 @@ static HLE_ServiceResult cmd_bsd_connect(HLE_Context *c, Service_Object *self, c
 static HLE_ServiceResult send_common(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res,
                                      bool to) {
   Network_State *s = state_of(self);
-  const int32_t fd = udp_fd(self, req);
+  const int32_t fd = udp_fd(c, self, req);
   if (fd < 0) return cmd_socket_call(c, self, req, res);
   uint32_t own = 0, mask = 0, dst = 0, err = 0;
   uint16_t port = 0;
@@ -155,7 +157,7 @@ static HLE_ServiceResult cmd_bsd_send_to(HLE_Context *c, Service_Object *self, c
 
 static HLE_ServiceResult receive_common(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                         IPC_Response *res, bool from) {
-  const int32_t fd = udp_fd(self, req);
+  const int32_t fd = udp_fd(c, self, req);
   if (fd < 0) return cmd_socket_call(c, self, req, res);
   uint32_t flags = 0, src = 0, err = 0;
   uint16_t port = 0;
@@ -185,6 +187,7 @@ static HLE_ServiceResult cmd_bsd_recv_from(HLE_Context *c, Service_Object *self,
  * not (a poll with a timeout returns at once, like one that timed out). */
 static HLE_ServiceResult cmd_bsd_poll(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                       IPC_Response *res) {
+  network_pump(state_of(self), c->scheduler ? c->scheduler->ticks : 0u);
   const Bsd_Udp *u = &state_of(self)->udp;
   struct { int32_t fd; int16_t events, revents; } fds[BSD_POLL_MAX];
   const uint64_t bytes = service_read_in(c, req, 0, fds, sizeof(fds));
@@ -210,7 +213,7 @@ static HLE_ServiceResult cmd_bsd_poll(HLE_Context *c, Service_Object *self, cons
 static HLE_ServiceResult cmd_bsd_fcntl(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                        IPC_Response *res) {
   Bsd_Udp *u = &state_of(self)->udp;
-  const int32_t fd = udp_fd(self, req);
+  const int32_t fd = udp_fd(c, self, req);
   if (fd < 0) return cmd_socket_call(c, self, req, res);
   uint32_t command = 0, arg = 0;
   (void)ipc_request_read_u32(req, 4, &command);
@@ -222,7 +225,7 @@ static HLE_ServiceResult cmd_bsd_fcntl(HLE_Context *c, Service_Object *self, con
 
 static HLE_ServiceResult cmd_bsd_set_sock_opt(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                               IPC_Response *res) {
-  const int32_t fd = udp_fd(self, req);
+  const int32_t fd = udp_fd(c, self, req);
   if (fd < 0) return cmd_socket_call(c, self, req, res);
   uint32_t level = 0, name = 0, value = 0;
   (void)ipc_request_read_u32(req, 4, &level);
@@ -234,7 +237,7 @@ static HLE_ServiceResult cmd_bsd_set_sock_opt(HLE_Context *c, Service_Object *se
 
 static HLE_ServiceResult cmd_bsd_get_sock_opt(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                               IPC_Response *res) {
-  const int32_t fd = udp_fd(self, req);
+  const int32_t fd = udp_fd(c, self, req);
   if (fd < 0) return cmd_socket_call(c, self, req, res);
   const uint32_t value = 0;
   (void)service_write_out(c, req, 0, &value, sizeof(value));
@@ -246,7 +249,7 @@ static HLE_ServiceResult cmd_bsd_get_sock_opt(HLE_Context *c, Service_Object *se
 /* Bound to INADDR_ANY (the sockets bind no address of their own). */
 static HLE_ServiceResult cmd_bsd_get_sock_name(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                                IPC_Response *res) {
-  const int32_t fd = udp_fd(self, req);
+  const int32_t fd = udp_fd(c, self, req);
   if (fd < 0) return cmd_socket_call(c, self, req, res);
   write_sockaddr(c, req, 0, 0, bsd_udp_port(&state_of(self)->udp, fd));
   (void)reply(res, 0, 0);
@@ -256,7 +259,7 @@ static HLE_ServiceResult cmd_bsd_get_sock_name(HLE_Context *c, Service_Object *s
 
 static HLE_ServiceResult cmd_bsd_close(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                        IPC_Response *res) {
-  const int32_t fd = udp_fd(self, req);
+  const int32_t fd = udp_fd(c, self, req);
   if (fd < 0) return cmd_socket_call(c, self, req, res);
   uint32_t err = 0;
   return reply(res, bsd_udp_close(&state_of(self)->udp, fd, &err), err);
@@ -452,6 +455,67 @@ static const Service_Command k_ssl_connection_commands[] = {
     {14, cmd_not_connected, "Poll"},
 };
 
+/* ------------------------------------------------------------------ */
+/* Wireless-play traffic.                                              */
+/* ------------------------------------------------------------------ */
+
+typedef struct Data_Header {
+  uint32_t src_ip, dst_ip;
+  uint16_t src_port, dst_port, length, pad;
+} Data_Header;
+_Static_assert(sizeof(Data_Header) == LDN_NET_DATA_HEADER_BYTES, "DATA header");
+
+void network_pump(Network_State *s, uint64_t now) {
+  ldn_net_tick(&s->ldn.net, now);
+  uint32_t own = 0, mask = 0;
+  const bool in_network = ldn_address(&s->ldn, &own, &mask);
+  static uint8_t body[LDN_NET_DATA_HEADER_BYTES + BSD_UDP_PAYLOAD_MAX];
+  Bsd_Datagram d;
+  while (bsd_udp_take_outbound(&s->udp, &d)) {
+    if (!in_network) continue; /* the network went away: nobody to send to */
+    const Data_Header h = {d.src_ip, d.dst_ip, d.src_port, d.dst_port, d.length, 0};
+    memcpy(body, &h, sizeof(h));
+    memcpy(body + sizeof(h), d.data, d.length);
+    const bool broadcast = d.dst_ip == BSD_IPV4_BROADCAST || d.dst_ip == (own | ~mask);
+    (void)ldn_net_send(&s->ldn.net, broadcast ? LDN_NET_TO_ALL : d.dst_ip, LDN_MSG_DATA, body,
+                       (uint32_t)sizeof(h) + d.length);
+  }
+}
+
+static void pump_callback(void *user, uint64_t now) { network_pump((Network_State *)user, now); }
+
+uint32_t network_link_take(Network_State *s, uint32_t *to, void *out, uint32_t capacity) {
+  return ldn_net_take(&s->ldn.net, to, out, capacity);
+}
+
+/* DATA goes to this console's socket on its port, if it is still in the
+ * network and the datagram is for it; the rest is ldn_net's. */
+void network_link_deliver(Network_State *s, const void *message, uint32_t bytes, uint64_t now) {
+  const uint8_t *m = message;
+  if (bytes < LDN_NET_HEADER_BYTES || m[0] != LDN_MSG_DATA) {
+    ldn_net_receive(&s->ldn.net, message, bytes, now);
+    return;
+  }
+  uint32_t own = 0, mask = 0;
+  Data_Header h;
+  if (bytes < LDN_NET_HEADER_BYTES + sizeof(h) || !ldn_address(&s->ldn, &own, &mask)) return;
+  memcpy(&h, m + LDN_NET_HEADER_BYTES, sizeof(h));
+  const bool broadcast = h.dst_ip == BSD_IPV4_BROADCAST || h.dst_ip == (own | ~mask);
+  if ((h.dst_ip != own && !broadcast) || h.length > BSD_UDP_PAYLOAD_MAX ||
+      bytes < LDN_NET_HEADER_BYTES + sizeof(h) + h.length)
+    return;
+  static Bsd_Datagram d;
+  d.src_ip = h.src_ip;
+  d.dst_ip = h.dst_ip;
+  d.src_port = h.src_port;
+  d.dst_port = h.dst_port;
+  d.length = h.length;
+  memcpy(d.data, m + LDN_NET_HEADER_BYTES + sizeof(h), h.length);
+  (void)bsd_udp_deliver(&s->udp, &d);
+}
+
+void network_set_console_id(Network_State *s, uint64_t console_id) { s->ldn.net.console_id = console_id; }
+
 void network_init(Network_State *s) {
   memset(s, 0, sizeof(*s));
   s->bsd = SERVICE_INTERFACE("bsd:u", k_bsd_commands, 0, s);
@@ -461,7 +525,9 @@ void network_init(Network_State *s) {
   s->ssl = SERVICE_INTERFACE("ssl", k_ssl_commands, 0, s);
   s->ssl_context = SERVICE_INTERFACE("ISslContext", k_ssl_context_commands, 0, s);
   s->ssl_connection = SERVICE_INTERFACE("ISslConnection", k_ssl_connection_commands, 0, s);
-  ldn_init(&s->ldn);
+  ldn_init(&s->ldn, NETWORK_DEFAULT_CONSOLE_ID);
+  s->ldn.pump = pump_callback;
+  s->ldn.pump_user = s;
   bsd_udp_init(&s->udp);
 }
 

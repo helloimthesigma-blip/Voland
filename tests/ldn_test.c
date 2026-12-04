@@ -191,7 +191,19 @@ int main(void) {
   memset(scan_args, 0, sizeof(scan_args));
   reply = call(ldn, CMD_SCAN, scan_args, sizeof(scan_args), NULL);
   CHECK(reply.result == 0 && test_le32(reply.data) == 0);
-  CHECK(simple(ldn, CMD_CONNECT) == LDN_RESULT_CONNECTION_FAILED);
+  /* Connect to a network nobody advertised: SecurityConfig, UserConfig,
+   * version, option; the NetworkInfo in a buffer. */
+  uint8_t connect_args[0x7C];
+  memset(connect_args, 0, sizeof(connect_args));
+  const uint64_t unknown_gva = g_emu.process.main_thread_stack.base + 0x4000;
+  static const Ldn_Network_Info k_unknown;
+  CHECK_OK(vmm_write_block(g_emu.vmm, unknown_gva, &k_unknown, sizeof(k_unknown)));
+  Test_Ipc_Message cm;
+  memset(&cm, 0, sizeof(cm));
+  cm.sends[0] = (Test_Ipc_Buffer){unknown_gva, sizeof(k_unknown), 0};
+  cm.send_count = 1;
+  CHECK(call(ldn, CMD_CONNECT, connect_args, sizeof(connect_args), &cm).result == LDN_RESULT_CONNECTION_FAILED);
+  CHECK(state(ldn) == LDN_STATE_STATION);
   CHECK(simple(ldn, CMD_CLOSE_STATION) == 0 && state(ldn) == LDN_STATE_INITIALIZED);
 
   /* Hosting. */
