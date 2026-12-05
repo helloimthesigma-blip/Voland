@@ -282,7 +282,7 @@ export type GPUToMainMessage =
   | { readonly type: "error"; readonly message: string }
   /* The device ran out of memory or was lost: main pauses the guest and
    * says so instead of letting frames go black. */
-  | { readonly type: "gpu-trouble"; readonly reason: "out-of-memory" | "device-lost"; readonly detail: string }
+  | { readonly type: "gpu-trouble"; readonly reason: "out-of-memory" | "device-lost" | "stalled"; readonly detail: string }
   | { readonly type: "debug-targets"; readonly targets: readonly DebugTargetImage[] }
   | { readonly type: "debug-gpu-record-armed" }
   | { readonly type: "debug-nan-scanned"; readonly report: string }

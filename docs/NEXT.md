@@ -560,7 +560,31 @@ write storage from pixel shaders without harm. The same recording
 replays on the mini (M4, macOS 26) without the device dying: an Apple
 driver or Metal compiler fault on the M1's older macOS, set off by this
 shader. Not fixed yet. Options: the owner updating the M1's macOS (a
-newer driver likely has the fix), a workaround in the generated WGSL once
-the exact trigger is known, and a liveness watchdog that rebuilds the
-device when it stops running work.
+newer driver likely has the fix), and a workaround in the generated WGSL
+once the exact trigger is known.
+
+A watchdog that rebuilt the device was tried live and dropped:
+- The fault does not strike every draw of the shader, so "shaders first
+  drawn just before" missed it.
+- "Pixel shaders that wrote storage just before" named 180 of them, since
+  TOTK writes storage from ~1,400 draws a frame. Skipping those drew a
+  white screen.
+- Worse, a test page left submitting to the faulted GPU for ~10 minutes
+  hung the M1's WindowServer inside the AGX driver, twice, and logged the
+  owner out.
+
+What remains is detection only (workers/device-watchdog.ts): after each
+present a 0xC0FFEE copy checks the device. When the copy comes back empty,
+or has not come back in 30 s, nothing more is sent to it and the player
+sees "the graphics driver stopped drawing - reload the page" (the guest
+pauses). Do not reproduce this fault on the owner's M1 again without
+asking.
+
+The kernel saw it first: the system log has `IOGPUFamily ...
+GPURestartSignaled` and `Deny submissions/ignore app[Google Chrome fo]` from
+18:08, eleven minutes before WindowServer died (at 18:18 the kernel also
+cut off iTerm2). Test runs now go through the GPU sentinel
+(CONTRIBUTING.md "The GPU sentinel"): on the first such message every test
+browser is killed and no new one starts on that Mac until the trip is
+cleared by hand.
 

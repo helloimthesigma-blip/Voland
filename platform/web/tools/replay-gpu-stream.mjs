@@ -43,7 +43,12 @@
  * work; the first record after which it does not is printed, and the replay stops;
  * LIVE_FROM=N starts the FLUSH_EVERY submits and checks at record N.
  */
-import { chromium } from "@playwright/test";
+import { chromium as playwrightChromium } from "@playwright/test";
+
+import { guardedChromium } from "./run-guard.mjs";
+
+/* Test browsers go through the GPU sentinel and a reaper (run-guard.mjs). */
+const chromium = guardedChromium("replay-gpu-stream.mjs", playwrightChromium);
 import { readFileSync, statSync, createReadStream, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";

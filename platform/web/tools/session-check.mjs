@@ -20,7 +20,12 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { chromium } from "@playwright/test";
+import { chromium as playwrightChromium } from "@playwright/test";
+
+import { guardedChromium } from "./run-guard.mjs";
+
+/* Test browsers go through the GPU sentinel and a reaper (run-guard.mjs). */
+const chromium = guardedChromium("session-check.mjs", playwrightChromium);
 
 const WEB_DIR = fileURLToPath(new URL("..", import.meta.url));
 const GPU_ARGS = ["--enable-unsafe-webgpu", "--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist"];

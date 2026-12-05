@@ -442,7 +442,9 @@ function LoadPanel(props: LoadPanelProps) {
                 <p class="voland-load-detail" role="alert" data-testid="gpu-trouble">
                   {guest().gpuTrouble === "out-of-memory"
                     ? "Paused: the graphics card ran out of memory. Close other tabs or apps, then press Resume; a save state first is safest."
-                    : "Paused: the browser reset the graphics device, so the picture cannot continue. Make a save state, then reload the page."}
+                    : guest().gpuTrouble === "stalled"
+                      ? "Paused: the graphics driver stopped drawing (older macOS versions do this in a few scenes). Reload the page; the game's own saves are kept. Updating macOS may fix it."
+                      : "Paused: the browser reset the graphics device, so the picture cannot continue. Make a save state, then reload the page."}
                 </p>
               </Show>
               <Show when={guest().runState === "crashed" || guest().runState === "deadlock"}>

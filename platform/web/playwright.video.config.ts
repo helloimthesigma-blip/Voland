@@ -13,6 +13,8 @@ const HARDWARE_GPU_ARGS = ["--enable-unsafe-webgpu", "--use-angle=metal", "--ena
 
 export default defineConfig({
   testDir: "./e2e",
+  /* macOS: the GPU sentinel must run first (e2e/gpu-sentinel.setup.mjs). */
+  globalSetup: "./e2e/gpu-sentinel.setup.mjs",
   timeout: 60_000,
   reporter: "list",
   webServer: [

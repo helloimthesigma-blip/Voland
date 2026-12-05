@@ -115,6 +115,8 @@ import { fileURLToPath } from "node:url";
 
 import { chromium } from "@playwright/test";
 
+import { launchGuarded, requireSentinel, watchPageForGpuFaults } from "./run-guard.mjs";
+
 /** The server port of runs with a persistent profile (see opts.port). */
 const PROFILE_PORT = 4877;
 
@@ -502,6 +504,8 @@ function categoriseProfile(profile) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  /* No test browser without the GPU sentinel (tools/run-guard.mjs). */
+  requireSentinel("perf.mjs");
   /* A persistent profile (--user-data-dir) keeps the page's storage (OPFS:
    * saves, save states, caches) for the next run - but storage belongs to
    * the origin, port included, so such runs share one port unless --port
@@ -519,14 +523,17 @@ async function main() {
   };
   /* --user-data-dir DIR: a persistent profile, so OPFS (saves, shader
    * cache) and IndexedDB carry over between runs. */
-  const browser = opts.userDataDir
-    ? await chromium.launchPersistentContext(opts.userDataDir, { ...launch, viewport: { width: 1280, height: 800 } })
-    : await chromium.launch(launch);
-  const browserPid = chromiumChildPid();
+  const { browser, pids: browserPids } = await launchGuarded("perf.mjs", () => opts.userDataDir
+    ? chromium.launchPersistentContext(opts.userDataDir, { ...launch, viewport: { width: 1280, height: 800 } })
+    : chromium.launch(launch));
+  const browserPid = browserPids[0] ?? chromiumChildPid();
+  let disarmGpuWatch = () => undefined;
   const results = { loadAvgStart: loadAverage(), phases: [], window: null };
   try {
     await waitForUrl(baseUrl, 60_000);
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    /* A stalled or lost GPU ends the run at once: browsers killed, exit 3. */
+    disarmGpuWatch = watchPageForGpuFaults(page, browserPids, () => preview.kill());
     page.on("console", (m) => {
       /* The configuration actually in effect, as the CPU worker logs it. */
       const backend = /backend=(\w+)/.exec(m.text());
@@ -1250,6 +1257,7 @@ async function main() {
   } finally {
     /* A crashed browser can leave close() waiting forever (a run then sat
      * until its time limit): give it a while, then go on. */
+    disarmGpuWatch();
     await Promise.race([browser.close().catch(() => undefined), sleep(BROWSER_CLOSE_WAIT_MS)]);
     preview.kill();
   }

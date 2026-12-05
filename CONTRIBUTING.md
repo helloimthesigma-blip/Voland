@@ -112,6 +112,30 @@ npm run e2e          # Playwright, headless Chromium: boots the built app,
 
 `npm run e2e` needs Chromium once: `npx playwright install chromium`.
 
+### The GPU sentinel (macOS)
+
+A WebGPU page that keeps submitting work to a GPU whose driver has faulted
+can hang macOS's WindowServer and log the whole desktop session out (it
+happened on an M1 running macOS 13: every terminal window and browser tab
+was lost). So on macOS no test browser starts without
+`platform/web/tools/gpu-sentinel.sh`, a small watcher that the run tools
+(`tools/run-guard.mjs`: `perf.mjs`, `wireless-pair.mjs`, the vector tools,
+`npm run e2e`) start when it is not already running:
+
+- it follows the kernel log, and on the first GPU-restart message stops
+  every test browser (processes running from Playwright's browser cache,
+  never your own browser) and **trips**: no test browser starts on that
+  Mac until someone has looked (`~/.voland-sentinel/log`) and run
+  `tools/gpu-sentinel.sh clear`;
+- it stops headless test browsers older than an hour (a forgotten run);
+- the run tools also stop their browser at once when the page reports a
+  stalled or lost GPU (exit 3), and a detached reaper kills the browser's
+  process group if the tool itself dies.
+
+`tools/gpu-sentinel.sh status|start|stop|clear` manage it;
+`tools/gpu-sentinel-test.sh` and `node tools/run-guard-test.mjs` test it
+without a real GPU fault.
+
 ### What ships with a change
 
 - **Every C subsystem ships tests in `tests/`.** Every HLE service ships an

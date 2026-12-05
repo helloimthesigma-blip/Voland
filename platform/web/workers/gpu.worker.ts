@@ -48,6 +48,7 @@ import { type MemoryLayout, toByteOffset } from "@bindings/layout";
 import type { GPUToMainMessage, GpuReadbackSurface, MainToGPUMessage } from "@bindings/protocol";
 import { GpuExecutor } from "./gpu-executor";
 import { PassTimer } from "./gpu-pass-timer";
+import { DeviceWatchdog } from "./device-watchdog";
 import { ShaderCacheStore } from "./shader-cache";
 
 const self: DedicatedWorkerGlobalScope =
@@ -491,6 +492,12 @@ async function answerReadback(executor: GpuExecutor, buffer: ArrayBufferLike, wo
   const sequence = v.getInt32(24, true);
   const bytes = surface.width * surface.height * surface.bytesPerPixel;
   const [pixels] = await executor.readbackSurfaces([surface]);
+  settleReadback(buffer, words, dest, sequence, bytes, pixels);
+}
+
+/** A READBACK record's answer: its pixels, or failed (null). */
+function settleReadback(buffer: ArrayBufferLike, words: Int32Array, dest: number, sequence: number, bytes: number,
+                        pixels: ArrayBuffer | null | undefined): void {
   const status = new DataView(buffer, dest, READBACK_PIXELS);
   if (pixels && pixels.byteLength === bytes) {
     new Uint8Array(buffer, dest + READBACK_PIXELS, bytes).set(new Uint8Array(pixels));
@@ -500,6 +507,50 @@ async function answerReadback(executor: GpuExecutor, buffer: ArrayBufferLike, wo
   }
   Atomics.store(words, OFF_READBACK_SIGNAL / 4, sequence);
   Atomics.notify(words, OFF_READBACK_SIGNAL / 4);
+}
+
+/* The device-alive check's copy (workers/device-watchdog.ts). */
+const WATCHDOG_WORD = 0xc0ffee;
+const WATCHDOG_BYTES = 16;
+const WATCHDOG_TICK_MS = 1000;
+
+/** Copies a known word through the device; true when it reads back. */
+async function deviceRunsWork(device: GPUDevice): Promise<boolean> {
+  const src = device.createBuffer({ size: WATCHDOG_BYTES, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+  const dst = device.createBuffer({ size: WATCHDOG_BYTES, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  try {
+    device.queue.writeBuffer(src, 0, new Uint32Array([WATCHDOG_WORD, 0, 0, 0]));
+    const encoder = device.createCommandEncoder();
+    encoder.copyBufferToBuffer(src, 0, dst, 0, WATCHDOG_BYTES);
+    device.queue.submit([encoder.finish()]);
+    await dst.mapAsync(GPUMapMode.READ);
+    const alive = new Uint32Array(dst.getMappedRange())[0] === WATCHDOG_WORD;
+    dst.unmap();
+    return alive;
+  } finally {
+    src.destroy();
+    dst.destroy();
+  }
+}
+
+/** The page's watchdog for this device: stalls are logged (test harnesses
+ * stop the browser on that line) and reported to main (the guest pauses). */
+function watchDevice(device: GPUDevice): DeviceWatchdog {
+  const watchdog = new DeviceWatchdog({
+    probe: () => deviceRunsWork(device),
+    now: () => performance.now(),
+    onStall: (detail) => {
+      log("error", `[gpu] the GPU stopped running work (${detail}): nothing more is sent to it`);
+      const msg: GPUToMainMessage = { type: "gpu-trouble", reason: "stalled", detail };
+      self.postMessage(msg);
+    },
+    onSlow: (seconds) => log("warn", `[gpu] the device has not answered a check for ${seconds} s`),
+  });
+  const timer = setInterval(() => {
+    watchdog.tick();
+    if (watchdog.stalled) clearInterval(timer);
+  }, WATCHDOG_TICK_MS);
+  return watchdog;
 }
 
 async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, headerBase: number): Promise<void> {
@@ -530,6 +581,7 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
     log,
   });
   activeExecutor = executor;
+  const watchdog = watchDevice(renderer.device);
   Atomics.or(words, OFF_CONSUMER / 4, CONSUMER_READBACK); /* this consumer answers READBACK records */
   if (gpuTime && renderer.device.features.has("timestamp-query")) {
     executor.timePasses(new PassTimer(renderer.device));
@@ -552,7 +604,14 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
       const at = ringBase + (read % capacity);
       const type = ring.getUint32(at, true);
       const size = ring.getUint32(at + 4, true);
-      if (type !== REC_PAD) {
+      if (type !== REC_PAD && watchdog.stalled) {
+        /* Nothing more goes to a device that stopped running work; the
+         * producer still gets its space and its readbacks (failed). */
+        if (type === REC_READBACK) {
+          const v = new DataView(buffer, at + 8, size - 8);
+          settleReadback(buffer, words, Number(v.getBigUint64(16, true)), v.getInt32(24, true), 0, null);
+        }
+      } else if (type !== REC_PAD) {
         const payload = new Uint8Array(buffer, at + 8, size - 8);
         if (recorder?.take(type, payload)) recorder = null;
         if (type === REC_READBACK) await answerReadback(executor, buffer, words, payload);
@@ -582,6 +641,7 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
         spent += performance.now() - began;
         times.execute += spent;
         times.records++;
+        if (type === REC_PRESENT) watchdog.check();
         if (spent >= SLOW_RECORD_MS) {
           log("warn", `[gpu] a ${size}-byte record of type ${type} took the GPU worker ${spent.toFixed(0)} ms ` +
             `(${executor.builtThisFrame()})`);

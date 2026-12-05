@@ -29,7 +29,12 @@ import { createServer } from "node:net";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { chromium } from "@playwright/test";
+import { chromium as playwrightChromium } from "@playwright/test";
+
+import { guardedChromium, testBrowserPids, watchPageForGpuFaults } from "./run-guard.mjs";
+
+/* Test browsers go through the GPU sentinel and a reaper (run-guard.mjs). */
+const chromium = guardedChromium("wireless-pair.mjs", playwrightChromium);
 
 const WEB_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const GPU_ARGS = ["--enable-unsafe-webgpu", "--use-angle=metal", "--enable-gpu", "--ignore-gpu-blocklist"];
@@ -196,6 +201,7 @@ const args = opts.serverCert ? [...GPU_ARGS, `--ignore-certificate-errors-spki-l
 const launch = () => chromium.launch({ channel: "chromium", headless: !opts.headed, args });
 /* Two machines' worth: a browser each. Otherwise one context, whose tabs share BroadcastChannel. */
 const browsers = opts.server ? [await launch(), await launch()] : [await launch()];
+const disarms = [];
 try {
   const base = `http://localhost:${port}/`;
   await waitForUrl(base, SERVER_TIMEOUT_MS);
@@ -204,11 +210,14 @@ try {
   const url = `${base}${params ? `?${params}` : ""}`;
   const contexts = await Promise.all(browsers.map((b) => b.newContext({ viewport: VIEWPORT })));
   const a = await contexts[0].newPage(), b = await (contexts[1] ?? contexts[0]).newPage();
+  /* A stalled or lost GPU in either page stops both browsers at once. */
+  for (const page of [a, b]) disarms.push(watchPageForGpuFaults(page, testBrowserPids(), () => preview.kill()));
   await Promise.all([loadGame(a, "A", url, opts), loadGame(b, "B", url, opts)]);
   if (opts.server) await joinServerRoom(a, b, opts);
   else if (opts.codes) await exchangeCodes(a, b);
   await Promise.all([drive(a, "A", opts.driveA), drive(b, "B", opts.driveB)]);
 } finally {
+  for (const disarm of disarms) disarm();
   for (const browser of browsers) await browser.close();
   preview.kill();
 }

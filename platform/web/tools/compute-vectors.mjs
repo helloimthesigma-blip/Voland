@@ -10,7 +10,12 @@
  *   build/native-noop/tests/wgsl_compute_test DIR && node tools/compute-vectors.mjs DIR
  *   (WGSL_VECTORS_GPU=metal runs on the host GPU instead of SwiftShader)
  */
-import { chromium } from "@playwright/test";
+import { chromium as playwrightChromium } from "@playwright/test";
+
+import { guardedChromium } from "./run-guard.mjs";
+
+/* Test browsers go through the GPU sentinel and a reaper (run-guard.mjs). */
+const chromium = guardedChromium("compute-vectors.mjs", playwrightChromium);
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 

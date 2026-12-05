@@ -25,6 +25,8 @@ const HARDWARE_GPU_ARGS = ["--enable-unsafe-webgpu", "--use-angle=metal", "--ena
 
 export default defineConfig({
   testDir: "./e2e",
+  /* macOS: the GPU sentinel must run first (e2e/gpu-sentinel.setup.mjs). */
+  globalSetup: "./e2e/gpu-sentinel.setup.mjs",
   /* Needs the dev server's harness page: playwright.video.config.ts runs it. */
   testIgnore: /(video|cinematic)\.spec\.ts/,
   timeout: 30_000,

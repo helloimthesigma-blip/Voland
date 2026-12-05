@@ -17,7 +17,12 @@ import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { chromium } from "@playwright/test";
+import { chromium as playwrightChromium } from "@playwright/test";
+
+import { guardedChromium } from "./run-guard.mjs";
+
+/* Test browsers go through the GPU sentinel and a reaper (run-guard.mjs). */
+const chromium = guardedChromium("jit-bench.mjs", playwrightChromium);
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const TIMEOUT_MS = 600_000;

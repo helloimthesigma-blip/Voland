@@ -11,7 +11,12 @@
  *   build/native-noop/tests/wgsl_test DIR && node tools/vertex-pull-vectors.mjs DIR
  *   (WGSL_VECTORS_GPU=metal runs on the host GPU instead of SwiftShader)
  */
-import { chromium } from "@playwright/test";
+import { chromium as playwrightChromium } from "@playwright/test";
+
+import { guardedChromium } from "./run-guard.mjs";
+
+/* Test browsers go through the GPU sentinel and a reaper (run-guard.mjs). */
+const chromium = guardedChromium("vertex-pull-vectors.mjs", playwrightChromium);
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 

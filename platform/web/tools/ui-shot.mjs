@@ -3,7 +3,12 @@
  * once it is mounted, optionally with the built-in demo running (npm run
  * build first; serves dist with vite preview).
  */
-import { chromium } from "@playwright/test";
+import { chromium as playwrightChromium } from "@playwright/test";
+
+import { guardedChromium } from "./run-guard.mjs";
+
+/* Test browsers go through the GPU sentinel and a reaper (run-guard.mjs). */
+const chromium = guardedChromium("ui-shot.mjs", playwrightChromium);
 import { spawn } from "node:child_process";
 const demo = process.argv.includes("--demo");
 const [out, w = "1440", h = "900"] = process.argv.slice(2).filter((a) => a !== "--demo");

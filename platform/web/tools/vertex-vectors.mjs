@@ -13,7 +13,12 @@
  * Floats compare with a relative tolerance (MUFU and friends differ by a
  * few ULPs); a program is reported when any output word is further off.
  */
-import { chromium } from "@playwright/test";
+import { chromium as playwrightChromium } from "@playwright/test";
+
+import { guardedChromium } from "./run-guard.mjs";
+
+/* Test browsers go through the GPU sentinel and a reaper (run-guard.mjs). */
+const chromium = guardedChromium("vertex-vectors.mjs", playwrightChromium);
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
