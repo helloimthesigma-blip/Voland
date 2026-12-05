@@ -342,6 +342,9 @@ const DEPTH_COPY_WGSL = /* wgsl */ `
   return textureLoad(src, vec2<i32>(p.xy), 0, 0);
 }`;
 const DEPTH_COPY_VERTICES = 3;
+/* Pipelines the executor makes for itself (and cached ones invalid here)
+ * that the device refuses: the first few are logged with its message. */
+const HELPER_REFUSALS_LOGGED = 8;
 
 interface DepthProxy {
   readonly id: number;
@@ -682,6 +685,7 @@ export class GpuExecutor {
    * vertex programs under macOS 13): their draws are skipped, since one
    * invalid pipeline voids the whole command buffer, and so the frame. */
   private readonly refusedPipelines = new Set<string>();
+  private helperRefused = 0; /* HELPER_REFUSALS_LOGGED */
   private aheadRunning = 0;
   private readonly aheadWaiters: (() => void)[] = [];
   private readonly aheadScratch = createDrawScratch();
@@ -1223,10 +1227,10 @@ export class GpuExecutor {
         if (hw) entries.push({ binding: 1 + MAX_TEXTURES + i, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } });
       });
       const layout = this.device.createBindGroupLayout({ entries });
-      const pipeline = this.device.createComputePipeline({
+      const pipeline = this.watched(`compute program ${hash.slice(0, 8)}`, () => this.device.createComputePipeline({
         layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
         compute: { module: this.moduleFor(hash), entryPoint: "cs" },
-      });
+      }));
       cached = { pipeline, layout };
       this.computePipelines.set(key, cached);
       this.stats.pipelines++;
@@ -1450,6 +1454,10 @@ export class GpuExecutor {
         const p = this.pipelines.get(key);
         if (p) p.evicted = true;
         this.pipelines.delete(key); /* not valid here (another adapter's formats): built on demand */
+        this.helperRefused++;
+        if (this.helperRefused <= HELPER_REFUSALS_LOGGED) {
+          this.host.log("warn", `[gpu] a cached pipeline is not valid here, built again on demand: ${error.message.split("\n")[0] ?? ""}`);
+        }
       });
     };
     /* Synchronous creation, a batch at a time so the stream keeps
@@ -1740,13 +1748,13 @@ export class GpuExecutor {
     let pipeline = this.depthCopyPipelines.get(format);
     if (!pipeline) {
       const module = this.device.createShaderModule({ code: DEPTH_COPY_WGSL });
-      pipeline = this.device.createRenderPipeline({
+      pipeline = this.watched(`depth copy (${format})`, () => this.device.createRenderPipeline({
         layout: "auto",
         vertex: { module, entryPoint: "vs" },
         fragment: { module, entryPoint: "fs", targets: [] },
         primitive: { topology: "triangle-list" },
         depthStencil: { format, depthWriteEnabled: true, depthCompare: "always" },
-      });
+      }));
       this.depthCopyPipelines.set(format, pipeline);
     }
     return pipeline;
@@ -1962,6 +1970,24 @@ export class GpuExecutor {
   }
 
   /* ---- pipelines ---- */
+
+  /** `create()`'s object (a pipeline the executor makes for itself), its
+   * validation or internal error logged with `what`: without a scope only
+   * its later uses report, as "invalid due to a previous error", which
+   * names nothing. */
+  private watched<T>(what: string, create: () => T): T {
+    this.device.pushErrorScope("validation");
+    this.device.pushErrorScope("internal");
+    const made = create();
+    const report = (error: GPUError | null): void => {
+      if (!error) return;
+      this.helperRefused++;
+      if (this.helperRefused <= HELPER_REFUSALS_LOGGED) this.host.log("warn", `[gpu] ${what}: the device refused it: ${error.message.split("\n")[0] ?? ""}`);
+    };
+    void this.device.popErrorScope().then(report);
+    void this.device.popErrorScope().then(report);
+    return made;
+  }
 
   private cached(key: string, make: () => CachedPipeline): CachedPipeline {
     const hit = this.pipelines.get(key);
@@ -2301,7 +2327,7 @@ export class GpuExecutor {
         primitive: { topology: "triangle-list" },
       };
       if (depth) desc.depthStencil = depth;
-      return { pipeline: this.device.createRenderPipeline(desc), layout };
+      return { pipeline: this.watched(`${kind} (${format ?? "no colour"})`, () => this.device.createRenderPipeline(desc)), layout };
     });
   }
 
