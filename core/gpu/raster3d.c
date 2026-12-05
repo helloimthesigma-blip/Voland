@@ -5488,8 +5488,18 @@ static bool gpu_plan_pixel_globals(Draw_Context *ctx, Gpu_Draw *g, bool stores) 
   return true;
 }
 
-/* Whether a stores-only draw's pixel program can store on the GPU: every
- * STG traced to a buffer, each buffer bound and small enough to mirror. */
+/* Colour draws whose pixel program also stores (STG) store on the GPU,
+ * through writable mirrors, when their targets are at most this many texels
+ * a side: Tears of the Kingdom's weapon icons (144x144) store each tile's
+ * light-class record from the G-buffer pass, and the lighting pass reads
+ * them; dropped, every icon tile was culled and the weapons drew unlit.
+ * The scene-sized ones (320x180 up to 1280x720) are not enabled: turning
+ * them all on faulted an M1's GPU once (2026-12-04, docs/NEXT.md section
+ * 5), and their stores have no reader known to be wrong without them. */
+#define GPU_COLOUR_STORES_MAX_SIDE 256u
+
+/* Whether a draw's pixel program can store on the GPU: every STG traced
+ * to a buffer, each buffer bound and small enough to mirror. */
 static uint64_t g_stores_cpu_logged;
 static uint64_t g_vs_window_shared; /* draws whose vertex stage lost its mirrors to the pixel program's writes */
 
@@ -5497,7 +5507,7 @@ static bool gpu_stores_fit(Draw_Context *ctx) {
   const Raster3d_Program *found = program_globals(ctx->ps);
   if (!found || found->globals_state != RASTER_GLOBALS_FOUND || !found->stores_traced) {
     if (!g_stores_cpu_logged++)
-      log_warn("[gpu] stores-only pixel program %llx shaded on the CPU: its stores are not all traced to a buffer",
+      log_warn("[gpu] pixel program %llx cannot store on the GPU: its stores are not all traced to a buffer",
                (unsigned long long)ctx->ps->address);
     return false;
   }
@@ -5507,7 +5517,7 @@ static bool gpu_stores_fit(Draw_Context *ctx) {
     if (!at || !ctx->mem->read(ctx->mem->user, at + found->global_offset[k], desc, sizeof(desc))) return false;
     if (!(desc[0] | desc[1]) || !desc[2] || desc[2] > GPU_MIRROR_MAX_BYTES) {
       if (!g_stores_cpu_logged++)
-        log_warn("[gpu] stores-only pixel program %llx shaded on the CPU: buffer c%u[0x%x] of %u bytes at 0x%llx",
+        log_warn("[gpu] pixel program %llx cannot store on the GPU: buffer c%u[0x%x] of %u bytes at 0x%llx",
                  (unsigned long long)ctx->ps->address, found->global_slot[k], found->global_offset[k], desc[2],
                  (unsigned long long)((uint64_t)desc[0] | (uint64_t)desc[1] << 32));
       return false;
@@ -6128,7 +6138,10 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
   desc->mrt = rs->mrt;
   desc->drop_depth = ctx->ps->header.omap_depth && !g->depth_id;
   /* Its global memory, copied with the draw's data. */
-  if (!gpu_plan_pixel_globals(ctx, g, rs->stores_only)) return false;
+  /* Stores: a stores-only draw's, or a small colour draw's (GPU_COLOUR_STORES_MAX_SIDE). */
+  const bool colour_stores = !rs->stores_only && ctx->ps->stores_memory && g->width <= GPU_COLOUR_STORES_MAX_SIDE &&
+                             g->height <= GPU_COLOUR_STORES_MAX_SIDE && gpu_stores_fit(ctx);
+  if (!gpu_plan_pixel_globals(ctx, g, rs->stores_only || colour_stores)) return false;
   /* The shader. */
   desc->global_windows = g->ps_windows;
   g->ps_window_writes = wgsl_window_writes(ctx->ps, desc);

@@ -602,35 +602,45 @@ browser is killed and no new one starts on that Mac until the trip is
 cleared by hand.
 
 
-## 5. Tears of the Kingdom's fused-weapon icons (2026-12-04, half done)
+## 5. Tears of the Kingdom's fused-weapon icons (2026-12-04/05, fixed)
 
 The inventory draws each fused weapon into a 144x144 G-buffer, then
 lights it. Two bugs stacked:
 
-1. **Black squares (fixed).** The icon passes bind a 160x144 depth buffer
-   (96x72 at half size) with 144x144 colour targets. The core refused any
-   depth buffer of another size, so the light volumes, which test EQUAL
-   against a classification depth (0.5 + k/510), lit the whole square and
-   wrote alpha over the background. Now the core binds a depth buffer at
-   least as large as the targets, and the executor tests against a proxy
-   of the targets' size (gpu-executor.ts, "Depth proxies"). The
-   backgrounds are transparent.
-2. **Unlit weapons (open).** The depth-only mask draw that classifies the
-   tiles (vertex program reads 16-byte tile records from the global
-   buffer at cb0[68..69], compares them with cb3[8..11], and emits
-   position -10000 on a mismatch) finds the records all zero, so no tile is
-   classified and every light volume fails its EQUAL test.
+1. **Black squares (fixed 2026-12-05, ab20c5b).** The icon passes bind a
+   160x144 depth buffer (96x72 at half size) with 144x144 colour targets.
+   The core refused any depth buffer of another size, so the light
+   volumes, which test EQUAL against a classification depth (0.5 + k/510),
+   lit the whole square and wrote alpha over the background. Now the core
+   binds a depth buffer at least as large as the targets, and the executor
+   tests against a proxy of the targets' size (gpu-executor.ts, "Depth
+   proxies").
+2. **Unlit weapons (fixed 2026-12-05).** The depth-only mask draw (vertex
+   program 48b2130) reads one 16-byte record per tile from a 32,640-byte
+   buffer at cb0[0x110] (60 x 34 tiles of 32x32 at 1920x1080) and culls
+   the tile (position -10000) unless x > cb3[8] or y/z/w > cb3[9..11]
+   (0, 10, 10, 10). The records were all zero, so every tile was culled
+   and no light volume passed. Their writers are the icon G-buffer pixel
+   programs themselves: 14 of them draw colour into the 144x144 targets
+   *and* STG the tile's record. gpu_plan_pixel_globals gave window mode
+   (writable mirrors) only to stores-only draws, so a colour draw's stores
+   were dropped. Colour draws now store too when their targets are at most
+   GPU_COLOUR_STORES_MAX_SIDE (256) a side and gpu_stores_fit; the mask
+   draw then reads the mirror (gpu_mirror_resident). Link's inventory
+   preview, black before, renders as well. Gameplay also takes the path
+   in two places (a 256x144 pass with the icons' scheme, and an 80x44
+   one; buffers of 58,848 and 8,192 bytes): Rito on the mini, 3 rounds,
+   13.66/13.67/13.81 fps against 14.12/13.82/14.02, guest frames 66-71
+   ms either way (two earlier 10.5 fps runs with it did not repeat).
 
-Ruled out as the writer of those records: storage writes in stores-only
-pixel draws, GPU atomics, any CPU-side gpu_write, stale CPU depth (reading
-GPU-drawn depth back cost 18.7 -> 14.7 fps and changed nothing), and the
-skipped vertex-store draw (vs 40edc30, rasterizer off, clip 0,0-0,0): run
-on the CPU it stores 1.0f records at another buffer, not the tile records.
+Not enabled: the scene-sized colour+store programs (about 30, at 320x180 /
+640x360 / 1024x576 / 1280x720). Turning window mode on for all of them
+faulted the M1's GPU once (GPURestart; the sentinel stopped the browser
+in 2 s), and nothing is known to be wrong without their stores. If one
+turns out to matter, try it on the mini, one program at a time.
 
-Next suspect: pixel programs that draw colour *and* STG (about 30 of them,
-at 320x180 / 640x360 / 1024x576 / 1280x720, all traced to one buffer;
-gpu_plan_pixel_globals gives window mode only to stores-only draws, so
-these stores are dropped on the GPU path). Giving them window mode
-(`stores_only || gpu_stores_fit(ctx)`) faulted the M1's GPU once
-(GPURestart; the sentinel stopped the browser in 2 s). Try it on the mini
-first, never first on the M1, and find which of those programs faults.
+How the writer was found (all ruled out first): stores-only draws, GPU
+atomics, CPU-side gpu_write, transform feedback (register 0x1D1 never
+set), compute dispatches (the buffer is never GPU-owned), stale CPU depth,
+and the skipped vertex-store draw (vs 40edc30, rasterizer off). Then a
+probe listing every storing pixel program on 144/160/80/96-wide targets.

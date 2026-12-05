@@ -40,7 +40,8 @@ static int g_failures;
 #define PS_DERIV_OFFSET 0x1800u
 #define VS_TEX_OFFSET 0x3000u /* a vertex program that samples a texture */
 #define VS_LDG_OFFSET 0x3800u /* a vertex program that reads a storage buffer */
-#define PS_LDG_OFFSET 0x2800u /* a pixel program that reads (and writes) a storage buffer */
+#define PS_LDG_OFFSET 0x2800u /* a pixel program that reads a storage buffer */
+#define PS_LDG_STG_OFFSET 0x2a00u /* the same, then a store to it */
 #define PS_LDG_MOV_OFFSET 0x2c00u /* the same, its address moved straight from c[0] */
 #define PS_LDG_TWO_OFFSET 0x3400u /* its address from one of two descriptors (predicated MOVs) */
 #define PS_LDG_BRANCH_OFFSET 0x3c00u /* its address loaded before a branch over other code */
@@ -207,12 +208,15 @@ static void build_programs(void) {
                           SHFL_BFLY(7, 4, 2), FSWZADD(1, 4, 7, QUAD_DFDY), SHFL_BFLY(8, 5, 2),
                           FSWZADD(2, 5, 8, QUAD_DFDY), MOV32I(3, one), EXIT()};
   write_program(PS_DERIV_OFFSET, ps_sph, psd, 10);
-  /* PS: colour = the storage buffer's first four words; then a store to
-   * it (STG.E.32), which the GPU translation drops. */
+  /* PS: colour = the storage buffer's first four words; the second one
+   * then also stores R0 back to it (STG.E.32). */
   const uint64_t stg_e32 = (0xeed8ull << 48) | (4ull << 48) | (1ull << 45) | GUARD | (4ull << 8) | 0u;
   const uint64_t psg[] = {MOV32I(12, 0), IADD_C_CC(4, 12, SSBO_DESC), IADD_C_X(5, SSBO_DESC + 4u), LDG_E128(0, 4),
-                          stg_e32, EXIT()};
-  write_program(PS_LDG_OFFSET, ps_sph, psg, 6);
+                          EXIT()};
+  write_program(PS_LDG_OFFSET, ps_sph, psg, 5);
+  const uint64_t psgs[] = {MOV32I(12, 0), IADD_C_CC(4, 12, SSBO_DESC), IADD_C_X(5, SSBO_DESC + 4u), LDG_E128(0, 4),
+                           stg_e32, EXIT()};
+  write_program(PS_LDG_STG_OFFSET, ps_sph, psgs, 6);
   /* PS: colour = c[1][R6 + 0..12] - indexed, so the whole slot is wanted. */
   const uint64_t psc[] = {MOV32I(6, 0), LDC(0, 6, 1, 0), LDC(1, 6, 1, 4), LDC(2, 6, 1, 8), LDC(3, 6, 1, 12), EXIT()};
   write_program(PS_LDC_OFFSET, ps_sph, psc, 6);
@@ -2212,7 +2216,7 @@ static void test_gpu_vertex_stage(Raster3d *r) {
         "a %u-byte buffer: GPU vertices through a mirror (vs %u, %u buffers made, binding %u)", VS_BIG_GLOBAL_BYTES,
         vs_ldg_big.last.vs_shader_id, vs_ldg_big.buffer_creates, vs_ldg_big.resident_binding);
   /* A pixel program that reads a storage buffer is translated too, its
-   * buffer copied at WGSL_DRAW_PS_GLOBALS; its store is dropped. */
+   * buffer copied at WGSL_DRAW_PS_GLOBALS. */
   put32(CBUF + SSBO_DESC + 8u, sizeof(ssbo));
   g_vs_offset = VS_OFFSET;
   g_ps_override = PS_LDG_OFFSET;
@@ -2368,6 +2372,36 @@ static void test_stores_only(Raster3d *r) {
   g_ps_override = 0;
   g_gpu_textured = false;
   g_masked_targets = false;
+}
+
+/* GPU mode: a colour draw whose pixel program also stores, into targets
+ * no larger than GPU_COLOUR_STORES_MAX_SIDE (Tears of the Kingdom's weapon
+ * icons store each tile's light classes from the G-buffer pass), draws
+ * with its buffer bound as a writable mirror - the store is not dropped -
+ * and a later reader binds that mirror. */
+static void test_gpu_colour_stores(Raster3d *r) {
+  put32(CBUF + SSBO_DESC, (uint32_t)SSBO);
+  put32(CBUF + SSBO_DESC + 4u, (uint32_t)(SSBO >> 32));
+  put32(CBUF + SSBO_DESC + 8u, 16u);
+  put32(SSBO, 0);
+  g_gpu_textured = true;
+  g_ps_override = PS_LDG_STG_OFFSET;
+  const Seen_Draw gpu = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(gpu.count == 1 && gpu.last.target_count == 1u && gpu.last.targets[0].write_mask != 0u &&
+            gpu.buffer_slot == WGSL_PS_WINDOW_BINDING_BASE && gpu.buffer_flags == GPU_BIND_WRITABLE && ssbo_word() == 0u,
+        "a colour draw storing to its mirror (%u draws, mask %u, binding %u flags %u)", gpu.count,
+        gpu.last.targets[0].write_mask, gpu.buffer_slot, gpu.buffer_flags);
+  g_draw_twice = true;
+  g_twice_ps = PS_LDG_MOV_OFFSET; /* loads only */
+  const Seen_Draw reader = gpu_draw_once(r, FRONT_CW_REG);
+  g_twice_ps = 0;
+  g_draw_twice = false;
+  CHECK(reader.count == 2u && reader.buffer_slot == WGSL_PS_WINDOW_BINDING_BASE && reader.buffer_flags == 0u &&
+            reader.resident_binding != 0u,
+        "a reader after it binds the mirror read-only (binding %u flags %u, buffer %u)", reader.buffer_slot,
+        reader.buffer_flags, reader.resident_binding);
+  g_ps_override = 0;
+  g_gpu_textured = false;
 }
 
 /* A triangle in front of the near plane (z -0.5, depth range [0, 1]) is
@@ -2717,6 +2751,7 @@ int main(void) {
   test_worker_count_invariance(&r);
   test_gpu_vertex_stage(&r);
   test_stores_only(&r);
+  test_gpu_colour_stores(&r);
   test_depth_clamp(&r);
   test_gpu_aliased_targets(&r);
   test_gpu_packed_upload(&r);
