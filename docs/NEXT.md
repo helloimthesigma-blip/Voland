@@ -13,6 +13,19 @@ Target: 60 fps worth of game logic per wall second (100% speed), or 30 fps
 with frame skip and the game still at 100% speed. Today: ~30-35%. Needs
 roughly 3x.
 
+**2026-12-05: race numbers before 5097eed measured a lighter game.** The
+mini's race benchmark (mkfree.sh) dropped from ~59 to ~51.5 fps on
+2026-12-04. A bisect over seven builds (two rounds, then 868b45d against
+5097eed) puts the whole step at 5097eed, the fix that tells a title it is
+in front again when an applet closes. The benchmark mashes A, which picks
+"Create a Mii" at the Mii select; before that fix MK8DX never heard it was
+back in front after the Mii editor and raced with less work: ~1,650
+draws and ~78 passes a frame, against ~2,370 and ~165 in front (passes
+ended by texture copies 729 -> 8,374 per 300 frames). A player who picks
+an existing Mii always got the full game. So the honest race baseline on
+the mini is ~51.5 fps at 100% speed (guest frame 18.3 ms; three cores
+54-67% busy, GPU thread ~38%); compare only with runs from 5097eed on.
+
 ### What the measurements say (race, browser, 2026-10-09)
 
 - **CPU worker: ~89% in JIT-compiled code**, spread thinly (no region over
