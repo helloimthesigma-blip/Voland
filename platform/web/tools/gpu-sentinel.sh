@@ -180,7 +180,10 @@ case "${1:-status}" in
   run) run ;;
   start)
     if pid=$(running_pid); then echo "gpu-sentinel running (pid $pid)"; exit 0; fi
-    nohup "$0" run >/dev/null 2>&1 &
+    # bash reads a script while it runs: the sentinel runs from its own copy,
+    # so editing or syncing this file cannot derail the running one.
+    cp "$0" "$STATE_DIR/gpu-sentinel-running.sh" && chmod +x "$STATE_DIR/gpu-sentinel-running.sh" || exit 1
+    nohup "$STATE_DIR/gpu-sentinel-running.sh" run >/dev/null 2>&1 &
     for _ in $(seq 1 50); do [ -f "$READY" ] && break; sleep 0.1; done
     if pid=$(running_pid) && [ -f "$READY" ]; then echo "gpu-sentinel started (pid $pid)"; else echo "gpu-sentinel failed to start (see $LOG)"; exit 1; fi ;;
   stop)

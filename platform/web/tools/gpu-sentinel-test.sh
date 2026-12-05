@@ -46,6 +46,7 @@ cp "$WORK/cache/browser" "$WORK/outside"   # same program outside the cache: nev
 "$SENTINEL" status >/dev/null; check "not running before start (status 1)" '[ $? -eq 1 ]'
 "$SENTINEL" start >/dev/null; check "start" '"$SENTINEL" status >/dev/null'
 first=$(cat "$VOLAND_SENTINEL_DIR/pid")
+check "the sentinel runs from its own copy (edits to the script cannot derail it)" 'ps -o args= -p $first | grep -qF "$VOLAND_SENTINEL_DIR/gpu-sentinel-running.sh"'
 sleep 2; "$SENTINEL" status >/dev/null; check "starting does not trip (the log header names the trigger words)" '[ $? -eq 0 ]'
 "$SENTINEL" start >/dev/null; check "second start reuses the running sentinel" '[ "$(cat "$VOLAND_SENTINEL_DIR/pid")" = "$first" ]'
 
