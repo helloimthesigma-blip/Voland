@@ -319,6 +319,37 @@ export interface ExecutorStats {
   copies: number;
 }
 
+/* Depth proxies: a depth buffer larger than the colour targets it is
+ * bound with is legal on the console - the pass covers their overlap -
+ * but WebGPU wants every attachment one size. Tears of the Kingdom binds
+ * a 160x144 depth buffer with its 144x144 weapon-icon targets (96x72 with
+ * 80x72 at half size); its light volumes are depth-tested against it, and
+ * without it they lit the whole icon and wiped the background's alpha
+ * (fused weapons sat on black squares in the inventory). Such a draw
+ * tests against a proxy of the colour targets' size, filled from the
+ * depth buffer's corner when its pass begins and written back when a pass
+ * that wrote depth ends. WebGPU copies depth only as whole subresources,
+ * so both copies are draws writing frag_depth. Ids from DEPTH_PROXY_ID_BASE
+ * up never meet the producer's (which count up from 1). */
+const DEPTH_PROXY_ID_BASE = 0x7f000000;
+const DEPTH_COPY_WGSL = /* wgsl */ `
+@group(0) @binding(0) var src: texture_depth_2d_array;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
+  return textureLoad(src, vec2<i32>(p.xy), 0, 0);
+}`;
+const DEPTH_COPY_VERTICES = 3;
+
+interface DepthProxy {
+  readonly id: number;
+  readonly source: number;
+  readonly tex: Tex;
+  dirty: boolean; /* a draw wrote depth into it since it was filled */
+}
+
 /* Whether a draw's stencil test can change the stencil buffer: a write
  * mask, and an operation other than keep on some face (Tears of the
  * Kingdom's deferred passes test stencil without writing it). */
@@ -512,6 +543,12 @@ function sameNumbers(a: readonly number[], b: readonly number[]): boolean {
 export class GpuExecutor {
   readonly stats: ExecutorStats = { draws: 0, dispatches: 0, passes: 0, submits: 0, pipelines: 0, prewarmed: 0, ahead: 0, pipelinesEvicted: 0, pipelinesRefused: 0, modulesRemade: 0, presents: 0, errors: 0, shadows: 0, shadowsReused: 0, copies: 0 };
   private readonly textures = new Map<number, Tex>();
+  /* Depth proxies (DEPTH_PROXY_ID_BASE): by `${source}:${w}x${h}`, and by id. */
+  private readonly depthProxies = new Map<string, DepthProxy>();
+  private readonly proxyById = new Map<number, DepthProxy>();
+  private nextProxyId = DEPTH_PROXY_ID_BASE;
+  private readonly depthCopyPipelines = new Map<GPUTextureFormat, GPURenderPipeline>();
+  private passProxy: DepthProxy | null = null; /* the open pass's depth attachment, when a proxy */
   /* Per-session shader ids -> WGSL content hash; modules shared by hash. */
   private readonly shaderHashes = new Map<number, string>();
   private readonly codeByHash = new Map<string, string>();
@@ -1224,6 +1261,7 @@ export class GpuExecutor {
     this.destroysSeen++;
     if (!t) { this.unknownDestroys++; return; }
     if (t.renderView) this.renderDestroys++;
+    if (this.depthProxies.size) this.dropDepthProxies(id);
     this.textures.delete(id);
     this.mipsStale.delete(t.texture);
     this.pendingColor.delete(id);
@@ -1660,6 +1698,73 @@ export class GpuExecutor {
     this.pass = null;
     this.passKey = "";
     this.passColorIds = null;
+    /* A proxy the pass wrote depth into: back into its depth buffer. */
+    const proxy = this.passProxy;
+    this.passProxy = null;
+    if (proxy?.dirty) {
+      proxy.dirty = false;
+      const source = this.textures.get(proxy.source);
+      if (source) this.blitDepth(proxy.tex, source, proxy.source, proxy.tex.width, proxy.tex.height);
+    }
+  }
+
+  /** The proxy a draw tests against when its depth buffer `source` is
+   * larger than its colour targets (DEPTH_PROXY_ID_BASE); null when the
+   * depth buffer is smaller (the console would draw less than the targets). */
+  private depthProxyFor(sourceId: number, source: Tex, width: number, height: number): DepthProxy | null {
+    if (source.width < width || source.height < height) return null;
+    const key = `${sourceId}:${width}x${height}`;
+    let proxy = this.depthProxies.get(key);
+    if (!proxy) {
+      proxy = { id: this.nextProxyId++, source: sourceId, tex: this.makeTex(source.format, width, height, 1, true, false), dirty: false };
+      this.depthProxies.set(key, proxy);
+      this.proxyById.set(proxy.id, proxy);
+      this.textures.set(proxy.id, proxy.tex);
+    }
+    return proxy;
+  }
+
+  /** Proxies of a depth buffer that is going away go with it. */
+  private dropDepthProxies(sourceId: number): void {
+    for (const [key, proxy] of this.depthProxies) {
+      if (proxy.source !== sourceId) continue;
+      if (this.passProxy === proxy) this.endPass("depth-proxy");
+      this.depthProxies.delete(key);
+      this.proxyById.delete(proxy.id);
+      this.textures.delete(proxy.id);
+      this.pendingDestroy.push(proxy.tex.texture);
+    }
+  }
+
+  private depthCopyPipeline(format: GPUTextureFormat): GPURenderPipeline {
+    let pipeline = this.depthCopyPipelines.get(format);
+    if (!pipeline) {
+      const module = this.device.createShaderModule({ code: DEPTH_COPY_WGSL });
+      pipeline = this.device.createRenderPipeline({
+        layout: "auto",
+        vertex: { module, entryPoint: "vs" },
+        fragment: { module, entryPoint: "fs", targets: [] },
+        primitive: { topology: "triangle-list" },
+        depthStencil: { format, depthWriteEnabled: true, depthCompare: "always" },
+      });
+      this.depthCopyPipelines.set(format, pipeline);
+    }
+    return pipeline;
+  }
+
+  /** `from`'s depth into `to` over (0,0)-(width,height), in its own pass. */
+  private blitDepth(from: Tex, to: Tex, toId: number, width: number, height: number): void {
+    if (this.traceFrame) console.log(`trace draw depth-proxy copy ${from.width}x${from.height} ${from.format} -> ${toId} ${to.width}x${to.height} ${to.format} over ${width}x${height}`);
+    const pipeline = this.depthCopyPipeline(to.format);
+    const group = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: from.sampleView }] });
+    this.touched.add(from.texture);
+    this.touched.add(to.texture);
+    const pass = this.beginPass(`|${toId}`, [], this.depthAttachment(to, null, null), [to.width, to.height]);
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    pass.setScissorRect(0, 0, width, height);
+    pass.draw(DEPTH_COPY_VERTICES);
+    this.endPass("depth-proxy");
   }
 
   private keyStart(): void {
@@ -1729,6 +1834,13 @@ export class GpuExecutor {
     if (this.pass && this.passColorIds && this.passDepthId === depthId && sameNumbers(this.passColorIds, colorIds)) return this.pass;
     const key = `${colorIds.join(",")}|${depthId}`;
     if (this.pass && this.passKey === key) return this.pass;
+    /* A depth proxy starts each pass as a copy of its depth buffer's corner. */
+    const proxy = this.proxyById.get(depthId) ?? null;
+    if (proxy) {
+      this.endPass("targets");
+      const source = this.textures.get(proxy.source);
+      if (source) this.blitDepth(source, proxy.tex, proxy.id, proxy.tex.width, proxy.tex.height);
+    }
     let size: [number, number] | null = null;
     const colors: (GPURenderPassColorAttachment | null)[] = colorIds.map((id) => {
       const t = id ? this.textures.get(id) : undefined;
@@ -1750,6 +1862,7 @@ export class GpuExecutor {
     const pass = this.beginPass(key, colors, depth, size);
     this.passColorIds = colorIds.slice();
     this.passDepthId = depthId;
+    this.passProxy = proxy;
     if (this.skipBuilding) {
       for (const id of colorIds) this.noteDrawn(id);
       this.noteDrawn(depthId);
@@ -2334,14 +2447,39 @@ export class GpuExecutor {
     const colorIds = this.scratchColorIds, colorFormats = this.scratchColorFormats;
     colorIds.length = 0;
     colorFormats.length = 0;
+    let colorSize: Tex | undefined; /* the first drawable colour target */
     for (let i = 0; i < d.targets.length; i++) {
       const id = (d.targets[i] as Target).id;
       const t = id ? this.textures.get(id) : undefined;
       colorIds.push(t?.renderView ? id : 0);
       colorFormats.push(t?.renderView ? t.format : null);
+      if (t?.renderView && !colorSize) colorSize = t;
     }
-    const depthTex = d.depthId && !(globalThis as { NO_DEPTH?: boolean }).NO_DEPTH ? this.textures.get(d.depthId) : undefined;
-    const depthId = depthTex?.renderView ? d.depthId : 0;
+    let depthTex = d.depthId && !(globalThis as { NO_DEPTH?: boolean }).NO_DEPTH ? this.textures.get(d.depthId) : undefined;
+    let depthId = depthTex?.renderView ? d.depthId : 0;
+    /* A depth buffer larger than the colour targets: a proxy their size. */
+    if (depthId && depthTex && colorSize && (depthTex.width !== colorSize.width || depthTex.height !== colorSize.height)) {
+      const proxy = d.stencil ? null : this.depthProxyFor(depthId, depthTex, colorSize.width, colorSize.height);
+      if (proxy) {
+        /* A clear of the depth buffer still pending lands before the proxy copies it. */
+        if (this.pendingDepth.has(depthId)) {
+          this.endPass("depth-proxy");
+          this.materialize(depthId);
+        }
+        if (d.depthWrite) {
+          proxy.dirty = true;
+          if (this.shadowHolds.size) this.releaseShadowHolds(depthId, "depth write");
+        }
+        depthTex = proxy.tex;
+        depthId = proxy.id;
+      } else {
+        this.warnOnce(`depth size ${depthTex.width}x${depthTex.height}:${colorSize.width}x${colorSize.height}`,
+          `[gpu] depth ${depthTex.width}x${depthTex.height} with colour ${colorSize.width}x${colorSize.height}` +
+          `${d.stencil ? " and stencil" : ""}: drawn without depth`);
+        depthTex = undefined;
+        depthId = 0;
+      }
+    }
     /* Textures; one that is also an attachment is sampled from a copy. */
     const textures = this.scratchTextures;
     textures.length = 0;

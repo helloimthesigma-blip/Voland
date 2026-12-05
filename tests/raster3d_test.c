@@ -1331,6 +1331,7 @@ static uint32_t g_clip_control;  /* gpu_draw_topology: SET_VIEW_VOLUME_CLIP_CONT
 static float g_point_size;       /* gpu_draw_topology: POINT_SIZE */
 static uint32_t g_index_size;    /* gpu_draw_topology: an indexed draw of ids 0..count-1 this wide (0: arrays) */
 static uint32_t g_depth_func;    /* gpu_draw_topology: a depth target, tested with this function, not written (0: none) */
+static uint32_t g_zeta_size;     /* gpu_draw_topology: the depth target's width and height (0: RT_SIZE) */
 static uint32_t g_provoking_vertex; /* gpu_draw_topology: PROVOKING_VERTEX (1: the last) */
 static uint32_t g_restart_index;    /* gpu_draw_topology: primitive restart on, at this index (0: off) */
 static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_t topology, uint32_t count) {
@@ -1367,8 +1368,8 @@ static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_
     g_regs[0x3f8] = (uint32_t)(ZT >> 32);
     g_regs[0x3f9] = (uint32_t)ZT;
     g_regs[0x3fa] = ZT_Z24S8;
-    g_regs[0x48a] = RT_SIZE;
-    g_regs[0x48b] = RT_SIZE;
+    g_regs[0x48a] = g_zeta_size ? g_zeta_size : RT_SIZE;
+    g_regs[0x48b] = g_zeta_size ? g_zeta_size : RT_SIZE;
     g_regs[0x54e] = 1;              /* zeta enabled */
     g_regs[0x4b3] = 1;              /* depth test on */
     g_regs[0x4c3] = g_depth_func;
@@ -1658,6 +1659,26 @@ static void test_gpu_depth_equal(Raster3d *r) {
   const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
   CHECK(seen.count == 1 && seen.last.depth_test == 1u && seen.last.depth_write == 0u, "depth EQUAL: drawn, tested, not written");
   CHECK(seen.last.depth_compare == GPU_CMP_EQUAL, "depth EQUAL without writes stays EQUAL (%u)", seen.last.depth_compare);
+  g_depth_func = 0;
+}
+
+/* GPU mode: a depth buffer larger than the colour target is bound, and
+ * the draw keeps the colour target's size (Tears of the Kingdom's weapon
+ * icons: 144x144 colour over a 160x144 depth buffer, which its light
+ * volumes test against); a smaller one is not bound. */
+#define ZETA_LARGER (RT_SIZE + 16u)
+#define ZETA_SMALLER (RT_SIZE / 2u)
+static void test_gpu_depth_larger(Raster3d *r) {
+  g_depth_func = FUNC_EQUAL;
+  g_zeta_size = ZETA_LARGER;
+  Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.count == 1 && seen.last.depth_id != 0u && seen.last.depth_test == 1u, "larger depth buffer: bound and tested");
+  CHECK(seen.last.scissor[2] <= (int32_t)RT_SIZE && seen.last.scissor[3] <= (int32_t)RT_SIZE,
+        "larger depth buffer: the draw keeps the colour size (scissor %dx%d)", seen.last.scissor[2], seen.last.scissor[3]);
+  g_zeta_size = ZETA_SMALLER;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.count == 1 && seen.last.depth_id == 0u, "smaller depth buffer: drawn without it");
+  g_zeta_size = 0;
   g_depth_func = 0;
 }
 
@@ -2704,6 +2725,7 @@ int main(void) {
   test_gpu_padded_target(&r);
   test_gpu_unexported_target(&r);
   test_gpu_depth_equal(&r);
+  test_gpu_depth_larger(&r);
   test_gpu_gathered_cube(&r);
   test_gpu_reinterpret(&r);
   test_gpu_upload_keeps_bytes(&r);

@@ -5749,10 +5749,17 @@ static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, uint32_t topolog
   }
   if (rs->depth) {
     Surface_Desc zd;
-    if (zeta_desc(regs, &zd) && (!g->width || (zd.width == g->width && zd.height == g->height))) {
+    /* A depth buffer at least as large as the colour targets is legal on
+     * the console (the pass covers their overlap): Tears of the Kingdom's
+     * weapon icons draw 144x144 colour over a 160x144 depth buffer. The
+     * draw keeps the colour size; the consumer tests against the depth
+     * buffer's corner (gpu-executor.ts, depth proxies). */
+    if (zeta_desc(regs, &zd) && (!g->width || (zd.width >= g->width && zd.height >= g->height))) {
       Raster3d_Gpu_Surface *s = gpu_surface_get(r, &zd, ctx->mem, true);
-      g->width = zd.width;
-      g->height = zd.height;
+      if (!g->width) {
+        g->width = zd.width;
+        g->height = zd.height;
+      }
       g->depth_id = s->id;
       g->depth_format = s->gpu_format;
     }

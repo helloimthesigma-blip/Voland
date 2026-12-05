@@ -543,7 +543,7 @@ only every eighth submission (stale vertices allowed) ran Rito at
 10.91 and 65/68/65% (3 alternating pairs, the owner's load on). Not
 worth building.
 
-**2026-12-06 (M1): fast travel kills the WebGPU device.** The owner
+**2026-12-04 (M1): fast travel kills the WebGPU device.** The owner
 warped (map, shrine, Travel) and the picture turned to colour garbage on
 Link, then black for good, while the game ran on at full speed. It
 reproduces every time but one in ~11 on the M1 (macOS 13); a 0xC0FFEE
@@ -588,3 +588,36 @@ cut off iTerm2). Test runs now go through the GPU sentinel
 browser is killed and no new one starts on that Mac until the trip is
 cleared by hand.
 
+
+## 5. Tears of the Kingdom's fused-weapon icons (2026-12-04, half done)
+
+The inventory draws each fused weapon into a 144x144 G-buffer, then
+lights it. Two bugs stacked:
+
+1. **Black squares (fixed).** The icon passes bind a 160x144 depth buffer
+   (96x72 at half size) with 144x144 colour targets. The core refused any
+   depth buffer of another size, so the light volumes, which test EQUAL
+   against a classification depth (0.5 + k/510), lit the whole square and
+   wrote alpha over the background. Now the core binds a depth buffer at
+   least as large as the targets, and the executor tests against a proxy
+   of the targets' size (gpu-executor.ts, "Depth proxies"). The
+   backgrounds are transparent.
+2. **Unlit weapons (open).** The depth-only mask draw that classifies the
+   tiles (vertex program reads 16-byte tile records from the global
+   buffer at cb0[68..69], compares them with cb3[8..11], and emits
+   position -10000 on a mismatch) finds the records all zero, so no tile is
+   classified and every light volume fails its EQUAL test.
+
+Ruled out as the writer of those records: storage writes in stores-only
+pixel draws, GPU atomics, any CPU-side gpu_write, stale CPU depth (reading
+GPU-drawn depth back cost 18.7 -> 14.7 fps and changed nothing), and the
+skipped vertex-store draw (vs 40edc30, rasterizer off, clip 0,0-0,0): run
+on the CPU it stores 1.0f records at another buffer, not the tile records.
+
+Next suspect: pixel programs that draw colour *and* STG (about 30 of them,
+at 320x180 / 640x360 / 1024x576 / 1280x720, all traced to one buffer;
+gpu_plan_pixel_globals gives window mode only to stores-only draws, so
+these stores are dropped on the GPU path). Giving them window mode
+(`stores_only || gpu_stores_fit(ctx)`) faulted the M1's GPU once
+(GPURestart; the sentinel stopped the browser in 2 s). Try it on the mini
+first, never first on the M1, and find which of those programs faults.
