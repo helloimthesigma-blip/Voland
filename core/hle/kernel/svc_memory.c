@@ -74,6 +74,9 @@ static uint32_t classify_type(const Process *process, uint64_t gva, bool is_mapp
     if (address_region_contains(&view, gva, 1)) return HLE_MEMTYPE_SHARED;
   }
   const Address_Space *as = &process->address_space;
+  /* A MapMemory destination first: in a 32-bit space one can sit among
+   * the TLS pages' region (address_space_map_stack_region). */
+  if (find_borrow_by_dst(process, gva)) return HLE_MEMTYPE_MAPPED_MEMORY;
   /* Modules: .text/.rodata CodeStatic, writable .data/.bss CodeMutable
    * (nn::ro's module walk checks exactly this pairing). A page borrowed
    * out by MapMemory (perm none) stays CodeMutable. */
@@ -388,7 +391,8 @@ void hle_svc_map_memory(HLE_Context *context, CPU_State *cpu_state) {
   const bool src_ok = address_region_contains(&as->heap, src, size) ||
                       address_region_contains(&as->alias, src, size) ||
                       (address_region_contains(&as->code, src, size) && range_is_rw(vmm, src, size));
-  if (!address_region_contains(&as->stack, dst, size) || !src_ok) {
+  const Address_Region stack = address_space_map_stack_region(as);
+  if (!address_region_contains(&stack, dst, size) || !src_ok) {
     log_warn("[svc] MapMemory(%llx, %llx, %llx): outside the stack/source regions", (unsigned long long)dst,
              (unsigned long long)src, (unsigned long long)size);
     regs->x[0] = HLE_RESULT_INVALID_MEMORY_RANGE;

@@ -62,6 +62,8 @@ int main(void) {
   check_well_formed(&as);
   CHECK(as.type == NPDM_ADDRESS_SPACE_64_BIT_39);
   CHECK(as.code.base == ADDRESS_SPACE_39_START);
+  const Address_Region map64 = address_space_map_stack_region(&as);
+  CHECK(map64.base == as.stack.base && map64.size == as.stack.size);
   CHECK(as.code.size == CODE_BYTES);
   CHECK(as.alias.base == as.code.base + as.code.size);
   CHECK(as.heap.base == as.alias.base + ADDRESS_SPACE_39_ALIAS_SIZE);
@@ -134,8 +136,15 @@ int main(void) {
   CHECK(as.stack.base == as.code.base + as.code.size && as.stack.size >= ADDRESS_SPACE_32_STACK_SIZE);
   CHECK(as.tls_io.base + as.tls_io.size == ADDRESS_SPACE_32_CODE_END);
   CHECK(as.alias.base == ADDRESS_SPACE_32_CODE_END && as.heap.base == as.alias.base + as.alias.size);
+  /* MapMemory may use the whole low gigabyte (Mario Kart 8 Deluxe's SDK
+   * picked 0x3506a000, among Voland's TLS placement); 64-bit: the stack. */
+  Address_Region map = address_space_map_stack_region(&as);
+  CHECK(map.base == ADDRESS_SPACE_32_START && map.base + map.size == ADDRESS_SPACE_32_CODE_END);
+  CHECK(address_region_contains(&map, 0x3506a000, 0x40000));
   CHECK_OK(address_space_init(NPDM_ADDRESS_SPACE_32_BIT_NO_RESERVED, CODE_BYTES, 0x77, &as));
   check_regions(&as, ADDRESS_SPACE_32_START, ADDRESS_SPACE_32_END);
+  map = address_space_map_stack_region(&as);
+  CHECK(map.base == ADDRESS_SPACE_32_START && map.base + map.size == ADDRESS_SPACE_32_CODE_END);
   CHECK(as.alias.size == 0 && as.heap.size == ADDRESS_SPACE_32_NO_RESERVED_HEAP_SIZE);
   CHECK(as.code.base == ADDRESS_SPACE_32_START && as.heap.base == ADDRESS_SPACE_32_CODE_END);
   /* A 64-bit-sized code image does not fit 4GB. */

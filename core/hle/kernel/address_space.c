@@ -127,3 +127,9 @@ bool address_region_contains(const Address_Region *region, uint64_t gva, uint64_
   if (offset > region->size) return false;
   return size <= region->size - offset;
 }
+
+Address_Region address_space_map_stack_region(const Address_Space *as) {
+  if (as->type == NPDM_ADDRESS_SPACE_32_BIT || as->type == NPDM_ADDRESS_SPACE_32_BIT_NO_RESERVED)
+    return (Address_Region){ADDRESS_SPACE_32_START, ADDRESS_SPACE_32_CODE_END - ADDRESS_SPACE_32_START};
+  return as->stack;
+}

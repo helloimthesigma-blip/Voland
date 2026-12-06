@@ -111,4 +111,11 @@ Error address_space_init(NPDM_Address_Space type, uint64_t code_size,
 /* True if [gva, gva + size) lies entirely inside `region`. Overflow-safe. */
 bool address_region_contains(const Address_Region *region, uint64_t gva, uint64_t size);
 
+/* Where svcMapMemory may place a destination: the stack region, except in
+ * a 32-bit space, where Horizon's stack region is the whole low gigabyte
+ * [2MB, 1GB) (free pages only; the modules and TLS pages are in use) - a
+ * 32-bit SDK probes for a free range anywhere in it, so a Mario Kart 8
+ * Deluxe stack landed above Voland's own stack placement and was refused. */
+Address_Region address_space_map_stack_region(const Address_Space *as);
+
 #endif /* SWITCH_HLE_KERNEL_ADDRESS_SPACE_H */
