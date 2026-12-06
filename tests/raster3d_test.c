@@ -2589,6 +2589,11 @@ static void test_compute(Raster3d *r) {
  * buffers, a COMPUTE record - and a pulled draw whose vertices it wrote
  * reads them from the mirror (the guest copy is stale). */
 #define GPU_CS_OUT (GPU_BASE + 0x42000u)
+#define GPU_CS_OTHER_CODE 0x60000u  /* program region offset of the other programs' copies */
+#define GPU_CS_OTHER_STRIDE 0x400u
+#define GPU_CS_OTHER_PROGRAMS 100u  /* more than the 64 profiles that used to be kept */
+#define GPU_CS_DRAIN_EVERY 16u
+#define QMD_PROGRAM_OFFSET_BIT 256u
 #define CS_SSBO_DESC 0x310u
 static uint64_t LDG_E32(uint32_t d, uint32_t a) {
   return (0xeed0ull << 48) | ((uint64_t)LDST_32 << 48) | (1ull << 45) | GUARD | ((uint64_t)a << 8) | d;
@@ -2703,6 +2708,35 @@ static void test_gpu_compute(Raster3d *r) {
   uint32_t vsi[WGSL_VSI_WORDS];
   memcpy(vsi, g_seen_data + 4u * WGSL_DRAW_VS_INPUTS, sizeof(vsi));
   CHECK((vsi[1] & WGSL_VSI_RESIDENT) && vsi[0] == 0u, "input 0 is resident at the mirror's start (0x%x, %u)", vsi[1], vsi[0]);
+  /* Many other programs later, the profiled one still runs on the GPU: a
+   * forgotten profile ran it on the CPU again, against the guest copy of
+   * what dispatches wrote on the GPU. */
+  for (uint32_t i = 0; i < GPU_CS_OTHER_PROGRAMS; i++) {
+    /* Each its own program: the copy with R9 = i (unused) before EXIT. */
+    const uint32_t at = GPU_CS_OTHER_CODE + i * GPU_CS_OTHER_STRIDE;
+    const uint64_t other_code[] = {S2R(0, SR_TID_X), SHL_I(2, 0, 2), IADD_C_CC(4, 2, CS_SSBO_DESC), IADD_C_X(5, CS_SSBO_DESC + 4u),
+                                   IADD_C_CC(6, 2, CS_SSBO_DESC + 16u), IADD_C_X(7, CS_SSBO_DESC + 20u),
+                                   LDG_E32(8, 4), STG_E32(8, 6), MOV32I(9, i), EXIT()};
+    write_program(at, no_sph, other_code, sizeof(other_code) / sizeof(other_code[0]));
+    qmd[QMD_PROGRAM_OFFSET_BIT / 32u] = 0; /* qmd_set only sets bits */
+    qmd_set(qmd, QMD_PROGRAM_OFFSET_BIT, 32, at + SM_SPH_BYTES);
+    Compute_Launch other;
+    CHECK(compute_qmd_parse(qmd, &other), "QMD parses");
+    raster3d_begin_submission(r);
+    raster3d_compute(r, &other, cregs, &k_mem);
+    if (i % GPU_CS_DRAIN_EVERY == 0u) {
+      gpu_stream_publish(&stream);
+      stream_drain(&seen);
+    }
+  }
+  const uint64_t dispatches_before = r->gpu_stats.gpu_dispatches;
+  raster3d_begin_submission(r);
+  raster3d_compute(r, &launch, cregs, &k_mem);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  CHECK(r->gpu_stats.gpu_dispatches - dispatches_before == 1u,
+        "after %u other programs the first still runs on the GPU (%llu GPU dispatches)", GPU_CS_OTHER_PROGRAMS,
+        (unsigned long long)(r->gpu_stats.gpu_dispatches - dispatches_before));
   raster3d_set_gpu(r, NULL);
 }
 

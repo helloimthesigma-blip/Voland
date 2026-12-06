@@ -7670,9 +7670,20 @@ static void compute_task(void *user, uint32_t index, uint32_t count) {
  * (gpu/gpu_mirror.h). The first COMPUTE_PROFILE_RUNS dispatches of a
  * program run here on the CPU and record which windows it writes; after
  * that its dispatches go to the GPU, and the windows it writes become
- * GPU-owned (draws pulling vertices from them bind the mirror). */
+ * GPU-owned (draws pulling vertices from them bind the mirror).
+ *
+ * A profile is kept for as long as it can be: a program forgotten is
+ * profiled again, on the CPU, slowly and against a guest copy of memory
+ * other dispatches may have written on the GPU. 64 profiles taken in turn
+ * forgot Tears of the Kingdom's programs every ~65 submissions;
+ * COMPUTE_PROFILE_SETS sets of COMPUTE_PROFILE_WAYS, least recently used
+ * out, hold them all. */
 #define COMPUTE_PROFILE_RUNS 2u
-#define COMPUTE_PROFILES 64u
+#define COMPUTE_PROFILE_SETS 128u
+#define COMPUTE_PROFILE_WAYS 8u
+#define COMPUTE_PROFILE_HASH_SHIFT 32u
+#define COMPUTE_PROFILE_MIX 0xff51afd7ed558ccdull /* murmur3 fmix64 */
+#define COMPUTE_PROFILE_MIX_SHIFT 33u
 #define COMPUTE_SSBO_DESC 0x310u
 #define COMPUTE_SSBO_DESC_BYTES 16u
 #define COMPUTE_UNSIZED_BYTES (1u << 20) /* a storage buffer left unsized: up to this much of its mapping */
@@ -7687,21 +7698,34 @@ typedef struct Compute_Profile {
   bool mirror_logged; /* a window could not be mirrored (said once) */
   bool textures_logged; /* its textures were described (once) */
   bool reads_outside;   /* a CPU run read global memory outside its windows */
+  uint64_t last_used;   /* g_compute_profile_clock at the last lookup (least recently used goes) */
 } Compute_Profile;
-static Compute_Profile g_compute_profiles[COMPUTE_PROFILES];
-static uint32_t g_compute_profile_next;
+static Compute_Profile g_compute_profiles[COMPUTE_PROFILE_SETS][COMPUTE_PROFILE_WAYS];
+static uint64_t g_compute_profile_clock;
 
 static Compute_Profile *compute_profile(const Sm_Program *program) {
-  for (uint32_t i = 0; i < COMPUTE_PROFILES; i++) {
-    Compute_Profile *p = &g_compute_profiles[i];
-    if (p->address == program->address && p->hash == program->hash && p->bytes == program->byte_size) return p;
+  /* The set: address and hash mixed (murmur3's 64-bit finalizer), so that
+   * programs a page apart, or one program at several addresses, spread. */
+  uint64_t key = program->address ^ ((uint64_t)program->hash << COMPUTE_PROFILE_HASH_SHIFT);
+  key ^= key >> COMPUTE_PROFILE_MIX_SHIFT;
+  key *= COMPUTE_PROFILE_MIX;
+  key ^= key >> COMPUTE_PROFILE_MIX_SHIFT;
+  Compute_Profile *set = g_compute_profiles[key % COMPUTE_PROFILE_SETS];
+  Compute_Profile *oldest = &set[0];
+  for (uint32_t i = 0; i < COMPUTE_PROFILE_WAYS; i++) {
+    Compute_Profile *p = &set[i];
+    if (p->address == program->address && p->hash == program->hash && p->bytes == program->byte_size) {
+      p->last_used = ++g_compute_profile_clock;
+      return p;
+    }
+    if (p->last_used < oldest->last_used) oldest = p;
   }
-  Compute_Profile *p = &g_compute_profiles[g_compute_profile_next++ % COMPUTE_PROFILES];
-  memset(p, 0, sizeof(*p));
-  p->address = program->address;
-  p->hash = program->hash;
-  p->bytes = program->byte_size;
-  return p;
+  memset(oldest, 0, sizeof(*oldest));
+  oldest->address = program->address;
+  oldest->hash = program->hash;
+  oldest->bytes = program->byte_size;
+  oldest->last_used = ++g_compute_profile_clock;
+  return oldest;
 }
 
 typedef struct Compute_Window {
