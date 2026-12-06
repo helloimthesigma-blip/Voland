@@ -126,3 +126,22 @@ void input_region_write_touch(void *region_base, const Input_Touch_State *state)
   }
   atomic_fetch_add_explicit(&words[0], 1u, memory_order_release);
 }
+
+static Input_Word *rumble_word(const void *region_base, uint32_t slot) {
+  return (Input_Word *)((uintptr_t)region_base + INPUT_RUMBLE_OFFSET + (uintptr_t)slot * sizeof(uint32_t));
+}
+
+void input_region_write_rumble(void *region_base, uint32_t slot, uint32_t low, uint32_t high) {
+  if (!region_base || slot >= INPUT_REGION_SLOT_COUNT) return;
+  Input_Word *word = rumble_word(region_base, slot);
+  const uint32_t counter = (atomic_load_explicit(word, memory_order_relaxed) >> INPUT_RUMBLE_COUNTER_SHIFT) + 1u;
+  const uint32_t lo = low > INPUT_RUMBLE_AMPLITUDE_MAX ? INPUT_RUMBLE_AMPLITUDE_MAX : low;
+  const uint32_t hi = high > INPUT_RUMBLE_AMPLITUDE_MAX ? INPUT_RUMBLE_AMPLITUDE_MAX : high;
+  atomic_store_explicit(word, lo | (hi << INPUT_RUMBLE_HIGH_SHIFT) | (counter << INPUT_RUMBLE_COUNTER_SHIFT),
+                        memory_order_release);
+}
+
+uint32_t input_region_read_rumble(const void *region_base, uint32_t slot) {
+  if (!region_base || slot >= INPUT_REGION_SLOT_COUNT) return 0;
+  return atomic_load_explicit(rumble_word(region_base, slot), memory_order_acquire);
+}

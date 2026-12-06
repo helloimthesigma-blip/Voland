@@ -60,6 +60,8 @@
 #define HID_NPAD_ID_HANDHELD 0x20u   /* HidNpadIdType */
 #define HID_NPAD_ID_OTHER 0x10u
 #define HID_LIFO_ENTRIES 17u
+#define HID_RUMBLE_SLOTS 8u           /* input-region slots that carry rumble */
+#define HID_RUMBLE_DEVICES 2u         /* a controller's left and right actuators */
 #define HID_TICKS_PER_SAMPLE 96000u  /* 19.2MHz / 200Hz */
 #define HID_TOUCH_SECTION_OFFSET 0x400u
 /* The Nintendo SDK's NpadCondition block (its hid client reads it from
@@ -156,6 +158,12 @@ typedef struct Hid_State {
   uint32_t touch_down;                  /* points down at the last sample */
   uint32_t finger_ids[2];
   uint32_t next_finger_id;
+  /* Rumble: each controller's last SendVibrationValue(s) amplitudes per
+   * actuator (0-255), published to the input region by hid_publish_rumble. */
+  uint8_t rumble_low[HID_RUMBLE_SLOTS][HID_RUMBLE_DEVICES];
+  uint8_t rumble_high[HID_RUMBLE_SLOTS][HID_RUMBLE_DEVICES];
+  uint32_t rumble_dirty;                /* bit per slot changed since the last publish */
+  bool rumble_seen;                     /* logged the first vibration */
 } Hid_State;
 
 /* Resets the state and initializes the interfaces. */
@@ -172,5 +180,10 @@ Error hid_register(Hid_State *state, SM_Registry *registry);
  * wait for (no applet resource, no input region). False while every
  * controller is unplugged, and on calls that do not sample. */
 bool hid_update(Hid_State *state, HLE_Context *context, const void *input_region, uint64_t now_ticks);
+
+/* Writes the controllers whose vibration changed into the input region's
+ * rumble block (input_region.h): per slot, the stronger of its actuators
+ * in each band. `input_region` NULL: nothing. */
+void hid_publish_rumble(Hid_State *state, void *input_region);
 
 #endif /* SWITCH_HLE_SERVICES_HID_HID_H */

@@ -73,12 +73,15 @@
 #define LAYOUT_GPU_COMPLETION_RING_SIZE ((uint64_t)64 * 1024)
 
 /* Input region: 8 controller slots, seqlock + buttons + axes + flags,
- * rounded up to 32 bytes/slot (§18). */
+ * rounded up to 32 bytes/slot (§18), the touch block, then the rumble
+ * block (core -> host: one u32 per slot). */
 #define LAYOUT_INPUT_REGION_MAX_CONTROLLERS ((uint64_t)8)
 #define LAYOUT_INPUT_REGION_SLOT_BYTES ((uint64_t)32)
 #define LAYOUT_INPUT_REGION_TOUCH_BYTES ((uint64_t)32) /* touch block after the slots */
+#define LAYOUT_INPUT_REGION_RUMBLE_BYTES (LAYOUT_INPUT_REGION_MAX_CONTROLLERS * (uint64_t)4) /* after the touch block */
 #define LAYOUT_INPUT_REGION_SIZE \
-  (LAYOUT_INPUT_REGION_MAX_CONTROLLERS * LAYOUT_INPUT_REGION_SLOT_BYTES + LAYOUT_INPUT_REGION_TOUCH_BYTES)
+  (LAYOUT_INPUT_REGION_MAX_CONTROLLERS * LAYOUT_INPUT_REGION_SLOT_BYTES + LAYOUT_INPUT_REGION_TOUCH_BYTES + \
+   LAYOUT_INPUT_REGION_RUMBLE_BYTES)
 
 /* Trace buffer: write index + pad + capacity x 24-byte Trace_Event (§23). */
 #define LAYOUT_TRACE_BUFFER_CAPACITY ((uint64_t)65536)

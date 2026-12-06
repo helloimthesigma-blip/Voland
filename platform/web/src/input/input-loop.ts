@@ -14,6 +14,7 @@
  * press has lasted a minimum hold (two guest frames at the measured frame
  * rate), so a tap between two of the game's input reads still registers.
  */
+import { applyRumble, createRumbleReader, planRumble, RUMBLE_IDLE, type RumbleSlotState } from "./rumble.ts";
 import {
   type ControllerState,
   DISCONNECTED,
@@ -129,6 +130,8 @@ function isTextEntry(target: EventTarget | null): boolean {
 /** Starts the pump; returns a stop function. */
 export function startInputLoop(options: InputLoopOptions): () => void {
   const writer = createInputRegionWriter(options.buffer, options.regionBase);
+  const readRumble = createRumbleReader(options.buffer, options.regionBase);
+  let rumble: readonly RumbleSlotState[] = Array.from({ length: INPUT_REGION_SLOT_COUNT }, () => RUMBLE_IDLE);
   const pressedKeys = new Set<string>();
   const keyboardActive = true;
   let previous: readonly ControllerState[] = Array.from({ length: INPUT_REGION_SLOT_COUNT }, () => DISCONNECTED);
@@ -182,7 +185,8 @@ export function startInputLoop(options: InputLoopOptions): () => void {
     const now = performance.now();
     const holdMs = minimumHoldMs(options.guestFps?.() ?? 0);
     const unplugged = options.unplugged?.() ?? false;
-    const states = collectSlotStates(options.getGamepads(), keyboardActive, pressedKeys, currentBindings()).map((state, slot) => {
+    const gamepads = options.getGamepads();
+    const states = collectSlotStates(gamepads, keyboardActive, pressedKeys, currentBindings()).map((state, slot) => {
       if (unplugged) return DISCONNECTED;
       const held = applyMinimumHold(holds[slot] ?? new Map(), state.buttons, now, holdMs);
       holds[slot] = held.state;
@@ -197,6 +201,12 @@ export function startInputLoop(options: InputLoopOptions): () => void {
     });
     previous = states;
     writer.writeTouch(Array.from(pointers.values()));
+    // Rumble the title asked for (hid SendVibrationValue), on the slot's pad.
+    rumble = rumble.map((slotState, slot) => {
+      const planned = planRumble(slotState, readRumble(slot), now);
+      applyRumble(gamepads[slot]?.vibrationActuator, planned.action);
+      return planned.state;
+    });
     frame = requestAnimationFrame(tick);
   };
   frame = requestAnimationFrame(tick);

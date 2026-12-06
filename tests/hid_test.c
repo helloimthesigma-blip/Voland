@@ -393,11 +393,49 @@ static void test_misc_commands(void) {
   CHECK(reply.result == IPC_RESULT_SF_UNKNOWN_COMMAND);
 }
 
+/* SendVibrationValue reaches the input region's rumble block through
+ * hid_publish_rumble: per slot, the stronger actuator in each band, a
+ * counter per change, nothing republished while unchanged. */
+static void send_vibration(uint32_t hid, uint32_t handle, float low, float high) {
+  const struct { uint32_t handle; float value[4]; uint32_t pad; uint64_t aruid; } in = {
+      handle, {low, 160.0f, high, 320.0f}, 0, 0};
+  CHECK(call(hid, 201, &in, sizeof(in), NULL).result == 0);
+}
+
+static void test_vibration(void) {
+  const uint32_t hid = get_service("hid");
+  memset(g_region, 0, sizeof(g_region));
+  send_vibration(hid, 0x00000100u, 0.5f, 0.25f); /* No2, left actuator */
+  hid_publish_rumble(&g_emu.hid, g_region);
+  uint32_t word = input_region_read_rumble(g_region, 1);
+  CHECK((word & 0xFFu) == 128u && ((word >> 8) & 0xFFu) == 64u && (word >> 16) == 1u);
+  CHECK(input_region_read_rumble(g_region, 0) == 0);
+  send_vibration(hid, 0x00010100u, 0.8f, 0.0f); /* No2, right actuator: stronger low band */
+  hid_publish_rumble(&g_emu.hid, g_region);
+  word = input_region_read_rumble(g_region, 1);
+  CHECK((word & 0xFFu) == 204u && ((word >> 8) & 0xFFu) == 64u && (word >> 16) == 2u);
+  send_vibration(hid, 0x00010100u, 0.8f, 0.0f); /* unchanged: no new publish */
+  hid_publish_rumble(&g_emu.hid, g_region);
+  CHECK((input_region_read_rumble(g_region, 1) >> 16) == 2u);
+  send_vibration(hid, 0x00002000u, 2.0f, -1.0f); /* Handheld drives slot 0; amplitudes clamp */
+  hid_publish_rumble(&g_emu.hid, g_region);
+  word = input_region_read_rumble(g_region, 0);
+  CHECK((word & 0xFFu) == 255u && ((word >> 8) & 0xFFu) == 0u && (word >> 16) == 1u);
+  send_vibration(hid, 0x00000100u, 0.0f, 0.0f); /* stopping both actuators */
+  send_vibration(hid, 0x00010100u, 0.0f, 0.0f);
+  hid_publish_rumble(&g_emu.hid, g_region);
+  CHECK((input_region_read_rumble(g_region, 1) & 0xFFFFu) == 0u);
+  send_vibration(hid, 0x00004000u, 1.0f, 1.0f); /* npad 0x40: no slot, ignored */
+  hid_publish_rumble(&g_emu.hid, g_region);
+  for (uint32_t s = 2; s < INPUT_REGION_SLOT_COUNT; s++) CHECK(input_region_read_rumble(g_region, s) == 0);
+}
+
 int main(void) {
   ipc_fixture_boot(&g_emu);
   test_shared_memory_and_npads();
   test_touch_screen();
   test_misc_commands();
+  test_vibration();
   /* Unload releases everything; a reload starts clean. */
   emulator_unload_program(&g_emu);
   CHECK(g_emu.hid.shared_memory == NULL);

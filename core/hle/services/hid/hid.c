@@ -501,6 +501,93 @@ static HLE_ServiceResult cmd_get_vibration_device_info(HLE_Context *c, Service_O
   return HLE_RESULT_SUCCESS;
 }
 
+/* HidVibrationValue: {f32 amp_low, f32 freq_low, f32 amp_high, f32 freq_high}. */
+#define HID_VIBRATION_VALUE_BYTES 16u
+#define HID_VIBRATION_HANDLE_BYTES 4u
+#define HID_VIBRATION_VALUE_OFFSET 4u /* SendVibrationValue: {u32 handle, value, pad, u64 aruid} */
+#define HID_VIBRATION_PLAYER_SHIFT 8u
+#define HID_VIBRATION_DEVICE_SHIFT 16u
+#define HID_VIBRATION_FIELD_MASK 0xFFu
+
+static uint8_t rumble_amplitude(float amp) {
+  if (!(amp > 0.0f)) return 0;
+  if (amp >= 1.0f) return (uint8_t)INPUT_RUMBLE_AMPLITUDE_MAX;
+  return (uint8_t)(amp * (float)INPUT_RUMBLE_AMPLITUDE_MAX + 0.5f);
+}
+
+/* Records one actuator's value: the handle names the npad (No1-No8 are
+ * input-region slots 0-7, Handheld is slot 0) and the actuator. */
+static void store_vibration(Hid_State *s, uint32_t handle, const uint8_t value[HID_VIBRATION_VALUE_BYTES]) {
+  const uint32_t player = (handle >> HID_VIBRATION_PLAYER_SHIFT) & HID_VIBRATION_FIELD_MASK;
+  const uint32_t device = ((handle >> HID_VIBRATION_DEVICE_SHIFT) & HID_VIBRATION_FIELD_MASK) ? 1u : 0u;
+  uint32_t slot;
+  if (player < HID_RUMBLE_SLOTS) slot = player;
+  else if (player == HID_NPAD_ID_HANDHELD) slot = 0;
+  else return;
+  float amp[4];
+  memcpy(amp, value, sizeof(amp));
+  const uint8_t low = rumble_amplitude(amp[0]), high = rumble_amplitude(amp[2]);
+  if (!s->rumble_seen && (low || high)) {
+    s->rumble_seen = true;
+    log_info("[hid] first vibration: npad %u actuator %u low %.2f @ %.0f Hz, high %.2f @ %.0f Hz", player, device,
+             (double)amp[0], (double)amp[1], (double)amp[2], (double)amp[3]);
+  }
+  if (s->rumble_low[slot][device] == low && s->rumble_high[slot][device] == high) return;
+  s->rumble_low[slot][device] = low;
+  s->rumble_high[slot][device] = high;
+  s->rumble_dirty |= 1u << slot;
+}
+
+/* SendVibrationValue(handle, value, aruid). */
+static HLE_ServiceResult cmd_send_vibration_value(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                  IPC_Response *res) {
+  (void)c;
+  (void)res;
+  uint32_t handle = 0;
+  uint8_t value[HID_VIBRATION_VALUE_BYTES];
+  if (!error_is_ok(ipc_request_read_u32(req, 0, &handle)) ||
+      !error_is_ok(ipc_request_read_bytes(req, HID_VIBRATION_VALUE_OFFSET, value, sizeof(value))))
+    return HLE_RESULT_SUCCESS;
+  store_vibration(state_of(self), handle, value);
+  return HLE_RESULT_SUCCESS;
+}
+
+/* SendVibrationValues(aruid): the handles and the values in two X
+ * (pointer) buffers, in step. */
+static HLE_ServiceResult cmd_send_vibration_values(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                   IPC_Response *res) {
+  (void)res;
+  const IPC_Buffer *handles = NULL, *values = NULL;
+  if (req->static_count >= 2u) { handles = &req->statics[0]; values = &req->statics[1]; }
+  else if (req->send_count >= 2u) { handles = &req->sends[0]; values = &req->sends[1]; }
+  if (!handles || !values) return HLE_RESULT_SUCCESS;
+  uint64_t n = handles->size / HID_VIBRATION_HANDLE_BYTES;
+  if (values->size / HID_VIBRATION_VALUE_BYTES < n) n = values->size / HID_VIBRATION_VALUE_BYTES;
+  for (uint64_t i = 0; i < n; i++) {
+    uint32_t handle = 0;
+    uint8_t value[HID_VIBRATION_VALUE_BYTES];
+    if (!error_is_ok(vmm_read32(c->vmm, handles->gva + i * HID_VIBRATION_HANDLE_BYTES, &handle)) ||
+        !error_is_ok(vmm_read_block(c->vmm, values->gva + i * HID_VIBRATION_VALUE_BYTES, value, sizeof(value))))
+      return HLE_RESULT_INVALID_POINTER;
+    store_vibration(state_of(self), handle, value);
+  }
+  return HLE_RESULT_SUCCESS;
+}
+
+void hid_publish_rumble(Hid_State *s, void *input_region) {
+  if (!s || !input_region || !s->rumble_dirty) return;
+  for (uint32_t slot = 0; slot < HID_RUMBLE_SLOTS; slot++) {
+    if (!(s->rumble_dirty & (1u << slot))) continue;
+    uint32_t low = 0, high = 0;
+    for (uint32_t d = 0; d < HID_RUMBLE_DEVICES; d++) {
+      if (s->rumble_low[slot][d] > low) low = s->rumble_low[slot][d];
+      if (s->rumble_high[slot][d] > high) high = s->rumble_high[slot][d];
+    }
+    input_region_write_rumble(input_region, slot, low, high);
+  }
+  s->rumble_dirty = 0;
+}
+
 static HLE_ServiceResult cmd_create_vibration_list(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                                    IPC_Response *res) {
   (void)c;
@@ -557,12 +644,12 @@ static const Service_Command k_hid_commands[] = {
     {135, service_cmd_ok, "SetNpadCaptureButtonAssignment_stub"},
     {136, service_cmd_ok, "ClearNpadCaptureButtonAssignment_stub"},
     {200, cmd_get_vibration_device_info, "GetVibrationDeviceInfo"},
-    {201, service_cmd_ok, "SendVibrationValue_stub"},
+    {201, cmd_send_vibration_value, "SendVibrationValue"},
     {202, service_cmd_out_zero128, "GetActualVibrationValue_stub"},
     {203, cmd_create_vibration_list, "CreateActiveVibrationDeviceList"},
     {204, service_cmd_ok, "PermitVibration_stub"},
     {205, service_cmd_out_u8_true, "IsVibrationPermitted_stub"},
-    {206, service_cmd_ok, "SendVibrationValues_stub"},
+    {206, cmd_send_vibration_values, "SendVibrationValues"},
     {207, service_cmd_ok, "SendVibrationGcErmCommand_stub"},
     {208, service_cmd_out_u64_zero, "GetActualVibrationGcErmCommand_stub"},
     {209, service_cmd_ok, "BeginPermitVibrationSession_stub"},

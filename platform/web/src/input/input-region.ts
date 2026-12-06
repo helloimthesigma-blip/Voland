@@ -90,7 +90,7 @@ export function packFlags(state: ControllerState): number {
 export const INPUT_TOUCH_MAX = 2;
 export const INPUT_TOUCH_WIDTH = 1280;
 export const INPUT_TOUCH_HEIGHT = 720;
-const TOUCH_BLOCK_BYTES = 32;
+export const TOUCH_BLOCK_BYTES = 32;
 const TOUCH_OFFSET_COUNT = 4;
 const TOUCH_OFFSET_POINTS = 8;
 const TOUCH_POINT_BYTES = 4;

@@ -183,6 +183,28 @@ static void test_concurrent_stress(void) {
 }
 
 /* Touch block: round trip, layout, count clamp, torn read. */
+/* The rumble block: one whole word per slot after the touch block,
+ * amplitudes clamped to 255, a counter per write, slots independent. */
+static void test_rumble(void) {
+  static _Alignas(8) uint8_t region[LAYOUT_INPUT_REGION_SIZE];
+  memset(region, 0, sizeof(region));
+  CHECK(INPUT_RUMBLE_OFFSET == INPUT_TOUCH_OFFSET + LAYOUT_INPUT_REGION_TOUCH_BYTES);
+  CHECK(INPUT_RUMBLE_OFFSET + INPUT_REGION_SLOT_COUNT * 4u == sizeof(region));
+  CHECK(input_region_read_rumble(region, 3) == 0);
+  input_region_write_rumble(region, 3, 10u, 20u);
+  CHECK(le32(region + INPUT_RUMBLE_OFFSET + 3u * 4u) == (10u | (20u << 8) | (1u << 16)));
+  input_region_write_rumble(region, 3, 999u, 0u);
+  CHECK(input_region_read_rumble(region, 3) == (255u | (2u << 16)));
+  for (uint32_t s = 0; s < INPUT_REGION_SLOT_COUNT; s++) {
+    if (s != 3u) CHECK(input_region_read_rumble(region, s) == 0);
+  }
+  for (uint32_t i = 0; i < INPUT_RUMBLE_OFFSET; i++) CHECK(region[i] == 0); /* slots and touch untouched */
+  input_region_write_rumble(region, INPUT_REGION_SLOT_COUNT, 1u, 1u); /* out of range: ignored */
+  CHECK(input_region_read_rumble(region, INPUT_REGION_SLOT_COUNT) == 0);
+  input_region_write_rumble(NULL, 0, 1u, 1u);
+  CHECK(input_region_read_rumble(NULL, 0) == 0);
+}
+
 static void test_touch(void) {
   static _Alignas(8) uint8_t region[LAYOUT_INPUT_REGION_SIZE];
   memset(region, 0, sizeof(region));
@@ -218,6 +240,7 @@ int main(int argc, char **argv) {
   test_slots_are_independent();
   test_torn_reads();
   test_touch();
+  test_rumble();
   test_concurrent_stress();
   printf("[input_region_test] passed\n");
   return 0;

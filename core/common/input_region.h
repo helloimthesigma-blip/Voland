@@ -52,6 +52,14 @@
  *   +4   u32  count      touching points, 0..INPUT_TOUCH_MAX
  *   +8   u16  x, u16 y   per point (INPUT_TOUCH_MAX of them)
  *   rest reserved, written 0
+ * Rumble block (after the touch block; the one core -> host part): one
+ * u32 per slot, stored whole with one atomic store, so it needs no
+ * seqlock. The core writes what the title last sent with hid
+ * SendVibrationValue(s) for that controller; the page plays it on the
+ * slot's gamepad (Gamepad API dual-rumble), once per rAF.
+ *   bits 0-7    low-band amplitude  (VibrationValue amp_low x 255)
+ *   bits 8-15   high-band amplitude (VibrationValue amp_high x 255)
+ *   bits 16-31  counter, +1 on every change (0 = never written)
  * The C reader uses C11 <stdatomic.h> on a 32-bit word; the web writer
  * uses Atomics.add on an Int32Array over the same shared memory - both
  * sequentially consistent at least, which subsumes acquire/release.
@@ -147,6 +155,16 @@ typedef struct Input_Touch_State {
 bool input_region_read_touch(const void *region_base, Input_Touch_State *out);
 /* Writer side (tests, native hosts). */
 void input_region_write_touch(void *region_base, const Input_Touch_State *state);
+
+#define INPUT_RUMBLE_OFFSET (INPUT_TOUCH_OFFSET + (uint32_t)LAYOUT_INPUT_REGION_TOUCH_BYTES)
+#define INPUT_RUMBLE_AMPLITUDE_MAX 255u
+#define INPUT_RUMBLE_HIGH_SHIFT 8u
+#define INPUT_RUMBLE_COUNTER_SHIFT 16u
+
+/* The rumble word of `slot` (core side: the hid service's publish). */
+void input_region_write_rumble(void *region_base, uint32_t slot, uint32_t low, uint32_t high);
+/* The whole word, 0 if never written or `slot` is out of range. */
+uint32_t input_region_read_rumble(const void *region_base, uint32_t slot);
 
 /* One slot's payload as the reader returns it. */
 typedef struct Input_Controller_State {

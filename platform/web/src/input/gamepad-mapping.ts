@@ -8,6 +8,7 @@
  */
 import { CONTROLS, DEFAULT_PAD_BINDINGS, type PadBindings } from "./bindings.ts";
 import { type ControllerState, INPUT_AXIS_COUNT, INPUT_AXIS_MAX, InputDeviceKind } from "./input-region.ts";
+import type { RumbleActuator } from "./rumble.ts";
 
 /** Structural subset of `Gamepad`, so tests need no browser. */
 export interface GamepadLike {
@@ -15,6 +16,8 @@ export interface GamepadLike {
   readonly mapping: string;
   readonly buttons: readonly { readonly pressed: boolean }[];
   readonly axes: readonly number[];
+  /** Rumble motors (Gamepad API); absent or null on pads without them. */
+  readonly vibrationActuator?: RumbleActuator | null;
 }
 
 export const STANDARD_PROFILE_ID = 0;

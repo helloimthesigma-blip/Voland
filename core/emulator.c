@@ -1162,6 +1162,7 @@ static void update_devices(Emulator* emulator) {
                  emulator->scheduler.ticks)) {
     am_controller_available(&emulator->am, &emulator->hle);
   }
+  hid_publish_rumble(&emulator->hid, layout ? (void*)(uintptr_t)layout->input_region_base : NULL);
   /* Wireless play (§20): other consoles' messages, between network calls too. */
   network_update(&emulator->network, &emulator->hle, emulator->scheduler.ticks);
   /* Display (§13): vsync composites queued buffers into the §6 slots. */
