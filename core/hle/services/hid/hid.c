@@ -232,6 +232,7 @@ static void push_sample(HLE_Context *c, Hid_State *s, uint32_t index, const Inpu
   }
   /* The six-axis LIFOs, in step with the button LIFOs. */
   const bool shaking = input && (input->buttons & INPUT_BUTTON_SHAKE) != 0u;
+  npad->shaking = shaking;
   for (uint32_t k = 0; k < HID_SIXAXIS_KINDS; k++) {
     const bool live = input && npad->style != 0 && npad->style == k_sixaxis_styles[k];
     uint8_t storage[HID_SIXAXIS_STORAGE_BYTES];
@@ -640,6 +641,19 @@ void hid_publish_rumble(Hid_State *s, void *input_region) {
   s->rumble_dirty = 0;
 }
 
+/* IsSixAxisSensorAtRest(handle, aruid) -> bool: not while its npad is
+ * being shaken. The handle is {u8 style_index, u8 npad id, u8 device, u8}. */
+static HLE_ServiceResult cmd_is_six_axis_sensor_at_rest(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                        IPC_Response *res) {
+  (void)c;
+  uint32_t handle = 0;
+  (void)ipc_request_read_u32(req, 0, &handle);
+  const int32_t index = npad_index_of((handle >> HID_VIBRATION_PLAYER_SHIFT) & HID_VIBRATION_FIELD_MASK);
+  const bool shaking = index >= 0 && state_of(self)->npads[index].shaking;
+  (void)ipc_response_push_u32(res, shaking ? 0u : 1u);
+  return HLE_RESULT_SUCCESS;
+}
+
 static HLE_ServiceResult cmd_create_vibration_list(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                                    IPC_Response *res) {
   (void)c;
@@ -666,7 +680,7 @@ static const Service_Command k_hid_commands[] = {
     {79, service_cmd_ok, "SetGyroscopeZeroDriftMode_stub"},
     {80, service_cmd_out_u64_zero, "GetGyroscopeZeroDriftMode_stub"},
     {81, service_cmd_ok, "ResetGyroscopeZeroDriftMode_stub"},
-    {82, service_cmd_out_u8_true, "IsSixAxisSensorAtRest_stub"},
+    {82, cmd_is_six_axis_sensor_at_rest, "IsSixAxisSensorAtRest"},
     {83, service_cmd_out_u8_false, "IsFirmwareUpdateAvailableForSixAxisSensor_stub"},
     {91, service_cmd_ok, "ActivateGesture_stub"},
     {100, cmd_set_supported_style_set, "SetSupportedNpadStyleSet"},

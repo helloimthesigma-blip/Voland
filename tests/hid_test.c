@@ -306,10 +306,15 @@ static void test_shared_memory_and_npads(void) {
     if (ax > hi) hi = ax;
   }
   CHECK(lo <= -2.5f && hi >= 2.5f);
+  /* IsSixAxisSensorAtRest: not while No1 is shaken; Handheld still is. */
+  const struct { uint32_t handle, pad; uint64_t aruid; } no1_sensor = {0x00000000u, 0, 0}, hh_sensor = {0x00002000u, 0, 0};
+  CHECK(test_le32(call(hid, 82, &no1_sensor, sizeof(no1_sensor), &pid).data) == 0u);
+  CHECK(test_le32(call(hid, 82, &hh_sensor, sizeof(hh_sensor), &pid).data) == 1u);
   CHECK(read_lifo(0, LIFO_FULL_KEY, states, 1) == 1 && states[0].buttons == 0);
   set_slot(0, 0, 0, 0, true);
   sample();
   CHECK(rdf(sixaxis_newest(0, 0) + HID_SIXAXIS_ACCELERATION) == 0.0f);
+  CHECK(test_le32(call(hid, 82, &no1_sensor, sizeof(no1_sensor), &pid).data) == 1u);
 
   /* A read torn by a write in progress is not a disconnect: the sample
    * waits for the write to land, and the style never changes. */

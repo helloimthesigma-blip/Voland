@@ -162,6 +162,7 @@ typedef struct Hid_Npad {
   uint32_t tail;             /* LIFO cursor shared by all seven LIFOs */
   uint32_t count;
   Kernel_Event *style_event; /* AcquireNpadStyleSetUpdateEventHandle; NULL until asked */
+  bool shaking;              /* the last sample's Shake (IsSixAxisSensorAtRest) */
 } Hid_Npad;
 
 typedef struct Hid_State {
