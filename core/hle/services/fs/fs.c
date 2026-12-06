@@ -140,8 +140,17 @@ uint32_t fs_commit_save(Fs_State *s, uint32_t root) {
   const Save_Archive_Sink archive = {&sink, commit_sink_write};
   if (!rc && !save_archive_write(s->pool, root, &archive)) rc = FS_RESULT_USABLE_SPACE_NOT_ENOUGH;
   if (!rc) {
+    /* The new snapshot's version goes past the one it replaces: a fresh file
+     * counts its writes from zero, so a save whose files keep their sizes
+     * (most games') would come out with the old version and size - the
+     * host's manifest key - and never be stored again. */
+    uint32_t old = 0, version = 0;
+    if (ramfs_lookup(s->pool, s->committed_root, path, &old) == 0) version = s->pool->nodes[old].version;
     (void)ramfs_delete_file(s->pool, s->committed_root, path);
     rc = ramfs_rename(s->pool, s->committed_root, COMMIT_TEMP_PATH, path, false);
+    uint32_t made = 0;
+    if (!rc && ramfs_lookup(s->pool, s->committed_root, path, &made) == 0 && s->pool->nodes[made].version <= version)
+      s->pool->nodes[made].version = version + 1u;
   }
   if (rc) {
     (void)ramfs_delete_file(s->pool, s->committed_root, COMMIT_TEMP_PATH);

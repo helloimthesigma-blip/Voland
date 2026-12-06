@@ -477,6 +477,30 @@ static void test_fs(void) {
     CHECK(fs_save_root(&g_emu.fs, 1, keyed, false, &root) == 0 && root != legacy_root);
     g_emu.fs.program_id = saved_program;
   }
+  {
+    /* A commit whose files keep their sizes (most games' saves) still
+     * changes the committed manifest, so the host stores it: the manifest's
+     * key is a file's version and size, and every commit writes a new
+     * archive in the same number of writes. */
+    uint8_t attribute[FS_SAVE_ATTRIBUTE_BYTES];
+    memset(attribute, 0, sizeof(attribute));
+    attribute[0] = 0x5a;
+    attribute[0x20] = 1; /* SaveDataType Account */
+    uint32_t root = 0, node = 0;
+    CHECK(fs_save_root(&g_emu.fs, 1, attribute, true, &root) == 0);
+    CHECK(ramfs_create_file(g_emu.fs.pool, root, "/progress.bin", 4) == 0);
+    CHECK(ramfs_lookup(g_emu.fs.pool, root, "/progress.bin", &node) == 0);
+    static char before[4096], after[4096];
+    CHECK(ramfs_write(g_emu.fs.pool, node, 0, "aaaa", 4) == 0);
+    CHECK(fs_commit_save(&g_emu.fs, root) == 0);
+    const uint64_t first = emulator_save_committed_manifest(&g_emu, before, sizeof(before) - 1u);
+    CHECK(first > 0 && first < sizeof(before));
+    CHECK(ramfs_write(g_emu.fs.pool, node, 0, "bbbb", 4) == 0);
+    CHECK(fs_commit_save(&g_emu.fs, root) == 0);
+    const uint64_t second = emulator_save_committed_manifest(&g_emu, after, sizeof(after) - 1u);
+    CHECK(second > 0 && second < sizeof(after));
+    CHECK(strcmp(before, after) != 0);
+  }
   (void)call_ex(fsp, 200, NULL, 0, NULL, FS_RESULT_TARGET_NOT_FOUND);
   {
     /* Add-on content (fs_set_addons): OpenDataStorageByDataId serves its RomFS. */
