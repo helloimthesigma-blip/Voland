@@ -190,6 +190,16 @@ const CPU_Backend *cpu_get_active_backend(void);
 void cpu_set_multicore(bool on);
 bool cpu_multicore(void);
 
+/* One clock for all cores (docs/PARALLEL.md "Virtual time"). Each core's
+ * CNTVCT is the scheduler's time at its run's start plus its own cycles,
+ * so a core that has run further reads a later time than one that has
+ * not - and a value one thread read and stored could be later than what
+ * another thread reads next: time ran backwards between them. In
+ * multicore mode a read returns max(t, the latest time any core read)
+ * and records it (atomic). Reset when multicore mode turns on (boot,
+ * save-state load). */
+uint64_t cpu_clock_monotonic(uint64_t t);
+
 /* Exclusive-access watch (diagnostics, docs/PARALLEL.md "Memory model"):
  * with a word set (cpu_watch_set, VOLAND_WATCH_EXCLUSIVE in the
  * emulator), every load- and store-exclusive of that word and the

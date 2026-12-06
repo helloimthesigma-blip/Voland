@@ -190,6 +190,19 @@ GetSystemTick and every timeout).
     sub-tick remainder. That is what keeps one core bit-identical.
 - **SVC handlers** see the global time, as in serial mode, where they see
   the time at the start of the run.
+- **One clock for every reader (2026-12-06).** Within a run, a core reads
+  CNTVCT as its start time plus its own cycles. A core that has run
+  further therefore reads a later time than a core that has not. A
+  timestamp that one thread read and stored could then be later than
+  what another thread read next, so time ran backwards between them. In
+  TOTK at Zora's Domain, 182k of 2M reads (9%) were below a read another
+  core had already made, by up to 414k ticks (21 ms). No thread ever
+  went backwards against its own earlier read. With several cores, a
+  read is now `max(own time, latest time any core read)`
+  (`cpu_clock_monotonic`, one relaxed atomic). The run's clock carries on
+  from there. The latest read resets when multicore mode turns on (boot,
+  save-state load). Serial mode is unchanged, and `interpreter_test`
+  checks both modes.
 
 Consequence for pacing: per virtual second, the game now gets one virtual
 CPU per core instead of one virtual CPU shared by all threads. A title

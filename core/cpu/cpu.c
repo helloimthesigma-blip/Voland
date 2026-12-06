@@ -15,14 +15,25 @@ const CPU_Backend* cpu_get_active_backend(void) {
 }
 
 static bool g_multicore;
+/* The latest CNTVCT any core read (cpu_clock_monotonic). */
+static uint64_t g_clock_latest;
 
 /* Code compiled for one mode must not run in the other (the JIT's
  * exclusives and fences): a mode change retires decoded/compiled code. */
 void cpu_set_multicore(bool on) {
   if (on != g_multicore) interp_predecode_flush();
+  if (on && !g_multicore) __atomic_store_n(&g_clock_latest, 0u, __ATOMIC_RELAXED);
   g_multicore = on;
 }
 bool cpu_multicore(void) { return g_multicore; }
+
+uint64_t cpu_clock_monotonic(uint64_t t) {
+  uint64_t latest = __atomic_load_n(&g_clock_latest, __ATOMIC_RELAXED);
+  while (t > latest) {
+    if (__atomic_compare_exchange_n(&g_clock_latest, &latest, t, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return t;
+  }
+  return latest;
+}
 
 /* The exclusive-access watch (cpu.h). Static: one process at a time. */
 #define CPU_WATCH_RING 2048u

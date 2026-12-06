@@ -202,7 +202,9 @@ bool interp_write(Interp_State *s, uint64_t address, const void *data, uint32_t 
 bool interp_compare_and_swap(uint8_t *host, const void *expected, const void *desired, uint32_t size);
 
 /* System registers as MRS/MSR see them (CPU_SYSREG_* encodings). */
-uint64_t interp_read_sys_reg(const Interp_State *s, uint32_t reg, bool *known);
+/* A CNTVCT/CNTPCT read may move the run's clock up to the cores' shared
+ * time (cpu_clock_monotonic), hence not const. */
+uint64_t interp_read_sys_reg(Interp_State *s, uint32_t reg, bool *known);
 bool interp_write_sys_reg(Interp_State *s, uint32_t reg, uint64_t value);
 
 static inline uint64_t ror64(uint64_t value, unsigned amount, unsigned width) {

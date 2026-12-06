@@ -240,6 +240,31 @@ static void test_system_registers(void) {
   g_cpu->set_sys_reg(g_state, CPU_SYSREG_CNTVCT_EL0, 1000000u);
   CHECK(g_cpu->run(g_state, 2) == CPU_EXIT_CYCLES_ELAPSED);
   CHECK(g_cpu->get_reg(g_state, 5) >= 1000000u && g_cpu->get_reg(g_state, 6) - g_cpu->get_reg(g_state, 5) <= 1u);
+
+  /* Several cores (cpu_clock_monotonic): a run that starts from an earlier
+   * scheduler time than another core already read reads on from that
+   * read, never back; serial mode reads its own time exactly. Vectors:
+   * {multicore, published base, lowest x5, highest x5}. */
+  static const struct {
+    bool multicore;
+    uint64_t base, min_read, max_read;
+  } clock_vectors[] = {
+      {true, 2000000u, 2000000u, 2000001u}, /* the latest read so far */
+      {true, 1000000u, 2000000u, 2000002u}, /* published earlier: not back */
+      {true, 3000000u, 3000000u, 3000001u}, /* later: its own time */
+      {false, 1000000u, 1000000u, 1000001u}, /* serial: exactly its own */
+      {true, 1000000u, 1000000u, 1000001u}, /* multicore again: reset */
+  };
+  for (size_t i = 0; i < sizeof(clock_vectors) / sizeof(clock_vectors[0]); i++) {
+    cpu_set_multicore(clock_vectors[i].multicore);
+    reset_state();
+    g_cpu->set_sys_reg(g_state, CPU_SYSREG_CNTVCT_EL0, clock_vectors[i].base);
+    CHECK(g_cpu->run(g_state, 2) == CPU_EXIT_CYCLES_ELAPSED);
+    const uint64_t x5 = g_cpu->get_reg(g_state, 5), x6 = g_cpu->get_reg(g_state, 6);
+    CHECK(x5 >= clock_vectors[i].min_read && x5 <= clock_vectors[i].max_read);
+    CHECK(x6 >= x5 && x6 - x5 <= 1u); /* and on from there */
+  }
+  cpu_set_multicore(false);
 }
 
 /* ------------------------------------------------------------------ */
