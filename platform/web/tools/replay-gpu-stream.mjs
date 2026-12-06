@@ -130,9 +130,10 @@ if (process.env.DISCARD_SHADERS) await page.evaluate((t) => { globalThis.DISCARD
 if (process.env.DEPTH_OFF_SHADERS) await page.evaluate((t) => { globalThis.DEPTH_OFF_SHADERS = t; }, process.env.DEPTH_OFF_SHADERS.split(",").map(Number));
 if (process.env.TRACE_PIXEL) await page.evaluate((t) => { globalThis.TRACE_PIXEL = t; }, process.env.TRACE_PIXEL.split(",").map(Number));
 if (process.env.PRINT_SHADER) await page.evaluate((n) => { globalThis.PRINT_SHADER = n; }, Number(process.env.PRINT_SHADER));
-/* PATCH_SHADER=id with PATCH_FIND / PATCH_REPLACE ("|||"-separated lists): that program's WGSL with each find's first
- * occurrence replaced (diagnostics: output intermediate registers). */
-if (process.env.PATCH_SHADER) await page.evaluate((t) => { globalThis.PATCH_SHADER = t; }, { id: Number(process.env.PATCH_SHADER), find: process.env.PATCH_FIND ?? "", replace: process.env.PATCH_REPLACE ?? "" });
+/* PATCH_SHADER=id[,id...] with PATCH_FIND / PATCH_REPLACE ("|||"-separated lists): those programs' WGSL with each
+ * find's first occurrence replaced (diagnostics: output intermediate registers; a vertex and a pixel program
+ * together to change a varying on both sides). A find a program lacks changes nothing there. */
+if (process.env.PATCH_SHADER) await page.evaluate((t) => { globalThis.PATCH_SHADER = t; }, { ids: process.env.PATCH_SHADER.split(",").map(Number), find: process.env.PATCH_FIND ?? "", replace: process.env.PATCH_REPLACE ?? "" });
 if (process.env.CB_HEX) await page.evaluate(() => { globalThis.CB_HEX = true; });
 if (process.env.CB_DUMP) await page.evaluate((t) => { globalThis.CB_DUMP = { shader: t[0], slot: t[1], words: t[2] }; }, process.env.CB_DUMP.split(",").map(Number));
 if (process.env.CB_TABLE) await page.evaluate((n) => { globalThis.CB_TABLE = n; }, Number(process.env.CB_TABLE));

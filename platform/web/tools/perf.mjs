@@ -107,7 +107,7 @@
  */
 import { execFileSync, spawn } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -218,6 +218,15 @@ function run(command, args) {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(command, args, { cwd: WEB_DIR, stdio: "inherit" });
     child.on("exit", (code) => (code === 0 ? resolvePromise() : reject(new Error(`${command} ${args.join(" ")} exited ${code}`))));
+  });
+}
+
+/** Whether something already accepts connections on localhost:port. */
+function portTaken(port) {
+  return new Promise((resolvePort) => {
+    const socket = connect({ host: "localhost", port });
+    socket.once("connect", () => { socket.destroy(); resolvePort(true); });
+    socket.once("error", () => resolvePort(false));
   });
 }
 
@@ -521,7 +530,27 @@ async function main() {
   if (!opts.port) opts.port = opts.userDataDir ? PROFILE_PORT : await freePort();
   if (!opts.debugPort) opts.debugPort = await freePort();
   if (opts.build) await run("npx", ["vite", "build", "--logLevel", "warn"]);
-  const preview = spawn("npx", ["vite", "preview", "--port", String(opts.port), "--strictPort"], { cwd: WEB_DIR, stdio: "ignore" });
+  /* A server left on the port (a run killed by its time limit kept its
+   * preview) would answer instead of this one, which --strictPort makes
+   * exit: the run then measured another checkout's build. */
+  if (await portTaken(opts.port)) {
+    throw new Error(`port ${opts.port} already has a server (a leftover vite preview?): stop it, or pass --port`);
+  }
+  /* Its own process group: npx starts vite as a child, and killing npx
+   * alone left vite serving. */
+  const preview = spawn("npx", ["vite", "preview", "--port", String(opts.port), "--strictPort"],
+                        { cwd: WEB_DIR, stdio: "ignore", detached: true });
+  const stopPreview = () => {
+    try {
+      if (preview.pid) process.kill(-preview.pid, "SIGTERM");
+    } catch {
+      /* already gone */
+    }
+  };
+  /* A time limit (perl alarm), Ctrl-C or kill skips the finally below: the server goes too. */
+  for (const [signal, code] of [["SIGALRM", 142], ["SIGTERM", 143], ["SIGINT", 130], ["SIGHUP", 129]]) {
+    process.once(signal, () => { stopPreview(); process.exit(code); });
+  }
   const baseUrl = `http://localhost:${opts.port}/`;
   const launch = {
     channel: "chromium",
@@ -541,7 +570,7 @@ async function main() {
     await waitForUrl(baseUrl, 60_000);
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     /* A stalled or lost GPU ends the run at once: browsers killed, exit 3. */
-    disarmGpuWatch = watchPageForGpuFaults(page, browserPids, () => preview.kill());
+    disarmGpuWatch = watchPageForGpuFaults(page, browserPids, stopPreview);
     page.on("console", (m) => {
       /* The configuration actually in effect, as the CPU worker logs it. */
       const backend = /backend=(\w+)/.exec(m.text());
@@ -1268,7 +1297,7 @@ async function main() {
      * until its time limit): give it a while, then go on. */
     disarmGpuWatch();
     await Promise.race([browser.close().catch(() => undefined), sleep(BROWSER_CLOSE_WAIT_MS)]);
-    preview.kill();
+    stopPreview();
   }
 }
 

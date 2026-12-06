@@ -1404,10 +1404,12 @@ export class GpuExecutor {
     /* Debugging (replay-gpu-stream.mjs PATCH_SHADER, ?patchshader=): text substitutions ("|||"-separated
      * pairs) in one program - by id, or each whose text contains `contains` - e.g. to output intermediate
      * registers. */
-    const patch = (globalThis as { PATCH_SHADER?: { id?: number; contains?: string; find: string; replace: string } })
-      .PATCH_SHADER;
+    const patch = (globalThis as {
+      PATCH_SHADER?: { id?: number; ids?: readonly number[]; contains?: string; find: string; replace: string };
+    }).PATCH_SHADER;
     const text = this.shaderCode(v, payload);
-    const patched = patch !== undefined && (patch.id === id || (!!patch.contains && text.includes(patch.contains)));
+    const patched = patch !== undefined &&
+      (patch.id === id || (patch.ids?.includes(id) ?? false) || (!!patch.contains && text.includes(patch.contains)));
     const finds = patched ? patch.find.split("|||") : [];
     const replaces = patch?.replace.split("|||") ?? [];
     const code = finds.reduce((c, f, k) => c.replace(f, replaces[k] ?? ""), text);
