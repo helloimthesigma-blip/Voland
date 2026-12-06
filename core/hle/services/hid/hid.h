@@ -38,9 +38,17 @@
  * touch block at the same 200Hz: a point that just went down carries the
  * Start attribute and a fresh finger id.
  *
- * Scope, stated: mouse, keyboard, gestures, six-axis and vibration are
- * accepted and inert (their LIFOs stay empty; vibration values are
- * dropped). Home/Capture go to the applet layer, not here.
+ * Six-axis: each sample also feeds the npad's six-axis LIFOs (the one
+ * for its style, both JoyDual halves for JoyDual): a controller lying at
+ * rest - gravity on -Z, identity orientation - or, while the input
+ * slot's Shake bit is held, a side-to-side shake (HID_SHAKE_* in hid.c).
+ *
+ * Rumble: SendVibrationValue(s) amplitudes go to the input region's
+ * rumble block (hid_publish_rumble).
+ *
+ * Scope, stated: mouse, keyboard and gesture LIFOs stay empty; six-axis
+ * fusion settings are accepted and inert. Home/Capture go to the applet
+ * layer, not here.
  */
 #ifndef SWITCH_HLE_SERVICES_HID_HID_H
 #define SWITCH_HLE_SERVICES_HID_HID_H
@@ -96,6 +104,24 @@
 #define HID_LIFO_STORAGE_BYTES 0x30u
 #define HID_LIFO_STATE_OFFSET 0x8u   /* within a storage, after its sampling number */
 #define HID_NPAD_STATE_BYTES 0x28u
+/* Six-axis sensor LIFOs (HidNpadSixAxisSensorLifo) follow the seven
+ * button LIFOs: FullKey, Handheld, JoyDual left, JoyDual right, JoyLeft,
+ * JoyRight; each a common header + 17 AtomicStorage {u64 sequence;
+ * HidSixAxisSensorState}. The state: u64 delta_time (ns), u64
+ * sampling_number, f32 acceleration[3] (G), angular_velocity[3]
+ * (rotations/s), angle[3] (rotations), direction[3][3], u32 attributes,
+ * u32 reserved. */
+#define HID_SIXAXIS_KINDS 6u
+#define HID_SIXAXIS_LIFO_OFFSET 0x1758u
+#define HID_SIXAXIS_LIFO_BYTES 0x708u
+#define HID_SIXAXIS_STORAGE_BYTES 0x68u
+#define HID_SIXAXIS_STATE_BYTES 0x60u
+#define HID_SIXAXIS_ACCELERATION 0x10u
+#define HID_SIXAXIS_ANGULAR_VELOCITY 0x1Cu
+#define HID_SIXAXIS_ANGLE 0x28u
+#define HID_SIXAXIS_DIRECTION 0x34u
+#define HID_SIXAXIS_ATTRIBUTES 0x58u
+#define HID_SIXAXIS_ATTR_IS_CONNECTED (1u << 0)
 
 /* HidNpadStyleTag. */
 #define HID_STYLE_FULL_KEY (1u << 0)

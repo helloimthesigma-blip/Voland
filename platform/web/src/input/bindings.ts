@@ -44,6 +44,7 @@ export const CONTROLS: readonly Control[] = [
   button("StickL", "Left stick click", InputButton.StickL),
   button("StickR", "Right stick click", InputButton.StickR),
   button("Home", "Home", InputButton.Home),
+  button("Shake", "Shake (motion)", InputButton.Shake),
 ];
 
 /** Control id -> KeyboardEvent.code values (physical keys). */
@@ -63,7 +64,7 @@ export const DEFAULT_KEY_BINDINGS: KeyBindings = {
   DpadUp: ["ArrowUp"], DpadDown: ["ArrowDown"], DpadLeft: ["ArrowLeft"], DpadRight: ["ArrowRight"],
   LStickUp: ["KeyW"], LStickDown: ["KeyS"], LStickLeft: ["KeyA"], LStickRight: ["KeyD"],
   RStickUp: ["KeyI"], RStickDown: ["KeyK"], RStickLeft: ["KeyJ"], RStickRight: ["KeyL"],
-  StickL: ["KeyF"], StickR: ["KeyN"], Home: [],
+  StickL: ["KeyF"], StickR: ["KeyN"], Home: [], Shake: ["KeyG"],
 };
 
 /* Standard Gamepad layout is positional (Xbox-style: 0 = bottom face);
@@ -73,7 +74,7 @@ export const DEFAULT_PAD_BINDINGS: PadBindings = {
   L: [4], R: [5], ZL: [6], ZR: [7],
   Minus: [8], Plus: [9], StickL: [10], StickR: [11],
   DpadUp: [12], DpadDown: [13], DpadLeft: [14], DpadRight: [15],
-  Home: [16],
+  Home: [16], Shake: [17], /* 17: a Pro Controller's Capture, a PlayStation pad's touchpad */
 };
 
 export const DEFAULT_BINDINGS: Bindings = { keyboard: DEFAULT_KEY_BINDINGS, gamepad: DEFAULT_PAD_BINDINGS };

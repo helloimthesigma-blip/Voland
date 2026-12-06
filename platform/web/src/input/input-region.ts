@@ -43,6 +43,8 @@ export const InputButton = {
   DpadDown: 1 << 15,
   Home: 1 << 28,
   Capture: 1 << 29,
+  /** Not a button: shakes the controller's motion sensor (input_region.h). */
+  Shake: 1 << 30,
 } as const;
 
 export const InputAxis = { LeftX: 0, LeftY: 1, RightX: 2, RightY: 3 } as const;

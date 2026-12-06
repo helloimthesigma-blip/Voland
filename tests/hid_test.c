@@ -124,6 +124,20 @@ static uint64_t rd64(uint64_t gva) {
   return v;
 }
 
+static float rdf(uint64_t gva) {
+  const uint32_t bits = rd32(gva);
+  float v;
+  memcpy(&v, &bits, sizeof(v));
+  return v;
+}
+
+/* The newest state of six-axis LIFO `kind` of npad `index`. */
+static uint64_t sixaxis_newest(uint32_t index, uint32_t kind) {
+  const uint64_t lifo = npad_gva(index) + HID_SIXAXIS_LIFO_OFFSET + kind * HID_SIXAXIS_LIFO_BYTES;
+  const uint64_t tail = rd64(lifo + HID_LIFO_HEADER_TAIL);
+  return lifo + HID_LIFO_STORAGE_OFFSET + tail * HID_SIXAXIS_STORAGE_BYTES + HID_LIFO_STATE_OFFSET;
+}
+
 typedef struct Npad_State {
   uint64_t sampling, buttons;
   int32_t lx, ly, rx, ry;
@@ -265,6 +279,37 @@ static void test_shared_memory_and_npads(void) {
   CHECK(n == HID_LIFO_ENTRIES);
   for (uint32_t i = 1; i < n; i++) CHECK(states[i - 1].sampling - states[i].sampling == 1);
   CHECK(states[0].buttons == INPUT_BUTTON_B && states[1].buttons == 0);
+
+  /* Six-axis: the FullKey sensor lies at rest (gravity on -Z, identity
+   * orientation, connected), in step with the buttons; the Handheld one
+   * is empty. The newest Handheld LIFO header says 17 entries too. */
+  uint64_t six = sixaxis_newest(0, 0);
+  CHECK(rd64(six + 0x08) == states[0].sampling);
+  CHECK(rd64(six) == 5000000u);
+  CHECK(rdf(six + HID_SIXAXIS_ACCELERATION) == 0.0f && rdf(six + HID_SIXAXIS_ACCELERATION + 8u) == -1.0f);
+  CHECK(rdf(six + HID_SIXAXIS_DIRECTION) == 1.0f && rdf(six + HID_SIXAXIS_DIRECTION + 16u) == 1.0f &&
+        rdf(six + HID_SIXAXIS_DIRECTION + 32u) == 1.0f && rdf(six + HID_SIXAXIS_DIRECTION + 4u) == 0.0f);
+  CHECK(rd32(six + HID_SIXAXIS_ATTRIBUTES) == HID_SIXAXIS_ATTR_IS_CONNECTED);
+  CHECK(rd32(sixaxis_newest(0, 1) + HID_SIXAXIS_ATTRIBUTES) == 0);
+  CHECK(rd64(npad_gva(0) + HID_SIXAXIS_LIFO_OFFSET + HID_SIXAXIS_LIFO_BYTES + HID_LIFO_HEADER_COUNT) == HID_LIFO_ENTRIES);
+  /* The last six-axis LIFO ends where the npad's device type begins. */
+  CHECK(HID_SIXAXIS_LIFO_OFFSET + HID_SIXAXIS_KINDS * HID_SIXAXIS_LIFO_BYTES == HID_NPAD_DEVICE_TYPE);
+  CHECK(HID_LIFO_STORAGE_OFFSET + HID_LIFO_ENTRIES * HID_SIXAXIS_STORAGE_BYTES == HID_SIXAXIS_LIFO_BYTES);
+  /* Shake: the sensor swings side to side (acceleration on X changes sign
+   * within a period, reaching a few G); the bit never reaches the buttons. */
+  float lo = 0.0f, hi = 0.0f;
+  for (int i = 0; i < 40; i++) {
+    set_slot(0, INPUT_BUTTON_SHAKE, 0, 0, true);
+    sample();
+    const float ax = rdf(sixaxis_newest(0, 0) + HID_SIXAXIS_ACCELERATION);
+    if (ax < lo) lo = ax;
+    if (ax > hi) hi = ax;
+  }
+  CHECK(lo <= -2.5f && hi >= 2.5f);
+  CHECK(read_lifo(0, LIFO_FULL_KEY, states, 1) == 1 && states[0].buttons == 0);
+  set_slot(0, 0, 0, 0, true);
+  sample();
+  CHECK(rdf(sixaxis_newest(0, 0) + HID_SIXAXIS_ACCELERATION) == 0.0f);
 
   /* A read torn by a write in progress is not a disconnect: the sample
    * waits for the write to land, and the style never changes. */

@@ -22,7 +22,14 @@
 #define HID_ID_BIT_OTHER (1u << HID_NPAD_OTHER_INDEX)
 #define HID_ALL_IDS 0x3FFu
 #define HID_PLAYER_SLOTS 8u
-#define HID_NPAD_BUTTON_MASK (INPUT_BUTTON_TRANSPORTED_MASK & ~(INPUT_BUTTON_HOME | INPUT_BUTTON_CAPTURE))
+#define HID_NPAD_BUTTON_MASK \
+  (INPUT_BUTTON_TRANSPORTED_MASK & ~(INPUT_BUTTON_HOME | INPUT_BUTTON_CAPTURE | INPUT_BUTTON_SHAKE))
+/* Six-axis samples: 200Hz in nanoseconds; Shake swings the controller
+ * side to side at a hand's pace with a few G of acceleration. */
+#define HID_SIXAXIS_DELTA_NS 5000000u
+#define HID_SHAKE_PERIOD_SAMPLES 40u      /* 5Hz at 200Hz */
+#define HID_SHAKE_ACCELERATION_G 3.0f
+#define HID_SHAKE_ANGULAR_VELOCITY 2.0f   /* rotations per second */
 
 /* HidNpadSystemProperties bits. */
 #define HID_PROP_IS_POWERED_SHIFT 3u
@@ -43,6 +50,10 @@ static const uint32_t k_lifo_offsets[HID_LIFO_KINDS] = {0x28u, 0x378u, 0x6C8u, 0
 static const uint32_t k_lifo_styles[HID_LIFO_KINDS] = {HID_STYLE_FULL_KEY, HID_STYLE_HANDHELD, HID_STYLE_JOY_DUAL,
                                                        HID_STYLE_JOY_LEFT, HID_STYLE_JOY_RIGHT, HID_STYLE_PALMA,
                                                        HID_STYLE_SYSTEM_EXT};
+
+/* Six-axis LIFO kind -> the style whose npad feeds it. */
+static const uint32_t k_sixaxis_styles[HID_SIXAXIS_KINDS] = {HID_STYLE_FULL_KEY, HID_STYLE_HANDHELD, HID_STYLE_JOY_DUAL,
+                                                             HID_STYLE_JOY_DUAL, HID_STYLE_JOY_LEFT, HID_STYLE_JOY_RIGHT};
 
 static Hid_State *state_of(Service_Object *self) { return (Hid_State *)self->interface->service_state; }
 
@@ -154,6 +165,30 @@ static void build_state(uint8_t out[HID_NPAD_STATE_BYTES], uint64_t sampling, co
   wr32(out + 0x20, attributes);
 }
 
+static void wrf(uint8_t *p, float v) { memcpy(p, &v, sizeof(v)); }
+
+/* A shaking hand's swing at sample `sampling`: a triangle wave in
+ * [-1, 1], one period every HID_SHAKE_PERIOD_SAMPLES. */
+static float shake_phase(uint64_t sampling) {
+  const uint32_t half = HID_SHAKE_PERIOD_SAMPLES / 2u;
+  const uint32_t t = (uint32_t)(sampling % HID_SHAKE_PERIOD_SAMPLES);
+  const float rise = (float)(t < half ? t : HID_SHAKE_PERIOD_SAMPLES - t) / (float)half; /* 0..1..0 */
+  return rise * 2.0f - 1.0f;
+}
+
+static void build_sixaxis_state(uint8_t out[HID_SIXAXIS_STATE_BYTES], uint64_t sampling, bool live, bool shaking) {
+  memset(out, 0, HID_SIXAXIS_STATE_BYTES);
+  wr64(out, HID_SIXAXIS_DELTA_NS);
+  wr64(out + 0x08, sampling);
+  if (!live) return;
+  const float swing = shaking ? shake_phase(sampling) : 0.0f;
+  wrf(out + HID_SIXAXIS_ACCELERATION, swing * HID_SHAKE_ACCELERATION_G);        /* x */
+  wrf(out + HID_SIXAXIS_ACCELERATION + 8u, -1.0f);                              /* z: gravity */
+  wrf(out + HID_SIXAXIS_ANGULAR_VELOCITY + 8u, swing * HID_SHAKE_ANGULAR_VELOCITY); /* about z */
+  for (uint32_t i = 0; i < 3u; i++) wrf(out + HID_SIXAXIS_DIRECTION + (i * 3u + i) * 4u, 1.0f);
+  wr32(out + HID_SIXAXIS_ATTRIBUTES, HID_SIXAXIS_ATTR_IS_CONNECTED);
+}
+
 /* A LIFO entry is AtomicStorage {u64 sequence; state}: the SDK's reader
  * treats an odd sequence as "being written" and retries until it is even
  * again (libnx only checks that it did not change). So the sequence is
@@ -193,6 +228,23 @@ static void push_sample(HLE_Context *c, Hid_State *s, uint32_t index, const Inpu
     wr64(header, HID_LIFO_ENTRIES);    /* buffer_count @0x8 */
     wr64(header + 0x8, tail);          /* tail @0x10 */
     wr64(header + 0x10, count);        /* count @0x18 */
+    (void)vmm_write_physical(c->vmm, lifo + HID_LIFO_HEADER_BUFFER_COUNT, header, sizeof(header));
+  }
+  /* The six-axis LIFOs, in step with the button LIFOs. */
+  const bool shaking = input && (input->buttons & INPUT_BUTTON_SHAKE) != 0u;
+  for (uint32_t k = 0; k < HID_SIXAXIS_KINDS; k++) {
+    const bool live = input && npad->style != 0 && npad->style == k_sixaxis_styles[k];
+    uint8_t storage[HID_SIXAXIS_STORAGE_BYTES];
+    memset(storage, 0, sizeof(storage));
+    wr64(storage, s->sampling_number);
+    build_sixaxis_state(storage + HID_LIFO_STATE_OFFSET, s->sampling_number, live, shaking);
+    const uint64_t lifo = base + HID_SIXAXIS_LIFO_OFFSET + (uint64_t)k * HID_SIXAXIS_LIFO_BYTES;
+    write_storage(c, lifo + HID_LIFO_STORAGE_OFFSET + (uint64_t)tail * HID_SIXAXIS_STORAGE_BYTES, storage,
+                  sizeof(storage), s->sampling_number);
+    uint8_t header[0x18];
+    wr64(header, HID_LIFO_ENTRIES);
+    wr64(header + 0x8, tail);
+    wr64(header + 0x10, count);
     (void)vmm_write_physical(c->vmm, lifo + HID_LIFO_HEADER_BUFFER_COUNT, header, sizeof(header));
   }
   npad->tail = tail;

@@ -27,7 +27,9 @@
  * derives them from the axes, so a writer leaves them 0. Bits 28/29
  * carry Home and Capture, which are not npad buttons on Horizon (they
  * reach the system applet, not the game); the hid: writer masks them
- * out of npad state.
+ * out of npad state. Bit 30 is Shake: not a button but a motion gesture
+ * for players without a motion sensor - while it is held the hid: writer
+ * reports the controller's six-axis sensor being shaken.
  *
  * Flags. Bit 0 = connected. Bits 8-15 = device kind (INPUT_DEVICE_*), the
  * input to npad style negotiation (§18): which styles this physical
@@ -117,8 +119,9 @@ typedef enum Input_Axis {
 /* Region-only (not npad): */
 #define INPUT_BUTTON_HOME (1u << 28)
 #define INPUT_BUTTON_CAPTURE (1u << 29)
+#define INPUT_BUTTON_SHAKE (1u << 30)
 
-#define INPUT_BUTTON_TRANSPORTED_MASK ((uint32_t)0x3F00FFFFu) /* bits 0-15, 24-29 */
+#define INPUT_BUTTON_TRANSPORTED_MASK ((uint32_t)0x7F00FFFFu) /* bits 0-15, 24-30 */
 
 #define INPUT_FLAG_CONNECTED (1u << 0)
 #define INPUT_FLAG_DEVICE_KIND_SHIFT 8u
