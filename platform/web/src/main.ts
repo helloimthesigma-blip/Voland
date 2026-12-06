@@ -34,6 +34,7 @@ import { clearTextInput, showTextInput } from "./text-input-store";
 import { setAudioMuted, startAudioOutput } from "./audio/audio-output";
 import { startInputLoop } from "./input/input-loop";
 import { getBindings } from "./input/bindings-store";
+import { rumbleEnabled } from "./input/rumble-setting";
 import { appendLogLine, setStatus } from "./log";
 import { createWirelessLink } from "./net/wireless.ts";
 import type { WirelessLink } from "./net/wireless.ts";
@@ -588,6 +589,7 @@ async function boot(): Promise<BootResult | null> {
       touchTarget: canvas,
       guestFps: () => window.__VOLAND_STATS__?.fps ?? 0,
       bindings: getBindings,
+      rumble: rumbleEnabled,
       unplugged: () => performance.now() < unpluggedUntil,
       onConnectionChange: (change) => {
         const msg: MainToCPUMessage = change.connected

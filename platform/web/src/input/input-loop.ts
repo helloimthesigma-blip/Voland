@@ -14,7 +14,7 @@
  * press has lasted a minimum hold (two guest frames at the measured frame
  * rate), so a tap between two of the game's input reads still registers.
  */
-import { applyRumble, createRumbleReader, planRumble, RUMBLE_IDLE, type RumbleSlotState } from "./rumble.ts";
+import { applyRumble, createRumbleReader, planRumble, RUMBLE_IDLE, RUMBLE_OFF, type RumbleSlotState } from "./rumble.ts";
 import {
   type ControllerState,
   DISCONNECTED,
@@ -80,6 +80,8 @@ export interface InputLoopOptions {
   readonly guestFps?: () => number;
   /** The player's current control bindings (read every frame). */
   readonly bindings?: () => Bindings;
+  /** Whether games may rumble the controllers (read every frame; default on). */
+  readonly rumble?: () => boolean;
   /** Diagnostics: while true, every controller reads as unplugged. */
   readonly unplugged?: () => boolean;
 }
@@ -202,8 +204,9 @@ export function startInputLoop(options: InputLoopOptions): () => void {
     previous = states;
     writer.writeTouch(Array.from(pointers.values()));
     // Rumble the title asked for (hid SendVibrationValue), on the slot's pad.
+    const rumbleOn = options.rumble?.() ?? true;
     rumble = rumble.map((slotState, slot) => {
-      const planned = planRumble(slotState, readRumble(slot), now);
+      const planned = planRumble(slotState, rumbleOn ? readRumble(slot) : RUMBLE_OFF, now);
       applyRumble(gamepads[slot]?.vibrationActuator, planned.action);
       return planned.state;
     });

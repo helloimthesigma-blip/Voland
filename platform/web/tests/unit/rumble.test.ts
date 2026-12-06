@@ -14,6 +14,7 @@ import {
   RUMBLE_BLOCK_OFFSET,
   RUMBLE_EFFECT_MS,
   RUMBLE_IDLE,
+  RUMBLE_OFF,
   RUMBLE_REARM_MS,
   type RumbleAction,
   type RumbleActuator,
@@ -55,6 +56,10 @@ test("planRumble plays, re-arms while held, and stops on zero", () => {
   const stopped = planRumble(first.state, decodeRumble(word(0, 0, 2)), 1002);
   assert.deepEqual(stopped.action, { kind: "stop" });
   assert.deepEqual(planRumble(stopped.state, decodeRumble(word(0, 0, 2)), 1003).action, { kind: "none" });
+  // Switched off mid-rumble (RUMBLE_OFF): stopped once, then quiet.
+  const off = planRumble(first.state, RUMBLE_OFF, 1004);
+  assert.deepEqual(off.action, { kind: "stop" });
+  assert.deepEqual(planRumble(off.state, RUMBLE_OFF, 1005).action, { kind: "none" });
   // Never-written slots stay quiet.
   assert.deepEqual(planRumble(RUMBLE_IDLE, decodeRumble(0), 5).action, { kind: "none" });
 });

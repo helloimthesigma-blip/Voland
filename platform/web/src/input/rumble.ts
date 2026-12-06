@@ -47,6 +47,9 @@ export interface RumbleSlotState {
   readonly playedAt: number; // ms; -Infinity = nothing playing
 }
 
+/** A silent value: planning it stops whatever is playing (rumble switched off). */
+export const RUMBLE_OFF: RumbleValue = { strong: 0, weak: 0, counter: 0 };
+
 export const RUMBLE_IDLE: RumbleSlotState = { counter: 0, playedAt: Number.NEGATIVE_INFINITY };
 
 export type RumbleAction =

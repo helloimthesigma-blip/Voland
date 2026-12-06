@@ -23,6 +23,7 @@ import DockedSetting from "./DockedSetting";
 import FrameSkipSetting from "./FrameSkipSetting";
 import ThreadsSetting from "./ThreadsSetting";
 import AutoStateSetting from "./AutoStateSetting";
+import RumbleSetting from "./RumbleSetting";
 import WirelessPanel from "./WirelessPanel";
 import type { WirelessLink } from "../net/wireless";
 import { inLauncherFrame, openInBlankTab } from "../blank-launch";
@@ -130,6 +131,7 @@ function App(props: AppProps) {
                 <DockedSetting setDocked={props.setDocked} />
                 <ThreadsSetting setHostCores={props.setHostCores} />
                 <AutoStateSetting />
+                <RumbleSetting />
               </section>
               <details class="voland-panel voland-advanced" data-testid="advanced">
                 <summary>Advanced: homebrew SD card, system files, event log, this machine</summary>
