@@ -226,12 +226,26 @@ brightness with 25 such points, blended into one pixel of an 8x1 target.
 ### Unclipped depth (version 13)
 
 `GPU_DRAW_UNCLIPPED_DEPTH` in `Gpu_Rec_Draw.flags`: the game set
-SET_VIEW_VOLUME_CLIP_CONTROL to clamp depth at the near or far plane
-instead of clipping there. The pipeline takes `unclippedDepth` (the
+SET_VIEW_VOLUME_CLIP_CONTROL to clamp depth at the near plane instead of
+culling there. The pipeline takes `unclippedDepth` (the
 `depth-clip-control` feature; without it the draw is clipped as before).
-WebGPU has one switch for both planes, so a clamp at either plane lifts
-both. Tears of the Kingdom draws its light tiles' depth as quads at
-z = -1 this way; clipped, its lights failed their depth test.
+Tears of the Kingdom draws its light tiles' depth as quads at z = -1 this
+way; clipped, its lights failed their depth test.
+
+The register's bit 1 (PIXEL_MIN_Z) and bit 2 (PIXEL_MAX_Z) choose, per
+plane, between culling a pixel past it (1) and clamping its depth (0).
+WebGPU has one switch for both planes, so only a near clamp sets the
+flag, and the far plane then clamps too. A far clamp alone is clipped:
+a pixel past the far plane, at the far value, seldom passes a depth test
+against a buffer cleared to that value either way. Tears of the Kingdom
+uses 0x181d (near clamp, far cull) on most draws and 0x101a (near cull,
+far clamp) on the rest. Until 2026-12-06 Voland read bits 3 and 4, set in
+both, and clamped everything. One 0x101a pass draws a 736x720 Z16
+heightfield of the ground around the player, a volume a few metres deep.
+Clamped, every hill above it wrote depth 0 instead of keeping the clear.
+The splash particles that collide with it then sat "under the ground",
+read a transform that is not there and became NaN: white blobs in Zora's
+Domain water.
 
 ### Vertex pulling (version 5)
 

@@ -103,11 +103,13 @@
 #define REG_FRONT_FACE 0x647u
 #define REG_CULL_FACE 0x648u
 #define REG_VIEWPORT_SCALE_OFFSET 0x64bu
-/* SET_VIEW_VOLUME_CLIP_CONTROL: bits 3 / 4 clamp depth at the near / far
- * plane instead of clipping there (nouveau's DEPTH_CLAMP_NEAR / _FAR). */
+/* SET_VIEW_VOLUME_CLIP_CONTROL (NVIDIA's SET_VIEWPORT_CLIP_CONTROL):
+ * bit 1 (PIXEL_MIN_Z) and bit 2 (PIXEL_MAX_Z) say whether a pixel past
+ * the near / far plane is culled (1) or has its depth clamped (0). A
+ * register never written (0) keeps clipping at both. */
 #define REG_VIEW_VOLUME_CLIP_CONTROL 0x64fu
-#define CLIP_CONTROL_CLAMP_NEAR (1u << 3)
-#define CLIP_CONTROL_CLAMP_FAR (1u << 4)
+#define CLIP_CONTROL_MIN_Z_CULL (1u << 1)
+#define CLIP_CONTROL_MAX_Z_CULL (1u << 2)
 #define REG_CT_WRITE 0x680u
 #define REG_STREAM 0x700u           /* + 4j: format, address hi, lo, frequency */
 #define REG_BLEND_TARGET 0x780u     /* + 8j: separate, color op/src/dst, alpha op/src/dst */
@@ -2876,8 +2878,9 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs) {
   rs->viewport_swizzle = regs[REG_VIEWPORT_SWIZZLE];
   rs->lower_left = (regs[REG_WINDOW_ORIGIN] & WINDOW_ORIGIN_LOWER_LEFT) != 0;
   rs->z_zero_to_one = (regs[REG_Z_CLIP_RANGE] & 1u) != 0;
-  rs->clamp_near = (regs[REG_VIEW_VOLUME_CLIP_CONTROL] & CLIP_CONTROL_CLAMP_NEAR) != 0;
-  rs->clamp_far = (regs[REG_VIEW_VOLUME_CLIP_CONTROL] & CLIP_CONTROL_CLAMP_FAR) != 0;
+  const uint32_t clip_control = regs[REG_VIEW_VOLUME_CLIP_CONTROL];
+  rs->clamp_near = clip_control != 0u && (clip_control & CLIP_CONTROL_MIN_Z_CULL) == 0u;
+  rs->clamp_far = clip_control != 0u && (clip_control & CLIP_CONTROL_MAX_Z_CULL) == 0u;
   rs->cull = (regs[REG_CULL_ENABLE] & 1u) != 0;
   rs->cull_face = regs[REG_CULL_FACE];
   /* Flip y swaps the facing when the y flip happens outside the viewport
@@ -6387,7 +6390,11 @@ static void gpu_emit_draw(Raster_State *rs) {
       d.base_vertex = g->base_vertex;
     }
   }
-  if (rs->clamp_near || rs->clamp_far) d.flags |= GPU_DRAW_UNCLIPPED_DEPTH;
+  /* WebGPU clamps at both planes or at neither: a near clamp asks for
+   * both, a far clamp alone for neither. Either way the far plane only
+   * differs for a pixel past it, at the far value, which seldom passes a
+   * depth test against a buffer cleared to that value. */
+  if (rs->clamp_near) d.flags |= GPU_DRAW_UNCLIPPED_DEPTH;
   memcpy(p, &d, sizeof(d));
   p += sizeof(d);
   Gpu_Rec_Binding b = {GPU_BIND_DATA, WGSL_DATA_BINDING, (uint32_t)data_bytes, 0};

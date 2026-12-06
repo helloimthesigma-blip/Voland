@@ -76,6 +76,8 @@ static int g_failures;
 #define REG_CULL_FACE_TEST 0x648u
 #define REG_VIEW_VOLUME_CLIP_CONTROL_TEST 0x64fu
 #define CLIP_CONTROL_CLAMP_NEAR_TEST (1u << 3)
+#define CLIP_CONTROL_NEAR_CLAMP_FAR_CULL_TEST 0x181du /* Tears of the Kingdom's values */
+#define CLIP_CONTROL_NEAR_CULL_FAR_CLAMP_TEST 0x101au
 #define REG_DEPTH_MODE_TEST 0x35fu /* bit 0: z in [0, 1] */
 #define CULL_BACK_REG 0x405u
 #define FRONT_CW_REG 0x900u
@@ -2407,7 +2409,9 @@ static void test_gpu_colour_stores(Raster3d *r) {
 /* A triangle in front of the near plane (z -0.5, depth range [0, 1]) is
  * clipped away, unless SET_VIEW_VOLUME_CLIP_CONTROL clamps depth there:
  * then it draws (Tears of the Kingdom's tile-depth quads at z -1). In GPU
- * mode the draw asks for unclipped depth. */
+ * mode the draw asks for unclipped depth. With bit 1 set the near plane
+ * culls instead (Tears of the Kingdom's 0x101a: its heightfield around
+ * the player, which keeps the clear above the volume). */
 static void test_depth_clamp(Raster3d *r) {
   base_state(RT, false, PS_OFFSET);
   g_regs[REG_DEPTH_MODE_TEST] = 1;
@@ -2424,6 +2428,16 @@ static void test_depth_clamp(Raster3d *r) {
   draw_arrays(r, 4, 3);
   raster3d_flush(r, &k_mem);
   CHECK(rgba_is(pixel(RT, false, 10, 10), 255, 0, 0, 255), "depth clamped at the near plane: drawn");
+  clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+  g_regs[REG_VIEW_VOLUME_CLIP_CONTROL_TEST] = CLIP_CONTROL_NEAR_CULL_FAR_CLAMP_TEST;
+  draw_arrays(r, 4, 3);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 0, 255, 255), "0x101a: culled at the near plane");
+  g_regs[REG_VIEW_VOLUME_CLIP_CONTROL_TEST] = CLIP_CONTROL_NEAR_CLAMP_FAR_CULL_TEST;
+  draw_arrays(r, 4, 3);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT, false, 10, 10), 255, 0, 0, 255), "0x181d: clamped at the near plane, drawn");
+  g_regs[REG_VIEW_VOLUME_CLIP_CONTROL_TEST] = 0;
   for (uint32_t i = 0; i < 3u; i++) putf(VERTICES + 32u * i + 8u, 0.0f);
   g_clip_control = CLIP_CONTROL_CLAMP_NEAR_TEST;
   const Seen_Draw clamped = gpu_draw_once(r, FRONT_CW_REG);
@@ -2432,6 +2446,15 @@ static void test_depth_clamp(Raster3d *r) {
   CHECK(clamped.count == 1 && (clamped.last.flags & GPU_DRAW_UNCLIPPED_DEPTH) && clipped.count == 1 &&
             !(clipped.last.flags & GPU_DRAW_UNCLIPPED_DEPTH),
         "GPU mode: unclipped depth with the clamp (flags 0x%x / 0x%x)", clamped.last.flags, clipped.last.flags);
+  g_clip_control = CLIP_CONTROL_NEAR_CLAMP_FAR_CULL_TEST;
+  const Seen_Draw near_clamped = gpu_draw_once(r, FRONT_CW_REG);
+  g_clip_control = CLIP_CONTROL_NEAR_CULL_FAR_CLAMP_TEST;
+  const Seen_Draw far_clamped = gpu_draw_once(r, FRONT_CW_REG);
+  g_clip_control = 0;
+  CHECK(near_clamped.count == 1 && (near_clamped.last.flags & GPU_DRAW_UNCLIPPED_DEPTH) && far_clamped.count == 1 &&
+            !(far_clamped.last.flags & GPU_DRAW_UNCLIPPED_DEPTH),
+        "GPU mode: unclipped only with the near clamp (0x181d flags 0x%x, 0x101a flags 0x%x)", near_clamped.last.flags,
+        far_clamped.last.flags);
 }
 
 /* ---- compute: a block of two lane groups meeting at BAR.SYNC --------- */
