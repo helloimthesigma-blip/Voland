@@ -984,12 +984,16 @@ async function mirrorCommittedSaves(): Promise<void> {
   try {
     const after = readCommittedManifest();
     if (!after) return;
+    let stored = 0;
     for (const [path, key] of after) {
       if (savedArchives.get(path) === key || !path.startsWith(COMMIT_PATH_PREFIX)) continue;
       const bytes = readSdFile(path);
       const name = path.slice(COMMIT_PATH_PREFIX.length);
       if (bytes && !(await storeSaveArchive(name, bytes))) log("warn", "saves: no browser storage - progress will not survive a reload");
+      else if (bytes) stored++;
     }
+    /* One line per commit the game makes: what reached browser storage (an unchanged save is not rewritten). */
+    log("info", `saves: the game committed (${commits - savedCommits} commit(s)); ${stored} save(s) changed and stored`);
     /* A save the core renamed (a title taking over an unkeyed save). */
     for (const path of savedArchives.keys()) {
       if (path.startsWith(COMMIT_PATH_PREFIX) && !after.has(path)) await removeSaveArchive(path.slice(COMMIT_PATH_PREFIX.length));
@@ -1524,7 +1528,9 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
     return;
   }
   if (msg.type === "list-states") {
-    void listStates().then((states) => self.postMessage({ type: "states-listed", states } satisfies CPUToMainMessage))
+    /* This build's identity marks the states it cannot load (before a game runs too). */
+    const identity = core ? corePlan(core._emulator_savestate_identity_ffi()) : null;
+    void listStates(identity).then((states) => self.postMessage({ type: "states-listed", states } satisfies CPUToMainMessage))
       .catch(() => self.postMessage({ type: "states-listed", states: [] } satisfies CPUToMainMessage));
     return;
   }

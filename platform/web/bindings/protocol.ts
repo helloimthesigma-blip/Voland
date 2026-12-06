@@ -149,6 +149,9 @@ export interface SavestateInfo {
   /** Taken by itself (src/autostate.ts), not by the player: one is kept
    * per game, the newest, for "Continue" and crash recovery. */
   readonly auto?: boolean;
+  /** False: made by another build of Voland, which this one cannot load
+   * (workers/savestate.ts buildMismatch). Absent: loadable, or not known. */
+  readonly loadable?: boolean;
 }
 
 /** One stored save: its name ("SS-<attribute hex>") and archive bytes. */

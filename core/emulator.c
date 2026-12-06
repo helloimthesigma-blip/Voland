@@ -2351,6 +2351,16 @@ static void savestate_plan(Emulator *emu, Savestate_Plan *plan) {
                 sizeof(g_savestate_cpu));
 }
 
+void emulator_savestate_identity(const Emulator *emulator, Savestate_Plan *plan) {
+  memset(plan, 0, sizeof(*plan));
+  plan->version = SAVESTATE_VERSION;
+  plan->emulator_bytes = sizeof(Emulator);
+  /* As savestate_plan adds them: same kinds, addresses and capacities. */
+  savestate_add(plan, SAVESTATE_RANGE_EMULATOR, (uint64_t)(uintptr_t)emulator, sizeof(Emulator), sizeof(Emulator));
+  savestate_add(plan, SAVESTATE_RANGE_REGISTERS, (uint64_t)(uintptr_t)g_savestate_cpu, sizeof(g_savestate_cpu),
+                sizeof(g_savestate_cpu));
+}
+
 /* Back to the serial scheduler: no guest code runs on another host
  * thread while ranges are copied (docs/PARALLEL.md). */
 static void savestate_quiesce(Emulator *emu) {

@@ -447,6 +447,8 @@
 }
 .voland-state-when { color: #e6e6ea; font-weight: 600; }
 .voland-state-meta { color: #7d8199; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.voland-state.stale .voland-state-when { color: #7d8199; }
+.voland-state-note { grid-column: 1 / -1; order: 1; color: #c9a45a; }
 
 /* Compatibility report (CompatReport.tsx). */
 .voland-report { margin: 0 0 10px; max-width: 760px; }

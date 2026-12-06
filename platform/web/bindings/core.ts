@@ -111,6 +111,8 @@ export interface SwitchCoreExports {
   readonly _emulator_save_committed_manifest_ffi: (out: bigint, max: number) => number;
   readonly _emulator_save_restore_archive_ffi: (name: bigint, bytes: bigint, size: number) => number;
   /* Save states (core/emulator.h; workers/savestate.ts): the plan's address or 0. */
+  /* This build's plan identity (version, emulator bytes; no ranges): its address. */
+  readonly _emulator_savestate_identity_ffi: () => number;
   readonly _emulator_savestate_begin_save_ffi: () => number;
   readonly _emulator_savestate_end_save_ffi: () => void;
   /** Raster3d_Writeback entries (id, width, height, bytes per pixel: u32 each) at `out`; returns the count. */

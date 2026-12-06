@@ -111,6 +111,7 @@ EXPORT double emulator_sd_read_file_ffi(uint64_t path, uint64_t out, double max)
 EXPORT double emulator_save_commits_ffi(void);
 EXPORT double emulator_save_committed_manifest_ffi(uint64_t out, double max);
 EXPORT int emulator_save_restore_archive_ffi(uint64_t name, uint64_t bytes, double size);
+EXPORT double emulator_savestate_identity_ffi(void);
 EXPORT double emulator_savestate_begin_save_ffi(void);
 EXPORT void emulator_savestate_end_save_ffi(void);
 EXPORT double emulator_gpu_writeback_list_ffi(uint64_t out, double max);
@@ -890,6 +891,17 @@ EXPORT int emulator_save_restore_archive_ffi(uint64_t name, uint64_t bytes, doub
  * plan (a static Savestate_Plan; the worker reads its ranges and copies
  * them out of / into linear memory), 0 on failure. */
 static Savestate_Plan g_savestate_plan;
+static Savestate_Plan g_savestate_identity;
+
+/* This build's plan identity (emulator_savestate_identity; valid before a
+ * game loads): the host marks stored states another build made in its
+ * list (workers/savestate.ts buildMismatch) instead of offering a load
+ * that must fail. */
+EXPORT double emulator_savestate_identity_ffi(void)
+{
+  emulator_savestate_identity(&g_emulator, &g_savestate_identity);
+  return (double)(uintptr_t)&g_savestate_identity;
+}
 
 /* Save-state chunks (common/chunk_lz4.h; workers/savestate.ts). */
 EXPORT double emulator_lz4_bound_ffi(double size) { return (double)chunk_lz4_bound((uint32_t)size); }

@@ -57,9 +57,10 @@ export function saveState(auto = false): Promise<StateResult> {
   return request(pendingSaves, { type: "save-state", auto }, NO_WORKER);
 }
 
-/** The newest state of `titleId` (automatic or the player's), if any. */
+/** The newest state of `titleId` (automatic or the player's) that this
+ * build can load, if any. */
 export async function latestState(titleId: string): Promise<SavestateInfo | null> {
-  return (await listStates()).find((s) => s.titleId === titleId) ?? null;
+  return (await listStates()).find((s) => s.titleId === titleId && s.loadable !== false) ?? null;
 }
 
 export function loadState(id: string): Promise<StateResult> {

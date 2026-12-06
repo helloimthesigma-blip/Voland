@@ -68,11 +68,18 @@ function SaveStates(props: SaveStatesProps) {
         <ul class="voland-state-list">
           <For each={states()}>
             {(state) => (
-              <li class="voland-state" data-testid="state-entry">
+              <li class="voland-state" data-testid="state-entry" classList={{ stale: state.loadable === false }}>
                 <span class="voland-state-when">{formatWhen(state.createdAt)}{state.auto ? " (automatic)" : ""}</span>
                 <span class="voland-state-meta">game time {formatGameTime(state.virtualSeconds)} · {(state.bytes / 2 ** 20).toFixed(0)} MB</span>
+                <Show when={state.loadable === false}>
+                  <span class="voland-state-note" data-testid="state-stale">
+                    Made by another version of Voland, so this one cannot load it. The game's own saves are not affected.
+                  </span>
+                </Show>
                 <span class="voland-save-actions">
-                  <button type="button" data-testid="state-load" disabled={busy() !== null} onClick={() => void onLoad(state)}>Load</button>
+                  <Show when={state.loadable !== false}>
+                    <button type="button" data-testid="state-load" disabled={busy() !== null} onClick={() => void onLoad(state)}>Load</button>
+                  </Show>
                   <button type="button" data-testid="state-delete" disabled={busy() !== null}
                     onClick={() => void deleteState(state.id).then(refresh)}>Delete</button>
                 </span>

@@ -95,11 +95,15 @@ function LoadPanel(props: LoadPanelProps) {
   const [sd, setSd] = createSignal<SdImportOutcome | null>(null);
   const [bootHint, setBootHint] = createSignal(false);
   const [games, setGames] = createSignal<readonly LibraryGame[]>([]);
-  /* The newest save state per title: "Continue" on its tile. */
+  /* The newest save state per title that this build can load: "Continue"
+   * on its tile (after an update that changed the machine, none until the
+   * player saves a new one: the game's own saves still continue it). */
   const [resumable, setResumable] = createSignal<ReadonlyMap<string, SavestateInfo>>(new Map());
   const refreshResumable = async (): Promise<void> => {
     const newest = new Map<string, SavestateInfo>();
-    for (const state of await listStates()) if (!newest.has(state.titleId)) newest.set(state.titleId, state);
+    for (const state of await listStates()) {
+      if (state.loadable !== false && !newest.has(state.titleId)) newest.set(state.titleId, state);
+    }
     setResumable(newest);
   };
   const refreshLibrary = async (): Promise<void> => {

@@ -508,6 +508,14 @@ typedef struct Savestate_Plan {
   Savestate_Range ranges[SAVESTATE_MAX_RANGES];
 } Savestate_Plan;
 
+/* This build's identity, without touching the machine: `plan` gets the
+ * version, emulator_bytes and only the ranges whose addresses the build
+ * alone decides (the Emulator itself, the saved registers: static data);
+ * no program, nothing a session allocates. A stored plan that differs in
+ * any of them was made by another build and can never be restored here,
+ * so a host can say so before offering a load. */
+void emulator_savestate_identity(const Emulator *emulator, Savestate_Plan *plan);
+
 /* Quiesces the machine (guest threads back on the serial scheduler),
  * captures every thread's registers and fills `plan`; the host then
  * copies the ranges out and calls emulator_savestate_end_save, which

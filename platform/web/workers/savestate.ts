@@ -44,6 +44,11 @@ const RANGE_LENGTH = 8;
 const RANGE_CAPACITY = 16;
 const RANGE_KIND = 24;
 export const PLAN_MAX_RANGES = 12;
+/* core/emulator.h Savestate_Kind: the ranges at static addresses, which
+ * only the build decides (emulator_savestate_identity holds just these). */
+const RANGE_KIND_EMULATOR = 1;
+const RANGE_KIND_REGISTERS = 9;
+const BUILD_RANGE_KINDS: ReadonlySet<number> = new Set([RANGE_KIND_EMULATOR, RANGE_KIND_REGISTERS]);
 export const PLAN_BYTES = PLAN_RANGES + PLAN_MAX_RANGES * RANGE_BYTES;
 const TIMER_HZ = 19_200_000;
 
@@ -88,11 +93,24 @@ export function parsePlan(bytes: Uint8Array): Plan {
   };
 }
 
+/** Why a state made under plan `stored` can never load into this build
+ * (`now`: its plan, or its identity - emulator_savestate_identity_ffi),
+ * whatever the session; or null. Pure. */
+export function buildMismatch(stored: Plan, now: Plan): string | null {
+  const DIFFERENT = "it was made by a different version of Voland";
+  if (stored.version !== now.version || stored.emulatorBytes !== now.emulatorBytes) return DIFFERENT;
+  for (const mine of now.ranges) {
+    if (!BUILD_RANGE_KINDS.has(mine.kind)) continue;
+    const theirs = stored.ranges.find((r) => r.kind === mine.kind);
+    if (!theirs || theirs.address !== mine.address || theirs.capacity !== mine.capacity) return DIFFERENT;
+  }
+  return null;
+}
+
 /** Why a stored plan cannot be restored into the current one, or null. Pure. */
 export function planMismatch(stored: Plan, now: Plan): string | null {
-  if (stored.version !== now.version || stored.emulatorBytes !== now.emulatorBytes) {
-    return "it was made by a different version of Voland";
-  }
+  const build = buildMismatch(stored, now);
+  if (build) return build;
   if (stored.programId !== now.programId) return "it belongs to a different game";
   if (stored.ranges.length !== now.ranges.length) return "the emulator's memory is laid out differently now";
   for (let i = 0; i < stored.ranges.length; i++) {
@@ -208,17 +226,24 @@ function storedFormat(version: number): number | null {
   return version === FORMAT_VERSION || version === FORMAT_RAW_CHUNKS ? version : null;
 }
 
+/** A state file's first STORED_PLAN_END bytes: its header and plan. */
+export const STORED_PLAN_END = HEADER_BYTES + PLAN_BYTES;
+
+/** The plan in a state file's first STORED_PLAN_END bytes, or null if
+ * they are not a state file's. Pure. */
+export function parseStoredPlan(bytes: Uint8Array): Plan | null {
+  if (bytes.byteLength < STORED_PLAN_END) return null;
+  const v = new DataView(bytes.buffer, bytes.byteOffset, HEADER_BYTES);
+  if (v.getUint32(0, true) !== MAGIC || storedFormat(v.getUint32(4, true)) === null) return null;
+  if (v.getUint32(12, true) !== CHUNK_BYTES || v.getUint32(8, true) !== PLAN_BYTES) return null;
+  return parsePlan(bytes.subarray(HEADER_BYTES, STORED_PLAN_END));
+}
+
 /** The plan stored in `file`, or null if it is not a state file. */
 export function readStoredPlan(file: FileSystemSyncAccessHandle): Plan | null {
-  const header = new Uint8Array(HEADER_BYTES);
-  if (file.read(header, { at: 0 }) !== HEADER_BYTES) return null;
-  const v = new DataView(header.buffer);
-  if (v.getUint32(0, true) !== MAGIC || storedFormat(v.getUint32(4, true)) === null) return null;
-  const planBytes = v.getUint32(8, true);
-  if (v.getUint32(12, true) !== CHUNK_BYTES || planBytes !== PLAN_BYTES) return null;
-  const raw = new Uint8Array(planBytes);
-  if (file.read(raw, { at: HEADER_BYTES }) !== planBytes) return null;
-  return parsePlan(raw);
+  const head = new Uint8Array(STORED_PLAN_END);
+  if (file.read(head, { at: 0 }) !== STORED_PLAN_END) return null;
+  return parseStoredPlan(head);
 }
 
 /** Writes the stored ranges back into `memory`: stored chunks are read,
@@ -295,8 +320,23 @@ function isInfo(value: unknown): value is SavestateInfo {
     typeof v["virtualSeconds"] === "number" && typeof v["bytes"] === "number";
 }
 
-/** Every stored state, newest first. */
-export async function listStates(): Promise<readonly SavestateInfo[]> {
+/** `info` marked unloadable if its state file's plan is another build's
+ * than `identity` (emulator_savestate_identity_ffi); as is when that is
+ * not known (no identity, the file busy or unreadable). */
+async function withLoadable(dir: FileSystemDirectoryHandle, info: SavestateInfo, identity: Plan | null): Promise<SavestateInfo> {
+  if (!identity) return info;
+  try {
+    const file = await (await dir.getFileHandle(`${info.id}.vstate`)).getFile();
+    const stored = parseStoredPlan(new Uint8Array(await file.slice(0, STORED_PLAN_END).arrayBuffer()));
+    return stored && buildMismatch(stored, identity) ? { ...info, loadable: false } : info;
+  } catch {
+    return info;
+  }
+}
+
+/** Every stored state, newest first; with this build's `identity`, the
+ * ones it cannot load are marked (SavestateInfo.loadable). */
+export async function listStates(identity: Plan | null = null): Promise<readonly SavestateInfo[]> {
   if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return [];
   const dir = await stateDirectory();
   const states: SavestateInfo[] = [];
@@ -304,7 +344,7 @@ export async function listStates(): Promise<readonly SavestateInfo[]> {
     if (handle.kind !== "file" || !name.endsWith(".json")) continue;
     try {
       const parsed: unknown = JSON.parse(await (await (handle as FileSystemFileHandle).getFile()).text());
-      if (isInfo(parsed)) states.push(parsed);
+      if (isInfo(parsed)) states.push(await withLoadable(dir, parsed, identity));
     } catch {
       /* a damaged listing: skipped */
     }

@@ -42,8 +42,38 @@ static void test_latency_ring_from_another_session(void) {
   printf("[savestate_test] a restored GPU latency ring does not wait on another session's calls\n");
 }
 
+/* 2. The build's identity (emulator_savestate_identity) is what a real
+ *    save plan of this build holds for its static ranges, so a host can
+ *    tell another build's state from it before any game runs. */
+static Savestate_Plan g_identity;
+
+static const Savestate_Range *plan_range(const Savestate_Plan *plan, uint32_t kind) {
+  for (uint32_t i = 0; i < plan->range_count; i++) {
+    if (plan->ranges[i].kind == kind) return &plan->ranges[i];
+  }
+  return NULL;
+}
+
+static void test_identity_matches_a_plan(void) {
+  guest_boot(&g_run, &CPU_BACKEND_INTERPRETER, k_guest_threads, sizeof(k_guest_threads));
+  emulator_savestate_identity(&g_run.emu, &g_identity);
+  CHECK(error_is_ok(emulator_savestate_begin_save(&g_run.emu, &g_plan)));
+  emulator_savestate_end_save(&g_run.emu);
+  CHECK(g_identity.version == g_plan.version && g_identity.emulator_bytes == g_plan.emulator_bytes);
+  CHECK(g_identity.program_id == 0 && g_identity.range_count == 2u);
+  for (uint32_t i = 0; i < g_identity.range_count; i++) {
+    const Savestate_Range *mine = &g_identity.ranges[i];
+    const Savestate_Range *saved = plan_range(&g_plan, mine->kind);
+    CHECK(saved != NULL && saved->address == mine->address && saved->capacity == mine->capacity);
+  }
+  CHECK(plan_range(&g_identity, SAVESTATE_RANGE_EMULATOR) != NULL && plan_range(&g_identity, SAVESTATE_RANGE_REGISTERS) != NULL);
+  guest_shutdown(&g_run);
+  printf("[savestate_test] the build's identity matches a save plan's static ranges\n");
+}
+
 int main(void) {
   test_latency_ring_from_another_session();
+  test_identity_matches_a_plan();
   printf("[savestate_test] passed\n");
   return 0;
 }
