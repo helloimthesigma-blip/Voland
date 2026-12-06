@@ -127,6 +127,14 @@ const TICKS_PER_SECOND = 19_200_000;
  * shaders can hold one off for well over Playwright's default 30 s. */
 const STALL_DUMP_MS = 60_000; /* frames stopped this long while warming up: dump threads once */
 const SHOT_TIMEOUT_MS = 180_000;
+
+/* The game screen to PATH. After a drive `click` or `export-saves` (the
+ * Saves tab open below the screen) a page clip from the screen's bounding
+ * box came out cropped (TOTK 962x131, the page header in it); the element's
+ * own screenshot places it itself. */
+async function screenShot(page, path) {
+  await page.getByTestId("screen").screenshot({ path, timeout: SHOT_TIMEOUT_MS });
+}
 const ALLOC_SAMPLING_BYTES = 1024; /* --alloc: one sample per this many bytes allocated */
 const DRIVE_PROFILE_INTERVAL_US = 1000; /* the drive file's "profile-start": the sampling interval */
 const DRIVE_PROFILE_TOP = 14; /* ... and how many functions "profile-stop" lists per worker */
@@ -864,8 +872,7 @@ async function main() {
         } else if (cmd === "keyup") {
           await page.keyboard.up(arg);
         } else if (cmd === "shot") {
-          const box = await page.getByTestId("screen").boundingBox();
-          if (box) await page.screenshot({ clip: box, path: arg, timeout: SHOT_TIMEOUT_MS });
+          await screenShot(page, arg);
         } else if (cmd === "sleep") {
           await sleep(Number(arg));
         } else if (cmd === "threads") {
@@ -909,9 +916,14 @@ async function main() {
         } else if (cmd === "export-saves") {
           /* The Saves panel's backup, written to FILE (to edit or restore later). */
           await page.getByTestId("tab-saves").click();
-          const [download] = await Promise.all([page.waitForEvent("download"), page.getByTestId("saves-export").click()]);
-          await download.saveAs(arg);
-          note = arg;
+          /* With nothing stored the panel says so instead of downloading. */
+          const none = page.getByTestId("saves-note").filter({ hasText: "No game saves" });
+          const [outcome] = await Promise.all([
+            Promise.race([page.waitForEvent("download"), none.waitFor().then(() => null)]),
+            page.getByTestId("saves-export").click(),
+          ]);
+          if (outcome) await outcome.saveAs(arg);
+          note = outcome ? arg : "no game saves stored";
         } else if (cmd === "status") {
           note = (await page.getByTestId(arg).first().textContent().catch(() => "")) ?? "";
         } else if (cmd === "gpueval") {
@@ -1121,10 +1133,7 @@ async function main() {
       writeFileSync(opts.memoryDump, parts.join(""));
       console.log(`memory dump: ${opts.memoryDump}`);
     }
-    if (opts.shot) {
-      const box = await page.getByTestId("screen").boundingBox();
-      if (box) await page.screenshot({ clip: box, path: opts.shot, timeout: SHOT_TIMEOUT_MS });
-    }
+    if (opts.shot) await screenShot(page, opts.shot);
     const d = (k) => end.perf[k] - warm.perf[k];
     const wallMs = end.at - warm.at;
     const wallS = wallMs / 1000;
