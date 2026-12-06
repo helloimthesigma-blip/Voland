@@ -1079,7 +1079,7 @@ static Ex attribute(Tr *t, uint32_t addr) {
   case SM_ATTR_POSITION: return ex("U(fin.pos.x)");
   case SM_ATTR_POSITION + 4u: return ex("U(fy)");
   case SM_ATTR_POSITION + 8u: return ex("U(fin.pos.z)");
-  case SM_ATTR_POSITION + 12u: return ex("U(fin.inv_w)");
+  case SM_ATTR_POSITION + 12u: return ex("U(fin.pos.w)");
   case SM_ATTR_FRONT_FACING: return ex("select(0u, 0xffffffffu, ff)");
   default: break;
   }
@@ -1088,7 +1088,7 @@ static Ex attribute(Tr *t, uint32_t addr) {
     const uint32_t loc = t->d->varying_location[v];
     if (loc == 0xffu || loc >= t->d->varying_count) return ex("0u");
     if ((t->d->flat_mask >> loc) & 1u) return ex("fin.v%u[%u]", loc, c);
-    return ex("U(fin.v%u[%u])", loc, c);
+    return ex("U(fin.v%u[%u] * fin.pos.w)", loc, c);
   }
   return ex("0u");
 }
@@ -2857,20 +2857,26 @@ static const char *target_type(const Wgsl_Program_Desc *d, uint32_t i) {
 }
 
 /* The vertex -> pixel interface, shared by both stages' modules. Every
- * varying - and 1/w - interpolates linearly in screen space: the values
- * are already divided by w where the program wants perspective (as
- * to_screen does), which with the pass-through vertex stage's w of 1 and
- * with a GPU vertex stage's real w gives the same results. The position
+ * varying interpolates perspective-correct and IPA reads it times the
+ * fragment's 1/w (@builtin(position).w): the screen-linear value
+ * to_screen's division by w gives - attribute / w where the program wants
+ * perspective, the attribute itself elsewhere - so both vertex stages send
+ * that value times w (the attribute where perspective). Sent divided and
+ * interpolated linearly instead, a GPU vertex stage's vertex at w near 0
+ * gave values near FLT_MAX that the clipper carried into visible pixels:
+ * TOTK's swing and smoke effects overflowed to inf, inf * 0 in the blend
+ * made NaN, and the HDR resolve turned it into white patches. The GPU
+ * clips the perspective attribute in clip space, as Maxwell does. The position
  * is invariant: a depth pre-pass and the colour pass that tests EQUAL or
  * LESS_EQUAL against it run different vertex programs computing the same
  * position, and the host compiler may otherwise fuse or reorder their
  * arithmetic differently - one ulp of depth fails the test (Animal
  * Crossing's snow and building edges streaked black). */
 static void emit_vout(Out *o, const Wgsl_Program_Desc *d) {
-  out_add(o, "struct VOut {\n  @invariant @builtin(position) pos: vec4<f32>,\n  @location(0) @interpolate(linear) inv_w: f32,\n");
+  out_add(o, "struct VOut {\n  @invariant @builtin(position) pos: vec4<f32>,\n");
   for (uint32_t i = 0; i < d->varying_count; i++) {
     if ((d->flat_mask >> i) & 1u) out_add(o, "  @location(%u) @interpolate(flat) v%u: vec4<u32>,\n", i + 1u, i);
-    else out_add(o, "  @location(%u) @interpolate(linear) v%u: vec4<f32>,\n", i + 1u, i);
+    else out_add(o, "  @location(%u) @interpolate(perspective) v%u: vec4<f32>,\n", i + 1u, i);
   }
   out_add(o, "}\n");
 }
@@ -2880,11 +2886,13 @@ static void emit_io(Out *o, const Wgsl_Program_Desc *d, bool depth) {
   for (uint32_t i = 0; i < d->varying_count; i++) out_add(o, "  @location(%u) v%u: vec4<u32>,\n", i + 1u, i);
   out_add(o, "}\n");
   emit_vout(o, d);
-  out_add(o, "@vertex fn vs(vin: VIn) -> VOut {\n  var o: VOut;\n  o.pos = vec4<f32>(vin.p.xyz, 1.0);\n"
-             "  o.inv_w = vin.p.w;\n");
+  /* The CPU sends window coordinates and 1/w (clipped: w > 0); the GPU
+   * divides by w again. */
+  out_add(o, "@vertex fn vs(vin: VIn) -> VOut {\n  var o: VOut;\n  let w = 1.0 / vin.p.w;\n"
+             "  o.pos = vec4<f32>(vin.p.xyz * w, w);\n");
   for (uint32_t i = 0; i < d->varying_count; i++) {
     if ((d->flat_mask >> i) & 1u) out_add(o, "  o.v%u = vin.v%u;\n", i, i);
-    else out_add(o, "  o.v%u = bitcast<vec4<f32>>(vin.v%u);\n", i, i);
+    else out_add(o, "  o.v%u = bitcast<vec4<f32>>(vin.v%u) * w;\n", i, i);
   }
   out_add(o, "  return o;\n}\n");
   if (d->target_count || depth) {
@@ -3447,7 +3455,6 @@ static void emit_vertex_epilogue(Out *o, const Wgsl_Program_Desc *d) {
           WGSL_DRAW_SURFACE_HEIGHT);
   out_add(o, "  o.pos = vec4<f32>(xw / F(D[%uu]) * 2.0 - w, w - yw / F(D[%uu]) * 2.0, zw, w);\n",
           vp + WGSL_VP_TARGET, vp + WGSL_VP_TARGET + 1u);
-  out_add(o, "  let iw = 1.0 / w;\n  o.inv_w = iw;\n");
   for (uint32_t l = 0; l < d->varying_count; l++) {
     const bool flat = (d->flat_mask >> l) & 1u;
     char comp[4][48];
@@ -3456,7 +3463,7 @@ static void emit_vertex_epilogue(Out *o, const Wgsl_Program_Desc *d) {
       const bool persp = (d->perspective[l] >> c) & 1u;
       if (word >= SM_ATTRIBUTE_WORDS) snprintf(comp[c], sizeof(comp[c]), flat ? "0u" : "0.0");
       else if (flat) snprintf(comp[c], sizeof(comp[c]), "aout[%uu]", word);
-      else snprintf(comp[c], sizeof(comp[c]), persp ? "F(aout[%uu]) * iw" : "F(aout[%uu])", word);
+      else snprintf(comp[c], sizeof(comp[c]), persp ? "F(aout[%uu])" : "F(aout[%uu]) * w", word);
     }
     out_add(o, "  o.v%u = vec4<%s>(%s, %s, %s, %s);\n", l, flat ? "u32" : "f32", comp[0], comp[1], comp[2], comp[3]);
   }

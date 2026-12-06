@@ -5,7 +5,7 @@
  * clipping, the viewport transform) and sends screen-space triangles whose
  * varyings are already divided by w where the program interpolates them
  * perspective-correct (gpu_records.h); the generated vertex stage passes
- * them through, and the fragment stage is the pixel program translated
+ * them on times w (the GPU interpolates perspective-correct), and the fragment stage is the pixel program translated
  * instruction by instruction with the interpreter's semantics
  * (maxwell_shader.c is the reference):
  *
@@ -13,9 +13,10 @@
  *   - straight-line programs translate directly; anything with branches,
  *     SSY/SYNC, PBK/BRK, PCNT/CONT or CAL/RET runs in a pc-dispatch loop
  *     (one invocation is one lane, so the flow stacks are plain arrays);
- *   - IPA reads the screen-linear varyings (as attr_in does); position
+ *   - IPA reads the screen-linear varyings (as attr_in does): each
+ *     perspective-interpolated varying times the fragment's 1/w; position
  *     x/y come from @builtin(position) (pixel centres), z likewise, w is
- *     the interpolated 1/w varying;
+ *     its 1/w;
  *   - quad operations (SHFL.BFLY 1/2, FSWZADD) become dpdxFine/dpdyFine on
  *     the quad's pixel parity;
  *   - textures are bound per draw: each texture instruction reads the
@@ -203,8 +204,9 @@ typedef struct Wgsl_Program_Desc {
    * on the GPU. A vertex program's outputs must match its pixel program's
    * inputs: varying_count and flat_mask are the pixel program's, and
    * output_word[l][c] is the attribute word (SM_ATTRIBUTE_WORDS index)
-   * feeding location l component c (0xffff: 0), divided by w where
-   * perspective[l] bit c is set (as to_screen does). Generic
+   * feeding location l component c (0xffff: 0), sent as it is where
+   * perspective[l] bit c is set and times w elsewhere, so IPA's value is
+   * to_screen's (see emit_vout). Generic
    * input vector v arrives at vertex input input_location[v] (0xff: not
    * supplied; reads 0); input 0 is the vertex and instance id. */
   uint8_t stage;
