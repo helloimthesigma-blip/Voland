@@ -1514,6 +1514,35 @@ static void test_mii_edit_append(void) {
   uint16_t name[6];
   CHECK_OK(vmm_read_block(g_emu.vmm, SCRATCH(0xC000) + 0x10, name, sizeof(name)));
   CHECK(name[0] == 'P' && name[5] == 'r');
+  /* GetIndex: the created Mii is at 0 in the user database; a default Mii
+   * (or one this session never made) is NotFound - Mario Kart 8 Deluxe
+   * looks up its save's player Mii at boot. */
+  uint8_t char_info[0x58];
+  CHECK_OK(vmm_read_block(g_emu.vmm, SCRATCH(0xC000), char_info, sizeof(char_info)));
+  r = call(database, 21, char_info, sizeof(char_info), NULL);
+  CHECK(r.result == 0 && test_le32(r.data) == 0);
+  /* A later session, as Mario Kart 8 Deluxe boots with a save: the database
+   * forgot the Mii; UpdateLatest(saved CharInfo, Database) gives it back in
+   * full (an empty reply crashed the game), and GetIndex then finds it. */
+  g_emu.social.user_mii_count = 0;
+  uint8_t update_in[0x5C];
+  memcpy(update_in, char_info, sizeof(char_info));
+  memcpy(update_in + 0x58, &database_flag, sizeof(database_flag));
+  r = call(database, 5, update_in, sizeof(update_in), NULL);
+  CHECK(r.result == 0 && memcmp(r.data, char_info, sizeof(char_info)) == 0);
+  uint8_t latest[0x58];
+  memcpy(latest, r.data, sizeof(latest));
+  CHECK(test_le32(call(database, 2, &database_flag, sizeof(database_flag), NULL).data) == 1);
+  r = call(database, 21, latest, sizeof(latest), NULL);
+  CHECK(r.result == 0 && test_le32(r.data) == 0);
+  /* A default Mii: found with the Default flag, never in the user database. */
+  CHECK_OK(vmm_read_block(g_emu.vmm, SCRATCH(0xC000) + 0x5C, update_in, sizeof(char_info)));
+  memcpy(update_in + 0x58, &both, sizeof(both));
+  CHECK(call(database, 5, update_in, sizeof(update_in), NULL).result == 0);
+  memcpy(update_in + 0x58, &database_flag, sizeof(database_flag));
+  (void)call_ex(database, 5, update_in, sizeof(update_in), NULL, (4u << 9) | 126u);
+  CHECK_OK(vmm_read_block(g_emu.vmm, SCRATCH(0xC000) + 0x5C, char_info, sizeof(char_info)));
+  (void)call_ex(database, 21, char_info, sizeof(char_info), NULL, (4u << 9) | 126u); /* nn::mii NotFound */
 }
 
 /* Web and offline web (News, help, manuals): closed at once with a reply

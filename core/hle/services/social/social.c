@@ -394,6 +394,77 @@ static HLE_ServiceResult cmd_mii_get1(HLE_Context *c, Service_Object *self, cons
   return mii_get(c, state_of(self), req, res, false);
 }
 
+/* nn::mii results (module 126, error codes 2126-xxxx). */
+#define MII_RESULT_MODULE 126u
+#define MII_RESULT_NOT_FOUND ((4u << 9) | MII_RESULT_MODULE)
+#define MII_UPDATE_FLAG_OFFSET MII_CHAR_INFO_BYTES /* UpdateLatest: CharInfo, then SourceFlag */
+
+/* Finds the Mii with `info`'s create id among those `flag` covers and
+ * writes it as Get lists it to `out`; its user-database index to
+ * `*user_index` (or UINT32_MAX for a default Mii). On a console the user
+ * database outlives the game; here created Miis are not stored, but each
+ * one's create id follows from its index (mii_fill_named), so a Mii an
+ * earlier session made is recognised and comes back at that index. */
+static bool mii_find(Social_State *s, const uint8_t info[MII_CHAR_INFO_BYTES], uint32_t flag,
+                     uint8_t out[MII_CHAR_INFO_BYTES], uint32_t *user_index) {
+  if (flag & MII_SOURCE_FLAG_DEFAULT) {
+    for (uint32_t i = 0; i < MII_DEFAULT_COUNT; i++) {
+      mii_fill(out, i);
+      if (memcmp(out, info, MII_CREATE_ID_BYTES) != 0) continue;
+      *user_index = UINT32_MAX;
+      return true;
+    }
+  }
+  if (!(flag & MII_SOURCE_FLAG_DATABASE)) return false;
+  for (uint32_t i = 0; i < SOCIAL_USER_MII_CAPACITY; i++) {
+    mii_fill_named(out, MII_DEFAULT_COUNT + i, "Player"); /* as Get lists it */
+    if (memcmp(out, info, MII_CREATE_ID_BYTES) != 0) continue;
+    if (i >= s->user_mii_count) {
+      log_info("[mii] a Mii made in an earlier session is back in the database (index %u)", (unsigned)i);
+      s->user_mii_count = i + 1u;
+      s->user_miis_updated = true;
+    }
+    *user_index = i;
+    return true;
+  }
+  return false;
+}
+
+/* UpdateLatest(CharInfo, SourceFlag) -> CharInfo: the database's current
+ * copy of a Mii a title kept. Mario Kart 8 Deluxe refreshes its save's
+ * player Mii this way at boot; a success with no reply gave it an empty
+ * Mii, which it then looked up (GetIndex) and crashed on. */
+static HLE_ServiceResult cmd_mii_update_latest(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                               IPC_Response *res) {
+  (void)c;
+  uint8_t info[MII_CHAR_INFO_BYTES], latest[MII_CHAR_INFO_BYTES];
+  uint32_t flag = 0, index = 0;
+  if (!error_is_ok(ipc_request_read_bytes(req, 0, info, sizeof(info))) ||
+      !error_is_ok(ipc_request_read_u32(req, MII_UPDATE_FLAG_OFFSET, &flag)) ||
+      !mii_find(state_of(self), info, flag, latest, &index)) {
+    log_debug("[mii] UpdateLatest: no such Mii (source flag 0x%x)", flag);
+    return MII_RESULT_NOT_FOUND;
+  }
+  (void)ipc_response_push_bytes(res, latest, sizeof(latest));
+  return HLE_RESULT_SUCCESS;
+}
+
+/* GetIndex(CharInfo) -> s32: where a Mii sits in the user database;
+ * NotFound for any other (the console's default Miis are not in it). */
+static HLE_ServiceResult cmd_mii_get_index(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                           IPC_Response *res) {
+  (void)c;
+  uint8_t info[MII_CHAR_INFO_BYTES], found[MII_CHAR_INFO_BYTES];
+  uint32_t index = 0;
+  if (!error_is_ok(ipc_request_read_bytes(req, 0, info, sizeof(info))) ||
+      !mii_find(state_of(self), info, MII_SOURCE_FLAG_DATABASE, found, &index)) {
+    log_debug("[mii] GetIndex: not in the user database");
+    return MII_RESULT_NOT_FOUND;
+  }
+  (void)ipc_response_push_u32(res, index);
+  return HLE_RESULT_SUCCESS;
+}
+
 /* The created Miis and the default ones. Get2/Get3 (store-data forms)
  * list nothing yet. */
 static const Service_Command k_mii_database_commands[] = {
@@ -402,12 +473,13 @@ static const Service_Command k_mii_database_commands[] = {
     {2, cmd_mii_get_count, "GetCount"},
     {3, cmd_mii_get, "Get"},
     {4, cmd_mii_get1, "Get1"},
-    {5, service_cmd_ok, "UpdateLatest"},
+    {5, cmd_mii_update_latest, "UpdateLatest"},
     {6, cmd_mii_build, "BuildRandom"},
     {7, cmd_mii_build, "BuildDefault"},
     {8, cmd_zero_u32, "Get2"},
     {9, cmd_zero_u32, "Get3"},
     {20, service_cmd_out_u8_false, "IsBrokenDatabaseWithClearFlag"},
+    {21, cmd_mii_get_index, "GetIndex"},
     {22, service_cmd_ok, "SetInterfaceVersion"},
 };
 
