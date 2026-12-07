@@ -18,6 +18,8 @@
 
 #include "gpu/maxwell_shader.h"
 #include "gpu/texture.h"
+
+#include <math.h>
 #include "gpu/raster3d.h"
 #include "gpu/wgsl.h"
 
@@ -695,6 +697,22 @@ static void vector_pset(void) {
   finish(&b, "pset", false);
 }
 
+/* Sampling at a NaN or infinite coordinate: the hardware's fixed-point
+ * conversion makes NaN 0 and saturates infinities (texture.c
+ * sample_coord); the translation's scoord() must match, not filter with NaN
+ * weights (Tears of the Kingdom's Zora splash particles sampled at NaN). */
+static void vector_texture_bad_coord(float u, const char *name) {
+  Builder b;
+  begin(&b);
+  put_varying(0, u, 0.75f, 0.0f, 0.0f);
+  emit(&b, IPA(4, SM_ATTR_GENERIC, 0, (uint32_t)RZ));
+  emit(&b, IPA(5, SM_ATTR_GENERIC + 4u, 0, (uint32_t)RZ));
+  emit(&b, TEXS(0, 2, 4, 5, 1, 4, 0)); /* RGBA -> r0, r1, r2, r3 */
+  emit(&b, EXIT());
+  finish(&b, name, true);
+  CHECK(strstr(g_text, "scoord(s)") != NULL); /* the coordinates pass scoord() */
+}
+
 /* TEXS writing packed halves: (r, g) in r0 and (b, a) in r2. */
 static void vector_texture_half(void) {
   Builder b;
@@ -1125,6 +1143,8 @@ int main(int argc, char **argv) {
   CHECK(strstr(g_text, "switch (pc)") == NULL); /* if / loop, not the dispatch loop */
   vector_select_texture();
   vector_texture_half();
+  vector_texture_bad_coord(NAN, "texture_nan_coord");
+  vector_texture_bad_coord(INFINITY, "texture_inf_coord");
   vector_pset();
   vector_texture_3d();
   vector_texture_hw();

@@ -561,6 +561,13 @@ static const char *const k_prelude[] = {
     "  if (n >= 4u) { if (sh == 0u) { return w; } return (w >> sh) | (cb(s, (a >> 2u) + 1u) << (32u - sh)); }\n"
     "  return (w >> sh) & ((1u << (n * 8u)) - 1u);\n"
     "}\n"
+    /* A texture coordinate as the hardware's fixed-point conversion takes
+     * it (texture.c sample_coord): NaN is 0, infinities saturate. Tested by
+     * its bits - WGSL implementations may assume no NaN. */
+    "fn scoord(f: f32) -> f32 {\n"
+    "  if ((bitcast<u32>(f) & 0x7fffffffu) > 0x7f800000u) { return 0.0; }\n"
+    "  return clamp(f, -1073741824.0, 1073741824.0);\n"
+    "}\n"
     "fn wrapi(i: i32, size: i32, mode: u32) -> i32 {\n"
     "  switch (mode) {\n"
     "    case 0u: { let m = i %% size; return select(m, m + size, m < 0); }\n"
@@ -647,10 +654,10 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
           "fn t%u_coords(c: vec3<f32>, layer: f32) -> vec3<f32> {\n"
           "  let fl = D[%uu]; let dm = vec2<f32>(t%u_size(0u));\n"
           "  var s = c.x; var t = select(0.0, c.y, dm.y > 1.0);\n"
-          "  var l = select(floor(layer + 0.5), 0.0, layer < 0.0);\n"
+          "  let ly = scoord(layer); var l = select(floor(ly + 0.5), 0.0, ly < 0.0);\n"
           "  if ((fl & %uu) != 0u) { let cf = cubeface(c); s = cf.x; t = cf.y; l = l * 6.0 + cf.z; }\n"
           "  if ((fl & %uu) != 0u) { s = s * dm.x; t = t * dm.y; }\n"
-          "  return vec3<f32>(s, t, l);\n"
+          "  return vec3<f32>(scoord(s), scoord(t), l);\n"
           "}\n",
           i, pw + WGSL_TEXP_FLAGS, i, WGSL_TEXP_CUBE, WGSL_TEXP_SCALE | WGSL_TEXP_CUBE);
   char hw_tap[256] = "";
@@ -739,7 +746,7 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
             "  let fl = D[%uu];\n"
             "  if ((fl & %uu) == 0u) { return t%u_sample2(c, layer, dref, shadow, off, lod); }\n"
             "  let n = i32(textureNumLayers(T%u)); let wm = (D[%uu] >> 8u) & 15u;\n"
-            "  let w = select(c.z, c.z * f32(n), (fl & %uu) != 0u);\n"
+            "  let w = scoord(select(c.z, c.z * f32(n), (fl & %uu) != 0u));\n"
             "  if ((fl & %uu) == 0u) {\n"
             "    let z = max(wrapi(i32(clamp(floor(w), -1073741824.0, 1073741824.0)), n, wm), 0);\n"
             "    return t%u_sample2(vec3<f32>(c.xy, 0.0), f32(z), dref, shadow, off, lod);\n"
