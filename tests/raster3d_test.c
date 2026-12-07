@@ -2684,6 +2684,51 @@ static void test_gpu_mirror_cold_pages(void) {
   gpu_mirror_reset(&stream);
 }
 
+/* Mirrors too far apart to merge (their union is past GPU_MIRROR_MAX_BYTES)
+ * live side by side: Tears of the Kingdom's Depths terrain reads 4 MB
+ * windows from pointers a few MB apart, and each used to replace the
+ * other, re-uploading it every draw. A dispatch's write into one makes
+ * the other's copy of those pages stale: it is replaced. */
+#define MIRROR_NEAR_VA GPU_BASE
+#define MIRROR_FAR_VA (GPU_BASE + (2u << 20))
+#define MIRROR_WIDE_BYTES (3u << 20)
+#define MIRROR_ALTERNATIONS 6u
+#define MIRROR_TAKEN_VA (GPU_BASE + (5u << 19)) /* 2.5 MB: inside both */
+static void test_gpu_mirror_neighbours(void) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  gpu_mirror_reset(&stream);
+  stream_drain(&seen);
+  const Gpu_Mirror_Stats before = *gpu_mirror_stats();
+  uint32_t submission = 0, offset = 0, near = 0, far = 0;
+  bool stable = true;
+  for (uint32_t i = 0; i < MIRROR_ALTERNATIONS; i++) {
+    const uint32_t a = gpu_mirror_window(&stream, &k_mem, MIRROR_NEAR_VA, MIRROR_WIDE_BYTES, submission, &offset);
+    stream_drain(&seen);
+    const uint32_t b = gpu_mirror_window(&stream, &k_mem, MIRROR_FAR_VA, MIRROR_WIDE_BYTES, submission++, &offset);
+    stream_drain(&seen);
+    if (!i) {
+      near = a;
+      far = b;
+    }
+    stable = stable && a == near && b == far && a && b;
+  }
+  const uint64_t made = gpu_mirror_stats()->created - before.created;
+  CHECK(stable && near != far && made == 2u, "neighbours side by side: %llu mirrors made, ids %u %u (stable %d)",
+        (unsigned long long)made, near, far, stable);
+  gpu_mirror_take(&k_mem, MIRROR_TAKEN_VA, GPU_MIRROR_PAGE_BYTES);
+  uint32_t id = 0;
+  CHECK(gpu_mirror_resident(MIRROR_TAKEN_VA, GPU_MIRROR_PAGE_BYTES, &id, &offset) && id == near,
+        "the write landed in the older mirror (%u)", id);
+  const uint32_t replaced = gpu_mirror_window(&stream, &k_mem, MIRROR_FAR_VA, MIRROR_WIDE_BYTES, submission++, &offset);
+  stream_drain(&seen);
+  CHECK(replaced && replaced != far, "the neighbour holding a stale copy is replaced (%u, was %u)", replaced, far);
+  gpu_mirror_reset(&stream);
+  stream_drain(&seen);
+}
+
 static void test_gpu_compute(Raster3d *r) {
   static Gpu_Stream stream;
   Seen_Draw seen;
@@ -2963,6 +3008,7 @@ int main(void) {
   test_gpu_compute_reads_back(&r);
   test_gpu_record_destroys(&r);
   test_gpu_mirror_cold_pages();
+  test_gpu_mirror_neighbours();
   CHECK(r.stats.shader_faults == 0, "no shader faults");
   raster3d_shutdown(&r);
   free(storage);

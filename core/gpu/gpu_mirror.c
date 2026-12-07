@@ -33,12 +33,14 @@ typedef struct Mirror {
   uint8_t unchanged[PAGES];  /* syncs in a row that found the page the same (saturates) */
   bool known[PAGES];         /* hash is valid */
   bool gpu_owned[PAGES];
+  bool stale; /* another mirror's dispatch wrote pages this one holds: destroyed at the next window */
 } Mirror;
 
 static Mirror g_mirrors[GPU_MIRROR_COUNT];
 static uint32_t g_next_id = 1;
 static uint64_t g_clock;
 static Gpu_Mirror_Stats g_stats;
+static uint32_t g_stale; /* mirrors marked stale, not yet destroyed */
 static uint8_t g_page[GPU_MIRROR_PAGE_BYTES];
 static uint8_t g_run[WRITE_RUN_BYTES];
 
@@ -86,12 +88,26 @@ uint32_t gpu_mirror_bytes(uint32_t id) {
   return 0;
 }
 
+/* Mirrors may overlap (gpu_mirror_window): the oldest holding the range,
+ * so a mirror made later never takes over a range an older one was bound
+ * for (a dispatch's or draw's writes land in the mirror it bound). */
 static Mirror *find(uint64_t va, uint64_t bytes) {
+  Mirror *best = NULL;
   for (uint32_t i = 0; i < GPU_MIRROR_COUNT; i++) {
     Mirror *m = &g_mirrors[i];
-    if (m->id && va >= m->va && va + bytes <= m->va + (uint64_t)m->pages * GPU_MIRROR_PAGE_BYTES) return m;
+    if (!m->id || m->stale || va < m->va || va + bytes > m->va + (uint64_t)m->pages * GPU_MIRROR_PAGE_BYTES) continue;
+    if (!best || m->id < best->id) best = m;
   }
-  return NULL;
+  return best;
+}
+
+/* Whether `o` holds GPU-written pages inside [lo, hi). */
+static bool owned_within(const Mirror *o, uint64_t lo, uint64_t hi) {
+  for (uint32_t p = 0; p < o->pages; p++) {
+    const uint64_t at = o->va + (uint64_t)p * GPU_MIRROR_PAGE_BYTES;
+    if (o->gpu_owned[p] && at < hi && at + GPU_MIRROR_PAGE_BYTES > lo) return true;
+  }
+  return false;
 }
 
 /* Uploads pages [first, first + count) from the guest copy in g_run. */
@@ -148,6 +164,11 @@ uint32_t gpu_mirror_window(Gpu_Stream *stream, const Gpu_Memory *mem, uint64_t v
   if (!stream || !bytes) return 0;
   const uint64_t lo = va & ~PAGE_MASK, hi = (va + bytes + PAGE_MASK) & ~PAGE_MASK;
   if (hi - lo > GPU_MIRROR_MAX_BYTES) return 0;
+  if (g_stale) {
+    for (uint32_t i = 0; i < GPU_MIRROR_COUNT; i++)
+      if (g_mirrors[i].stale) destroy(stream, &g_mirrors[i]);
+    g_stale = 0;
+  }
   Mirror *m = find(va, bytes);
   if (!m) {
     /* A new mirror over the union with any it overlaps (their GPU-owned
@@ -161,17 +182,25 @@ uint32_t gpu_mirror_window(Gpu_Stream *stream, const Gpu_Memory *mem, uint64_t v
       if (o->va < new_lo) new_lo = o->va;
       if (o_hi > new_hi) new_hi = o_hi;
     }
+    /* One too far away to merge stays beside the new mirror (both mirror
+     * guest memory) unless it holds GPU-written pages the new one covers.
+     * Tears of the Kingdom's Depths terrain reads 4 MB windows from
+     * pointers a few MB apart: each replaced its neighbour's, re-uploading
+     * 4 MB per draw (93,000 mirrors made in minutes, 11 fps). */
     Mirror *slot = NULL;
     for (uint32_t i = 0; i < GPU_MIRROR_COUNT; i++) {
       Mirror *o = &g_mirrors[i];
       const uint64_t o_hi = o->va + (uint64_t)o->pages * GPU_MIRROR_PAGE_BYTES;
       if (o->id && o->va < new_hi && o_hi > new_lo) {
-        for (uint32_t p = 0; p < o->pages; p++)
-          if (o->gpu_owned[p]) {
-            log_warn("[gpu] mirror at 0x%llx grows over GPU-written pages: dropped", (unsigned long long)o->va);
-            break;
-          }
-        destroy(stream, o);
+        const bool merged = o->va >= new_lo && o_hi <= new_hi;
+        if (merged || owned_within(o, new_lo, new_hi)) {
+          for (uint32_t p = 0; p < o->pages; p++)
+            if (o->gpu_owned[p]) {
+              log_warn("[gpu] mirror at 0x%llx grows over GPU-written pages: dropped", (unsigned long long)o->va);
+              break;
+            }
+          destroy(stream, o);
+        }
       }
       if (!o->id && !slot) slot = o;
     }
@@ -214,6 +243,14 @@ void gpu_mirror_take(const Gpu_Memory *mem, uint64_t va, uint32_t bytes) {
     }
     m->gpu_owned[p] = true;
     g_stats.pages_taken++;
+  }
+  /* Other mirrors holding those pages hold the guest's stale copy now. */
+  const uint64_t lo = va & ~PAGE_MASK, hi = (va + bytes + PAGE_MASK) & ~PAGE_MASK;
+  for (uint32_t i = 0; i < GPU_MIRROR_COUNT; i++) {
+    Mirror *o = &g_mirrors[i];
+    if (o == m || !o->id || o->stale || o->va >= hi || o->va + (uint64_t)o->pages * GPU_MIRROR_PAGE_BYTES <= lo) continue;
+    o->stale = true;
+    g_stale++;
   }
 }
 
