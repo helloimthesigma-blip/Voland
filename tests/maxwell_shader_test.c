@@ -567,6 +567,25 @@ static void test_lea(void) {
   CHECK(g_thread.r[4][0] == 0x1000u - 0x30u, "LEA.NEG %08x", g_thread.r[4][0]);
 }
 
+/* LEA with a negative immediate: the immediate's sign is bit 56, so the
+ * opcode's top bits read 0x37d0, not 0x36d0. Tears of the Kingdom's Depths
+ * terrain vertex programs use this word (R3 = (R5 << 13) - 0x20000);
+ * undecoded, they could not run on the GPU and millions of vertices a
+ * second were shaded on the CPU (0.5 fps). */
+#define TOTK_LEA_NEG_IMM 0x37d706e000070503ull
+static void test_lea_negative_immediate(void) {
+  Builder b;
+  begin(&b, SM_STAGE_VERTEX);
+  emit(&b, MOV32I(5, 0x40u));
+  emit(&b, TOTK_LEA_NEG_IMM);
+  emit(&b, EXIT());
+  load(&b);
+  CHECK(g_prog.unknown_ops == 0, "LEA with a negative immediate decodes");
+  sm_thread_reset(&g_thread, 1);
+  CHECK(run(), "LEA program runs");
+  CHECK(g_thread.r[3][0] == 0x60000u, "LEA (0x40 << 13) - 0x20000: %08x", g_thread.r[3][0]);
+}
+
 /* ISCADD.CC carries into an IADD.X: a 64-bit pointer plus a scaled index
  * (0x10_fffffff0 + (4 << 4) = 0x11_00000030). */
 static void test_iscadd_carry(void) {
@@ -900,6 +919,7 @@ int main(void) {
   test_funnel_shift();
   test_vmnmx();
   test_lea();
+  test_lea_negative_immediate();
   test_iscadd_carry();
   test_atomics();
   test_global_load_sizes();

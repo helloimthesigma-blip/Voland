@@ -89,7 +89,7 @@ static const Op_Pattern k_patterns[] = {
     {0xfc00, 0x0400, SM_OP_LOP32I, L, 0},
     {0xfff8, 0x5be0, SM_OP_LOP3, R, 0}, {0xfe00, 0x0200, SM_OP_LOP3, C, 0}, {0xfe00, 0x3c00, SM_OP_LOP3, I, 0},
     {0xfff8, 0x5c48, SM_OP_SHL, R, 0}, {0xfff8, 0x4c48, SM_OP_SHL, C, 0}, {0xfef8, 0x3848, SM_OP_SHL, I, 0},
-    {0xfff8, 0x5bd0, SM_OP_LEA, R, 0}, {0xfff8, 0x4bd0, SM_OP_LEA, C, 0}, {0xfff8, 0x36d0, SM_OP_LEA, I, 0},
+    {0xfff8, 0x5bd0, SM_OP_LEA, R, 0}, {0xfff8, 0x4bd0, SM_OP_LEA, C, 0}, {0xfef8, 0x36d0, SM_OP_LEA, I, 0}, /* bit 56: the immediate's sign */
     {0xfff8, 0x5bf8, SM_OP_SHF, R, 0}, {0xfff8, 0x5cf8, SM_OP_SHF, R, 0}, {0xfff8, 0x36f8, SM_OP_SHF, I, 0},
     {0xfff8, 0x38f8, SM_OP_SHF, I, 0},
     {0xfff8, 0x5c28, SM_OP_SHR, R, 0}, {0xfff8, 0x4c28, SM_OP_SHR, C, 0}, {0xfef8, 0x3828, SM_OP_SHR, I, 0},

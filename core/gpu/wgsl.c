@@ -2982,6 +2982,10 @@ static const char k_vertex_pull[] =
 #define IADD_CBUF_X_BIT 43u  /* IADD (constant buffer): carry in */
 #define IADD_CBUF_CC_BIT 47u /* IADD (constant buffer): carry out */
 #define LDG_WIDE_BIT 45u     /* a 64-bit address (Ra, Ra + 1) */
+#define ATOM_WIDE_BIT 48u    /* ATOM / RED: a 64-bit address (Ra, Ra + 1) */
+#define IADD32I_CC_BIT 52u   /* IADD32I: carry out */
+#define IADD32I_X_BIT 53u    /* IADD32I: carry in */
+#define IADD32I_NEG_A_BIT 56u
 #define GLOBAL_DEF_SEARCH 64u
 
 /* Instructions that may write a predicate register. */
@@ -3070,6 +3074,20 @@ static int32_t last_def_pred(const Sm_Program *p, const bool *targeted, uint32_t
  * may come from anywhere), calls and indirect branches give -1. Tears of
  * the Kingdom's deferred lighting loads one descriptor, then reads it
  * across several branches. */
+/* An SSY / PBK at `push` (before the write at `def`) whose reconvergence
+ * point lies past the write: control gets there from its SYNC / BRK, which
+ * come after the push. With none between the push and the write, every
+ * path to the target ran the write (Tears of the Kingdom's Depths: an SSY,
+ * then the address of a RED, then branches that SYNC to the target). */
+static bool push_spans_write(const Sm_Program *p, uint32_t push, uint32_t def) {
+  const uint16_t op = p->insns[push].op;
+  if (op != SM_OP_SSY && op != SM_OP_PBK) return false;
+  const uint16_t leave = op == SM_OP_SSY ? SM_OP_SYNC : SM_OP_BRK;
+  for (uint32_t at = push + 1u; at < def; at++)
+    if (p->insns[at].op == leave) return false;
+  return true;
+}
+
 static int32_t dominating_def(const Sm_Program *p, uint32_t pc, uint32_t r) {
   int32_t def = -1;
   for (uint32_t at = 0; at < pc; at++) {
@@ -3087,7 +3105,8 @@ static int32_t dominating_def(const Sm_Program *p, uint32_t pc, uint32_t r) {
     if (in->target < 0) continue;
     const uint32_t target = (uint32_t)in->target;
     if (target <= (uint32_t)def || target > pc) continue;
-    if (in->op == SM_OP_PCNT || at < (uint32_t)def || at >= pc) return -1;
+    if (in->op == SM_OP_PCNT || at >= pc) return -1;
+    if (at < (uint32_t)def && !push_spans_write(p, at, (uint32_t)def)) return -1;
   }
   return def;
 }
@@ -3219,11 +3238,14 @@ static bool find_globals(const Sm_Program *program, bool allow_stg, Wgsl_Globals
     store = false;
     if ((in->op == SM_OP_STG && !allow_stg) || in->op == SM_OP_LD || in->op == SM_OP_ST)
       GLOBALS_FAIL("%s at %u", sm_op_name((Sm_Op)in->op), pc);
-    store = in->op == SM_OP_STG;
+    /* A pixel program's ATOM / RED are stores too (window mode). */
+    const bool atomic = allow_stg && (in->op == SM_OP_ATOM || in->op == SM_OP_RED);
+    store = in->op == SM_OP_STG || atomic;
     if (in->op != SM_OP_LDG && !store) continue;
     const uint64_t w = in->raw;
     const uint32_t ra = REG_A(w);
-    if (!BIT(w, LDG_WIDE_BIT) || ra == SM_RZ) GLOBALS_FAIL("LDG at %u: a 32-bit address (R%u)", pc, ra);
+    if (!BIT(w, atomic ? ATOM_WIDE_BIT : LDG_WIDE_BIT) || ra == SM_RZ)
+      GLOBALS_FAIL("LDG at %u: a 32-bit address (R%u)", pc, ra);
     int32_t lo_at = last_def_pred(program, targeted, pc, ra, in->pred),
             hi_at = last_def_pred(program, targeted, pc, (ra + 1u) & 0xffu, in->pred);
     if (lo_at < 0) lo_at = sole_def(program, ra);
@@ -3238,6 +3260,23 @@ static bool find_globals(const Sm_Program *program, bool allow_stg, Wgsl_Globals
       lo_at = traced_def(program, targeted, (uint32_t)lo_at, rl, l->pred);
       hi_at = traced_def(program, targeted, (uint32_t)hi_at, rh, h->pred);
     }
+    /* The base plus a constant: Rlo = IADD32I.CC Rlo + imm over MOV Rlo =
+     * c[slot][offset], Rhi = IADD.X RZ + c[slot][offset + 4] (Tears of the
+     * Kingdom's Depths: a pixel program's REDs at +0x14, +0x18). The
+     * descriptor is the base's. */
+    bool offset_hop = false;
+    if (lo_at >= 0 && hi_at >= 0) {
+      const Sm_Insn *l = &program->insns[lo_at];
+      if (l->op == SM_OP_IADD32I && BIT(l->raw, IADD32I_CC_BIT) && !BIT(l->raw, IADD32I_X_BIT) &&
+          !BIT(l->raw, IADD32I_NEG_A_BIT) && REG_A(l->raw) != SM_RZ && !(l->pred & 8u)) {
+        const int32_t base_at = traced_def(program, targeted, (uint32_t)lo_at, REG_A(l->raw), l->pred);
+        if (base_at >= 0 && program->insns[base_at].op == SM_OP_MOV && program->insns[base_at].form == SM_FORM_CBUF &&
+            !(program->insns[base_at].pred & 8u)) {
+          lo_at = base_at;
+          offset_hop = true;
+        }
+      }
+    }
     if ((lo_at < 0 || hi_at < 0) && candidate_buffers(program, pc, ra, out)) continue;
     if (lo_at < 0 || hi_at < 0)
       GLOBALS_FAIL("LDG at %u: R%u/R%u not defined in the same block (%d, %d)", pc, ra, (ra + 1u) & 0xffu, lo_at, hi_at);
@@ -3246,7 +3285,14 @@ static bool find_globals(const Sm_Program *program, bool allow_stg, Wgsl_Globals
      * (the LDG's immediate carries the offset). */
     const bool moves = lo->op == SM_OP_MOV && hi->op == SM_OP_MOV && lo->form == SM_FORM_CBUF && hi->form == SM_FORM_CBUF &&
                        !(lo->pred & 8u) && !(hi->pred & 8u);
-    if (moves) {
+    if (offset_hop) {
+      if (hi->op != SM_OP_IADD || hi->form != SM_FORM_CBUF || !BIT(hi->raw, IADD_CBUF_X_BIT) ||
+          REG_A(hi->raw) != SM_RZ || BIT(hi->raw, 48) || BIT(hi->raw, 49) || (hi->pred & 8u))
+        GLOBALS_FAIL("LDG at %u: base + constant with %s(form %u) at %d", pc, sm_op_name((Sm_Op)hi->op),
+                     (unsigned)hi->form, hi_at);
+      if (hi->cbuf != lo->cbuf || hi->imm != lo->imm + 4u || lo->imm > 0xfff0u)
+        GLOBALS_FAIL("LDG at %u: c%u[0x%x] / c%u[0x%x]", pc, lo->cbuf, lo->imm, hi->cbuf, hi->imm);
+    } else if (moves) {
       if (hi->cbuf != lo->cbuf || hi->imm != lo->imm + 4u || lo->imm > 0xfff0u)
         GLOBALS_FAIL("LDG at %u: c%u[0x%x] / c%u[0x%x]", pc, lo->cbuf, lo->imm, hi->cbuf, hi->imm);
     } else if ((lo->op != SM_OP_IADD && lo->op != SM_OP_ISCADD) || hi->op != SM_OP_IADD || lo->form != SM_FORM_CBUF ||
@@ -3257,7 +3303,7 @@ static bool find_globals(const Sm_Program *program, bool allow_stg, Wgsl_Globals
      * the descriptor's base, carrying like IADD.CC - same bits.) */
     /* (ISCADD's bits 39-43 are its shift: no carry-in bit to check.) */
     const bool lo_carry_in = lo->op == SM_OP_IADD && BIT(lo->raw, IADD_CBUF_X_BIT);
-    if (!moves && (!BIT(lo->raw, IADD_CBUF_CC_BIT) || lo_carry_in || !BIT(hi->raw, IADD_CBUF_X_BIT) ||
+    if (!moves && !offset_hop && (!BIT(lo->raw, IADD_CBUF_CC_BIT) || lo_carry_in || !BIT(hi->raw, IADD_CBUF_X_BIT) ||
                    REG_A(hi->raw) != SM_RZ || BIT(lo->raw, 48) || BIT(lo->raw, 49) || BIT(hi->raw, 48) || BIT(hi->raw, 49)))
       GLOBALS_FAIL("LDG at %u: IADD carry/negate shape", pc); /* no negations */
     if (hi->cbuf != lo->cbuf || hi->imm != lo->imm + 4u || lo->imm > 0xfff0u)

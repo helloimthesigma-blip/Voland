@@ -5388,19 +5388,34 @@ static void program_desc(const Raster3d *r, const Sm_Program *program, Wgsl_Prog
   wgsl_default_desc_from(program, &p->desc_defaults, desc, gpu_max_varyings(r));
 }
 
+/* A pixel program's global stores: STG, and ATOM / RED (they update the
+ * same mirrors in window mode). A program with only atomics (Tears of the
+ * Kingdom's Depths: a 1130-word pixel program of REDs) was taken to have no
+ * global memory, could not store on the GPU, and every one of its draws
+ * was shaded on the CPU: 0.6 fps. */
+static bool pixel_store_op(uint16_t op, bool pixel) {
+  return op == SM_OP_STG || (pixel && (op == SM_OP_ATOM || op == SM_OP_RED));
+}
+
+static bool pixel_atomics(const Sm_Program *program) {
+  for (uint32_t pc = 0; pc < program->word_count; pc++)
+    if (program->insns[pc].op == SM_OP_ATOM || program->insns[pc].op == SM_OP_RED) return true;
+  return false;
+}
+
 static const Raster3d_Program *program_globals(const Sm_Program *program) {
   Raster3d_Program *p = (Raster3d_Program *)((uint8_t *)(uintptr_t)program - offsetof(Raster3d_Program, program));
   if (p->globals_state == RASTER_GLOBALS_UNKNOWN) {
     p->globals_state = RASTER_GLOBALS_NONE;
-    if (wgsl_reads_globals(program)) {
+    const bool pixel = program->header.stage == SM_STAGE_PIXEL;
+    if (wgsl_reads_globals(program) || (pixel && pixel_atomics(program))) {
       static Wgsl_Globals found; /* draws are prepared on one thread */
-      const bool ok = program->header.stage == SM_STAGE_PIXEL ? wgsl_find_pixel_globals(program, &found)
-                                                              : wgsl_find_globals(program, &found);
+      const bool ok = pixel ? wgsl_find_pixel_globals(program, &found) : wgsl_find_globals(program, &found);
       p->globals_state = ok ? RASTER_GLOBALS_FOUND : RASTER_GLOBALS_REFUSED;
       p->global_count = ok ? (uint8_t)found.count : 0u;
       p->stores_traced = ok;
       for (uint32_t pc = 0; pc < program->word_count; pc++)
-        if (program->insns[pc].op == SM_OP_STG && found.buffer_of[pc] == 0xffu) p->stores_traced = false;
+        if (pixel_store_op(program->insns[pc].op, pixel) && found.buffer_of[pc] == 0xffu) p->stores_traced = false;
       for (uint32_t k = 0; k < p->global_count; k++) {
         p->global_slot[k] = found.slot[k];
         p->global_offset[k] = found.offset[k];
@@ -5425,6 +5440,22 @@ static bool globals_resident(uint32_t count, const uint64_t *base, const uint32_
 
 static uint64_t g_vs_cpu_globals;
 
+/* A draw's global buffer bytes from its descriptor's size word. A program
+ * reading a raw pointer from a constant buffer of its own has no size
+ * word: the word after the pointer is other data (Tears of the Kingdom's
+ * Depths terrain reads c6 = {pointer, packed fields}, "270 MB", more than
+ * its mapping holds). Refused, its 5 million triangles a frame were shaded
+ * on the CPU (0.5 fps). A size too large to mirror and past its mapping
+ * is no size: up to GPU_MIRROR_MAX_BYTES of the mapping (the terrain's
+ * reads stay within 1 MB of the pointer). Other sizes are kept, 0 (an
+ * unbound buffer) too. */
+static uint32_t global_buffer_bytes(const Gpu_Memory *mem, uint64_t base, uint32_t size) {
+  if (!base || !mem->extent || size <= GPU_MIRROR_MAX_BYTES) return size;
+  const uint64_t mapped = mem->extent(mem->user, base);
+  if (size <= mapped) return size;
+  return (uint32_t)(mapped < GPU_MIRROR_MAX_BYTES ? mapped : GPU_MIRROR_MAX_BYTES);
+}
+
 static bool gpu_plan_globals(Draw_Context *ctx, Gpu_Draw *g, uint64_t *words) {
   g->global_count = 0;
   const Raster3d_Program *found = program_globals(ctx->vs);
@@ -5444,7 +5475,7 @@ static bool gpu_plan_globals(Draw_Context *ctx, Gpu_Draw *g, uint64_t *words) {
     uint32_t desc[3];
     if (!at || !ctx->mem->read(ctx->mem->user, at + found->global_offset[k], desc, sizeof(desc))) return false;
     g->global_base[k] = (uint64_t)desc[0] | (uint64_t)desc[1] << 32;
-    g->global_size[k] = desc[2];
+    g->global_size[k] = global_buffer_bytes(ctx->mem, g->global_base[k], desc[2]);
   }
   /* GPU-written memory, or more than a draw's data can copy: read from
    * mirrors (synced from guest memory a page at a time), nothing copied.
@@ -5480,6 +5511,9 @@ static bool gpu_plan_pixel_globals(Draw_Context *ctx, Gpu_Draw *g, bool stores) 
   g->ps_windows = false;
   const Raster3d_Program *found = program_globals(ctx->ps);
   if (!found || found->globals_state != RASTER_GLOBALS_FOUND) return !stores; /* the translation reports it */
+  /* Only atomics (no LDG / STG): outside window mode they are dropped, so
+   * nothing to copy - as before they were traced. */
+  if (!stores && !wgsl_reads_globals(ctx->ps)) return true;
   uint64_t total = 0;
   if (!g->vs_windows)
     for (uint32_t k = 0; k < g->global_count; k++) total += ((uint64_t)g->global_size[k] + 7u) & ~(uint64_t)3u;
@@ -5488,7 +5522,7 @@ static bool gpu_plan_pixel_globals(Draw_Context *ctx, Gpu_Draw *g, bool stores) 
     uint32_t desc[3];
     if (!at || !ctx->mem->read(ctx->mem->user, at + found->global_offset[k], desc, sizeof(desc))) return false;
     g->ps_global_base[k] = (uint64_t)desc[0] | (uint64_t)desc[1] << 32;
-    g->ps_global_size[k] = desc[2];
+    g->ps_global_size[k] = global_buffer_bytes(ctx->mem, g->ps_global_base[k], desc[2]);
   }
   /* Stores, or GPU-written memory: its mirrors (window mode). */
   const bool windows = stores || globals_resident(found->global_count, g->ps_global_base, g->ps_global_size);
@@ -5550,7 +5584,7 @@ static bool gpu_stores_fit(Draw_Context *ctx) {
  * (gpu_plan_pixel_globals plans them later): its descriptors' sizes. */
 static uint64_t pixel_global_words(Draw_Context *ctx) {
   const Raster3d_Program *found = program_globals(ctx->ps);
-  if (!found || found->globals_state != RASTER_GLOBALS_FOUND) return 0;
+  if (!found || found->globals_state != RASTER_GLOBALS_FOUND || !wgsl_reads_globals(ctx->ps)) return 0;
   uint64_t words = 0;
   for (uint32_t k = 0; k < found->global_count; k++) {
     const uint64_t at = ctx->cbuf_address[1][found->global_slot[k]];

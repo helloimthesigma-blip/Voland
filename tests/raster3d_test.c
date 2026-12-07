@@ -55,6 +55,7 @@ static int g_failures;
 #define SSBO_DESC 0x110u      /* the storage buffer's descriptor in c[0] (NVN) */
 #define SSBO (GPU_BASE + 0xC000u)
 #define VS_BIG_GLOBAL_BYTES (512u << 10) /* past a draw's copied global memory (256 KiB) */
+#define TOTK_POINTER_NOT_SIZE 0x10206f09u /* the word after Tears of the Kingdom's terrain pointer */
 #define VERTICES (GPU_BASE + 0x4000u)
 #define VERTICES_COPIED 0x100u /* the first eight vertices */
 #define VERTICES_CROSSING (0x200000ull - 0x40u)
@@ -97,6 +98,11 @@ static bool mem_write(void *user, uint64_t va, const void *src, uint64_t size) {
   if (va < GPU_BASE || va + size > GPU_BASE + GPU_BYTES) return false;
   memcpy(g_gpu + (va - GPU_BASE), src, size);
   return true;
+}
+
+static uint64_t mem_extent(void *user, uint64_t va) {
+  (void)user;
+  return va >= GPU_BASE && va < GPU_BASE + GPU_BYTES ? GPU_BASE + GPU_BYTES - va : 0u;
 }
 
 static void put32(uint64_t va, uint32_t v) { memcpy(g_gpu + (va - GPU_BASE), &v, 4); }
@@ -343,7 +349,7 @@ static bool rgba_is(const uint8_t *p, uint8_t r, uint8_t g, uint8_t b, uint8_t a
          abs(p[3] - a) <= tolerance;
 }
 
-static const Gpu_Memory k_mem = {NULL, mem_read, mem_write, NULL, NULL, NULL, NULL};
+static Gpu_Memory k_mem = {NULL, mem_read, mem_write, NULL, NULL, NULL, NULL}; /* extent: per test */
 
 static void clear_to(Raster3d *r, float red, float green, float blue, float alpha) {
   memcpy(&g_regs[0x360], &red, 4);
@@ -2249,6 +2255,21 @@ static void test_gpu_vertex_stage(Raster3d *r) {
             vs_ldg_big.resident_binding != 0u,
         "a %u-byte buffer: GPU vertices through a mirror (vs %u, %u buffers made, binding %u)", VS_BIG_GLOBAL_BYTES,
         vs_ldg_big.last.vs_shader_id, vs_ldg_big.buffer_creates, vs_ldg_big.resident_binding);
+  /* A raw pointer in a constant buffer of the game's own has no size word:
+   * the word after it is other data (Tears of the Kingdom's Depths terrain:
+   * "270 MB", past the mapping). With the mapping known it is read through
+   * a mirror of what is mapped; without, the vertices stay on the CPU. */
+  put32(CBUF + SSBO_DESC + 8u, TOTK_POINTER_NOT_SIZE);
+  const Seen_Draw vs_ldg_nosize_cpu = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(vs_ldg_nosize_cpu.count == 1 && vs_ldg_nosize_cpu.last.vs_shader_id == 0,
+        "a size word past what can be mirrored, mapping unknown: CPU vertices (vs %u)",
+        vs_ldg_nosize_cpu.last.vs_shader_id);
+  k_mem.extent = mem_extent;
+  const Seen_Draw vs_ldg_nosize = gpu_draw_once(r, FRONT_CW_REG);
+  k_mem.extent = NULL;
+  CHECK(vs_ldg_nosize.count == 1 && vs_ldg_nosize.last.vs_shader_id != 0 && vs_ldg_nosize.resident_binding != 0u,
+        "a size word past the mapping: GPU vertices through a mirror (vs %u, binding %u)",
+        vs_ldg_nosize.last.vs_shader_id, vs_ldg_nosize.resident_binding);
   /* A pixel program that reads a storage buffer is translated too, its
    * buffer copied at WGSL_DRAW_PS_GLOBALS. */
   put32(CBUF + SSBO_DESC + 8u, sizeof(ssbo));
@@ -2520,11 +2541,6 @@ static void qmd_set(uint32_t *qmd, uint32_t lo, uint32_t width, uint32_t value) 
  * mapped instead of nothing. */
 #define CBUF_TAIL (GPU_BASE + GPU_BYTES - 0x100u)
 #define CBUF_BOUND_BYTES 0x10000u
-
-static uint64_t mem_extent(void *user, uint64_t va) {
-  (void)user;
-  return va >= GPU_BASE && va < GPU_BASE + GPU_BYTES ? GPU_BASE + GPU_BYTES - va : 0u;
-}
 
 static void test_cbuf_past_mapping(Raster3d *r) {
   const Gpu_Memory mem = {NULL, mem_read, mem_write, NULL, NULL, NULL, mem_extent};

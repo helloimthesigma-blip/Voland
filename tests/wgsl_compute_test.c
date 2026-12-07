@@ -666,6 +666,74 @@ static void globals_through_copies(void) {
   CHECK(!wgsl_find_globals(&g_prog, &globals));
 }
 
+/* A pixel program's RED at a descriptor's base plus a constant (Tears of
+ * the Kingdom's Depths, these words): MOV R8 = c[s][o], IADD32I.CC R8 =
+ * R8 + 0x14, IADD.X R9 = RZ + c[s][o + 4], RED.E [R8]. Traced to the
+ * descriptor, so the draw stores on the GPU; it was untraced, and every
+ * draw was shaded on the CPU (0.6 fps). A carry-in on the IADD32I is not
+ * the shape; other stages leave RED untraced, as before. */
+#define TOTK_RED_MOV 0x4c98078014470008ull
+#define TOTK_RED_IADD32I 0x1c10000001470808ull
+#define TOTK_RED_IADD_X 0x4c1008001457ff09ull
+#define TOTK_RED 0xebf900000002080dull
+#define IADD32I_CARRY_IN (1ull << 53)
+static int32_t red_pc(void) {
+  for (uint32_t pc = 0; pc < g_prog.word_count; pc++)
+    if (g_prog.insns[pc].op == SM_OP_RED) return (int32_t)pc;
+  return -1;
+}
+static void globals_red_base_plus_constant(void) {
+  uint64_t code[] = {TOTK_RED_MOV, TOTK_RED_IADD32I, TOTK_RED_IADD_X, TOTK_RED, EXIT()};
+  build(code, sizeof(code) / sizeof(code[0]));
+  g_prog.header.stage = SM_STAGE_PIXEL;
+  const int32_t red = red_pc();
+  CHECK(red >= 0);
+  Wgsl_Globals globals;
+  CHECK(wgsl_find_pixel_globals(&g_prog, &globals) && globals.count == 1u);
+  CHECK(red >= 0 && globals.buffer_of[red] == 0u);
+  CHECK(globals.offset[0] == g_prog.insns[1].imm);
+  /* Not for a vertex or compute program: RED stays untraced. */
+  g_prog.header.stage = SM_STAGE_COMPUTE;
+  CHECK(wgsl_find_globals(&g_prog, &globals) && globals.count == 0u);
+  /* IADD32I.X (a carry in): not a base plus a constant. */
+  code[1] |= IADD32I_CARRY_IN;
+  build(code, sizeof(code) / sizeof(code[0]));
+  g_prog.header.stage = SM_STAGE_PIXEL;
+  CHECK(wgsl_find_pixel_globals(&g_prog, &globals) && red_pc() >= 0 && globals.buffer_of[red_pc()] == 0xffu);
+}
+
+/* The same address used again past an SSY's reconvergence point, the SSY
+ * pushed before the address was written: every path to the point ran the
+ * write unless a SYNC lies between the push and it. (build() puts a
+ * scheduling word at every fourth slot: the words are placed by hand.) */
+#define SSY_WORD(bytes) ((0xe290ull << 48) | ((uint64_t)(bytes) << 20))
+#define SYNC_WORD 0xf0f800000007000full
+static int32_t last_red_pc(void) {
+  int32_t last = -1;
+  for (uint32_t pc = 0; pc < g_prog.word_count; pc++)
+    if (g_prog.insns[pc].op == SM_OP_RED) last = (int32_t)pc;
+  return last;
+}
+static void globals_red_past_reconvergence(void) {
+  /* w1 SSY -> w9, w2 MOV, w3 IADD32I, w5 IADD.X, w6 RED, w7 SYNC, w9 RED. */
+  const uint64_t code[] = {SSY_WORD((9u - 2u) * 8u), TOTK_RED_MOV, TOTK_RED_IADD32I, TOTK_RED_IADD_X, TOTK_RED,
+                           SYNC_WORD, TOTK_RED, EXIT()};
+  build(code, sizeof(code) / sizeof(code[0]));
+  g_prog.header.stage = SM_STAGE_PIXEL;
+  CHECK(g_prog.insns[1].op == SM_OP_SSY && g_prog.insns[1].target == 9);
+  Wgsl_Globals globals;
+  CHECK(wgsl_find_pixel_globals(&g_prog, &globals) && globals.count == 1u);
+  CHECK(last_red_pc() == 9 && globals.buffer_of[9] == 0u);
+  /* A SYNC between the push and the write: the point is reached without it. */
+  /* w1 SSY -> w10, w2 SYNC, w3 MOV, w5 IADD32I, w6 IADD.X, w7 RED, w9 SYNC, w10 RED. */
+  const uint64_t early[] = {SSY_WORD((10u - 2u) * 8u), SYNC_WORD, TOTK_RED_MOV, TOTK_RED_IADD32I, TOTK_RED_IADD_X,
+                            TOTK_RED, SYNC_WORD, TOTK_RED, EXIT()};
+  build(early, sizeof(early) / sizeof(early[0]));
+  g_prog.header.stage = SM_STAGE_PIXEL;
+  CHECK(g_prog.insns[1].op == SM_OP_SSY && g_prog.insns[1].target == 10);
+  CHECK(wgsl_find_pixel_globals(&g_prog, &globals) && last_red_pc() == 10 && globals.buffer_of[10] == 0xffu);
+}
+
 /* A dumped program (voland-cli --dump-shaders): "N OP ... raw HEX" lines
  * after a "stage 6 words N" line. */
 static bool load_dump(const char *path) {
@@ -845,6 +913,8 @@ int main(int argc, char **argv) {
   structural();
   texture_writes_and_globals();
   globals_through_copies();
+  globals_red_base_plus_constant();
+  globals_red_past_reconvergence();
   vector_global();
   vector_wide();
   vector_shared_barrier();
