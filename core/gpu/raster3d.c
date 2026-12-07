@@ -4384,11 +4384,13 @@ static void gpu_surface_upload_range(Raster3d *r, Raster3d_Gpu_Surface *s, const
 }
 
 /* Save states: a surface's texels exist only on the GPU while it is
- * current (guest memory never sees GPU drawing). */
+ * current (guest memory never sees GPU drawing). A depth target only in
+ * Z16, whose GPU texels (depth16unorm) are the guest's bytes. */
 static bool gpu_surface_writes_back(const Raster3d_Gpu_Surface *s) {
   bool direct = false;
-  if (!s->in_use || s->depth || s->stale || !s->cpu_address) return false;
-  (void)gpu_color_format(s->format, &direct);
+  if (!s->in_use || s->stale || !s->cpu_address) return false;
+  if (s->depth) direct = s->gpu_format == GPU_FMT_DEPTH16;
+  else (void)gpu_color_format(s->format, &direct);
   return direct && (uint64_t)s->width * s->height * s->bytes_per_pixel <= RASTER_MAX_SURFACE_BYTES;
 }
 
@@ -7679,6 +7681,7 @@ static void compute_task(void *user, uint32_t index, uint32_t count) {
  * COMPUTE_PROFILE_SETS sets of COMPUTE_PROFILE_WAYS, least recently used
  * out, hold them all. */
 #define COMPUTE_PROFILE_RUNS 2u
+#define COMPUTE_TARGETS_HELD 4u /* render targets one CPU-run program samples that are read back for it */
 #define COMPUTE_PROFILE_SETS 128u
 #define COMPUTE_PROFILE_WAYS 8u
 #define COMPUTE_PROFILE_HASH_SHIFT 32u
@@ -7699,6 +7702,10 @@ typedef struct Compute_Profile {
   bool textures_logged; /* its textures were described (once) */
   bool reads_outside;   /* a CPU run read global memory outside its windows */
   uint64_t last_used;   /* g_compute_profile_clock at the last lookup (least recently used goes) */
+  /* GPU render targets its last CPU run sampled: read back before the next
+   * (compute_read_back_targets). */
+  uint64_t target[COMPUTE_TARGETS_HELD], target_bytes[COMPUTE_TARGETS_HELD];
+  uint32_t target_count;
 } Compute_Profile;
 static Compute_Profile g_compute_profiles[COMPUTE_PROFILE_SETS][COMPUTE_PROFILE_WAYS];
 static uint64_t g_compute_profile_clock;
@@ -7956,6 +7963,38 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
 
 /* After a dispatch ran here: which windows it wrote (the profile), and
  * the mirrors learn the guest copy changed. */
+/* A program run on the CPU samples guest memory, where GPU drawing never
+ * lands: the render targets its last run sampled are read back first
+ * (raster3d_gpu_read_back: only those drawn since), and textures over
+ * them re-checked. Tears of the Kingdom's splash particles run on the CPU
+ * and collide with a Z16 heightfield drawn on the GPU every frame. */
+static void compute_read_back_targets(Raster3d *r, const Gpu_Memory *mem, const Compute_Profile *prof) {
+  for (uint32_t i = 0; i < prof->target_count; i++) {
+    const uint64_t before = r->gpu_stats.readbacks;
+    raster3d_gpu_read_back(r, mem, prof->target[i], prof->target_bytes[i]);
+    if (r->gpu_stats.readbacks != before) textures_invalidate(r, prof->target[i], prof->target_bytes[i]);
+  }
+}
+
+/* After a CPU run: which of the textures it sampled are GPU render targets. */
+static void compute_note_targets(const Raster3d *r, const Tex_Resolver *resolver, Compute_Profile *prof) {
+  for (uint32_t i = 0; i < resolver->count && prof->target_count < COMPUTE_TARGETS_HELD; i++) {
+    const Raster3d_Texture *t = resolver->texture[i];
+    if (!t) continue;
+    bool known = false;
+    for (uint32_t k = 0; k < prof->target_count; k++) known = known || prof->target[k] == t->address;
+    if (known) continue;
+    for (uint32_t k = 0; k < r->gpu_surface_end; k++) {
+      const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[k];
+      if (!s->in_use || s->address != t->address) continue;
+      prof->target[prof->target_count] = s->address;
+      prof->target_bytes[prof->target_count] = s->guest_bytes;
+      prof->target_count++;
+      break;
+    }
+  }
+}
+
 static void compute_cpu_wrote(const Compute_Launch *launch, const Gpu_Memory *mem, Compute_Profile *prof) {
   Compute_Window win[WGSL_CS_MAX_WINDOWS];
   const uint32_t n = compute_windows(launch, mem, win);
@@ -8188,6 +8227,8 @@ void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t 
     r->stats.compute_dispatches++;
     return;
   }
+  /* Before the memo, whose key hashes the textures it samples. */
+  if (r->gpu) compute_read_back_targets(r, mem, prof);
   /* The memo (compute_memo): a dispatch that would rewrite what it wrote last time is skipped. */
   Compute_Memo *verify = NULL;
   if (!r->no_compute_memo && compute_memoizable(program)) {
@@ -8232,6 +8273,7 @@ void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t 
     for (uint32_t b = 0; b < blocks && !faulted; b++) faulted = !compute_block(&job, env, b, groups, states);
   }
   g_cpu_compute_hash = 0;
+  if (r->gpu) compute_note_targets(r, &ctx.resolver, prof);
   if (profiling) {
     g_read_windows = NULL;
     if (atomic_load(&g_read_outside)) prof->reads_outside = true;

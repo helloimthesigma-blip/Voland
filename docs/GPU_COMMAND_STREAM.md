@@ -418,6 +418,18 @@ target's layout (`write_surface_texels`, the save states' writeback) and
 the copy proceeds. A consumer that does not set feature bit 1 is never
 asked: a native run writing the stream to a file has none.
 
+A compute program that runs on the CPU (its first profiling runs, or one
+that cannot run on the GPU) samples textures from guest memory too. Each
+run notes which of the textures it sampled are GPU render targets (up to
+`COMPUTE_TARGETS_HELD` per program, kept in its profile), and before the
+next run - before the memo, whose key hashes those textures - each is
+read back the same way and the textures over it re-checked. Z16 depth
+targets read back as well (`depth16unorm` texels are the guest's bytes);
+other depth formats do not. Tears of the Kingdom's splash particles,
+which read memory outside their storage buffers and so always run on the
+CPU, collide with a Z16 heightfield of the ground drawn on the GPU every
+frame; without the readback they saw a heightfield of zeros.
+
 ### Draws on GPU mirrors (version 14)
 
 A draw's global memory (the storage buffers `wgsl_find_globals` traces)

@@ -2740,6 +2740,89 @@ static void test_gpu_compute(Raster3d *r) {
   raster3d_set_gpu(r, NULL);
 }
 
+/* GPU mode: a compute program run on the CPU that samples a GPU render
+ * target reads it back first - from its second run, once the first has
+ * shown which targets it samples - and sees what the GPU drew, not the
+ * guest copy nor its own cached texture of it. (Tears of the Kingdom's
+ * splash particles collide this way with a heightfield drawn each frame.)
+ * The consumer answers with readback_consumer's pattern: texel (x, y) is
+ * bytes x, y, 0x5a, 0x70 + the readback's number. */
+#define CS_TEX_OUT (GPU_CS_OUT + 0x100u)
+#define CS_TEX_X 5u
+#define CS_TEX_Y 3u
+#define UNORM8_MAX 255.0f
+static uint32_t float_word(float f) {
+  uint32_t u;
+  memcpy(&u, &f, sizeof(u));
+  return u;
+}
+static void test_gpu_compute_reads_back(Raster3d *r) {
+  g_gpu_rt_bl = true;
+  g_gpu_rt_offset = READBACK_RT_OFFSET;
+  (void)gpu_draw_once(r, FRONT_CW_REG); /* the target: RT_BL + READBACK_RT_OFFSET */
+  const uint64_t target = RT_BL + READBACK_RT_OFFSET;
+  g_tic_rt_bl_width = RT_SIZE;
+  texture_state(); /* TIC 0 over RT_BL's target, moved to this one */
+  g_tic_rt_bl_width = 0;
+  put32(TIC_POOL + 4u, (uint32_t)target & ~0x1ffu);
+  uint8_t no_sph[SM_SPH_BYTES];
+  memset(no_sph, 0, sizeof(no_sph));
+  /* One thread: out[0] = red, out[1] = alpha of texel (CS_TEX_X, CS_TEX_Y). */
+  const uint64_t code[] = {MOV32I(0, float_word((CS_TEX_X + 0.5f) / (float)RT_SIZE)),
+                           MOV32I(1, float_word((CS_TEX_Y + 0.5f) / (float)RT_SIZE)), TEXS_RGBA(4, 6, 0, 1),
+                           MOV32I(8, (uint32_t)CS_TEX_OUT), STG(4, 8), MOV32I(9, (uint32_t)CS_TEX_OUT + 4u), STG(7, 9), EXIT()};
+  write_program(COMPUTE_CODE, no_sph, code, sizeof(code) / sizeof(code[0]));
+  uint32_t qmd[COMPUTE_QMD_WORDS];
+  memset(qmd, 0, sizeof(qmd));
+  qmd_set(qmd, 256, 32, COMPUTE_CODE + SM_SPH_BYTES);
+  qmd_set(qmd, 384, 32, 1);
+  qmd_set(qmd, 416, 16, 1);
+  qmd_set(qmd, 432, 16, 1);
+  qmd_set(qmd, 592, 16, 1);
+  qmd_set(qmd, 608, 16, 1);
+  qmd_set(qmd, 624, 16, 1);
+  qmd_set(qmd, 640 + 0, 1, 1); /* constant buffer 0: the texture handle */
+  qmd_set(qmd, 928, 32, (uint32_t)CBUF);
+  qmd_set(qmd, 975, 17, 0x200u);
+  Compute_Launch launch;
+  CHECK(compute_qmd_parse(qmd, &launch), "QMD parses");
+  static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+  cregs[COMPUTE_METHOD_PROGRAM_REGION] = (uint32_t)(PROGRAM_REGION >> 32);
+  cregs[COMPUTE_METHOD_PROGRAM_REGION + 1u] = (uint32_t)PROGRAM_REGION;
+  cregs[COMPUTE_METHOD_TEX_HEADER_POOL] = (uint32_t)(TIC_POOL >> 32);
+  cregs[COMPUTE_METHOD_TEX_HEADER_POOL + 1u] = (uint32_t)TIC_POOL;
+  cregs[COMPUTE_METHOD_TEX_SAMPLER_POOL] = (uint32_t)(TSC_POOL >> 32);
+  cregs[COMPUTE_METHOD_TEX_SAMPLER_POOL + 1u] = (uint32_t)TSC_POOL;
+  cregs[COMPUTE_METHOD_BINDLESS_TEXTURE] = 0; /* handles in c[0] */
+  static Gpu_Stream stream;
+  const uint32_t features = GPU_CONSUMER_READBACK;
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, readback_consumer, NULL);
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, &stream);
+  g_readbacks = 0;
+  raster3d_begin_submission(r);
+  raster3d_compute(r, &launch, cregs, &k_mem); /* the first run learns the target */
+  raster3d_set_gpu(r, NULL);
+  (void)gpu_draw_once(r, FRONT_CW_REG); /* drawn again on the GPU */
+  memset(g_gpu + (target - GPU_BASE), 0, RT_SIZE * RT_SIZE * 4u); /* the guest copy says nothing */
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, readback_consumer, NULL);
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, &stream);
+  const uint32_t readbacks_before = g_readbacks;
+  raster3d_begin_submission(r);
+  raster3d_compute(r, &launch, cregs, &k_mem);
+  float out[2];
+  memcpy(out, g_gpu + (CS_TEX_OUT - GPU_BASE), sizeof(out));
+  const uint32_t number = g_readbacks - 1u;
+  CHECK(g_readbacks == readbacks_before + 1u, "the second CPU run reads the target back (%u readbacks)", g_readbacks - readbacks_before);
+  CHECK((uint32_t)(out[0] * UNORM8_MAX + 0.5f) == CS_TEX_X && (uint32_t)(out[1] * UNORM8_MAX + 0.5f) == 0x70u + number,
+        "and samples what the GPU drew (red %.4f, alpha %.4f)", (double)out[0], (double)out[1]);
+  raster3d_set_gpu(r, NULL);
+  put32(CBUF, 0x00000000u);
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+}
+
 /* GPU mode: a recording mark forgets what the consumer holds, so every
  * texture and render target is destroyed before the mark. Forgetting alone
  * left them all in the GPU worker at each recording (Tears of the
@@ -2828,6 +2911,7 @@ int main(void) {
   test_cbuf_past_mapping(&r);
   test_compute(&r);
   test_gpu_compute(&r);
+  test_gpu_compute_reads_back(&r);
   test_gpu_record_destroys(&r);
   test_gpu_mirror_cold_pages();
   CHECK(r.stats.shader_faults == 0, "no shader faults");
