@@ -384,6 +384,16 @@ single hotspot. Levers, biggest expected first:
 2. **Split the GPU thread.** Methods and state on one thread; record
    building (textures, pool, emit) on a second, pipelined a draw behind.
 
+**Ceiling measured 2026-12-07 (mini, Gerudo, the owner's 100% save):**
+frame skip 3 (an experiment build forcing it in vi.c, so 3 of 4
+frames' draws never reach raster3d) took the GPU thread from 69% to 37%
+busy, and the game ran 3.24 drawn frames a second = 13.0 game frames,
+against 13.1 with every frame drawn, both at full game speed. With
+three quarters of the GPU thread's draw work gone the frame rate did
+not move: Gerudo is bound by the guest CPU, and neither lever below
+would raise it there. Keep them for scenes where the GPU thread is the
+measured limit.
+
 Measure the ceiling first. On 2026-11-20 a timer build that never
 re-checked textures or vertex-pool pages once synced gained only +5% in
 the cave, and frame-skip tests there showed the guest CPU as the bound.
