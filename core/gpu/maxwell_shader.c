@@ -898,6 +898,16 @@ static Half_Fields half_fields(const Sm_Insn *in) {
  * that would otherwise be NaN (Animal Crossing's fur went black). */
 static float mul_mode(float a, float b, bool fmz) { return fmz && (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
 
+/* FFMA: fused, rounded once, as Maxwell's is. A product of two floats is
+ * exact in double, so the sum is the only rounding before the float one
+ * (wasm has no scalar fma; two float roundings put Tears of the Kingdom's
+ * resting splash particles an ulp under the ground, where they read a
+ * matrix that is not there and went NaN). The FMZ rule as mul_mode's. */
+static float ffma_mode(float a, float b, float c, bool fmz) {
+  if (fmz && (a == 0.0f || b == 0.0f)) return 0.0f + c;
+  return (float)((double)a * (double)b + (double)c);
+}
+
 /* One lane of a product with the FMZ rule applied. */
 static float half_mul(float a, float b, uint32_t precision) {
   if (precision == HALF_PRECISION_FMZ && (a == 0.0f || b == 0.0f)) return 0.0f;
@@ -1563,7 +1573,7 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     if (op_b_scalar(in, env, &bs)) {
       const float bv = f32(bs);
       FOR_ALL_LANES {
-        float r = mul_mode(f32(a[l]), bv, fmz) * nab + f32(c[l]) * nc;
+        float r = ffma_mode(f32(a[l]) * nab, bv, f32(c[l]) * nc, fmz);
         if (sat) r = saturate(r);
         res[l] = u32f(r);
       }
@@ -1572,7 +1582,7 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     }
     const uint32_t *b = op_b(in, env, t, tb);
     FOR_ALL_LANES {
-      float r = mul_mode(f32(a[l]), f32(b[l]), fmz) * nab + f32(c[l]) * nc;
+      float r = ffma_mode(f32(a[l]) * nab, f32(b[l]), f32(c[l]) * nc, fmz);
       if (sat) r = saturate(r);
       res[l] = u32f(r);
     }
@@ -1587,7 +1597,7 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const bool fmz = BITS(w, FFMA_MODE_BIT, 2) == MUL_MODE_FMZ;
     uint32_t res[SM_LANES];
     FOR_ALL_LANES {
-      float r = mul_mode(f32(a[l]), b, fmz) + f32(d[l]) * nc;
+      float r = ffma_mode(f32(a[l]), b, f32(d[l]) * nc, fmz);
       if (sat) r = saturate(r);
       res[l] = u32f(r);
     }

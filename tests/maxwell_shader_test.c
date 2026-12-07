@@ -852,6 +852,41 @@ static void test_fmz(void) {
   }
 }
 
+/* FFMA and FFMA32I are fused - one rounding, as the hardware's: (1 + 2^-12)^2
+ * is 1 + 2^-11 + 2^-24, a tie that rounds to 1 + 2^-11 on its own, so
+ * subtracting 1 + 2^-11 gives 2^-24 fused and 0 rounded twice. (Tears of
+ * the Kingdom's splash particles rest on the ground with a threshold of
+ * exactly 0: an ulp under it, they read a matrix that is not there.) */
+#define FUSED_A 0x3f800800u      /* 1 + 2^-12 */
+#define FUSED_C 0xbf801000u      /* -(1 + 2^-11) */
+#define FUSED_RESULT 0x33800000u /* 2^-24 */
+#define FFMA32I_IMM_SHIFT 20u
+static void test_ffma_fused(void) {
+  const uint64_t base = GUARD | ra(0) | rd(3);
+  const Half_Vector vectors[] = {
+      {"FFMA reg fused", op_top(0x5980) | base | rb(1) | rc(2), FUSED_A, FUSED_A, FUSED_C, 0, 0, FUSED_RESULT, NO_PRED,
+       NO_PRED},
+      {"FFMA32I fused", op_top(0x0c00) | base | ((uint64_t)FUSED_A << FFMA32I_IMM_SHIFT), FUSED_A, 0, 0, FUSED_C, 0,
+       FUSED_RESULT, NO_PRED, NO_PRED},
+  };
+  for (uint32_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+    const Half_Vector *v = &vectors[i];
+    Builder b;
+    begin(&b, SM_STAGE_VERTEX);
+    emit(&b, MOV32I(0, v->a));
+    emit(&b, MOV32I(1, v->b));
+    emit(&b, MOV32I(2, v->c));
+    emit(&b, MOV32I(3, v->d));
+    emit(&b, v->insn);
+    emit(&b, EXIT());
+    load(&b);
+    CHECK(g_prog.unknown_ops == 0, "%s decodes", v->name);
+    sm_thread_reset(&g_thread, 1);
+    CHECK(run(), "%s runs", v->name);
+    CHECK(g_thread.r[3][0] == v->expect_d, "%s: R3 %08x, want %08x", v->name, g_thread.r[3][0], v->expect_d);
+  }
+}
+
 int main(void) {
   test_float_arith();
   test_integer_arith();
@@ -874,6 +909,7 @@ int main(void) {
   test_conditional_exit();
   test_half_precision();
   test_fmz();
+  test_ffma_fused();
   if (g_failures) {
     fprintf(stderr, "maxwell_shader_test: %d failure(s)\n", g_failures);
     return 1;
