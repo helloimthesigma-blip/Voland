@@ -5446,14 +5446,18 @@ static uint64_t g_vs_cpu_globals;
  * Depths terrain reads c6 = {pointer, packed fields}, "270 MB", more than
  * its mapping holds). Refused, its 5 million triangles a frame were shaded
  * on the CPU (0.5 fps). A size too large to mirror and past its mapping
- * is no size: up to GPU_MIRROR_MAX_BYTES of the mapping (the terrain's
- * reads stay within 1 MB of the pointer). Other sizes are kept, 0 (an
- * unbound buffer) too. */
+ * is no size: up to GPU_UNSIZED_GLOBAL_BYTES of the mapping (the
+ * terrain's reads stay within 1 MB of the pointer). Other sizes are kept,
+ * 0 (an unbound buffer) too. Not a whole mirror's worth: every terrain
+ * tile has its own pointer, and 4 MB windows from pointers a few MB apart
+ * cannot share a mirror - the 32 filled and were evicted and re-uploaded
+ * every frame. Half that merges pointers within 2 MB. */
+#define GPU_UNSIZED_GLOBAL_BYTES (GPU_MIRROR_MAX_BYTES / 2u)
 static uint32_t global_buffer_bytes(const Gpu_Memory *mem, uint64_t base, uint32_t size) {
   if (!base || !mem->extent || size <= GPU_MIRROR_MAX_BYTES) return size;
   const uint64_t mapped = mem->extent(mem->user, base);
   if (size <= mapped) return size;
-  return (uint32_t)(mapped < GPU_MIRROR_MAX_BYTES ? mapped : GPU_MIRROR_MAX_BYTES);
+  return (uint32_t)(mapped < GPU_UNSIZED_GLOBAL_BYTES ? mapped : GPU_UNSIZED_GLOBAL_BYTES);
 }
 
 static bool gpu_plan_globals(Draw_Context *ctx, Gpu_Draw *g, uint64_t *words) {
