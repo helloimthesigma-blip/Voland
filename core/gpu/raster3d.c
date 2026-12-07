@@ -129,6 +129,7 @@
 #define INDEX_BATCH 1024u
 #define TRIANGLE_INDICES 3u
 #define CBUF_SLOT_BYTES 0x10000u
+#define CBUF_READ_PAGE 0x1000u /* a guest page: a constant buffer outrunning readable memory binds what precedes the gap */
 #define MAX_VARYINGS (SM_ATTR_GENERIC_COUNT * 4u)
 #define TOPOLOGY_POINTS 0u
 #define TOPOLOGY_LINES 1u
@@ -2090,6 +2091,7 @@ static bool compute_output_overlaps(uint64_t lo, uint64_t hi) {
 typedef struct Cbuf_Held {
   uint64_t va;
   uint32_t size, submission;
+  uint32_t asked; /* the bytes asked for: more than size when the binding outran readable memory */
   uint64_t reads; /* reads into this slot so far: its bytes are unchanged while this is */
 } Cbuf_Held;
 static Cbuf_Held g_cbuf_held[2][SM_CBUF_SLOTS];
@@ -2139,24 +2141,37 @@ static void env_setup(Draw_Context *ctx, uint32_t stage, const Sm_Program *progr
     if (slot == env->texture_cbuf_slot || !want || want > size) want = size;
     uint8_t *dst = ctx->r->cbuf_data + ((size_t)stage * SM_CBUF_SLOTS + slot) * CBUF_SLOT_BYTES;
     Cbuf_Held *held = &g_cbuf_held[stage][slot];
-    if (__atomic_load_n(&held->va, __ATOMIC_RELAXED) == b->address[group][slot] && held->size >= want &&
-        held->submission == ctx->r->submission) {
-      ctx->r->gpu_stats.cbuf_held_bytes += want;
+    if (__atomic_load_n(&held->va, __ATOMIC_RELAXED) == b->address[group][slot] &&
+        (held->size >= want || held->asked >= want) && held->submission == ctx->r->submission) {
+      const uint32_t have = want < held->size ? want : held->size;
+      ctx->r->gpu_stats.cbuf_held_bytes += have;
       env->cbuf[slot] = dst;
-      env->cbuf_size[slot] = want;
+      env->cbuf_size[slot] = have;
       continue;
     }
     __atomic_store_n(&held->va, 0u, __ATOMIC_RELAXED); /* dst changes now */
     held->reads++;
+    held->asked = want;
     if (!ctx->mem->read(ctx->mem->user, b->address[group][slot], dst, want)) {
-      /* The binding outruns its mapping: bind what is mapped. A program's
-       * own constants sit just after its code, bound 64 KiB wide; failing
-       * the whole read left the slot unbound, and Animal Crossing's vertex
-       * program 6950030 then read a zero jump-table offset and looped. */
-      const uint64_t mapped = ctx->mem->extent ? ctx->mem->extent(ctx->mem->user, b->address[group][slot]) : 0u;
-      if (!mapped || mapped >= want) continue;
-      want = (uint32_t)mapped;
-      if (!ctx->mem->read(ctx->mem->user, b->address[group][slot], dst, want)) continue;
+      /* The binding outruns readable memory: bind the readable prefix, a
+       * page at a time (the tail then reads 0). A program's own constants
+       * sit just after its code, bound 64 KiB wide; failing the whole read
+       * left the slot unbound, and Animal Crossing's vertex program 6950030
+       * then read a zero jump-table offset and looped. The GPU mapping's
+       * extent is no guide: Tears of the Kingdom's Autobuild previews map
+       * the whole 64 KiB over guest pages that end sooner, so the class-0
+       * light pass's vertex program looped the same way and the previews
+       * drew unlit (black). */
+      const uint64_t at = b->address[group][slot];
+      uint32_t got = 0;
+      while (got < want) {
+        const uint32_t to_page = CBUF_READ_PAGE - (uint32_t)((at + got) & (CBUF_READ_PAGE - 1u));
+        const uint32_t n = to_page < want - got ? to_page : want - got;
+        if (!ctx->mem->read(ctx->mem->user, at + got, dst + got, n)) break;
+        got += n;
+      }
+      if (!got) continue;
+      want = got;
     }
     if (g_compute_out_next && compute_output_overlaps(b->address[group][slot], b->address[group][slot] + want))
       ctx->r->gpu_stats.compute_fed_cbufs++;
