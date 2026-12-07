@@ -430,6 +430,15 @@ which read memory outside their storage buffers and so always run on the
 CPU, collide with a Z16 heightfield of the ground drawn on the GPU every
 frame; without the readback they saw a heightfield of zeros.
 
+Where targets alias the same bytes (a title reusing transient memory
+within a frame), one readback call takes them oldest drawn first (the
+surfaces' `written` ticks), so the guest bytes end as the last one drawn
+left them, as the save states' writeback already does. Tears of the
+Kingdom's heightfield is a 720x720 array of four layers, each drawn as
+its own 736x720 Z16 target 0x114000 bytes apart, in memory it reuses for
+384x376, 512x512 and 1024x1024 Z16 targets elsewhere in the frame; in
+surface-slot order an older one could land last.
+
 ### Draws on GPU mirrors (version 14)
 
 A draw's global memory (the storage buffers `wgsl_find_globals` traces)

@@ -4447,12 +4447,27 @@ bool raster3d_writeback(Raster3d *r, const Gpu_Memory *mem, uint32_t id, const u
  * what guest memory holds. */
 #define READBACK_MAX_WAITS 100u
 
+/* Targets over one range read back by one call. Where targets alias (a
+ * title reusing transient memory within a frame) they are read back in the
+ * order they were drawn, so the guest bytes end as the last one left them:
+ * Tears of the Kingdom puts a 384x376 Z16 target over its 736x720 Z16
+ * heightfield. */
+#define READBACK_MAX_SURFACES 16u
+
 void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes) {
   if (!r || !r->gpu || !bytes || !gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK)) return;
-  for (uint32_t i = 0; i < r->gpu_surface_end; i++) {
+  uint32_t order[READBACK_MAX_SURFACES];
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < r->gpu_surface_end && count < READBACK_MAX_SURFACES; i++) {
     if (r->gpu_surface_span[i][0] >= address + bytes || address >= r->gpu_surface_span[i][1]) continue;
-    Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
+    const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
     if (!s->in_use || s->read_back == s->written || !gpu_surface_writes_back(s)) continue;
+    uint32_t k = count++;
+    for (; k > 0u && (int32_t)(r->gpu_surfaces[order[k - 1u]].written - s->written) > 0; k--) order[k] = order[k - 1u]; /* ticks wrap */
+    order[k] = i;
+  }
+  for (uint32_t n = 0; n < count; n++) {
+    Raster3d_Gpu_Surface *s = &r->gpu_surfaces[order[n]];
     const uint64_t texel_bytes = (uint64_t)s->width * s->height * s->bytes_per_pixel;
     if (texel_bytes > RASTER_READBACK_BYTES) continue;
     const Gpu_Rec_Readback rec = {s->id, s->width, s->height, s->bytes_per_pixel,
@@ -7987,8 +8002,8 @@ static void compute_note_targets(const Raster3d *r, const Tex_Resolver *resolver
     for (uint32_t k = 0; k < r->gpu_surface_end; k++) {
       const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[k];
       if (!s->in_use || s->address != t->address) continue;
-      prof->target[prof->target_count] = s->address;
-      prof->target_bytes[prof->target_count] = s->guest_bytes;
+      prof->target[prof->target_count] = t->address;
+      prof->target_bytes[prof->target_count] = t->raw_bytes; /* what it samples: every target over it reads back */
       prof->target_count++;
       break;
     }

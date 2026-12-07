@@ -1604,6 +1604,38 @@ static void test_gpu_read_back(Raster3d *r) {
   g_gpu_rt_offset = 0;
 }
 
+/* GPU mode: render targets aliasing the same bytes are read back in the
+ * order they were drawn, so the guest bytes hold the last one drawn: A
+ * (64x64), then B (32x32) over its start, then A again - A's texels win.
+ * Byte 2048 is A's texel (32, 0) and B's texel (0, 16). */
+#define ALIAS_SMALL_SIZE 32u
+#define ALIAS_CHECK_X 32u
+static void test_gpu_read_back_aliases(Raster3d *r) {
+  g_gpu_rt_bl = true;
+  g_gpu_rt_offset = READBACK_RT_OFFSET;
+  (void)gpu_draw_once(r, FRONT_CW_REG); /* A */
+  g_rt_width = g_rt_height = ALIAS_SMALL_SIZE;
+  (void)gpu_draw_once(r, FRONT_CW_REG); /* B */
+  g_rt_width = g_rt_height = RT_SIZE;
+  (void)gpu_draw_once(r, FRONT_CW_REG); /* A again */
+  const uint64_t at = RT_BL + READBACK_RT_OFFSET;
+  static Gpu_Stream stream;
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, readback_consumer, NULL);
+  const uint32_t features = GPU_CONSUMER_READBACK;
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, &stream);
+  const uint32_t before = g_readbacks;
+  raster3d_gpu_read_back(r, &k_mem, at, RT_SIZE * RT_SIZE * 4u);
+  const uint8_t *g = pixel(at, true, ALIAS_CHECK_X, 0);
+  CHECK(g_readbacks - before == 2u, "both aliasing targets read back (%u)", g_readbacks - before);
+  CHECK(g[0] == ALIAS_CHECK_X && g[1] == 0 && g[3] == 0x70u + g_readbacks - 1u,
+        "the one drawn last read back last: A's texel (%u, 0) is %u, %u, readback %u", ALIAS_CHECK_X, g[0], g[1],
+        (uint32_t)g[3] - 0x70u);
+  raster3d_set_gpu(r, NULL);
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+}
+
 /* GPU mode: a render target re-described over the same bytes in another
  * format with the same texel size starts from the old view's texels
  * (REINTERPRET, stream version 11), not from guest memory - GPU drawing
@@ -2906,6 +2938,7 @@ int main(void) {
   test_gpu_upload_keeps_bytes(&r);
   test_gpu_writeback(&r);
   test_gpu_read_back(&r);
+  test_gpu_read_back_aliases(&r);
   test_gpu_surface_budget(&r);
   test_gpu_surface_views_kept(&r);
   test_cbuf_past_mapping(&r);
