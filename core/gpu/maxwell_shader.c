@@ -900,9 +900,8 @@ static float mul_mode(float a, float b, bool fmz) { return fmz && (a == 0.0f || 
 
 /* FFMA: fused, rounded once, as Maxwell's is. A product of two floats is
  * exact in double, so the sum is the only rounding before the float one
- * (wasm has no scalar fma; two float roundings put Tears of the Kingdom's
- * resting splash particles an ulp under the ground, where they read a
- * matrix that is not there and went NaN). The FMZ rule as mul_mode's. */
+ * (wasm has no scalar fma, so a * b + c in floats rounds twice). The FMZ
+ * rule as mul_mode's. */
 static float ffma_mode(float a, float b, float c, bool fmz) {
   if (fmz && (a == 0.0f || b == 0.0f)) return 0.0f + c;
   return (float)((double)a * (double)b + (double)c);

@@ -854,9 +854,7 @@ static void test_fmz(void) {
 
 /* FFMA and FFMA32I are fused - one rounding, as the hardware's: (1 + 2^-12)^2
  * is 1 + 2^-11 + 2^-24, a tie that rounds to 1 + 2^-11 on its own, so
- * subtracting 1 + 2^-11 gives 2^-24 fused and 0 rounded twice. (Tears of
- * the Kingdom's splash particles rest on the ground with a threshold of
- * exactly 0: an ulp under it, they read a matrix that is not there.) */
+ * subtracting 1 + 2^-11 gives 2^-24 fused and 0 rounded twice. */
 #define FUSED_A 0x3f800800u      /* 1 + 2^-12 */
 #define FUSED_C 0xbf801000u      /* -(1 + 2^-11) */
 #define FUSED_RESULT 0x33800000u /* 2^-24 */
