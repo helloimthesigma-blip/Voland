@@ -5,6 +5,9 @@
  * reference renderer this way (x0 saturated to INT32_MAX, x0 + 1 wrapped
  * negative and passed the fast path's bounds check).
  *
+ * Their samples are texels too, never NaN: NaN coordinates once made the
+ * bilinear weights NaN (TOTK's Zora's Domain splash particles).
+ *
  * Also: a BC6H (unsigned) texture decodes to half-float RGBA texels that
  * read back as its block's values (SSBU lights with BC6H cube maps).
  */
@@ -23,6 +26,15 @@
 #define DXN2_FORMAT 0x28u /* BC5 */
 
 static uint8_t g_texels[SIDE * SIDE * 4u];
+
+static bool finite_texel(const uint32_t texel[4]) {
+  for (uint32_t c = 0; c < 4u; c++) {
+    float f;
+    memcpy(&f, &texel[c], sizeof(f));
+    if (!isfinite(f)) return false;
+  }
+  return true;
+}
 
 int main(void) {
   tex_init_tables();
@@ -48,10 +60,21 @@ int main(void) {
   for (uint32_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
     const float coords[3] = {bad[i][0], bad[i][1], 0.0f};
     uint32_t out[4] = {0};
+    /* A texel, as on the hardware (NaN is 0, infinities saturate): never
+     * a NaN sample, which TOTK kept in particle memory (white slabs). */
     tex_sample(&img, &s, coords, 0.0f, 0.0f, false, NULL, out);
+    CHECK(finite_texel(out));
     s.mag_filter = 1u; /* and the nearest path */
     tex_sample(&img, &s, coords, 0.0f, 0.0f, false, NULL, out);
+    CHECK(finite_texel(out));
     s.mag_filter = 2u;
+  }
+  { /* A NaN layer is layer 0. */
+    const float coords[3] = {1.5f, 1.5f, 0.0f};
+    uint32_t out[4] = {0}, want[4] = {0};
+    tex_sample(&img, &s, coords, NAN, 0.0f, false, NULL, out);
+    tex_sample(&img, &s, coords, 0.0f, 0.0f, false, NULL, want);
+    CHECK(memcmp(out, want, sizeof(out)) == 0);
   }
   /* An ordinary coordinate still reads the right texel. */
   s.mag_filter = 1u;

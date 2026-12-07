@@ -1011,21 +1011,6 @@ static uint32_t cube_face(const float c[3], float *s, float *t) {
   return face;
 }
 
-static void resolve_coords(const Tex_Image *img, const float coords[3], float layer, float *u, float *v, uint32_t *lay) {
-  float s = coords[0], t = img->height > 1u ? coords[1] : 0.0f;
-  uint32_t l = layer < 0.0f ? 0u : (uint32_t)(layer + 0.5f);
-  if (img->header.type == TEX_TYPE_CUBE || img->header.type == TEX_TYPE_CUBE_ARRAY) {
-    l = l * 6u + cube_face(coords, &s, &t);
-  }
-  if (img->header.normalized || img->header.type == TEX_TYPE_CUBE || img->header.type == TEX_TYPE_CUBE_ARRAY) {
-    s *= (float)img->width;
-    t *= (float)img->height;
-  }
-  *u = s;
-  *v = t;
-  *lay = l;
-}
-
 /* A texel coordinate as an integer, saturated well inside int32 so the
  * +1 of a bilinear tap and the wrap arithmetic cannot overflow; NaN is 0.
  * (A shader's huge or NaN coordinates once overflowed x0 + 1 past the
@@ -1036,6 +1021,35 @@ static int32_t texel_coord(float f) {
   if (f > TEXEL_COORD_LIMIT) return (int32_t)TEXEL_COORD_LIMIT;
   if (f < -TEXEL_COORD_LIMIT) return -(int32_t)TEXEL_COORD_LIMIT;
   return (int32_t)f;
+}
+
+/* A sampling coordinate as the hardware sees it: converted to fixed point,
+ * NaN becomes 0 and infinities saturate. A NaN or infinite coordinate still
+ * fetches a texel; here NaN would also make the bilinear weights NaN
+ * (x - floorf(x)), and the sample NaN. TOTK's Zora's Domain splash
+ * particles sample with NaN coordinates (a matrix lookup past the emitter's
+ * one matrix) and kept the NaN sample in particle memory: white slabs. */
+static float sample_coord(float f) {
+  if (!(f == f)) return 0.0f;
+  if (f > TEXEL_COORD_LIMIT) return TEXEL_COORD_LIMIT;
+  if (f < -TEXEL_COORD_LIMIT) return -TEXEL_COORD_LIMIT;
+  return f;
+}
+
+static void resolve_coords(const Tex_Image *img, const float coords[3], float layer, float *u, float *v, uint32_t *lay) {
+  float s = coords[0], t = img->height > 1u ? coords[1] : 0.0f;
+  layer = sample_coord(layer);
+  uint32_t l = layer < 0.0f ? 0u : (uint32_t)(layer + 0.5f);
+  if (img->header.type == TEX_TYPE_CUBE || img->header.type == TEX_TYPE_CUBE_ARRAY) {
+    l = l * 6u + cube_face(coords, &s, &t);
+  }
+  if (img->header.normalized || img->header.type == TEX_TYPE_CUBE || img->header.type == TEX_TYPE_CUBE_ARRAY) {
+    s *= (float)img->width;
+    t *= (float)img->height;
+  }
+  *u = sample_coord(s);
+  *v = sample_coord(t);
+  *lay = l;
 }
 
 static void tex_sample_layer(const Tex_Image *img, const Tex_Sampler *s, const float coords[3], float layer, float dref,
@@ -1052,7 +1066,7 @@ void tex_sample(const Tex_Image *img, const Tex_Sampler *s, const float coords[3
   const float flat[3] = {coords[0], coords[1], 0.0f};
   const int32_t slices = (int32_t)img->layers;
   const uint32_t wrap = s ? s->wrap[2] : WRAP_CLAMP_TO_EDGE;
-  const float w = img->header.normalized ? coords[2] * (float)slices : coords[2];
+  const float w = sample_coord(img->header.normalized ? coords[2] * (float)slices : coords[2]);
   const bool linear = s && s->mag_filter == 2u && !is_integer_type(img->header.data_type[0]);
   if (!linear) {
     const int32_t z = wrap_index(texel_coord(floorf(w)), slices, wrap);
