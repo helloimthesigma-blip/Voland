@@ -742,17 +742,17 @@ How the light is masked, from the replay's shaders and records:
   the G-buffer pass's pixel programs store to. For scene-sized colour
   draws those stores are dropped (GPU_COLOUR_STORES_MAX_SIDE), so the
   tiles test stale records and the light fills a hard-edged rectangle.
-- With every colour draw storing on the GPU
-  (VOLAND_COLOUR_STORES_MAX_SIDE=2048, experiment), the box was gone in
-  the Fan scene, but most weapon icons in the inventory drew black. The
-  icons use the same per-tile records (section 5), so the scene's stores
-  and the icons' must not land in one shared copy.
+- Not yet confirmed in the game. Two experiments stored the scene-sized
+  draws' records on the GPU: every colour draw
+  (VOLAND_COLOUR_STORES_MAX_SIDE=2048), and only draws whose buffers are
+  58,848 bytes (jobs tmp colourstores-bytes.patch). Neither showed a box
+  in the Fan scene, but a control run of the same script without them
+  showed none either. The box appears only in some camera positions. Weapon
+  icons drew fine with both (an early shot looked black only because the
+  icons draw one by one after the menu opens). No GPU fault on the mini.
 
-A fix: store the scene-sized G-buffer draws' records on the GPU, keeping
-the icon passes' records correct. First find out why the icons break
-(order of the passes' mirror updates, or the "reads the guest copy"
-fallback for a vertex stage reading a buffer its pixel stage writes).
-Watch the M1 fault (section 5) when testing.
+Next: a scene where main shows the box every time (the Lookout Landing
+recording's position, or a fixed save), then A/B the 58,848-byte variant.
 
 Next: find where the highlight light's position and scissor come from
 (the guest writes cb14 at the CPU address the detector logs; watch it
