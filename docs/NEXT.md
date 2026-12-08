@@ -751,8 +751,14 @@ How the light is masked, from the replay's shaders and records:
   icons drew fine with both (an early shot looked black only because the
   icons draw one by one after the menu opens). No GPU fault on the mini.
 
-Next: a scene where main shows the box every time (the Lookout Landing
-recording's position, or a fixed save), then A/B the 58,848-byte variant.
+- Then a scene where main shows the box every time: totk-ll.tar (Lookout
+  Landing interior, night), continue, select Ultrahand; the box sits
+  left of the crosshair (two control shots). With the 58,848-byte variant
+  every record writer stored through GPU mirrors (VOLAND_LOG_PS_STORES
+  confirmed about 30 programs), and the box was still there. So the dropped
+  stores alone do not explain it. Next suspects: the tile pass's vertex
+  stage reading the guest copy rather than the mirror, or a wrong light
+  bounds/position (cb3 words 20-23, cb14).
 
 Next: find where the highlight light's position and scissor come from
 (the guest writes cb14 at the CPU address the detector logs; watch it
