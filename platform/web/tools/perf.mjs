@@ -939,7 +939,14 @@ async function main() {
           const until = (await sample()).perf.slices + Number(arg);
           while ((await sample()).perf.slices < until) await sleep(100);
         } else if (cmd === "select") {
-          await page.getByTestId(arg).locator("select").selectOption(arg2 ?? "");
+          /* Settings sit on the Settings tab, which another tab hides in
+           * play: waiting for a hidden control hung the drive until its
+           * alarm. Open the tab, give up after 10 s, and take focus off the
+           * control so later key presses reach the game. */
+          const control = page.getByTestId(arg).locator("select");
+          if (!(await control.isVisible())) await page.getByTestId("tab-settings").click();
+          await control.selectOption(arg2 ?? "", { timeout: 10000 });
+          await page.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : undefined));
         } else if (cmd === "click") {
           await page.getByTestId(arg).first().click();
         } else if (cmd === "export-saves") {
