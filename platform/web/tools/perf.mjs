@@ -8,7 +8,7 @@
  *                       [--url-params "a=1&b=2"] [--browser-arg ARG]...
  *                       [--press SLICE:KEY:SLICES]... [--shot FILE.png] [--shots-every SLICES DIR]
  *                       [--phases NAME:SLICE,NAME:SLICE,...,end:SLICE] [--json FILE]
- *                       [--restore-saves BACKUP.tar] [--user-data-dir DIR] [--system-file FILE]... [--mod DIR]...
+ *                       [--restore-saves BACKUP.tar] [--user-data-dir DIR] [--system-file FILE]... [--mod DIR]... [--fake-pads N]
  *                       [--log-match REGEX] (also print the page's log lines that match)
  *                       [--dump-targets-at SLICE DIR] (every GPU render target as DIR/*.pam, once)
  *
@@ -73,7 +73,9 @@
  *   per line) before measuring - to steer a game by eye, e.g. through
  *   menus to the scene to profile: "press KEY MS" (hold KEY for MS wall
  *   milliseconds), "shot FILE.png", "slices N" (wait for N more guest slices), "threads" (guest threads to the log), "stats" (totals since load: slices, virtual time, presents, file reads, GPU waits), "click TESTID" (e.g.
- *   state-save, state-load), "status TESTID" (prints its text), "select TESTID VALUE" (a
+ *   state-save, state-load), "status TESTID" (prints its text), "pad SLOT BUTTON MS" (hold
+ *   standard-mapping BUTTON, 1 = A and 0 = B as bound by default, on a --fake-pads pad; "paddown" / "padup"
+ *   SLOT BUTTON hold it across commands), "select TESTID VALUE" (a
  *   setting, e.g. frame-skip 2), "cpuspeed PERCENT" (the virtual CPU
  *   clock, as ?cpuspeed=), "measure S" (fps and virtual-time rate over S
  *   wall seconds), "profile-start" / "profile-stop" (the CPU and GPU
@@ -189,6 +191,7 @@ function parseArgs(argv) {
     else if (a === "--restore-saves") opts.restoreSaves = next();
     else if (a === "--system-file") (opts.systemFiles ??= []).push(next());
     else if (a === "--mod") (opts.mods ??= []).push(next());
+    else if (a === "--fake-pads") opts.fakePads = Number(next());
     else if (a === "--json") opts.json = next();
     else if (a === "--web-dir") WEB_DIR = resolve(next()); /* another checkout's platform/web */
     else if (a === "--phases") {
@@ -594,6 +597,23 @@ async function main() {
     /* Page responsiveness while the game runs (the owner's "lag"): long
      * main-thread tasks, gaps between animation frames, and how late a
      * 50 ms timer fires. Reset when the measured window opens. */
+    /* --fake-pads N: N idle standard gamepads in slots 1..N behind the
+     * keyboard (slot 0), for local multiplayer (split screen, the
+     * controller applet); "pad SLOT BUTTON MS" presses one of their buttons. */
+    if (opts.fakePads > 0) {
+      await page.addInitScript((count) => {
+        const BUTTONS = 18; /* bindings.ts DEFAULT_PAD_BINDINGS: 0-17 */
+        const AXES = 4;
+        const pads = [null];
+        for (let i = 1; i <= count; i++) {
+          pads.push({ id: `voland-fake-pad-${i} (STANDARD GAMEPAD)`, index: i, connected: true, mapping: "standard",
+                      timestamp: 0, axes: Array.from({ length: AXES }, () => 0),
+                      buttons: Array.from({ length: BUTTONS }, () => ({ pressed: false, touched: false, value: 0 })) });
+        }
+        window.__voland_fake_pads__ = pads;
+        Object.defineProperty(navigator, "getGamepads", { value: () => pads, configurable: true });
+      }, opts.fakePads);
+    }
     await page.addInitScript(() => {
       const RESP_TICK_MS = 50;
       const GAPS_KEPT = 20;
@@ -896,6 +916,21 @@ async function main() {
           await page.keyboard.down(arg);
           await sleep(Number(arg2 ?? 150));
           await page.keyboard.up(arg);
+        } else if (cmd === "pad" || cmd === "paddown" || cmd === "padup") {
+          /* paddown / padup hold a button across later commands, as keydown / keyup. */
+          const [, , , hold] = lines[done].split(/\s+/);
+          const setButton = (pressed) => page.evaluate(([slot, button, down]) => {
+            const pad = window.__voland_fake_pads__?.[slot];
+            if (!pad) return false;
+            pad.buttons[button] = { pressed: down, touched: down, value: down ? 1 : 0 };
+            pad.timestamp = performance.now();
+            return true;
+          }, [Number(arg), Number(arg2), pressed]);
+          if (!(await setButton(cmd !== "padup"))) note = `no fake pad in slot ${arg} (--fake-pads)`;
+          if (cmd === "pad") {
+            await sleep(Number(hold ?? 150));
+            await setButton(false);
+          }
         } else if (cmd === "keydown") {
           await page.keyboard.down(arg); /* held across later commands (a measure while driving) */
         } else if (cmd === "keyup") {
