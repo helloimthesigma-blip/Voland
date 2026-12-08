@@ -34,6 +34,7 @@
 
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "common/assert.h"
 #include "common/log.h"
@@ -849,6 +850,21 @@ static void helper_and_continue(Ctx *c) {
 
 static void emit_tlb_recheck(Ctx *c);
 
+/* Whether a loop inside a region rereads its room each time round
+ * (JIT_LOOP_STOP=0, A/B runs: no). Only with several cores: there
+ * request_stop (a better thread woken, a burst's end) zeroes the budget
+ * while a region runs, and a region that only read it on entry ran on to
+ * the end of the room it started with - up to a whole budget. */
+static bool g_loop_stop_set, g_loop_stop;
+static bool loop_stop(void) {
+  if (!g_loop_stop_set) {
+    const char *v = getenv("JIT_LOOP_STOP");
+    g_loop_stop = !v || strcmp(v, "0") != 0;
+    g_loop_stop_set = true;
+  }
+  return g_loop_stop && cpu_multicore();
+}
+
 /* Control goes to `target`, a direct branch: within the region if it is
  * a region block and its instructions fit the budget, else out. */
 static void branch_to(Ctx *c, uint64_t target) {
@@ -863,6 +879,8 @@ static void branch_to(Ctx *c, uint64_t target) {
     return;
   }
   const uint32_t length = c->blocks[m].length;
+  /* Backward (a loop): a stop requested meanwhile ends it here. */
+  if (!c->discover && (uint32_t)m <= c->current_block && loop_stop()) compute_room(c);
   lget(c, L_CYC);
   i64c(c, length);
   op(c, WASM_OP_I64_ADD);

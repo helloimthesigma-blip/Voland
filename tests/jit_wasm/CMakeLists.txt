@@ -87,6 +87,16 @@ target_link_options(jit_tlb_fence_test_wasm PRIVATE
 set_target_properties(jit_tlb_fence_test_wasm PROPERTIES OUTPUT_NAME "jit_tlb_fence_test" SUFFIX ".js")
 add_test(NAME jit_tlb_fence_test_node COMMAND ${VOLAND_NODE} $<TARGET_FILE:jit_tlb_fence_test_wasm>)
 
+# request_stop from another host thread ends a loop inside one region.
+add_executable(jit_loop_stop_test_wasm ../jit_loop_stop_test.c)
+target_link_libraries(jit_loop_stop_test_wasm PRIVATE switch_core)
+target_include_directories(jit_loop_stop_test_wasm PRIVATE ..)
+target_link_options(jit_loop_stop_test_wasm PRIVATE
+  -sENVIRONMENT=node,worker -sIMPORTED_MEMORY=0 -sMODULARIZE=0 -sEXPORT_ES6=0 -sEXIT_RUNTIME=1
+  -sPTHREAD_POOL_SIZE=1 -sNODERAWFS=1 "-sEXPORTED_FUNCTIONS=['_main']")
+set_target_properties(jit_loop_stop_test_wasm PROPERTIES OUTPUT_NAME "jit_loop_stop_test" SUFFIX ".js")
+add_test(NAME jit_loop_stop_test_node COMMAND ${VOLAND_NODE} $<TARGET_FILE:jit_loop_stop_test_wasm>)
+
 # A32 exclusives on three host threads, the A32 JIT compiling on each
 # (a pool, so pthread_create needs no event-loop turn on the main thread).
 add_executable(a32_parallel_test_wasm ../a32_parallel_test.c)

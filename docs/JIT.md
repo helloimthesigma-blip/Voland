@@ -1237,6 +1237,16 @@ shows it next to the backend name.
   segments faster.
   `tests/a32_parallel_test.c` (3 threads x 400k increments, 5 runs) and
   the A32 diff test cover it; a mutated LSR carry was caught.
+- **0.6.7** (2026-12-08) - On several cores a loop inside one region
+  rereads its room from the state at each backward branch (`loop_stop`,
+  next to the translation recheck), so `request_stop` (a better thread
+  woken, now on by default: docs/PARALLEL.md; a free-running burst's end)
+  ends it at the next iteration. Before, a region read the budget only on
+  entry and a loop ran on to the end of the room it started with - up to a
+  whole budget. `tests/jit_loop_stop_test.c`: a two-instruction spin with
+  a budget of 4 G cycles, stopped from another host thread after 20 ms,
+  ended 4164 ms later without the reread. `JIT_LOOP_STOP=0` (A/B runs)
+  turns it off.
 
 ## What a region costs on V8
 
