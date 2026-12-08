@@ -4,7 +4,7 @@
  * load the same game with ?wireless=ROOM, so the page's transport
  * (src/net/wireless.ts) joins them over a BroadcastChannel and WebRTC,
  * and each tab follows its own drive file - the same commands as
- * perf.mjs's --drive (press KEY [MS], keydown, keyup, sleep MS, shot
+ * perf.mjs's --drive (press KEY [MS], keydown, keyup, sleep MS, measure S, shot
  * FILE, go), read as the file grows, so a session can be steered live.
  *
  *   node tools/wireless-pair.mjs --game G.nca --drive-a A.txt --drive-b B.txt
@@ -41,6 +41,19 @@ const GPU_ARGS = ["--enable-unsafe-webgpu", "--use-angle=metal", "--enable-gpu",
 const VIEWPORT = { width: 1280, height: 800 };
 const PRESS_MS = 150;
 const POLL_MS = 200;
+const MS_PER_SECOND = 1000;
+const TICKS_PER_SECOND = 19_200_000; /* the guest's system counter (perf.mjs) */
+const WORKER_TRIES = 100;
+
+/* The tab's CPU worker (its guest), or null if it has not started. */
+async function cpuWorker(page) {
+  for (let i = 0; i < WORKER_TRIES; i++) {
+    const w = page.workers().find((x) => /cpu\.worker/.test(x.url()));
+    if (w) return w;
+    await sleep(POLL_MS);
+  }
+  return null;
+}
 const LOAD_TIMEOUT_MS = 600_000;
 const SERVER_TIMEOUT_MS = 60_000;
 
@@ -189,7 +202,23 @@ async function drive(page, label, file) {
       const box = await page.getByTestId("screen").boundingBox();
       if (box) await page.screenshot({ clip: box, path: arg });
     }
-    console.log(`${label}: drive ${++done} done ${lines[done - 1]}`);
+    let note = "";
+    if (cmd === "measure") {
+      /* The tab's frames shown and its game speed (virtual time against
+       * wall time) over S seconds, as perf.mjs's measure. */
+      const sample = async () => ({
+        at: Date.now(),
+        presents: await page.evaluate(() => window.__VOLAND_STATS__?.presents ?? 0),
+        ticks: await cpuWorker(page).then((w) => (w ? w.evaluate(() => globalThis.__VOLAND_CPU_PERF__?.ticks ?? 0) : 0)),
+      });
+      const before = await sample();
+      await sleep(Number(arg) * MS_PER_SECOND);
+      const after = await sample();
+      const wallS = (after.at - before.at) / MS_PER_SECOND;
+      const speed = (after.ticks - before.ticks) / TICKS_PER_SECOND / wallS;
+      note = ` fps ${((after.presents - before.presents) / wallS).toFixed(2)} virtual ${(speed * 100).toFixed(1)}% of real time`;
+    }
+    console.log(`${label}: drive ${++done} done ${lines[done - 1]}${note}`);
   }
 }
 
