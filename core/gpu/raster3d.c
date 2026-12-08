@@ -5571,6 +5571,33 @@ static bool gpu_plan_pixel_globals(Draw_Context *ctx, Gpu_Draw *g, bool stores) 
  * 5), and their stores have no reader known to be wrong without them. */
 #define GPU_COLOUR_STORES_MAX_SIDE 256u
 
+/* VOLAND_LOG_PS_STORES=1 (diagnostics): each pixel program that stores to
+ * memory, once - its targets' size, where its stores go (GPU mirrors, or
+ * dropped: a colour draw over GPU_COLOUR_STORES_MAX_SIDE) and its buffers.
+ * Guest code reading what such a program stored sees nothing on the GPU
+ * path (no write-back). */
+#define PS_STORES_LOGGED_MAX 256u
+static void log_pixel_stores(const Draw_Context *ctx, const Gpu_Draw *g, bool stores_only, bool colour_stores) {
+  static int on = -1;
+  static uint64_t seen[PS_STORES_LOGGED_MAX];
+  static uint32_t seen_count;
+  if (on < 0) on = getenv("VOLAND_LOG_PS_STORES") != NULL;
+  if (!on) return;
+  for (uint32_t i = 0; i < seen_count; i++)
+    if (seen[i] == ctx->ps->address) return;
+  if (seen_count < PS_STORES_LOGGED_MAX) seen[seen_count++] = ctx->ps->address;
+  char line[512];
+  int at = snprintf(line, sizeof(line), "[gpu] pixel stores: program %llx, %ux%u, %s, %u buffer(s):",
+                    (unsigned long long)ctx->ps->address, g->width, g->height,
+                    stores_only ? "stores-only (GPU mirrors)" : colour_stores ? "colour + stores (GPU mirrors)"
+                                                                              : "colour, stores DROPPED",
+                    g->ps_global_count);
+  for (uint32_t k = 0; k < g->ps_global_count && at > 0 && at < (int)sizeof(line); k++)
+    at += snprintf(line + at, sizeof(line) - (size_t)at, " 0x%llx+%u", (unsigned long long)g->ps_global_base[k],
+                   g->ps_global_size[k]);
+  log_info("%s", line);
+}
+
 /* Whether a draw's pixel program can store on the GPU: every STG traced
  * to a buffer, each buffer bound and small enough to mirror. */
 static uint64_t g_stores_cpu_logged;
@@ -6215,6 +6242,7 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
   const bool colour_stores = !rs->stores_only && ctx->ps->stores_memory && g->width <= GPU_COLOUR_STORES_MAX_SIDE &&
                              g->height <= GPU_COLOUR_STORES_MAX_SIDE && gpu_stores_fit(ctx);
   if (!gpu_plan_pixel_globals(ctx, g, rs->stores_only || colour_stores)) return false;
+  if (ctx->ps->stores_memory) log_pixel_stores(ctx, g, rs->stores_only, colour_stores);
   /* The shader. */
   desc->global_windows = g->ps_windows;
   g->ps_window_writes = wgsl_window_writes(ctx->ps, desc);
