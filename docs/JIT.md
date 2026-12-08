@@ -1246,7 +1246,11 @@ shows it next to the backend name.
   whole budget. `tests/jit_loop_stop_test.c`: a two-instruction spin with
   a budget of 4 G cycles, stopped from another host thread after 20 ms,
   ended 4164 ms later without the reread. `JIT_LOOP_STOP=0` (A/B runs)
-  turns it off.
+  turns it off. In the browser the runs' budget is 200k cycles, which
+  bounds what it saves: Mac mini, three alternating rounds, on vs off -
+  TOTK Rito 16.12/16.07/15.85 vs 16.05/15.97/16.11 fps, Gerudo
+  13.62/13.77/13.63 vs 13.72/13.67/13.88 (no change either way), cores
+  parked ~1% in both; no crash in 12 runs.
 
 ## What a region costs on V8
 
