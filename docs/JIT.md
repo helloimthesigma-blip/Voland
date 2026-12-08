@@ -959,6 +959,10 @@ the same period), not specification guarantees.
   - `VOLAND_JIT_SKIP=lo-hi[,lo-hi...]`: no region starts at, or includes a
     block at, a PC whose offset from the code region's base (the first
     module) lies in [lo, hi). Large ranges run at interpreter speed.
+  - `VOLAND_INTERPRET_AFTER_MS=N`: N ms after the first run, every core
+    runs the interpreter only (voland-cli's `interpret` drive command for
+    the browser). Reach a scene with the JIT, then see whether a bug
+    survives without it, at the same game time and weather.
   - The web-jit diff tests pass with branch, SIMD, load/store and data
     processing classes forced through the helper (2026-12-08).
 - **Whole-game check.** Run the same title with `--backend interpreter`

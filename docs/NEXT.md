@@ -682,11 +682,36 @@ Also seen in Ultrahand mode only: a flat red rectangle near the reticle
 (an additive red light quad, replay shader 11271). It looks like a light
 volume, not a selection mask.
 
-Next: try a known grabbable stock object (a loose crate or a dropped
-weapon) to tell "no targets at all" from "Autobuild devices only".
+Later the same day:
+- A dropped weapon (inventory, Drop) fails the same way: no object at all
+  can be grabbed. Recall's search does find it (its fall path is drawn)
+  but A does not rewind it, and neither ability tints its target.
+- Not the JIT, now tested properly: the same aimed scene after
+  `VOLAND_INTERPRET_AFTER_MS` switched to the interpreter looks the same
+  (no tint, same red box).
+- Guides describe grabbable objects tinted orange in Ultrahand mode,
+  green under the crosshair. The red box is an orange (1, 0.05, 0)
+  deferred point light, drawn as one triangle limited by a scissor
+  rectangle, with an attenuation near 1 inside it. It is probably that
+  highlight, drawn in the wrong place and not falling off with distance.
+  Its shader lights every material except G-buffer IDs 88 and 72.
+- `VOLAND_FIND_REPEAT_CB=14` found constant buffers holding Link's own
+  position six times (different w): at kak (1769.9, 271.7, 1051.9), and
+  in the Lookout Landing recording (-254.1, 125.6, -141.0). These may
+  be the light's parameters, by design.
+
+Next: find where the highlight light's position and scissor come from
+(the guest writes cb14 at the CPU address the detector logs; watch it
+with `VOLAND_WATCH_WORD`), and whether the scissor rectangle we apply
+matches the registers (flip, viewport-relative).
 
 Diagnostics (environment, `?env=` in the browser; ';' joins several):
 - `VOLAND_ZPASS_STEP=N`: samples each ZPASS report adds (default 0x10000;
   0 = every query hidden). `VOLAND_LOG_ZPASS=N` logs the first N reports.
 - `VOLAND_READBACK_ALL=BYTES`: once a frame, every GPU target of at most
   BYTES drawn since is read back into guest memory. Slow.
+- `VOLAND_FIND_REPEAT_CB=SLOT`: logs (once per address, with its guest
+  CPU address) each constant buffer in SLOT holding six vec4s that share
+  one non-zero xyz.
+- `VOLAND_INTERPRET_AFTER_MS=N` (docs/JIT.md): the interpreter only, N ms
+  after the first run.

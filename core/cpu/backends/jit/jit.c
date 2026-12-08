@@ -1354,6 +1354,22 @@ stale:
 static bool g_interpret_only;
 void jit_set_interpret_only(bool enabled) { g_interpret_only = enabled; }
 
+/* VOLAND_INTERPRET_AFTER_MS=N (diagnostics; ?env= in the browser): N ms
+ * after the first run, the interpreter only - as voland-cli's "interpret"
+ * drive command, for a browser scene reached with the JIT. */
+#define NS_PER_MS 1000000ull
+static uint64_t g_interpret_after_ns, g_interpret_deadline_ns;
+static void check_interpret_after(void) {
+  const uint64_t now = jit_now_ns();
+  if (!g_interpret_deadline_ns) {
+    g_interpret_deadline_ns = now + g_interpret_after_ns;
+    return;
+  }
+  if (now < g_interpret_deadline_ns || g_interpret_only) return;
+  g_interpret_only = true;
+  log_warn("[jit] VOLAND_INTERPRET_AFTER_MS: the interpreter only from here");
+}
+
 static CPU_ExitReason jit_run(CPU_State *state, uint64_t cycle_budget) {
   Jit_State *j = (Jit_State *)state;
   Interp_State *s = &j->interp;
@@ -1363,6 +1379,7 @@ static CPU_ExitReason jit_run(CPU_State *state, uint64_t cycle_budget) {
     j->tlb_stale = 0;
   }
   SWITCH_ASSERT_ALWAYS(s->l1 != NULL, "jit run() without a vmm");
+  if (g_interpret_after_ns) check_interpret_after();
   if (g_interpret_only) /* diagnostics: the reference for a scene reached with the JIT */
     return j->isa == JIT_ISA_A32 ? CPU_BACKEND_A32.run(state, cycle_budget) : CPU_BACKEND_INTERPRETER.run(state, cycle_budget);
   /* Multicore (docs/PARALLEL.md): each host thread compiles into and runs
@@ -1449,6 +1466,8 @@ static void read_jit_environment(void) {
    * threshold, as voland-cli's --jit-threshold. */
   const char *skip = getenv("VOLAND_JIT_SKIP");
   if (skip) read_skip_ranges(skip);
+  const char *after = getenv("VOLAND_INTERPRET_AFTER_MS");
+  if (after) g_interpret_after_ns = strtoull(after, NULL, 0) * NS_PER_MS;
   const char *threshold = getenv("VOLAND_JIT_THRESHOLD");
   if (threshold) jit_set_hot_threshold((uint32_t)strtoul(threshold, NULL, 0));
   /* VOLAND_JIT_MAX_LIVE=N (diagnostics): installed regions per host

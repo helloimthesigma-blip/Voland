@@ -7229,8 +7229,47 @@ static void readback_all(Raster3d *r, const Gpu_Memory *mem) {
   passes++;
 }
 
+/* Diagnostics: VOLAND_FIND_REPEAT_CB=SLOT logs (once per address) each
+ * constant buffer in SLOT, any stage, that holds REPEAT_CB_ENTRIES vec4s
+ * sharing one non-zero xyz with different w - Tears of the Kingdom's
+ * ability highlights all at one point - with its guest CPU address. */
+#define REPEAT_CB_ENTRIES 6u
+#define REPEAT_CB_LOG_LIMIT 24u
+static int32_t g_find_repeat_cb = -2;
+static void find_repeat_cb(const Raster3d_Bindings *bindings, const Gpu_Memory *mem) {
+  static uint64_t seen[REPEAT_CB_LOG_LIMIT];
+  static uint32_t logged;
+  if (logged >= REPEAT_CB_LOG_LIMIT) return;
+  for (uint32_t g = 0; g < RASTER_BIND_GROUPS; g++) {
+    const uint64_t va = bindings->address[g][g_find_repeat_cb];
+    uint32_t w[REPEAT_CB_ENTRIES * 4u];
+    if (!va || bindings->size[g][g_find_repeat_cb] < sizeof(w) || !mem->read(mem->user, va, w, sizeof(w))) continue;
+    bool repeat = (w[0] | w[1] | w[2]) != 0u, differs = false;
+    for (uint32_t k = 1; k < REPEAT_CB_ENTRIES && repeat; k++) {
+      repeat = w[4u * k] == w[0] && w[4u * k + 1u] == w[1] && w[4u * k + 2u] == w[2];
+      differs = differs || w[4u * k + 3u] != w[3];
+    }
+    if (!repeat || !differs) continue;
+    bool known = false;
+    for (uint32_t i = 0; i < logged; i++) known = known || seen[i] == va;
+    if (known) continue;
+    seen[logged++] = va;
+    uint64_t cpu = 0;
+    if (!mem->translate || !mem->translate(mem->user, va, &cpu)) cpu = 0;
+    float f[4];
+    memcpy(f, w, sizeof(f));
+    log_info("[gpu] repeat cb%d (stage %u) at gpu %llx cpu %llx: %.3f %.3f %.3f w %.4f", g_find_repeat_cb, g,
+             (unsigned long long)va, (unsigned long long)cpu, (double)f[0], (double)f[1], (double)f[2], (double)f[3]);
+  }
+}
+
 void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
                    const Raster3d_Draw *draw) {
+  if (g_find_repeat_cb == -2) {
+    const char *v = getenv("VOLAND_FIND_REPEAT_CB");
+    g_find_repeat_cb = v && (uint32_t)atoi(v) < SM_CBUF_SLOTS ? atoi(v) : -1;
+  }
+  if (g_find_repeat_cb >= 0) find_repeat_cb(bindings, mem);
   if (!r || !r->ready || !draw->count || frame_skips(r, frame_target(regs, 0))) return;
   if (g_readback_all < 0) {
     const char *v = getenv("VOLAND_READBACK_ALL");
