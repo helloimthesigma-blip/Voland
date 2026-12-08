@@ -150,6 +150,10 @@ uint32_t jit_helper_simd(Jit_State *state, uint32_t insn);
  * exact arm) from instructions with no fast path. */
 void jit_note_fast_path(uint32_t insn);
 
+/* VOLAND_JIT_SKIP (jit.c): true when `pc` lies in a range the JIT must
+ * leave to the interpreter - no region starts or includes a block there. */
+bool jit_skipped(uint64_t pc);
+
 /* ------------------------------------------------------------------ */
 /* Compiler (jit_compile.c).                                           */
 /* ------------------------------------------------------------------ */

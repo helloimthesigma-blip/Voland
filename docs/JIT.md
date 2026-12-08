@@ -948,6 +948,19 @@ the same period), not specification guarantees.
   reference honest: the predecoded interpreter against the
   one-instruction decoder, and the interpreter against real ARM64
   hardware where the host is arm64.
+- **Bisecting a suspected miscompile in a game** (environment; in the
+  browser `?env=`, several joined with ';'):
+  - `VOLAND_JIT_HELPER=mask:value[,mask:value...]`: A64 instructions with
+    `(insn & mask) == value` are not translated. The interpreter runs each
+    through `$helper`; a matching branch or system instruction ends its
+    block and is interpreted there. Interpreting a whole class (all loads
+    and stores, all data processing) can be too slow to reach gameplay;
+    split it into its encoding groups.
+  - `VOLAND_JIT_SKIP=lo-hi[,lo-hi...]`: no region starts at, or includes a
+    block at, a PC whose offset from the code region's base (the first
+    module) lies in [lo, hi). Large ranges run at interpreter speed.
+  - The web-jit diff tests pass with branch, SIMD, load/store and data
+    processing classes forced through the helper (2026-12-08).
 - **Whole-game check.** Run the same title with `--backend interpreter`
   and `--backend jit` in the same Node build (`voland-cli-node`, below)
   for the same number of slices. Virtual time, SVC count and the final

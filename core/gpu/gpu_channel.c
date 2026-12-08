@@ -690,6 +690,21 @@ static void host_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t subchan
 #define M3D_REPORT_ZPASS_PIXEL_CNT64 0x15u
 #define M3D_ZPASS_STEP 0x10000u        /* "samples" per report: any visible amount */
 #define M3D_TIMESTAMP_STEP 1000u       /* ns per report */
+/* Diagnostics: VOLAND_ZPASS_STEP=N reports N samples per query instead
+ * (0: everything tested is hidden); VOLAND_LOG_ZPASS=N logs the first N
+ * sample-count reports. */
+#define M3D_ZPASS_LOG_DEFAULT 0u
+static int64_t g_zpass_step = -1;
+static uint32_t g_zpass_log_left;
+static uint64_t zpass_step(void) {
+  if (g_zpass_step < 0) {
+    const char *v = getenv("VOLAND_ZPASS_STEP");
+    g_zpass_step = v ? (int64_t)strtoull(v, NULL, 0) : (int64_t)M3D_ZPASS_STEP;
+    const char *l = getenv("VOLAND_LOG_ZPASS");
+    g_zpass_log_left = l ? (uint32_t)strtoul(l, NULL, 0) : M3D_ZPASS_LOG_DEFAULT;
+  }
+  return (uint64_t)g_zpass_step;
+}
 static void report_semaphore(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t operation) {
   const uint32_t op = operation & M3D_REPORT_OPERATION_MASK;
   if (op != M3D_REPORT_RELEASE && op != M3D_REPORT_COUNTER) return;
@@ -700,8 +715,14 @@ static void report_semaphore(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t op
   if (op == M3D_REPORT_COUNTER) {
     const uint32_t type = M3D_REPORT_TYPE(operation);
     if (type == M3D_REPORT_ZPASS_PIXEL_CNT || type == M3D_REPORT_ZPASS_PIXEL_CNT64) {
-      ch->zpass_samples += M3D_ZPASS_STEP;
+      ch->zpass_samples += zpass_step();
       memcpy(release, &ch->zpass_samples, sizeof(ch->zpass_samples));
+      if (g_zpass_log_left) {
+        g_zpass_log_left--;
+        log_info("[gpu] zpass report type 0x%x at %llx (%s) = %llu", type,
+                 (unsigned long long)addr40(ch->engine3d[M3D_REPORT_SEMAPHORE_A], ch->engine3d[M3D_REPORT_SEMAPHORE_B]),
+                 (operation & M3D_REPORT_ONE_WORD) ? "one word" : "four words", (unsigned long long)ch->zpass_samples);
+      }
     }
   }
   ch->report_time += M3D_TIMESTAMP_STEP;

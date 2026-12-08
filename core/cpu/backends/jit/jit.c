@@ -233,6 +233,41 @@ static uint16_t g_shared_hits[JIT_HIT_COUNTERS];
 
 void jit_set_hot_threshold(uint32_t executions) { g_hot_threshold = executions ? executions : 1u; }
 
+/* VOLAND_JIT_SKIP=lo-hi[,lo-hi...] (diagnostics; ?env= in the browser):
+ * regions whose entry PC, as an offset from the code region's base (the
+ * first module), lies in any [lo, hi) range are never compiled,
+ * so the interpreter runs them - bisecting a miscompile by guest address
+ * (with JIT_MAX_REGION_BLOCKS=1 and JIT_SMALL_CALLEE_INSNS=0 a region
+ * holds only its own block, so the ranges are exact). */
+#define JIT_SKIP_RANGES 16u
+static uint64_t g_hot_base, g_hot_size; /* the code region (below); size 0: off */
+static uint64_t g_skip[JIT_SKIP_RANGES][2];
+static uint32_t g_skip_count;
+
+static void read_skip_ranges(const char *v) {
+  g_skip_count = 0;
+  while (v && *v && g_skip_count < JIT_SKIP_RANGES) {
+    char *end;
+    const uint64_t lo = strtoull(v, &end, 0);
+    if (*end != '-') break;
+    const uint64_t hi = strtoull(end + 1, &end, 0);
+    g_skip[g_skip_count][0] = lo;
+    g_skip[g_skip_count][1] = hi;
+    g_skip_count++;
+    v = *end == ',' ? end + 1 : NULL;
+  }
+}
+
+bool jit_skipped(uint64_t pc) {
+  if (!g_skip_count) return false;
+  /* Offsets from the code region (jit_hot_set_code: the first module's
+   * base), as guest modules load at a different address every boot. */
+  const uint64_t at = pc - g_hot_base;
+  for (uint32_t k = 0; k < g_skip_count; k++)
+    if (at >= g_skip[k][0] && at < g_skip[k][1]) return true;
+  return false;
+}
+
 /* Hot code across sessions (jit_hot_*, docs/JIT.md): an open-addressed
  * set of the region entries compiled, each a byte offset into the code
  * region plus one (0 = empty), JIT_HOT_IMPORTED while an offset from an
@@ -246,7 +281,6 @@ void jit_set_hot_threshold(uint32_t executions) { g_hot_threshold = executions ?
 #define JIT_HOT_HASH 0x9E3779B1u
 static uint32_t g_hot[JIT_HOT_SLOTS];
 static uint32_t g_hot_used, g_hot_waiting;
-static uint64_t g_hot_base, g_hot_size; /* size 0: off */
 
 /* The key for `pc`, 0 when it is outside the code region. */
 static uint32_t hot_key(uint64_t pc) {
@@ -1374,8 +1408,9 @@ static CPU_ExitReason jit_run(CPU_State *state, uint64_t cycle_budget) {
       const bool multicore = cpu_multicore();
       uint16_t *hits = multicore ? &g_shared_hits[slot] : &t->hits[slot];
       const uint32_t count = multicore ? (uint32_t)__atomic_add_fetch(hits, 1u, __ATOMIC_RELAXED) : ++*hits;
-      if (count >= g_hot_threshold ||
-          (multicore && __atomic_load_n(&g_compiled_somewhere[slot], __ATOMIC_RELAXED) == pc) || hot_take(pc)) {
+      if ((count >= g_hot_threshold ||
+           (multicore && __atomic_load_n(&g_compiled_somewhere[slot], __ATOMIC_RELAXED) == pc) || hot_take(pc)) &&
+          !jit_skipped(pc)) {
         if (multicore) __atomic_store_n(hits, 0, __ATOMIC_RELAXED);
         else *hits = 0;
         compile(t, s, pc, generation);
@@ -1412,6 +1447,8 @@ static void jit_request_stop(CPU_State *state) {
 static void read_jit_environment(void) {
   /* VOLAND_JIT_THRESHOLD=N (diagnostics; ?env= in the browser): the hot
    * threshold, as voland-cli's --jit-threshold. */
+  const char *skip = getenv("VOLAND_JIT_SKIP");
+  if (skip) read_skip_ranges(skip);
   const char *threshold = getenv("VOLAND_JIT_THRESHOLD");
   if (threshold) jit_set_hot_threshold((uint32_t)strtoul(threshold, NULL, 0));
   /* VOLAND_JIT_MAX_LIVE=N (diagnostics): installed regions per host

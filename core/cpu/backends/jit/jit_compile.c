@@ -810,6 +810,7 @@ static bool small_callee(const Ctx *c, uint64_t target) { return small_function(
 static bool add_block(Ctx *c, uint64_t pc) {
   if (pc & 3u) return false;
   if (find_block(c, pc) >= 0) return true;
+  if (jit_skipped(pc)) return false;
   if (c->block_count >= c->max_blocks) return false;
   if (region_page(c, pc & ~(uint64_t)VMM_PAGE_OFFSET_MASK) < 0) return false;
   c->blocks[c->block_count].pc = pc;
@@ -6925,6 +6926,39 @@ static void size_region_done(uint32_t module_bytes) {
            100.0 - 100.0 * (double)insn_bytes / (double)g_size_module_bytes);
 }
 
+/* VOLAND_JIT_HELPER=mask:value[,mask:value...] (diagnostics; ?env= in the
+ * browser): A64 instructions with (insn & mask) == value are not
+ * translated - the interpreter runs each through $helper - bisecting a
+ * miscompile by encoding. A matching branch or system instruction (op0
+ * 101x) ends its block instead and the interpreter runs it from there
+ * ($helper only resumes at the next instruction). */
+#define JIT_HELPER_PATTERNS 16u
+#define A64_BRANCH_GROUP_MASK 0x1C000000u
+#define A64_BRANCH_GROUP 0x14000000u
+static uint32_t g_helper_patterns[JIT_HELPER_PATTERNS][2];
+static int32_t g_helper_count = -1;
+static Outcome helper_forced(uint32_t insn) {
+  if (g_helper_count < 0) {
+    int32_t n = 0;
+    const char *v = getenv("VOLAND_JIT_HELPER");
+    while (v && *v && n < (int32_t)JIT_HELPER_PATTERNS) {
+      char *end;
+      const uint32_t mask = (uint32_t)strtoul(v, &end, 0);
+      if (*end != ':') break;
+      const uint32_t value = (uint32_t)strtoul(end + 1, &end, 0);
+      g_helper_patterns[n][0] = mask;
+      g_helper_patterns[n][1] = value;
+      n++;
+      v = *end == ',' ? end + 1 : NULL;
+    }
+    g_helper_count = n;
+  }
+  for (int32_t k = 0; k < g_helper_count; k++)
+    if ((insn & g_helper_patterns[k][0]) == g_helper_patterns[k][1])
+      return (insn & A64_BRANCH_GROUP_MASK) == A64_BRANCH_GROUP ? OUTCOME_END_HELPER : OUTCOME_HELPER;
+  return OUTCOME_NEXT;
+}
+
 /* Region block `b`'s instructions; returns how many. */
 static uint32_t compile_block_code(Ctx *c, uint32_t b) {
   const uint64_t start = c->blocks[b].pc;
@@ -6953,7 +6987,8 @@ static uint32_t compile_block_code(Ctx *c, uint32_t b) {
     const uint64_t used = c->used, written = c->written;
     const uint32_t depth = c->depth, blocks = c->block_count;
     const Fp_Cache fp = c->fp;
-    Outcome outcome = compile_instruction(c, c->insn);
+    Outcome outcome = c->a32 ? OUTCOME_NEXT : helper_forced(c->insn);
+    if (outcome == OUTCOME_NEXT) outcome = compile_instruction(c, c->insn);
     if (outcome == OUTCOME_HELPER || outcome == OUTCOME_END_HELPER) {
       /* Throw away anything a decoder emitted before giving up. */
       c->b->length = mark;

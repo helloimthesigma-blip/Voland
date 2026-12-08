@@ -654,3 +654,39 @@ atomics, CPU-side gpu_write, transform feedback (register 0x1D1 never
 set), compute dispatches (the buffer is never GPU-owned), stale CPU depth,
 and the skipped vertex-store draw (vs 40edc30, rasterizer off). Then a
 probe listing every storing pixel program on 144/160/80/96-wide targets.
+
+## 6. Tears of the Kingdom's Ultrahand finds no target (2026-12-08, open)
+
+Ultrahand opens (wheel, green screen tint, "A Grab" guide), but pressing A
+on a freshly Autobuilt fan device makes Link raise his hand and fizzle
+(a green ring around him): the game's search found nothing. No candidate
+is ever highlighted. Fuse, shield, bow, throw, glide and spin work.
+
+Ruled out, each with a full run reaching the device:
+- the JIT: single-block regions, `JIT_LOCAL_REGS=0`, `JIT_NO_TLB=1`, and
+  every A64 class through the interpreter in turn (`VOLAND_JIT_HELPER`,
+  docs/JIT.md). An interpreter-only run seemed to show the highlight, but
+  its green device was rain lighting: compare shots at the same game time
+  and weather.
+- occlusion queries: TOTK issues ZPASS64 reports in begin/end pairs;
+  reporting every query hidden (`VOLAND_ZPASS_STEP=0`) changes nothing,
+  nor does the default "all visible".
+- stale render targets: `VOLAND_READBACK_ALL=0x400000` writes every GPU
+  target up to 4 MiB (colour and Z32F) back to guest memory each frame
+  (~130 a frame, 6 fps); still no target. Targets over 4 MiB were not
+  covered (the readback buffer's size).
+- dropped pixel-shader stores, stores-only draws' GPU mirrors, compute on
+  the CPU (`?gpucompute=0`), serial cores, report counter payloads.
+
+Also seen in Ultrahand mode only: a flat red rectangle near the reticle
+(an additive red light quad, replay shader 11271). It looks like a light
+volume, not a selection mask.
+
+Next: try a known grabbable stock object (a loose crate or a dropped
+weapon) to tell "no targets at all" from "Autobuild devices only".
+
+Diagnostics (environment, `?env=` in the browser; ';' joins several):
+- `VOLAND_ZPASS_STEP=N`: samples each ZPASS report adds (default 0x10000;
+  0 = every query hidden). `VOLAND_LOG_ZPASS=N` logs the first N reports.
+- `VOLAND_READBACK_ALL=BYTES`: once a frame, every GPU target of at most
+  BYTES drawn since is read back into guest memory. Slow.

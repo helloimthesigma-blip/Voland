@@ -4401,10 +4401,12 @@ static void gpu_surface_upload_range(Raster3d *r, Raster3d_Gpu_Surface *s, const
 /* Save states: a surface's texels exist only on the GPU while it is
  * current (guest memory never sees GPU drawing). A depth target only in
  * Z16, whose GPU texels (depth16unorm) are the guest's bytes. */
+static int64_t g_readback_all = -1; /* VOLAND_READBACK_ALL (raster3d_draw) */
+static bool g_readback_all_due;
 static bool gpu_surface_writes_back(const Raster3d_Gpu_Surface *s) {
   bool direct = false;
   if (!s->in_use || s->stale || !s->cpu_address) return false;
-  if (s->depth) direct = s->gpu_format == GPU_FMT_DEPTH16;
+  if (s->depth) direct = s->gpu_format == GPU_FMT_DEPTH16 || (g_readback_all > 0 && s->gpu_format == GPU_FMT_DEPTH32F);
   else (void)gpu_color_format(s->format, &direct);
   return direct && (uint64_t)s->width * s->height * s->bytes_per_pixel <= RASTER_MAX_SURFACE_BYTES;
 }
@@ -7098,6 +7100,7 @@ static void gpu_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, 
 bool raster3d_gpu_present(Raster3d *r, uint64_t cpu_address, uint32_t width, uint32_t height, const int32_t crop[4],
                           uint32_t flags) {
   if (!r || !r->gpu) return false;
+  g_readback_all_due = true;
   Raster3d_Gpu_Surface *s = NULL;
   for (uint32_t i = 0; i < RASTER_GPU_SURFACES && !s; i++) {
     Raster3d_Gpu_Surface *c = &r->gpu_surfaces[i];
@@ -7189,9 +7192,51 @@ bool raster3d_gpu_copy(Raster3d *r, const Gpu_Memory *mem, const Raster3d_Surfac
 static Draw_Context g_draw_context; /* large (vertex windows); one draw at a time */
 #define SKIP_LOG_PROGRAMS 64u /* skipped draws: the pixel programs logged */
 
+/* Diagnostics: VOLAND_READBACK_ALL=BYTES reads every GPU target of at
+ * most BYTES drawn since back into guest memory once a frame (the first
+ * draw after a present), for a guest CPU that reads a render target
+ * directly. Slow. Logs the first READBACK_ALL_LOG_LIMIT surfaces read. */
+#define READBACK_ALL_LOG_LIMIT 40u
+#define READBACK_ALL_PASS_LOG_LIMIT 5u
+#define READBACK_ALL_PASS_LOG_EVERY 500u
+static void readback_all(Raster3d *r, const Gpu_Memory *mem) {
+  static uint32_t logged, passes;
+  uint32_t used = 0, fresh = 0, small = 0, read = 0;
+  g_readback_all_due = false;
+  for (uint32_t i = 0; i < r->gpu_surface_end; i++) {
+    const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
+    const uint64_t bytes = (uint64_t)s->width * s->height * s->bytes_per_pixel;
+    if (!s->in_use || !s->cpu_address) continue;
+    used++;
+    if (s->read_back == s->written) continue;
+    fresh++;
+    if (bytes > (uint64_t)g_readback_all) continue;
+    small++;
+    const uint64_t before = r->gpu_stats.readbacks;
+    raster3d_gpu_read_back(r, mem, s->address, s->guest_bytes);
+    if (r->gpu_stats.readbacks == before) continue;
+    read++;
+    textures_invalidate(r, s->address, s->guest_bytes);
+    if (logged < READBACK_ALL_LOG_LIMIT) {
+      logged++;
+      log_info("[gpu] readback-all: %s %ux%u format 0x%x at gpu %llx (cpu %llx)", s->depth ? "depth" : "colour",
+               s->width, s->height, s->format, (unsigned long long)s->address, (unsigned long long)s->cpu_address);
+    }
+  }
+  if (passes < READBACK_ALL_PASS_LOG_LIMIT || passes % READBACK_ALL_PASS_LOG_EVERY == 0)
+    log_info("[gpu] readback-all pass %u: %u surfaces, %u drawn since read, %u small enough, %u read (%llu failures)",
+             passes, used, fresh, small, read, (unsigned long long)r->gpu_stats.readback_failures);
+  passes++;
+}
+
 void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
                    const Raster3d_Draw *draw) {
   if (!r || !r->ready || !draw->count || frame_skips(r, frame_target(regs, 0))) return;
+  if (g_readback_all < 0) {
+    const char *v = getenv("VOLAND_READBACK_ALL");
+    g_readback_all = v ? (int64_t)strtoull(v, NULL, 0) : 0;
+  }
+  if (g_readback_all && g_readback_all_due && r->gpu) readback_all(r, mem);
   if (!(regs[REG_RASTER_ENABLE] & 1u) && regs[REG_RASTER_ENABLE] != 0) return;
   r->stats.draws++;
   r->surface_view_count = 0; /* no worker holds last draw's views */
