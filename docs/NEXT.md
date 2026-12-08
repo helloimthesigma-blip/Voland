@@ -775,6 +775,20 @@ How the light is masked, from the replay's shaders and records:
   and the tile list is wrong, or f should be 0. Ties to the Ultrahand
   targeting: the light looks like the game's highlight of the object it
   thinks is targeted.
+- r10 traced (PATCH_TAG on the fixed build's recording, the light is
+  program 10811 there): r10 = sat(cb1[0] - (1 - B)^3) with cb1[0] = 1.2
+  and B the blue channel of a 640x360 rgba8 buffer (10529, sampled at
+  the pixel). B is 1.0 on every pixel of the screen. The tiled
+  half-resolution pass 10541 writes it (10537 writes the same target,
+  0 there). Its other channels look like ambient occlusion (R) and depth
+  (A). In 10541, c4.z = sat(r6 * (1 - r5) + r4), with r6 and r4 offset
+  by cb9 words 185 and 184, and inputs from shadow-map samples (its t8).
+  So B looks like a shadow or visibility term, and 1 ("unshadowed") is
+  not obviously wrong. Stopped here: without a hardware reference the
+  rest is guesswork. To tell which assignment writes a value:
+  PATCH_TAG (replay tool) puts "dbg_tag = N.0;" before each occurrence
+  of a text.
+
 
 Next: find where the highlight light's position and scissor come from
 (the guest writes cb14 at the CPU address the detector logs; watch it

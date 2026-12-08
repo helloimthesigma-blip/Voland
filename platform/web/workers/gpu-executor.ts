@@ -1405,14 +1405,20 @@ export class GpuExecutor {
      * pairs) in one program - by id, or each whose text contains `contains` - e.g. to output intermediate
      * registers. */
     const patch = (globalThis as {
-      PATCH_SHADER?: { id?: number; ids?: readonly number[]; contains?: string; find: string; replace: string };
+      PATCH_SHADER?: {
+        id?: number; ids?: readonly number[]; contains?: string; find: string; replace: string; tag?: string;
+      };
     }).PATCH_SHADER;
     const text = this.shaderCode(v, payload);
     const patched = patch !== undefined &&
       (patch.id === id || (patch.ids?.includes(id) ?? false) || (!!patch.contains && text.includes(patch.contains)));
+    /* `tag` (PATCH_TAG): every occurrence of that text gets "dbg_tag = N.0; " in front, N counting from 1 -
+     * which of several assignments last ran (declare dbg_tag through a find/replace). */
+    let tags = 0;
+    const tagged = patched && patch.tag ? text.split(patch.tag).reduce((c, part) => `${c}dbg_tag = ${++tags}.0; ${patch.tag}${part}`) : text;
     const finds = patched ? patch.find.split("|||") : [];
     const replaces = patch?.replace.split("|||") ?? [];
-    const code = finds.reduce((c, f, k) => c.replace(f, replaces[k] ?? ""), text);
+    const code = finds.reduce((c, f, k) => c.replace(f, replaces[k] ?? ""), tagged);
     if (patched && patch.contains) this.host.log("warn", `[gpu] shader ${id} patched (?patchshader)`);
     if ((globalThis as { PRINT_SHADER?: number }).PRINT_SHADER === id) console.log(`shader ${id}:\n${code}`);
     const hash = wgslHash(code);
