@@ -5974,6 +5974,8 @@ static uint32_t gpu_shader_for(Raster3d *r, const Sm_Program *program, const Wgs
  * in WGSL - the same as the program never reading it. */
 
 static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *probe);
+static bool gpu_static_probe_append(const Sm_Program *program, const Sm_Env *env, bool vertex, bool partial, Gpu_Probe *probe);
+static int g_static_probe_extra = -1; /* VOLAND_STATIC_PROBE_EXTRA=0: the shaded probe alone (A/B) */
 
 static bool gpu_prepare(Raster_State *rs, const Screen_Vertex *at, const Vertex *provoking, bool front) {
   Draw_Context *ctx = rs->ctx;
@@ -6000,15 +6002,29 @@ static bool gpu_prepare(Raster_State *rs, const Screen_Vertex *at, const Vertex 
   env.user = &probe;
   (void)sm_run(ctx->ps, &env, t);
   ctx->r->gpu_stats.probe_runs++;
+  /* The one pixel shaded above reaches only its own branches' texture
+   * instructions; the others' handles come from the constant buffer
+   * (all but TEX.B), or they would read (0, 0, 0, 1) on the GPU (32 of
+   * the 40 in Tears of the Kingdom's tiled-light programs). The shaded
+   * ones come first, so they keep their bindings if more than
+   * WGSL_MAX_TEXTURES are wanted. */
+  if (g_static_probe_extra < 0) {
+    const char *v = getenv("VOLAND_STATIC_PROBE_EXTRA");
+    g_static_probe_extra = v && v[0] == '0' ? 0 : 1;
+  }
+  if (g_static_probe_extra) (void)gpu_static_probe_append(ctx->ps, &ctx->env[1], false, true, &probe);
   return gpu_prepare_textures(rs, &probe);
 }
 
 /* Without TEX.B every texture instruction's handle is a word of the
  * texture constant buffer at an index the instruction names: the probe
  * needs no shading, and covers instructions on every path. Appends the
- * program's texture instructions to `probe`; false with TEX.B. */
-static bool gpu_static_probe_append(const Sm_Program *program, const Sm_Env *env, bool vertex, Gpu_Probe *probe) {
-  if (program->uses_bindless_textures) return false;
+ * program's texture instructions to `probe`; false with TEX.B, unless
+ * `partial`: then every instruction but TEX.B (its handle is a register)
+ * and TMML (binds nothing). */
+static bool gpu_static_probe_append(const Sm_Program *program, const Sm_Env *env, bool vertex, bool partial,
+                                    Gpu_Probe *probe) {
+  if (program->uses_bindless_textures && !partial) return false;
   const uint32_t slot = env->texture_cbuf_slot;
   const bool listed = sm_texture_pcs_complete(program);
   const uint32_t n = listed ? program->texture_pc_count : program->word_count;
@@ -6016,6 +6032,7 @@ static bool gpu_static_probe_append(const Sm_Program *program, const Sm_Env *env
     const uint32_t pc = listed ? program->texture_pcs[k] : k;
     const Sm_Insn *in = &program->insns[pc];
     if (!sm_is_texture_op(in->op)) continue;
+    if (partial && (in->op == SM_OP_TEX_B || in->op == SM_OP_TMML)) continue;
     const uint32_t offset = (uint32_t)((in->raw >> 36) & 0x1fffu) * 4u;
     uint32_t handle = 0;
     if (slot < SM_CBUF_SLOTS && env->cbuf[slot] && offset + 4u <= env->cbuf_size[slot])
@@ -6030,7 +6047,7 @@ static bool gpu_static_probe_append(const Sm_Program *program, const Sm_Env *env
 
 static bool gpu_static_probe(const Draw_Context *ctx, Gpu_Probe *probe) {
   probe->count = 0;
-  return gpu_static_probe_append(ctx->ps, &ctx->env[1], false, probe);
+  return gpu_static_probe_append(ctx->ps, &ctx->env[1], false, false, probe);
 }
 
 /* Whether the GPU vertex stage's program samples textures (its handles
@@ -6193,7 +6210,7 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
   const bool vs_textures = g->vs_mode && vs_samples_textures(ctx->vs);
   if (vs_textures) {
     wgsl_clear_bindings(&g->vs_desc, ctx->vs);
-    (void)gpu_static_probe_append(ctx->vs, &ctx->env[0], true, &combined);
+    (void)gpu_static_probe_append(ctx->vs, &ctx->env[0], true, false, &combined);
   }
   const Gpu_Probe *probe = &combined;
   /* One binding per distinct handle. */
@@ -8044,7 +8061,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   /* Textures: one binding per distinct handle, as a draw's. */
   static Gpu_Probe probe;
   probe.count = 0;
-  (void)gpu_static_probe_append(program, env, false, &probe);
+  (void)gpu_static_probe_append(program, env, false, false, &probe);
   wgsl_clear_bindings(&desc, program);
   desc.texture_count = 0;
   desc.hw_sample_mask = 0;

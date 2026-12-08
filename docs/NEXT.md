@@ -756,9 +756,25 @@ How the light is masked, from the replay's shaders and records:
   left of the crosshair (two control shots). With the 58,848-byte variant
   every record writer stored through GPU mirrors (VOLAND_LOG_PS_STORES
   confirmed about 30 programs), and the box was still there. So the dropped
-  stores alone do not explain it. Next suspects: the tile pass's vertex
-  stage reading the guest copy rather than the mirror, or a wrong light
-  bounds/position (cb3 words 20-23, cb14).
+  stores alone do not explain it.
+- Inside the light (PATCH_SHADER on the red light's pixel program,
+  traced on its rg11b10 target): the box pixels are 15 units from the
+  light (light 5.75 from the camera). The radius (cb13 word 52) is 3.
+  But the attenuation is `1 - sat(dist * mix(1/radius, 1/300, f))`
+  with f = r10 * sat(cb9[20]*2.989 + cb9[21]*cb1[1] + cb9[22]*cb1[2]).
+  Both parts are 1, so the light reaches 300 units and fills every tile
+  the tile pass gives it. The tile list (a few tiles near the light's
+  screen position) is what bounds the box.
+- On the way: 32 of that program's 40 texture instructions read (0, 0,
+  0, 1). Draws whose vertex stage runs on the CPU bound only the
+  textures of the one pixel gpu_prepare shades. Now every non-bindless
+  instruction's constant-buffer handle is bound as well (raster3d.c,
+  gpu_prepare). The box stayed the same with that fix (the f inputs are
+  constants and r10).
+- Open: whether f = 1 is right (an ability-mode setting in cb9 and cb1)
+  and the tile list is wrong, or f should be 0. Ties to the Ultrahand
+  targeting: the light looks like the game's highlight of the object it
+  thinks is targeted.
 
 Next: find where the highlight light's position and scissor come from
 (the guest writes cb14 at the CPU address the detector logs; watch it
