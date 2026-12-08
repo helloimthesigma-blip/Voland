@@ -181,6 +181,7 @@ struct Parallel {
   uint64_t slice_open_ns, slice_done_ns;
   uint64_t core_wake_ns, core_wakes, turnaround_ns, turnarounds;
   uint64_t reported_core_wake_ns, reported_core_wakes, reported_turnaround_ns, reported_turnarounds;
+  uint64_t reported_preemptions, reported_preemptions_deferred; /* Scheduler counters at the last report */
   void (*report_hook)(void);
 
   /* Free-running mode (docs/PARALLEL.md "Free-running mode"). */
@@ -686,6 +687,19 @@ static void report(Parallel *p) {
     p->reported_core_wakes = p->core_wakes;
     p->reported_turnaround_ns = p->turnaround_ns;
     p->reported_turnarounds = p->turnarounds;
+  }
+  {
+    /* Runs stopped for a better woken thread (VOLAND_PREEMPT, free
+     * placement) and preemptions a disabled region deferred. */
+    const uint64_t pre = __atomic_load_n(&p->sched->preemptions, __ATOMIC_RELAXED); /* written under the kernel lock */
+    const uint64_t deferred = __atomic_load_n(&p->sched->preemptions_deferred, __ATOMIC_RELAXED);
+    if (at > 0 && at < (int)sizeof(line)) {
+      at += snprintf(line + at, sizeof(line) - (size_t)at, ", preemptions %llu (deferred %llu)",
+                     (unsigned long long)(pre - p->reported_preemptions),
+                     (unsigned long long)(deferred - p->reported_preemptions_deferred));
+    }
+    p->reported_preemptions = pre;
+    p->reported_preemptions_deferred = deferred;
   }
   log_info("%s", line);
   p->reported_driver_wait_ns = p->driver_wait_ns;
