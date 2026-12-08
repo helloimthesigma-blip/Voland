@@ -724,6 +724,36 @@ Later the same day:
     highlight).
   - A dropped Zonai Fan fizzles the same way.
 
+**The red box, likely cause (2026-12-08 night, replay of the recording).**
+How the light is masked, from the replay's shaders and records:
+
+- The light draws (11271/11274) test depth EQUAL against target 11267,
+  so each lights only the pixels with its own flag value.
+  - 11267 is written per pixel by shader 11270 from the G-buffer's first
+    target (9443): channel 0 x 255, masked by 0xCC (cb3 word 7), stored
+    as depth 0.5 + flags/255 x 0.5.
+  - The six light draws sit at z 0.500, 0.508, 0.516, 0.524, 0.625,
+    0.641 and 0.649, i.e. flag values 0, 4, 8, 12, 64, 72 and 76.
+  - The red light is flag 0's: the unflagged pixels.
+- 11270 runs once per screen tile (vertex program 11269, one instance a
+  tile). Each tile loads a 16-byte record from a global buffer and
+  collapses unless the record overlaps the light's bounds (cb3 words
+  20-23). Those per-tile light-class records are the 58,848-byte buffer
+  the G-buffer pass's pixel programs store to. For scene-sized colour
+  draws those stores are dropped (GPU_COLOUR_STORES_MAX_SIDE), so the
+  tiles test stale records and the light fills a hard-edged rectangle.
+- With every colour draw storing on the GPU
+  (VOLAND_COLOUR_STORES_MAX_SIDE=2048, experiment), the box was gone in
+  the Fan scene, but most weapon icons in the inventory drew black. The
+  icons use the same per-tile records (section 5), so the scene's stores
+  and the icons' must not land in one shared copy.
+
+A fix: store the scene-sized G-buffer draws' records on the GPU, keeping
+the icon passes' records correct. First find out why the icons break
+(order of the passes' mirror updates, or the "reads the guest copy"
+fallback for a vertex stage reading a buffer its pixel stage writes).
+Watch the M1 fault (section 5) when testing.
+
 Next: find where the highlight light's position and scissor come from
 (the guest writes cb14 at the CPU address the detector logs; watch it
 with `VOLAND_WATCH_WORD`), and whether the scissor rectangle we apply
