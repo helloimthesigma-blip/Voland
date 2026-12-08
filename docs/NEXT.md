@@ -700,6 +700,30 @@ Later the same day:
   in the Lookout Landing recording (-254.1, 125.6, -141.0). These may
   be the light's parameters, by design.
 
+- Replay trace (`TRACE_SHAPES`) of the recording: the light draws have
+  no stencil test and a full-screen scissor. Twenty depth-only quads
+  (compare always) first write a separate depth target, and the light
+  depth-tests against it, so the box is the area those quads marked, not
+  a dropped stencil mask. Fuse shows the same box, in blue.
+- The interpreter matches the M1's own execution (a64_diff_test, four
+  new seeds, 20,000 cases a template).
+- Ruled out later (experiments, not committed; each a mini session, same
+  fizzle, same picture as main):
+  - The depth probe (vertex program 794a630, pixel 794cc30, CPU vertices)
+    samples a 1280x720 depth32f target the GPU drew, so it reads a stale
+    guest copy. Reading every GPU target under a CPU-sampled draw texture
+    back first (depth32f included) changed nothing.
+  - That probe's pixel stores are dropped (a 640x360 colour draw): rerun
+    on the CPU as a stores-only pass, nothing (and 6 fps).
+  - About twenty scene-sized material programs store to one 58,848-byte
+    buffer (likely the per-tile light-class records), all dropped. With
+    GPU_COLOUR_STORES_MAX_SIDE raised to 2048 they stored on the GPU: no
+    change, no GPU fault on the mini, 14.8 fps.
+  - No service command fails during the attempt; the "A Grab" prompt and
+    the device's green patches show on main too (they are not a
+    highlight).
+  - A dropped Zonai Fan fizzles the same way.
+
 Next: find where the highlight light's position and scissor come from
 (the guest writes cb14 at the CPU address the detector logs; watch it
 with `VOLAND_WATCH_WORD`), and whether the scissor rectangle we apply
