@@ -1002,7 +1002,7 @@ that way). Now a slice that ends with the count nonzero lets the thread
 run on, first on its core, and sets the flag; a wake does not stop it
 either. tests/guest/preemptoff.s checks it at budgets down to 7 cycles.
 
-**`VOLAND_PREEMPT=1`** (opt-in): on parallel cores a woken thread better
+**`VOLAND_PREEMPT`** (on by default again since 2026-12-08; `=0` turns it off): on parallel cores a woken thread better
 than the one running as its guest core stops that run at once
 (`CPU_Backend.request_stop`, within a block) instead of at the end of the
 slice. TOTK with it and `VOLAND_HOLD_CORE`: 138-174 presents per 100k
@@ -1020,3 +1020,18 @@ the same pre-existing fault (slice ~62k, no input) in both modes. Celeste
 and Silksong first looked starved (332 vs 4031 draws), but repeat runs of
 the old mode land on the same 332: whether a load finishes inside the
 window varies run to run, not by mode.
+
+**Immediate preemption on by default again** (2026-12-08). The October
+crashes predate later multicore fixes (47898f8, a fence drops another
+core's stale translations - TOTK's loader crash; 6739141; 9fc882f), and
+two thread dumps 20 s apart in Gerudo showed why it matters: two
+low-priority threads (prio 53 and 54, pinned to cores 1 and 2) ran 32% of
+the guest cycles, more than any of the prio-44 workers sharing their
+cores, which waited for their runs to end. Mac mini, browser, three cores,
+20-s measures in play, default vs `?env=VOLAND_PREEMPT=1`, alternating:
+TOTK Gerudo 13.18/13.26/13.47 vs 13.97/13.96/13.87 fps, Rito
+15.92/15.77/15.76 vs 16.18/16.17/16.05; Mario Kart 8 race 51.11/51.16 vs
+53.36/52.80 (frame gaps over 50 ms 7/4 vs 3/2); Super Mario Odyssey New
+Donk City 56.02 vs 56.24 (same). No crash in 20 runs with it, 16 of them
+TOTK boots (10 a crash soak, Gerudo and Zora). The `[parallel]` report
+counts them (`preemptions N (deferred M)`): 700-880 a second in Gerudo.

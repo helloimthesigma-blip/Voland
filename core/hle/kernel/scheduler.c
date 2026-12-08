@@ -200,10 +200,10 @@ static bool preempt_on_wake(const Scheduler *sched) {
   static bool on;
   if (!parsed) {
     parsed = 1;
-    /* Opt-in (=1): on by default, Tears of the Kingdom crashed in 2 of 4
-     * browser runs (JIT) vs 0 of 3 without it (docs/PARALLEL.md). */
-    const char *v = getenv("VOLAND_PREEMPT");
-    on = v && strcmp(v, "1") == 0;
+    /* On by default again (=0 turns it off): Tears of the Kingdom's
+     * October crashes with it (docs/PARALLEL.md) predate later multicore
+     * fixes; on, Gerudo and Rito run 2-5% faster, 0 crashes in 16 boots. */
+    on = switch_on("VOLAND_PREEMPT");
   }
   return on && sched->host_cores > 1u;
 }
