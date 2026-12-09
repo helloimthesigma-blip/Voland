@@ -26,6 +26,67 @@
 #define EFFECT_STATE_ENABLED 2u
 #define EFFECT_STATE_DISABLED 4u
 #define EFFECT_TYPE_AUX 2u
+#define EFFECT_TYPE_DELAY 3u
+#define EFFECT_IN_NEW 0x01u
+#define EFFECT_IN_WORKBUFFER 0x08u      /* u64 address, then u64 size */
+#define EFFECT_IN_WORKBUFFER_SIZE 0x10u
+/* Delay parameters, relative to the specific block. Gains and the sample
+ * rate are Q14 fixed point; the times are milliseconds. */
+#define DELAY_INPUTS 0x00u              /* s8[6] */
+#define DELAY_OUTPUTS 0x06u             /* s8[6] */
+#define DELAY_CHANNELS 0x0Eu            /* u16 (0x0C: the maximum) */
+#define DELAY_TIME 0x14u
+#define DELAY_RATE 0x18u
+#define DELAY_IN_GAIN 0x1Cu
+#define DELAY_FEEDBACK 0x20u
+#define DELAY_WET 0x24u
+#define DELAY_DRY 0x28u
+#define DELAY_SPREAD 0x2Cu
+#define DELAY_LOWPASS 0x30u
+#define DELAY_Q14 16384.0f
+#define DELAY_FEEDBACK_SCALE (16056.0f / DELAY_Q14) /* feedback is held a little under the gain given */
+#define DELAY_LOWPASS_SCALE (15564.0f / DELAY_Q14)
+#define DELAY_MS_PER_S 1000.0f
+#define DELAY_CHANNEL_MAPPING_REVISION 11u /* before: 6-channel slots in FL FR BL BR C LFE order */
+#define DELAY_LFE 3u
+#define DELAY_ZERO_CHUNK 0x1000u
+#define EFFECT_TYPE_BIQUAD 6u
+#define CLIP_REPORT_SAMPLES (48000ull * 2ull * 10ull) /* 10 s of stereo */
+#define EFFECT_TYPE_LIMITER 7u
+#define PARAM_STATE_INITIALIZED 0u
+#define PARAM_STATE_UPDATED 2u
+/* Biquad filter effect parameters (relative to the specific block): Q14
+ * coefficients before revision 9, f32 from then on. */
+#define BIQUAD_FX_INPUTS 0x00u
+#define BIQUAD_FX_OUTPUTS 0x06u
+#define BIQUAD_FX_B_Q14 0x0Cu         /* s16[3], then a1 a2 s16[2] at 0x12 */
+#define BIQUAD_FX_A_Q14 0x12u
+#define BIQUAD_FX_CHANNELS_V1 0x16u
+#define BIQUAD_FX_STATE_V1 0x17u
+#define BIQUAD_FX_B_F32 0x10u         /* f32[3], then a1 a2 f32[2] at 0x1C */
+#define BIQUAD_FX_A_F32 0x1Cu
+#define BIQUAD_FX_CHANNELS_V2 0x24u
+#define BIQUAD_FX_STATE_V2 0x25u
+#define BIQUAD_KEEPS_STATE_REVISION 6u /* before: a parameter update clears the history */
+#define Q14_MIN (-32768.0f)
+#define Q14_MAX 32767.0f
+/* Light limiter parameters. Coefficients are the game's one-pole ones;
+ * levels are linear (1.0 = 16-bit full scale). */
+#define LIMITER_INPUTS 0x00u
+#define LIMITER_OUTPUTS 0x06u
+#define LIMITER_CHANNELS 0x0Eu
+#define LIMITER_ATTACK 0x24u
+#define LIMITER_RELEASE 0x28u
+#define LIMITER_THRESHOLD 0x2Cu
+#define LIMITER_IN_GAIN 0x30u
+#define LIMITER_OUT_GAIN 0x34u
+#define LIMITER_LOOKAHEAD 0x38u
+#define LIMITER_LOOKAHEAD_MAX 0x3Cu
+#define LIMITER_STATE 0x40u
+#define LIMITER_STATISTICS 0x41u
+#define LIMITER_STATISTICS_RESET 0x42u
+#define LIMITER_RESULT_MAX 0x10u      /* f32[6] in a 0x90-byte effect output */
+#define LIMITER_RESULT_MIN_GAIN 0x28u /* f32[6] */
 #define EFFECT_IN_SPECIFIC 0x20u        /* the type's parameters */
 #define AUX_SEND_INFO 0x40u             /* in Aux parameters: u64 send ring info address */
 #define AUX_RETURN_INFO 0x50u           /* u64 return ring info address */
@@ -412,10 +473,12 @@ static void render_voice(Audren_Renderer *s, HLE_Context *c, Audren_Voice *v) {
       float x = v->cur[ch] + (v->next[ch] - v->cur[ch]) * v->frac;
       for (uint32_t f = 0; f < AUDREN_VOICE_BIQUADS; f++) {
         if (!v->biquad_enabled[f]) continue;
-        float *z = v->biquad_z[f][ch]; /* transposed direct form II */
+        /* transposed direct form II; the game sends a1, a2 already
+         * negated, so the feedback is added */
+        float *z = v->biquad_z[f][ch];
         const float y = v->biquad_b[f][0] * x + z[0];
-        z[0] = v->biquad_b[f][1] * x - v->biquad_a[f][0] * y + z[1];
-        z[1] = v->biquad_b[f][2] * x - v->biquad_a[f][1] * y;
+        z[0] = v->biquad_b[f][1] * x + v->biquad_a[f][0] * y + z[1];
+        z[1] = v->biquad_b[f][2] * x + v->biquad_a[f][1] * y;
         x = y;
       }
       const float sample = x * v->volume;
@@ -502,17 +565,336 @@ static void aux_frame(Audren_Renderer *s, HLE_Context *c, const Audren_Effect *f
   (void)vmm_write_block(c->vmm, fx->return_info + AUX_DSP_INFO_OFFSET, ret, sizeof(ret));
 }
 
+/* A delay's parameters from its effect entry. Its line length is kept
+ * from when it was set up: a new delay time applies once the game
+ * re-creates the effect, as on the console. */
+static void parse_delay(Audren_Effect *fx, const uint8_t *entry, const uint8_t *q, uint32_t revision) {
+  uint32_t channels = (uint32_t)q[DELAY_CHANNELS] | ((uint32_t)q[DELAY_CHANNELS + 1u] << 8);
+  if (channels != 1u && channels != 2u && channels != 4u && channels != 6u) channels = 0;
+  fx->channels = channels;
+  memset(fx->inputs, 0, sizeof(fx->inputs));
+  memset(fx->outputs, 0, sizeof(fx->outputs));
+  memcpy(fx->inputs, q + DELAY_INPUTS, AUDREN_DELAY_CHANNELS);
+  memcpy(fx->outputs, q + DELAY_OUTPUTS, AUDREN_DELAY_CHANNELS);
+  if (channels == 6u && revision < DELAY_CHANNEL_MAPPING_REVISION) {
+    /* game order FL FR BL BR C LFE -> FL FR C LFE BL BR */
+    for (uint32_t k = 2; k < 4; k++) {
+      int8_t t = fx->inputs[k];
+      fx->inputs[k] = fx->inputs[k + 2u];
+      fx->inputs[k + 2u] = t;
+      t = fx->outputs[k];
+      fx->outputs[k] = fx->outputs[k + 2u];
+      fx->outputs[k + 2u] = t;
+    }
+  }
+  fx->delay_time_ms = rd32(q + DELAY_TIME);
+  fx->delay_rate = (float)(int32_t)rd32(q + DELAY_RATE) / DELAY_Q14;
+  fx->delay_in_gain = (float)(int32_t)rd32(q + DELAY_IN_GAIN) / DELAY_Q14;
+  fx->delay_feedback = (float)(int32_t)rd32(q + DELAY_FEEDBACK) / DELAY_Q14;
+  fx->delay_wet = (float)(int32_t)rd32(q + DELAY_WET) / DELAY_Q14;
+  fx->delay_dry = (float)(int32_t)rd32(q + DELAY_DRY) / DELAY_Q14;
+  fx->delay_spread = (float)(int32_t)rd32(q + DELAY_SPREAD) / DELAY_Q14;
+  fx->delay_lowpass_amount = (float)(int32_t)rd32(q + DELAY_LOWPASS) / DELAY_Q14;
+  const uint64_t workbuffer = rd64(entry + EFFECT_IN_WORKBUFFER);
+  if (entry[EFFECT_IN_NEW] || workbuffer != fx->workbuffer) fx->needs_init = true;
+  fx->workbuffer = workbuffer;
+  fx->workbuffer_size = rd64(entry + EFFECT_IN_WORKBUFFER_SIZE);
+}
+
+/* Sizes and clears a delay's lines in its work buffer. */
+static bool delay_init(HLE_Context *c, Audren_Effect *fx) {
+  uint64_t length = (uint64_t)((float)fx->delay_time_ms * fx->delay_rate / DELAY_MS_PER_S);
+  if (length == 0) length = 1;
+  const uint64_t fits = fx->workbuffer_size / (sizeof(float) * fx->channels);
+  if (length > fits) length = fits;
+  if (!fx->workbuffer || length == 0) return false;
+  static const uint8_t zero[DELAY_ZERO_CHUNK];
+  for (uint64_t done = 0, total = length * sizeof(float) * fx->channels; done < total;) {
+    const uint64_t k = total - done < sizeof(zero) ? total - done : sizeof(zero);
+    if (!error_is_ok(vmm_write_block(c->vmm, fx->workbuffer + done, zero, (size_t)k))) return false;
+    done += k;
+  }
+  fx->line_length = (uint32_t)length;
+  fx->line_pos = 0;
+  memset(fx->delay_lowpass, 0, sizeof(fx->delay_lowpass));
+  fx->needs_init = false;
+  return true;
+}
+
+/* One delay frame. Per channel c and sample, with D the line's output
+ * (the line input `length` samples ago):
+ *   line_c <- lowpass(in_gain * x_c + sum_j M[j][c] * D_j)
+ *   y_c     = dry * x_c + wet * D_c
+ * M feeds each channel back into itself (feedback * (1 - spread)) and
+ * into its neighbours (feedback * spread, halved with 4 or 6 channels);
+ * LFE (6 channels, slot 3) feeds only itself, at the plain feedback.
+ * The lines are worked in chunks no longer than the delay, so a chunk's
+ * reads never see its own writes. */
+static void delay_frame(Audren_Renderer *s, HLE_Context *c, Audren_Effect *fx, const Audren_Mix *mix, uint32_t n) {
+  const uint32_t C = fx->channels;
+  float *y[AUDREN_DELAY_CHANNELS];
+  float x[AUDREN_DELAY_CHANNELS][AUDREN_FRAME_SAMPLES];
+  for (uint32_t ch = 0; ch < C; ch++) {
+    const uint32_t from = mix->buffer_offset + (uint32_t)(uint8_t)fx->inputs[ch];
+    const uint32_t to = mix->buffer_offset + (uint32_t)(uint8_t)fx->outputs[ch];
+    if (from >= AUDREN_MAX_MIX_BUFFERS || to >= AUDREN_MAX_MIX_BUFFERS) return;
+    memcpy(x[ch], s->mix_buffers[from], sizeof(float) * n);
+    y[ch] = s->mix_buffers[to];
+  }
+  const float fb = fx->delay_feedback * DELAY_FEEDBACK_SCALE;
+  const float self = fb * (1.0f - fx->delay_spread);
+  const float cross = fb * (C >= 4u ? fx->delay_spread * 0.5f : fx->delay_spread);
+  /* m[j][k]: how much of line j's output feeds line k */
+  float m[AUDREN_DELAY_CHANNELS][AUDREN_DELAY_CHANNELS];
+  memset(m, 0, sizeof(m));
+  if (C == 1u) {
+    m[0][0] = fb;
+  } else {
+    for (uint32_t k = 0; k < C; k++) m[k][k] = self;
+    static const uint8_t pairs2[][2] = {{0, 1}};
+    static const uint8_t pairs4[][2] = {{0, 1}, {0, 2}, {1, 3}, {2, 3}};
+    static const uint8_t pairs6[][2] = {{0, 2}, {0, 4}, {1, 2}, {1, 5}, {4, 5}};
+    const uint8_t(*pairs)[2] = C == 2u ? pairs2 : (C == 4u ? pairs4 : pairs6);
+    const uint32_t count = C == 2u ? 1u : (C == 4u ? 4u : 5u);
+    for (uint32_t i = 0; i < count; i++) m[pairs[i][0]][pairs[i][1]] = m[pairs[i][1]][pairs[i][0]] = cross;
+    if (C == 6u) m[DELAY_LFE][DELAY_LFE] = fx->delay_feedback;
+  }
+  const float lp_fb = fx->delay_lowpass_amount * DELAY_LOWPASS_SCALE, lp_in = 1.0f - lp_fb;
+  const uint32_t len = fx->line_length;
+  float line[AUDREN_DELAY_CHANNELS][AUDREN_FRAME_SAMPLES];
+  for (uint32_t done = 0; done < n;) {
+    uint32_t k = n - done;
+    if (k > len) k = len;
+    if (k > len - fx->line_pos) k = len - fx->line_pos;
+    for (uint32_t ch = 0; ch < C; ch++) {
+      const uint64_t at = fx->workbuffer + 4ull * ((uint64_t)ch * len + fx->line_pos);
+      if (!error_is_ok(vmm_read_block(c->vmm, at, line[ch], 4u * k))) memset(line[ch], 0, 4u * k);
+    }
+    for (uint32_t i = 0; i < k; i++) {
+      float d[AUDREN_DELAY_CHANNELS];
+      for (uint32_t ch = 0; ch < C; ch++) d[ch] = line[ch][i];
+      for (uint32_t ch = 0; ch < C; ch++) {
+        float in = fx->delay_in_gain * x[ch][done + i];
+        for (uint32_t j = 0; j < C; j++) in += d[j] * m[j][ch];
+        fx->delay_lowpass[ch] = in * lp_in + fx->delay_lowpass[ch] * lp_fb;
+        line[ch][i] = fx->delay_lowpass[ch];
+        y[ch][done + i] = fx->delay_dry * x[ch][done + i] + fx->delay_wet * d[ch];
+      }
+    }
+    for (uint32_t ch = 0; ch < C; ch++)
+      (void)vmm_write_block(c->vmm, fx->workbuffer + 4ull * ((uint64_t)ch * len + fx->line_pos), line[ch], 4u * k);
+    fx->line_pos = (fx->line_pos + k) % len;
+    done += k;
+  }
+}
+
+/* One biquad sample, transposed direct form II, with the feedback
+ * coefficients as the game gives them (already negated, so added). */
+static inline float biquad_step(const float b[3], const float a[2], float z[2], float x) {
+  const float y = b[0] * x + z[0];
+  z[0] = b[1] * x + a[0] * y + z[1];
+  z[1] = b[2] * x + a[1] * y;
+  return y;
+}
+
+/* Q14 as the console holds a float coefficient: scaled, clamped, cut. */
+static float q14_of(float f) {
+  float q = f * BIQUAD_Q14_ONE;
+  q = q < Q14_MIN ? Q14_MIN : (q > Q14_MAX ? Q14_MAX : q);
+  return truncf(q) / BIQUAD_Q14_ONE;
+}
+
+static void parse_biquad_effect(Audren_Effect *fx, const uint8_t *q, uint32_t revision) {
+  const bool v2 = revision >= REVISION_EFFECT_OUT_V2;
+  const int8_t channels = (int8_t)q[v2 ? BIQUAD_FX_CHANNELS_V2 : BIQUAD_FX_CHANNELS_V1];
+  const uint8_t state = q[v2 ? BIQUAD_FX_STATE_V2 : BIQUAD_FX_STATE_V1];
+  fx->channels = channels > 0 ? (uint32_t)channels : 0u;
+  if (fx->channels > AUDREN_DELAY_CHANNELS) fx->channels = AUDREN_DELAY_CHANNELS;
+  fx->biquad_active = fx->channels && state <= PARAM_STATE_UPDATED;
+  memset(fx->inputs, 0, sizeof(fx->inputs));
+  memset(fx->outputs, 0, sizeof(fx->outputs));
+  memcpy(fx->inputs, q + BIQUAD_FX_INPUTS, AUDREN_DELAY_CHANNELS);
+  memcpy(fx->outputs, q + BIQUAD_FX_OUTPUTS, AUDREN_DELAY_CHANNELS);
+  for (uint32_t k = 0; k < 3u; k++) {
+    float f;
+    if (v2) {
+      memcpy(&f, q + BIQUAD_FX_B_F32 + 4u * k, 4);
+      fx->biquad_b[k] = q14_of(f);
+    } else {
+      fx->biquad_b[k] = (float)(int16_t)(q[BIQUAD_FX_B_Q14 + 2u * k] | (q[BIQUAD_FX_B_Q14 + 1u + 2u * k] << 8)) / BIQUAD_Q14_ONE;
+    }
+  }
+  for (uint32_t k = 0; k < 2u; k++) {
+    float f;
+    if (v2) {
+      memcpy(&f, q + BIQUAD_FX_A_F32 + 4u * k, 4);
+      fx->biquad_a[k] = q14_of(f);
+    } else {
+      fx->biquad_a[k] = (float)(int16_t)(q[BIQUAD_FX_A_Q14 + 2u * k] | (q[BIQUAD_FX_A_Q14 + 1u + 2u * k] << 8)) / BIQUAD_Q14_ONE;
+    }
+  }
+  if (state == PARAM_STATE_INITIALIZED || (state == PARAM_STATE_UPDATED - 1u && revision < BIQUAD_KEEPS_STATE_REVISION))
+    memset(fx->biquad_z, 0, sizeof(fx->biquad_z));
+}
+
+static void biquad_effect_frame(Audren_Renderer *s, Audren_Effect *fx, const Audren_Mix *mix, uint32_t n) {
+  for (uint32_t ch = 0; ch < fx->channels; ch++) {
+    const uint32_t from = mix->buffer_offset + (uint32_t)(uint8_t)fx->inputs[ch];
+    const uint32_t to = mix->buffer_offset + (uint32_t)(uint8_t)fx->outputs[ch];
+    if (from >= AUDREN_MAX_MIX_BUFFERS || to >= AUDREN_MAX_MIX_BUFFERS) continue;
+    for (uint32_t i = 0; i < n; i++)
+      s->mix_buffers[to][i] = biquad_step(fx->biquad_b, fx->biquad_a, fx->biquad_z[ch], s->mix_buffers[from][i]);
+  }
+}
+
+static void parse_limiter(Audren_Effect *fx, const uint8_t *entry, const uint8_t *q) {
+  uint32_t channels = (uint32_t)q[LIMITER_CHANNELS] | ((uint32_t)q[LIMITER_CHANNELS + 1u] << 8);
+  if (channels != 1u && channels != 2u && channels != 4u && channels != 6u) channels = 0;
+  fx->channels = channels;
+  memset(fx->inputs, 0, sizeof(fx->inputs));
+  memset(fx->outputs, 0, sizeof(fx->outputs));
+  memcpy(fx->inputs, q + LIMITER_INPUTS, AUDREN_DELAY_CHANNELS);
+  memcpy(fx->outputs, q + LIMITER_OUTPUTS, AUDREN_DELAY_CHANNELS);
+  memcpy(&fx->limiter_attack, q + LIMITER_ATTACK, 4);
+  memcpy(&fx->limiter_release, q + LIMITER_RELEASE, 4);
+  memcpy(&fx->limiter_threshold, q + LIMITER_THRESHOLD, 4);
+  memcpy(&fx->limiter_in_gain, q + LIMITER_IN_GAIN, 4);
+  memcpy(&fx->limiter_out_gain, q + LIMITER_OUT_GAIN, 4);
+  const int32_t lookahead = (int32_t)rd32(q + LIMITER_LOOKAHEAD);
+  const int32_t lookahead_max = (int32_t)rd32(q + LIMITER_LOOKAHEAD_MAX);
+  fx->limiter_statistics = q[LIMITER_STATISTICS] != 0;
+  fx->limiter_statistics_reset = q[LIMITER_STATISTICS_RESET] != 0;
+  const uint64_t workbuffer = rd64(entry + EFFECT_IN_WORKBUFFER);
+  if (entry[EFFECT_IN_NEW] || workbuffer != fx->workbuffer || q[LIMITER_STATE] == PARAM_STATE_INITIALIZED) {
+    if (entry[EFFECT_IN_NEW] || workbuffer != fx->workbuffer) fx->needs_init = true;
+    if (entry[EFFECT_IN_NEW])
+      for (uint32_t ch = 0; ch < AUDREN_DELAY_CHANNELS; ch++) {
+        fx->limiter_max_sample[ch] = 0.0f;
+        fx->limiter_min_gain[ch] = 1.0f;
+      }
+  }
+  if (fx->needs_init) {
+    fx->limiter_lookahead = lookahead > 0 ? (uint32_t)lookahead : 0u;
+    fx->limiter_lookahead_max = lookahead_max > 0 ? (uint32_t)lookahead_max : 0u;
+  }
+  fx->workbuffer = workbuffer;
+  fx->workbuffer_size = rd64(entry + EFFECT_IN_WORKBUFFER_SIZE);
+}
+
+/* Clears a limiter's lookahead lines and its envelope and gain. */
+static bool limiter_init(HLE_Context *c, Audren_Effect *fx) {
+  uint64_t length = fx->limiter_lookahead;
+  const uint64_t fits = fx->workbuffer_size / (sizeof(float) * fx->channels);
+  if (length > fits) length = fits;
+  static const uint8_t zero[DELAY_ZERO_CHUNK];
+  for (uint64_t done = 0, total = length * sizeof(float) * fx->channels; fx->workbuffer && done < total;) {
+    const uint64_t k = total - done < sizeof(zero) ? total - done : sizeof(zero);
+    if (!error_is_ok(vmm_write_block(c->vmm, fx->workbuffer + done, zero, (size_t)k))) return false;
+    done += k;
+  }
+  fx->line_length = fx->workbuffer ? (uint32_t)length : 0u;
+  fx->line_pos = 0;
+  for (uint32_t ch = 0; ch < AUDREN_DELAY_CHANNELS; ch++) {
+    fx->limiter_average[ch] = 0.0f;
+    fx->limiter_gain[ch] = 1.0f;
+  }
+  fx->needs_init = false;
+  return true;
+}
+
+/* One limiter frame. Per channel, s = input x in-gain:
+ *   envelope  avg  += (|s| - avg) x (attack if |s| > avg else release)
+ *   target    g_t   = threshold / avg above the threshold, else 1
+ *   gain      g    += (g_t - g) x (attack if g_t < g else release)
+ *   output    y     = s delayed by the lookahead x g x out-gain
+ * (the gain of now on the sample of `lookahead` ago: it is turned down
+ * before a peak arrives). The console works this in Q15 with an
+ * approximate reciprocal; this is the float of it. */
+static void limiter_frame(Audren_Renderer *s, HLE_Context *c, Audren_Effect *fx, const Audren_Mix *mix, uint32_t n) {
+  const uint32_t C = fx->channels, len = fx->line_length;
+  if (fx->limiter_statistics_reset && fx->limiter_statistics)
+    for (uint32_t ch = 0; ch < C; ch++) {
+      fx->limiter_max_sample[ch] = 0.0f;
+      fx->limiter_min_gain[ch] = 1.0f;
+    }
+  fx->limiter_statistics_reset = false;
+  for (uint32_t ch = 0; ch < C; ch++) {
+    const uint32_t from = mix->buffer_offset + (uint32_t)(uint8_t)fx->inputs[ch];
+    const uint32_t to = mix->buffer_offset + (uint32_t)(uint8_t)fx->outputs[ch];
+    if (from >= AUDREN_MAX_MIX_BUFFERS || to >= AUDREN_MAX_MIX_BUFFERS) continue;
+    const float *x = s->mix_buffers[from];
+    float *y = s->mix_buffers[to];
+    float avg = fx->limiter_average[ch], gain = fx->limiter_gain[ch];
+    float peak = fx->limiter_max_sample[ch], least = fx->limiter_min_gain[ch];
+    float line[AUDREN_FRAME_SAMPLES];
+    uint32_t pos = fx->line_pos;
+    for (uint32_t done = 0; done < n;) {
+      uint32_t k = n - done;
+      if (len) {
+        if (k > len) k = len;
+        if (k > len - pos) k = len - pos;
+        const uint64_t at = fx->workbuffer + 4ull * ((uint64_t)ch * len + pos);
+        if (!error_is_ok(vmm_read_block(c->vmm, at, line, 4u * k))) memset(line, 0, 4u * k);
+      }
+      for (uint32_t i = 0; i < k; i++) {
+        const float sample = x[done + i] * fx->limiter_in_gain;
+        const float level = fabsf(sample);
+        avg += (level - avg) * (level > avg ? fx->limiter_attack : fx->limiter_release);
+        const float target = avg > fx->limiter_threshold ? fx->limiter_threshold / avg : 1.0f;
+        gain += (target - gain) * (target < gain ? fx->limiter_attack : fx->limiter_release);
+        float delayed = sample;
+        if (len) {
+          delayed = line[i];
+          line[i] = sample;
+        }
+        y[done + i] = delayed * gain * fx->limiter_out_gain;
+        if (level > peak) peak = level;
+        if (gain < least) least = gain;
+      }
+      if (len) {
+        (void)vmm_write_block(c->vmm, fx->workbuffer + 4ull * ((uint64_t)ch * len + pos), line, 4u * k);
+        pos = (pos + k) % len;
+      }
+      done += k;
+    }
+    fx->limiter_average[ch] = avg;
+    fx->limiter_gain[ch] = gain;
+    if (fx->limiter_statistics) {
+      fx->limiter_max_sample[ch] = peak;
+      fx->limiter_min_gain[ch] = least;
+    }
+  }
+  if (len) fx->line_pos = (fx->line_pos + n) % len;
+}
+
 /* A mix's effects, in their process order, once its inputs are all in. A
- * disabled Aux passes its inputs through (to other outputs, if any). */
+ * disabled Aux, delay, filter or limiter passes its inputs through (to
+ * other outputs, if any). */
 static void apply_effects(Audren_Renderer *s, HLE_Context *c, const Audren_Mix *mix, uint32_t n) {
   for (int32_t order = 0; order < (int32_t)AUDREN_MAX_EFFECTS; order++) {
     bool any = false;
     for (uint32_t i = 0; i < s->effect_count && i < AUDREN_MAX_EFFECTS; i++) {
-      const Audren_Effect *fx = &s->effects[i];
-      if (fx->order != order || fx->mix_id != mix->mix_id || fx->type != EFFECT_TYPE_AUX) continue;
+      Audren_Effect *fx = &s->effects[i];
+      if (fx->order != order || fx->mix_id != mix->mix_id) continue;
+      if (fx->type != EFFECT_TYPE_AUX && fx->type != EFFECT_TYPE_DELAY && fx->type != EFFECT_TYPE_BIQUAD &&
+          fx->type != EFFECT_TYPE_LIMITER)
+        continue;
+      if (fx->type == EFFECT_TYPE_BIQUAD && !fx->biquad_active) continue;
       any = true;
-      if (fx->enabled) {
+      if (fx->enabled && fx->type == EFFECT_TYPE_AUX) {
         aux_frame(s, c, fx, mix, n);
+        continue;
+      }
+      if (fx->enabled && fx->type == EFFECT_TYPE_DELAY && fx->channels && (!fx->needs_init || delay_init(c, fx))) {
+        delay_frame(s, c, fx, mix, n);
+        continue;
+      }
+      if (fx->enabled && fx->type == EFFECT_TYPE_BIQUAD) {
+        biquad_effect_frame(s, fx, mix, n);
+        continue;
+      }
+      if (fx->enabled && fx->type == EFFECT_TYPE_LIMITER && fx->channels && (!fx->needs_init || limiter_init(c, fx))) {
+        limiter_frame(s, c, fx, mix, n);
         continue;
       }
       for (uint32_t ch = 0; ch < fx->channels; ch++) {
@@ -633,7 +1015,19 @@ void audren_update(Audren_State *s, HLE_Context *c, uint64_t now_ticks) {
   }
   for (uint64_t f = 0; f < due; f++) {
     float *frame = s->device_mix[f];
-    for (uint32_t i = 0; i < AUDREN_FRAME_SAMPLES * 2u; i++) frame[i] = frame[i] > 1.0f ? 1.0f : (frame[i] < -1.0f ? -1.0f : frame[i]);
+    for (uint32_t i = 0; i < AUDREN_FRAME_SAMPLES * 2u; i++) {
+      if (frame[i] > 1.0f || frame[i] < -1.0f) s->clip_window_clipped++;
+      frame[i] = frame[i] > 1.0f ? 1.0f : (frame[i] < -1.0f ? -1.0f : frame[i]);
+    }
+    s->clip_window_samples += AUDREN_FRAME_SAMPLES * 2u;
+    /* A game mixes under full scale: steady clipping is a filter or
+     * effect gone wrong here. Reported per 10 s of output that clipped. */
+    if (s->clip_window_samples >= CLIP_REPORT_SAMPLES) {
+      if (s->clip_window_clipped)
+        log_info("[audren] clipped %llu of %llu output samples in the last 10 s", (unsigned long long)s->clip_window_clipped,
+                 (unsigned long long)s->clip_window_samples);
+      s->clip_window_samples = s->clip_window_clipped = 0;
+    }
     audio_ring_mix(AUDIO_RING_STREAM_RENDERER, frame, AUDREN_FRAME_SAMPLES);
   }
 }
@@ -705,7 +1099,9 @@ static void note_features(Audren_Renderer *s, uint32_t seen) {
   for (uint32_t t = 0; t < FEATURE_EFFECT_TYPES; t++)
     if (fresh & (1u << t))
       log_info("[audren] game uses effect: %s (type %u)%s", k_effects[t] ? k_effects[t] : "unknown", t,
-               t == EFFECT_TYPE_AUX ? "" : " - not applied");
+               t == EFFECT_TYPE_AUX || t == EFFECT_TYPE_DELAY || t == EFFECT_TYPE_BIQUAD || t == EFFECT_TYPE_LIMITER
+                   ? ""
+                   : " - not applied");
   if (fresh & FEATURE_VOICE_BIQUAD) log_info("[audren] game uses voice biquad filters");
   if (fresh & FEATURE_VOICE_SPLITTER) log_info("[audren] game sends voices through splitters");
   if (fresh & FEATURE_SPLITTER_UNROUTED) log_info("[audren] a splitter voice has no usable destination - unheard");
@@ -952,6 +1348,15 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
       fx->enabled = enabled;
       fx->mix_id = rd32(in + e + EFFECT_IN_MIX);
       fx->order = (int32_t)rd32(in + e + EFFECT_IN_ORDER);
+      if (fx->type == EFFECT_TYPE_DELAY) parse_delay(fx, in + e, q, revision_number(revision));
+      if (fx->type == EFFECT_TYPE_BIQUAD) parse_biquad_effect(fx, q, revision_number(revision));
+      if (fx->type == EFFECT_TYPE_LIMITER) parse_limiter(fx, in + e, q);
+      if (fx->type == EFFECT_TYPE_LIMITER && effect_out_bytes == EFFECT_OUT_BYTES_V2) {
+        for (uint32_t ch = 0; ch < AUDREN_DELAY_CHANNELS; ch++) {
+          memcpy(out + o + LIMITER_RESULT_MAX + 4u * ch, &fx->limiter_max_sample[ch], 4);
+          memcpy(out + o + LIMITER_RESULT_MIN_GAIN + 4u * ch, &fx->limiter_min_gain[ch], 4);
+        }
+      }
       if (fx->type == EFFECT_TYPE_AUX) {
         memcpy(fx->inputs, q + AUX_INPUTS, sizeof(fx->inputs));
         memcpy(fx->outputs, q + AUX_OUTPUTS, sizeof(fx->outputs));

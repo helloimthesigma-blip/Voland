@@ -1519,6 +1519,9 @@ delay / I3DL2 reverb / biquad-filter / light-limiter effects in some.
 Applied now:
 - *Voice biquads:* the two per-voice filters (Q14 coefficients) run in
   series on each channel after sample-rate conversion, before the volume.
+  The game sends a1 and a2 already negated, so the feedback is added
+  (y = b0 x + b1 x1 + b2 x2 + a1 y1 + a2 y2); the first version subtracted
+  them, turning a game's low-pass into something else.
 - *Splitters:* a voice with no destination mix of its own (0x7FFFFFFF)
   sends channel c to its splitter's destinations c, c + channels, ...;
   each destination is a mix and 24 volumes, ramped from last frame's
@@ -1536,9 +1539,32 @@ Applied now:
 - *Revisions:* the tag is "REV" + ('0' + n), so 10 is "REV:" and 11
   "REV;" - these used to read as revision 0. From revision 8 the update
   reports render info, from 9 each effect's output entry is 0x90 bytes.
-Not yet applied (dry signal passes): delay, reverb, I3DL2 reverb, the
-biquad-filter effect, the light limiter; volumes of a voice's own mix still
-change at frame edges without a ramp.
+- *Delay:* per channel, the line takes the low-passed sum of in-gain x
+  input and the lines' outputs through a feedback matrix (each channel
+  into itself at feedback x (1 - spread), into its neighbours at feedback
+  x spread, halved for 4 / 6 channels; feedback held at 0.98 of the gain
+  given, low-pass at 0.95 of the amount); the output is dry x input + wet
+  x the line's output. The lines (f32) live in the effect's own work
+  buffer in guest memory, so they cost no host memory and persist with
+  the game's. Before revision 11, 6-channel slots arrive in FL FR BL BR C
+  LFE order and are reordered. Float, not the console's Q14 arithmetic.
+- *Biquad filter effect:* the same filter on each of its channels, Q14
+  coefficients before revision 9 and f32 from then (taken through Q14, as
+  the console does). History clears when the parameters say Initialized
+  (and on Updating before revision 6). No usable channels: no effect at
+  all, not even a copy.
+- *Light limiter:* per channel an envelope (attack when rising, release
+  when falling, the game's one-pole coefficients), a gain heading for
+  threshold / envelope above the threshold, and the input delayed by the
+  lookahead before that gain and the output gain; the lookahead lines in
+  the work buffer like the delay's. From revision 9 its output entry
+  carries per-channel statistics (peak input, least gain). Float, where
+  the console uses Q15 and an approximate reciprocal.
+- *Clipping report:* `[audren] clipped N of M output samples in the last
+  10 s`, for windows where the device mix went past full scale - steady
+  clipping means a filter or effect here is wrong.
+Not yet applied (dry signal passes): reverb and I3DL2 reverb; volumes of a
+voice's own mix still change at frame edges without a ramp.
 
 **Two system producers, one mix (2026-12-09).** The audio renderer (audren)
 and the audio-out session (audout) both play on hardware at once - a game

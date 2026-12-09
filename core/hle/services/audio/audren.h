@@ -54,6 +54,7 @@
 #define AUDREN_SPLITTER_DESTS_PER_INFO 64u
 #define AUDREN_NO_SPLITTER 0xFFFFFFFFu
 #define AUDREN_MAX_EFFECTS 64u
+#define AUDREN_DELAY_CHANNELS 6u
 
 /* Splitters (§14): a voice with no destination mix of its own sends each
  * channel to a list of destinations, each a mix and its 24 volumes;
@@ -80,6 +81,32 @@ typedef struct Audren_Effect {
   uint32_t ring_samples;  /* each ring's capacity */
   uint64_t send_info;     /* 0x40-byte CPU half, 0x40-byte DSP half, then the ring */
   uint64_t return_info;
+  /* Delay: its lines live in the game's work buffer for the effect (f32,
+   * one line after another); the rest of its state here. */
+  uint64_t workbuffer;
+  uint64_t workbuffer_size;
+  bool needs_init;        /* new: lines cleared and sized at its next enabled frame */
+  uint32_t line_length;   /* samples */
+  uint32_t line_pos;
+  float delay_lowpass[AUDREN_DELAY_CHANNELS];
+  float delay_in_gain, delay_feedback, delay_wet, delay_dry, delay_spread, delay_lowpass_amount;
+  uint32_t delay_time_ms;
+  float delay_rate;       /* Hz */
+  /* Biquad filter: one filter, the same on every channel. */
+  bool biquad_active;     /* channels and a usable parameter state */
+  float biquad_b[3];
+  float biquad_a[2];      /* as the game gives them: added, already negated */
+  float biquad_z[AUDREN_DELAY_CHANNELS][2];
+  /* Light limiter: lookahead lines in the work buffer like the delay's. */
+  float limiter_attack, limiter_release, limiter_threshold, limiter_in_gain, limiter_out_gain;
+  uint32_t limiter_lookahead;     /* samples of delay */
+  uint32_t limiter_lookahead_max;
+  bool limiter_statistics;
+  bool limiter_statistics_reset;
+  float limiter_average[AUDREN_DELAY_CHANNELS];
+  float limiter_gain[AUDREN_DELAY_CHANNELS];
+  float limiter_max_sample[AUDREN_DELAY_CHANNELS];  /* statistics (revision 9 on) */
+  float limiter_min_gain[AUDREN_DELAY_CHANNELS];
 } Audren_Effect;
 
 typedef struct Audren_Splitter {
@@ -201,6 +228,8 @@ typedef struct Audren_State {
   Kernel_Event *device_event;
   Audren_Renderer renderers[AUDREN_MAX_RENDERERS];
   float device_mix[AUDREN_MAX_FRAMES_PER_UPDATE][AUDREN_FRAME_SAMPLES * 2u]; /* the renderers' device frames, summed */
+  uint64_t clip_window_samples; /* diagnostics: samples sent, and of them clipped, since the last report */
+  uint64_t clip_window_clipped;
   uint8_t in_buffer[AUDREN_IO_BYTES]; /* RequestUpdate's buffers (one update at a time) */
   uint8_t out_buffer[AUDREN_IO_BYTES];
 } Audren_State;
