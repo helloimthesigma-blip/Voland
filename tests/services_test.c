@@ -712,6 +712,7 @@ static void test_set_apm_am(void) {
 
 /* audren:u with libnx's REV4 update layout: one mono PCM16 voice into the
  * final mix (left x1.0, right x0.5) and a stereo device sink. */
+static void put16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void putf(uint8_t *p, float v) { memcpy(p, &v, 4); }
 static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
@@ -1602,7 +1603,16 @@ static void test_web_applet_closes(void) {
 
 /* unmixed: the voice names a mix the renderer does not have (a splitter's);
  * it is not heard but still plays, and reports its buffer consumed. */
-static void test_audren(bool unmixed) {
+/* filtered: voice biquad 0 halves the signal (b0 0.5) and biquad 1 adds
+ * half its last output (a1 -0.5), two filters in series (§14). */
+enum { AUDREN_PLAIN, AUDREN_UNMIXED, AUDREN_FILTERED, AUDREN_SPLIT, AUDREN_AUX };
+
+/* aux: one Aux effect on the final mix over both buffers. The device hears
+ * the game's return ring (pre-filled 0.5 / 0.25), the send ring gets the
+ * dry samples at 16-bit scale, and both DSP offsets move two frames on. */
+static void test_audren(int mode) {
+  const bool unmixed = mode == AUDREN_UNMIXED, filtered = mode == AUDREN_FILTERED, split = mode == AUDREN_SPLIT;
+  const bool aux = mode == AUDREN_AUX;
   const uint32_t manager = service("audren:u");
   /* AudioRendererParameter {48000, 240, mix buffers 2, submixes 0, voices 2,
    * sinks 1, effects 0, ..., revision @0x30} + pad + work size + aruid. */
@@ -1613,6 +1623,7 @@ static void test_audren(bool unmixed) {
   put32(param + 0x08, 2);
   put32(param + 0x10, 2);
   put32(param + 0x14, 1);
+  put32(param + 0x18, aux ? 1u : 0u);
   put32(param + 0x30, 0x34564552u); /* REV4 */
   Test_Ipc_Reply r = call(manager, 1, param, 0x34, NULL);
   CHECK(test_le64(r.data) >= 0x10000u && (test_le64(r.data) & 0xFFFu) == 0);
@@ -1622,18 +1633,25 @@ static void test_audren(bool unmixed) {
   r = call(renderer, 1, NULL, 0, NULL);
   CHECK(test_le32(r.data) == 240);
 
-  enum { MEMPOOLS = 8, VOICES = 2, FRAMES = 480 };
-  static uint8_t in[0x40 + 0x10 + MEMPOOLS * 0x20 + VOICES * 0x70 + VOICES * 0x170 + 0x930 + 0x140 + 0x10];
+  /* split: the voice has no mix of its own and goes through splitter 0's
+   * one destination (id 1: final mix, volumes 0.25 / 0.5) - the section's layout
+   * as Tears of the Kingdom sends it: 0x20 header, info 0x1C + 4 per id,
+   * destinations 0x70. */
+  enum { MEMPOOLS = 8, VOICES = 2, FRAMES = 480, SPLIT_BYTES = 0x20 + 0x20 + 0x70, EFFECT_BYTES = 0xC0, RING = 1440 };
+  static uint8_t in[0x40 + 0x10 + MEMPOOLS * 0x20 + VOICES * 0x70 + VOICES * 0x170 + EFFECT_BYTES + SPLIT_BYTES + 0x930 + 0x140 + 0x10];
+  const uint32_t used = (uint32_t)sizeof(in) - (split ? 0u : (uint32_t)SPLIT_BYTES) - (aux ? 0u : (uint32_t)EFFECT_BYTES);
   memset(in, 0, sizeof(in));
   put32(in + 0x00, 0x34564552u);
   put32(in + 0x04, 0x10);
   put32(in + 0x08, MEMPOOLS * 0x20);
   put32(in + 0x0C, VOICES * 0x170);
   put32(in + 0x10, VOICES * 0x70);
+  put32(in + 0x14, aux ? EFFECT_BYTES : 0u);
   put32(in + 0x18, 0x930);
   put32(in + 0x1C, 0x140);
   put32(in + 0x20, 0x10);
-  put32(in + 0x3C, sizeof(in));
+  put32(in + 0x24, split ? SPLIT_BYTES : 0u);
+  put32(in + 0x3C, used);
   uint8_t *p = in + 0x40 + 0x10;
   put32(p + 0x10, 4); /* mempool 0: RequestAttach */
   p += MEMPOOLS * 0x20;
@@ -1655,15 +1673,65 @@ static void test_audren(bool unmixed) {
   putf(voice + 0x1C, 1.0f);
   putf(voice + 0x20, 1.0f);
   put32(voice + 0x3C, 1);   /* one wave buffer at head 0 */
-  put32(voice + 0x58, unmixed ? 9u : 0u); /* final mix, or none */
+  put32(voice + 0x58, split ? 0x7FFFFFFFu : unmixed ? 9u : 0u); /* final mix, none, or a splitter's */
+  put32(voice + 0x5C, split ? 0u : 0xFFFFFFFFu);
   put64(voice + 0x60, SCRATCH(0x20000));
   put64(voice + 0x68, FRAMES * 2u);
   put32(voice + 0x70, 0);
   put32(voice + 0x74, FRAMES);
   put32(voice + 0x140, 0);  /* channel resource 0 */
+  if (filtered) {
+    voice[0x24] = 1;
+    put16(voice + 0x26, 8192);              /* b0 0.5 (Q14) */
+    voice[0x24 + 0x0C] = 1;
+    put16(voice + 0x24 + 0x0C + 2, 16384);  /* b0 1.0 */
+    put16(voice + 0x24 + 0x0C + 8, (uint16_t)-8192); /* a1 -0.5 */
+  }
   /* voice 1: unused and all zero - its id reads 0, as in Hollow Knight's
    * movie renderer, and must not stop voice 0 */
   p += VOICES * 0x170;
+  if (aux) {
+    p[0x00] = 2;  /* Aux */
+    p[0x01] = 1;  /* new */
+    p[0x02] = 1;  /* enabled */
+    put32(p + 0x04, 0);  /* final mix */
+    put32(p + 0x18, 0);  /* process order */
+    uint8_t *q = p + 0x20;
+    q[0x00] = 0;
+    q[0x01] = 1;  /* inputs: buffers 0, 1 */
+    q[0x18] = 0;
+    q[0x19] = 1;  /* outputs: the same */
+    put32(q + 0x30, 2);
+    put32(q + 0x38, RING);
+    put64(q + 0x40, SCRATCH(0x22000));
+    put64(q + 0x50, SCRATCH(0x24000));
+    static int32_t ret_ring[RING];
+    for (int i = 0; i < RING; i++) ret_ring[i] = (i / 240) % 2 ? 8192 : 16384; /* ch0 blocks 0.5, ch1 0.25 */
+    static const uint8_t zero_infos[0x80];
+    CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x22000), zero_infos, sizeof(zero_infos)));
+    CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x24000), zero_infos, sizeof(zero_infos)));
+    CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x24000) + 0x80, ret_ring, sizeof(ret_ring)));
+    p += EFFECT_BYTES;
+  }
+  if (split) {
+    put32(p + 0x00, 0x48444E53u); /* SNDH */
+    put32(p + 0x04, 1);
+    put32(p + 0x08, 1);
+    uint8_t *info = p + 0x20;
+    put32(info + 0x00, 0x49444E53u); /* SNDI */
+    put32(info + 0x04, 0);
+    put32(info + 0x08, 48000);
+    put32(info + 0x0C, 1);
+    put32(info + 0x10, 1);           /* destination 1 (the pad after it reads 0) */
+    uint8_t *dest = info + 0x20;
+    put32(dest + 0x00, 0x44444E53u); /* SNDD */
+    put32(dest + 0x04, 1);
+    putf(dest + 0x08, 0.25f);
+    putf(dest + 0x0C, 0.5f);
+    put32(dest + 0x68, 0);           /* final mix */
+    dest[0x6C] = 1;
+    p += SPLIT_BYTES;
+  }
   putf(p + 0x00, 1.0f);
   put32(p + 0x04, 48000);
   put32(p + 0x08, 2);
@@ -1705,8 +1773,29 @@ static void test_audren(bool unmixed) {
   audio_ring_mix_flush(AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_RENDERER));
   static float ring[FRAMES * 2];
   CHECK(audio_ring_drain(ring, FRAMES) == FRAMES);
-  if (unmixed) CHECK(ring[2 * 100] == 0.0f && ring[2 * 100 + 1] == 0.0f);
-  else CHECK(ring[2 * 100] == 5000.0f / 32768.0f && ring[2 * 100 + 1] == 2500.0f / 32768.0f);
+  if (unmixed) {
+    CHECK(ring[2 * 100] == 0.0f && ring[2 * 100 + 1] == 0.0f);
+  } else if (aux) {
+    CHECK(ring[2 * 100] == 0.5f && ring[2 * 100 + 1] == 0.25f && ring[2 * 300] == 0.5f);
+    int32_t sent[2];
+    CHECK_OK(vmm_read_block(g_emu.vmm, SCRATCH(0x22000) + 0x80 + 4u * 100u, &sent[0], 4));       /* ch0, frame 1 */
+    CHECK_OK(vmm_read_block(g_emu.vmm, SCRATCH(0x22000) + 0x80 + 4u * (240u + 100u), &sent[1], 4)); /* ch1 */
+    CHECK(sent[0] == 5000 && sent[1] == 2500);
+    CHECK(rd32(SCRATCH(0x22000) + 0x44) == 960 && rd32(SCRATCH(0x24000) + 0x40) == 960);
+  } else if (split) {
+    CHECK(ring[2 * 100] == 5000.0f / 32768.0f * 0.25f && ring[2 * 100 + 1] == 5000.0f / 32768.0f * 0.5f);
+  } else if (filtered) {
+    float z = 0.0f, y = 0.0f; /* the reference: the same float steps */
+    for (int n = 0; n <= 100; n++) {
+      const float x = 0.5f * ((float)pcm[n] / 32768.0f);
+      y = 1.0f * x + z;
+      z = 0.0f * x - (-0.5f) * y + 0.0f;
+    }
+    CHECK(ring[2 * 100] == y && ring[2 * 100 + 1] == y * 0.5f);
+    CHECK(y > 5000.0f / 32768.0f * 0.5f); /* the feedback is there */
+  } else {
+    CHECK(ring[2 * 100] == 5000.0f / 32768.0f && ring[2 * 100 + 1] == 2500.0f / 32768.0f);
+  }
 
   /* The next update reports the buffer consumed and 480 samples played. */
   voice[0x08] = 0;
@@ -1722,7 +1811,8 @@ static void test_audren(bool unmixed) {
    * dirty mix, then the sinks - the final mix from the first update stays,
    * and the sink after the short section still parses. */
   static uint8_t dirty[sizeof(in) - 0x930 + 0x20];
-  const uint32_t mixes_at = 0x40 + 0x10 + MEMPOOLS * 0x20 + VOICES * 0x70 + VOICES * 0x170;
+  const uint32_t mixes_at = 0x40 + 0x10 + MEMPOOLS * 0x20 + VOICES * 0x70 + VOICES * 0x170 + (split ? SPLIT_BYTES : 0u) +
+                            (aux ? EFFECT_BYTES : 0u);
   memcpy(dirty, in, mixes_at);
   memset(dirty + mixes_at, 0, 0x20);
   memcpy(dirty + mixes_at + 0x20, in + mixes_at + 0x930, sizeof(in) - mixes_at - 0x930);
@@ -1937,8 +2027,11 @@ int main(void) {
   test_set_apm_am();
   test_audio_mix();
   test_audout();
-  test_audren(false);
-  test_audren(true);
+  test_audren(AUDREN_PLAIN);
+  test_audren(AUDREN_UNMIXED);
+  test_audren(AUDREN_FILTERED);
+  test_audren(AUDREN_SPLIT);
+  test_audren(AUDREN_AUX);
   test_audren_sessions();
   test_sd_manifest();
   test_system_queries();

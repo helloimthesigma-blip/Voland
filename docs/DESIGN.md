@@ -1512,6 +1512,34 @@ pins the setpoint at fraction F of the ring for A/Bs; the worklet reports
 
 ### Native backends: drainers, not sinks
 
+**What the audio renderer applies (2026-12-09).** A census of the four
+test games (each feature logged once, `[audren] game uses ...`) found every
+one using voice biquad filters and Aux effects, three using splitters, and
+delay / I3DL2 reverb / biquad-filter / light-limiter effects in some.
+Applied now:
+- *Voice biquads:* the two per-voice filters (Q14 coefficients) run in
+  series on each channel after sample-rate conversion, before the volume.
+- *Splitters:* a voice with no destination mix of its own (0x7FFFFFFF)
+  sends channel c to its splitter's destinations c, c + channels, ...;
+  each destination is a mix and 24 volumes, ramped from last frame's
+  across the frame. The section's layout as Tears of the Kingdom (revision
+  11) sends it: "SNDH" header 0x20 bytes, "SNDI" infos 0x1C + 4 per
+  destination id (ids at +0x10), "SNDD" destinations 0x70 (0x90 from
+  revision 12, 0xA8 from 15). A voice with neither a mix nor a splitter is
+  not heard (it used to go to the final mix).
+- *Aux:* the game's own DSP on the CPU. Per frame each channel's 240
+  samples go to the send ring at the DSP half's write offset (s32 at
+  16-bit scale, one channel block after another) and the outputs are
+  replaced from the return ring at its read offset; both advance by the
+  frame. It runs on a mix after all its inputs, before its volume and
+  routing (on the final mix, before the final volume).
+- *Revisions:* the tag is "REV" + ('0' + n), so 10 is "REV:" and 11
+  "REV;" - these used to read as revision 0. From revision 8 the update
+  reports render info, from 9 each effect's output entry is 0x90 bytes.
+Not yet applied (dry signal passes): delay, reverb, I3DL2 reverb, the
+biquad-filter effect, the light limiter; volumes of a voice's own mix still
+change at frame edges without a ramp.
+
 **Two system producers, one mix (2026-12-09).** The audio renderer (audren)
 and the audio-out session (audout) both play on hardware at once - a game
 can play a movie's soundtrack through audout while its renderer runs.

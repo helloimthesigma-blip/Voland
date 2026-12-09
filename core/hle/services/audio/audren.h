@@ -43,11 +43,49 @@
 #define AUDREN_MAX_SINKS 8u
 #define AUDREN_MAX_MEMPOOLS 1100u
 #define AUDREN_VOICE_CHANNELS 6u
+#define AUDREN_VOICE_BIQUADS 2u
 #define AUDREN_WAVEBUFS 4u
 #define AUDREN_MIX_VOLUMES 24u
 #define AUDREN_CACHE_SAMPLES 512u            /* per-voice decoded sample cache */
 #define AUDREN_IO_BYTES (1024u * 1024u)       /* update buffers */
 #define AUDREN_MAX_FRAMES_PER_UPDATE 20u      /* catch-up limit (100ms) */
+#define AUDREN_MAX_SPLITTERS 128u
+#define AUDREN_MAX_SPLITTER_DESTS 512u
+#define AUDREN_SPLITTER_DESTS_PER_INFO 64u
+#define AUDREN_NO_SPLITTER 0xFFFFFFFFu
+#define AUDREN_MAX_EFFECTS 64u
+
+/* Splitters (§14): a voice with no destination mix of its own sends each
+ * channel to a list of destinations, each a mix and its 24 volumes;
+ * volumes ramp from the previous frame's to these across a frame. */
+typedef struct Audren_SplitterDest {
+  bool in_use;
+  bool used_this_frame;
+  uint32_t mix_id;
+  float volume[AUDREN_MIX_VOLUMES];
+  float previous[AUDREN_MIX_VOLUMES];
+} Audren_SplitterDest;
+
+/* Effects (§14). Applied: Aux - the game's own DSP on the CPU: each frame
+ * a mix's chosen buffers go to its send ring and come back, replaced,
+ * from its return ring (s32 samples at 16-bit scale). */
+typedef struct Audren_Effect {
+  uint8_t type;
+  bool enabled;
+  uint32_t mix_id;
+  int32_t order;          /* process order within its mix */
+  uint32_t channels;
+  int8_t inputs[AUDREN_MIX_VOLUMES];
+  int8_t outputs[AUDREN_MIX_VOLUMES];
+  uint32_t ring_samples;  /* each ring's capacity */
+  uint64_t send_info;     /* 0x40-byte CPU half, 0x40-byte DSP half, then the ring */
+  uint64_t return_info;
+} Audren_Effect;
+
+typedef struct Audren_Splitter {
+  uint32_t dest_count;
+  uint32_t dests[AUDREN_SPLITTER_DESTS_PER_INFO];
+} Audren_Splitter;
 
 typedef struct Audren_WaveBuf {
   uint64_t address;
@@ -70,6 +108,7 @@ typedef struct Audren_Voice {
   uint32_t channel_count;
   uint32_t channel_ids[AUDREN_VOICE_CHANNELS];
   uint32_t dest_mix_id;
+  uint32_t splitter_id;    /* AUDREN_NO_SPLITTER: none */
   uint64_t extra_params;   /* ADPCM coefficients */
   uint64_t extra_params_size;
   Audren_WaveBuf wavebufs[AUDREN_WAVEBUFS];
@@ -85,6 +124,12 @@ typedef struct Audren_Voice {
   float cur[AUDREN_VOICE_CHANNELS];
   float next[AUDREN_VOICE_CHANNELS];
   bool primed;
+  /* Voice biquad filters: two in series after resampling, before the
+   * volume; coefficients from Q14, state per channel (z1, z2). */
+  bool biquad_enabled[AUDREN_VOICE_BIQUADS];
+  float biquad_b[AUDREN_VOICE_BIQUADS][3];
+  float biquad_a[AUDREN_VOICE_BIQUADS][2];
+  float biquad_z[AUDREN_VOICE_BIQUADS][AUDREN_VOICE_CHANNELS][2];
   /* ADPCM decoder */
   int16_t adpcm_coefs[16];
   int32_t hist1, hist2;
@@ -124,6 +169,7 @@ typedef struct Audren_Renderer {
   bool logged_layout;     /* diagnostics: the first update's layout was logged */
   bool device_output;     /* the frame just rendered fed a device sink (output holds it) */
   uint8_t effect_log[64]; /* diagnostics: last logged type|enabled per effect */
+  uint32_t features_seen;  /* diagnostics: AUDREN_FEATURE_* bits logged so far */
   uint32_t revision;
   uint32_t sample_rate;
   uint32_t sample_count;
@@ -143,6 +189,9 @@ typedef struct Audren_Renderer {
   Audren_Sink sinks[AUDREN_MAX_SINKS];
   float mix_buffers[AUDREN_MAX_MIX_BUFFERS][AUDREN_FRAME_SAMPLES];
   float output[AUDREN_FRAME_SAMPLES * 2u];
+  Audren_Splitter splitters[AUDREN_MAX_SPLITTERS];
+  Audren_SplitterDest splitter_dests[AUDREN_MAX_SPLITTER_DESTS];
+  Audren_Effect effects[AUDREN_MAX_EFFECTS];
 } Audren_Renderer;
 
 typedef struct Audren_State {

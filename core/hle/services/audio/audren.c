@@ -18,6 +18,8 @@
 #define VOICE_IN_BYTES 0x170u
 #define VOICE_OUT_BYTES 0x10u
 #define EFFECT_OUT_BYTES 0x10u
+#define EFFECT_OUT_BYTES_V2 0x90u /* revision 9 on: state, then a 0x80-byte result block */
+#define REVISION_EFFECT_OUT_V2 9u
 #define EFFECT_IN_ENABLED 0x02u     /* u8 in an effect's input (type, is_new, enabled, ...) */
 /* Out status usage states, as the SDK reads them: nn::audio::Is*Removable
  * accepts 1 (never reported) or 4 - the renderer's "disabled". */
@@ -27,6 +29,14 @@
 #define EFFECT_IN_SPECIFIC 0x20u        /* the type's parameters */
 #define AUX_SEND_INFO 0x40u             /* in Aux parameters: u64 send ring info address */
 #define AUX_RETURN_INFO 0x50u           /* u64 return ring info address */
+#define AUX_INPUTS 0x00u                /* s8[24]: mix buffers (from the mix's first) sent */
+#define AUX_OUTPUTS 0x18u               /* s8[24]: mix buffers the return replaces */
+#define AUX_CHANNELS 0x30u              /* u32: how many of each */
+#define AUX_RING_SAMPLES 0x38u          /* u32: each ring's capacity in s32 samples */
+#define AUX_RING_OFFSET 0x80u           /* the ring follows both info halves */
+#define AUX_SAMPLE_SCALE 32768.0f       /* ring samples are 16-bit scale */
+#define EFFECT_IN_MIX 0x04u             /* u32: the mix the effect belongs to */
+#define EFFECT_IN_ORDER 0x18u           /* s32: process order within that mix */
 #define AUX_DSP_INFO_OFFSET 0x40u       /* a ring info: the CPU's half, then the DSP's */
 #define AUX_DSP_INFO_RESET_BYTES 0x10u  /* read and write offsets, lost and total counts */
 #define MIX_IN_BYTES 0x930u
@@ -62,6 +72,37 @@
 #define VOICE_STOPPED 1u
 #define VOICE_PAUSED 2u
 #define VOICE_IN_FLUSH_COUNT 0x159u /* u8: queued buffers to drop from the head */
+#define VOICE_IN_BIQUADS 0x24u      /* two filters: u8 enable, u8 pad, s16 b0 b1 b2, s16 a1 a2 */
+#define VOICE_BIQUAD_BYTES 0x0Cu
+#define BIQUAD_Q14_ONE 16384.0f
+
+/* The splitter section (after effects, before mixes; §14): a 0x20-byte
+ * header ("SNDH", info count, destination count), the infos ("SNDI": id,
+ * sample rate, destination count, then that many destination ids), then
+ * the destinations ("SNDD": id, 24 mix volumes, destination mix id, in
+ * use), whose size grows with the revision. */
+#define SPLITTER_HEADER_BYTES 0x20u
+#define SPLITTER_MAGIC_HEADER 0x48444E53u /* "SNDH" */
+#define SPLITTER_MAGIC_INFO 0x49444E53u   /* "SNDI" */
+#define SPLITTER_MAGIC_DEST 0x44444E53u   /* "SNDD" */
+#define SPLITTER_INFO_COUNT 0x0Cu
+#define SPLITTER_INFO_IDS 0x10u
+#define SPLITTER_INFO_FIXED_BYTES 0x1Cu   /* the stride before the ids' 4 bytes each */
+#define SPLITTER_DEST_VOLUMES 0x08u
+#define SPLITTER_DEST_MIX 0x68u
+#define REVISION_SPLITTERS 2u
+#define REVISION_SPLITTER_FIX 5u          /* before: an info's list is clamped to dests / infos */
+#define REVISION_SPLITTER_BIQUADS 12u     /* destinations carry two Q14 biquads */
+#define REVISION_SPLITTER_FLOAT_BIQUADS 15u
+#define VOICE_IN_SPLITTER 0x5Cu     /* u32 splitter info id (UNUSED_MIX_ID: none) */
+
+/* Diagnostics: what a game asks of the renderer, logged once each
+ * (features_seen): effect types (bits 0-15 by type) and voice routing. */
+#define FEATURE_EFFECT_TYPES 16u
+#define FEATURE_VOICE_BIQUAD (1u << 16)
+#define FEATURE_VOICE_SPLITTER (1u << 17)
+#define FEATURE_VOICE_NO_MIX (1u << 18)
+#define FEATURE_SPLITTER_UNROUTED (1u << 19)
 
 #define PCM_INT8 1u
 #define PCM_INT16 2u
@@ -119,8 +160,8 @@ static void wr64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
 static uint32_t revision_number(uint32_t magic) {
   if ((magic & REVISION_MAGIC_MASK) != REVISION_MAGIC) return 0;
-  const uint32_t c = magic >> 24;
-  return c >= '0' && c <= '9' ? c - '0' : (c >= 'A' && c <= 'Z' ? c - 'A' + 10u : 0u);
+  const uint32_t c = magic >> 24; /* '0' + n: "REV:" is 10, "REV;" 11, ... */
+  return c >= '0' ? c - '0' : 0u;
 }
 
 /* ------------------------------------------------------------------ */
@@ -306,6 +347,8 @@ static void pull_frame(Audren_Voice *v, HLE_Context *c, float out[AUDREN_VOICE_C
 /* Mixing.                                                             */
 /* ------------------------------------------------------------------ */
 
+static void note_features(Audren_Renderer *s, uint32_t seen);
+
 static const Audren_Mix *find_mix(const Audren_Renderer *s, uint32_t mix_id) {
   for (uint32_t i = 0; i < s->mix_count; i++)
     if (s->mixes[i].used && s->mixes[i].mix_id == mix_id) return &s->mixes[i];
@@ -315,8 +358,39 @@ static const Audren_Mix *find_mix(const Audren_Renderer *s, uint32_t mix_id) {
 /* A voice whose destination mix we do not have (a splitter's, or one
  * not sent yet) still plays, unheard: the DSP consumes its buffers either
  * way, and clients pace streams and scripted scenes on that. */
+/* Where a voice's channel `ch` goes through its splitter: the in-use
+ * destinations at list positions ch, ch + channels, ... and their mixes. */
+typedef struct Splitter_Route {
+  uint32_t count;
+  Audren_SplitterDest *dests[AUDREN_SPLITTER_DESTS_PER_INFO];
+  const Audren_Mix *mixes[AUDREN_SPLITTER_DESTS_PER_INFO];
+} Splitter_Route;
+
+static void splitter_route(Audren_Renderer *s, const Audren_Voice *v, uint32_t ch, uint32_t channels, Splitter_Route *r) {
+  r->count = 0;
+  if (v->splitter_id >= AUDREN_MAX_SPLITTERS) return;
+  const Audren_Splitter *sp = &s->splitters[v->splitter_id];
+  for (uint32_t k = ch; k < sp->dest_count && k < AUDREN_SPLITTER_DESTS_PER_INFO; k += channels) {
+    if (sp->dests[k] >= AUDREN_MAX_SPLITTER_DESTS) continue;
+    Audren_SplitterDest *d = &s->splitter_dests[sp->dests[k]];
+    if (!d->in_use || d->mix_id == UNUSED_MIX_ID) continue;
+    const Audren_Mix *m = find_mix(s, d->mix_id);
+    if (!m) continue;
+    d->used_this_frame = true;
+    r->dests[r->count] = d;
+    r->mixes[r->count] = m;
+    r->count++;
+  }
+}
+
+/* A voice mixes into its own destination mix with its channels' mix
+ * volumes; with none (UNUSED_MIX_ID), through its splitter; with neither,
+ * nowhere - it still plays (buffers are consumed), unheard. */
 static void render_voice(Audren_Renderer *s, HLE_Context *c, Audren_Voice *v) {
-  const Audren_Mix *dest = find_mix(s, v->dest_mix_id == UNUSED_MIX_ID ? FINAL_MIX_ID : v->dest_mix_id);
+  const bool direct = v->dest_mix_id != UNUSED_MIX_ID;
+  const Audren_Mix *dest = direct ? find_mix(s, v->dest_mix_id) : NULL;
+  if (direct && !dest && v->state == VOICE_STARTED) note_features(s, FEATURE_VOICE_NO_MIX);
+  const bool split = !direct && v->splitter_id != AUDREN_NO_SPLITTER && v->splitter_id != UNUSED_MIX_ID;
   const float ratio = (float)v->sample_rate * (v->pitch > 0.0f ? v->pitch : 1.0f) / (float)AUDREN_SAMPLE_RATE;
   if (!v->primed) {
     pull_frame(v, c, v->cur);
@@ -325,9 +399,40 @@ static void render_voice(Audren_Renderer *s, HLE_Context *c, Audren_Voice *v) {
     v->primed = true;
   }
   const uint32_t channels = v->format == PCM_ADPCM ? 1u : (v->channel_count ? v->channel_count : 1u);
+  static Splitter_Route routes[AUDREN_VOICE_CHANNELS];
+  uint32_t routed = 0;
+  for (uint32_t ch = 0; split && ch < channels && ch < AUDREN_VOICE_CHANNELS; ch++) {
+    splitter_route(s, v, ch, channels, &routes[ch]);
+    routed += routes[ch].count;
+  }
+  if (split && !routed) note_features(s, FEATURE_SPLITTER_UNROUTED);
+  const float frame_samples = (float)(s->sample_count < AUDREN_FRAME_SAMPLES ? s->sample_count : AUDREN_FRAME_SAMPLES);
   for (uint32_t i = 0; i < s->sample_count && i < AUDREN_FRAME_SAMPLES; i++) {
-    for (uint32_t ch = 0; dest && ch < channels && ch < AUDREN_VOICE_CHANNELS; ch++) {
-      const float sample = (v->cur[ch] + (v->next[ch] - v->cur[ch]) * v->frac) * v->volume;
+    for (uint32_t ch = 0; (dest || split) && ch < channels && ch < AUDREN_VOICE_CHANNELS; ch++) {
+      float x = v->cur[ch] + (v->next[ch] - v->cur[ch]) * v->frac;
+      for (uint32_t f = 0; f < AUDREN_VOICE_BIQUADS; f++) {
+        if (!v->biquad_enabled[f]) continue;
+        float *z = v->biquad_z[f][ch]; /* transposed direct form II */
+        const float y = v->biquad_b[f][0] * x + z[0];
+        z[0] = v->biquad_b[f][1] * x - v->biquad_a[f][0] * y + z[1];
+        z[1] = v->biquad_b[f][2] * x - v->biquad_a[f][1] * y;
+        x = y;
+      }
+      const float sample = x * v->volume;
+      if (split) { /* each destination's volumes ramp from last frame's across this one */
+        const Splitter_Route *r = &routes[ch];
+        const float t = (float)i / frame_samples;
+        for (uint32_t k = 0; k < r->count; k++) {
+          const Audren_SplitterDest *d = r->dests[k];
+          const Audren_Mix *m = r->mixes[k];
+          for (uint32_t b = 0; b < m->buffer_count && b < AUDREN_MIX_VOLUMES; b++) {
+            const float gain = d->previous[b] + (d->volume[b] - d->previous[b]) * t;
+            const uint32_t target = m->buffer_offset + b;
+            if (gain != 0.0f && target < AUDREN_MAX_MIX_BUFFERS) s->mix_buffers[target][i] += sample * gain;
+          }
+        }
+        continue;
+      }
       const uint32_t resource = v->channel_ids[ch];
       if (resource >= AUDREN_MAX_CHANNELS) continue;
       const float *mix = s->channel_mix[resource];
@@ -345,6 +450,82 @@ static void render_voice(Audren_Renderer *s, HLE_Context *c, Audren_Voice *v) {
   }
 }
 
+/* Copies `n` s32 samples between a ring of `cap` and a float buffer,
+ * starting at `offset` and wrapping at the end. */
+static void aux_ring_io(HLE_Context *c, uint64_t ring, uint32_t cap, uint32_t offset, float *buffer, uint32_t n, bool to_ring) {
+  int32_t pcm[AUDREN_FRAME_SAMPLES];
+  for (uint32_t done = 0; done < n;) {
+    const uint32_t at = (offset + done) % cap;
+    const uint32_t k = n - done < cap - at ? n - done : cap - at;
+    if (to_ring) {
+      for (uint32_t i = 0; i < k; i++) {
+        const float x = buffer[done + i] * AUX_SAMPLE_SCALE;
+        pcm[i] = x >= 2147483520.0f ? INT32_MAX : (x <= -2147483648.0f ? INT32_MIN : (int32_t)lrintf(x));
+      }
+      (void)vmm_write_block(c->vmm, ring + 4ull * at, pcm, 4u * k);
+    } else {
+      if (!error_is_ok(vmm_read_block(c->vmm, ring + 4ull * at, pcm, 4u * k))) memset(pcm, 0, 4u * k);
+      for (uint32_t i = 0; i < k; i++) buffer[done + i] = (float)pcm[i] / AUX_SAMPLE_SCALE;
+    }
+    done += k;
+  }
+}
+
+/* One Aux frame on a mix: every channel's samples to the send ring, one
+ * block after another from the DSP's write offset; the outputs replaced
+ * from the return ring at its read offset (whatever the game put there -
+ * the DSP does not wait). Both offsets then advance by the frame. */
+static void aux_frame(Audren_Renderer *s, HLE_Context *c, const Audren_Effect *fx, const Audren_Mix *mix, uint32_t n) {
+  const uint32_t cap = fx->ring_samples;
+  const bool usable = cap && n <= cap && fx->send_info && fx->return_info && fx->channels;
+  uint8_t send[AUX_DSP_INFO_RESET_BYTES], ret[AUX_DSP_INFO_RESET_BYTES];
+  if (usable && (!error_is_ok(vmm_read_block(c->vmm, fx->send_info + AUX_DSP_INFO_OFFSET, send, sizeof(send))) ||
+                 !error_is_ok(vmm_read_block(c->vmm, fx->return_info + AUX_DSP_INFO_OFFSET, ret, sizeof(ret)))))
+    return;
+  const uint32_t write_at = usable ? rd32(send + 4u) : 0u, read_at = usable ? rd32(ret) : 0u;
+  for (uint32_t ch = 0; ch < fx->channels; ch++) {
+    const uint32_t from = mix->buffer_offset + (uint32_t)(uint8_t)fx->inputs[ch];
+    const uint32_t to = mix->buffer_offset + (uint32_t)(uint8_t)fx->outputs[ch];
+    if (from >= AUDREN_MAX_MIX_BUFFERS || to >= AUDREN_MAX_MIX_BUFFERS) continue;
+    if (!usable) {
+      memset(s->mix_buffers[to], 0, sizeof(s->mix_buffers[to]));
+      continue;
+    }
+    if (write_at + ch * n <= cap) aux_ring_io(c, fx->send_info + AUX_RING_OFFSET, cap, write_at + ch * n, s->mix_buffers[from], n, true);
+    if (read_at + ch * n <= cap) aux_ring_io(c, fx->return_info + AUX_RING_OFFSET, cap, read_at + ch * n, s->mix_buffers[to], n, false);
+    else memset(s->mix_buffers[to], 0, sizeof(s->mix_buffers[to]));
+  }
+  if (!usable) return;
+  wr32(send + 4u, (uint32_t)(((uint64_t)write_at + (uint64_t)fx->channels * n) % cap));
+  wr32(ret, (uint32_t)(((uint64_t)read_at + (uint64_t)fx->channels * n) % cap));
+  (void)vmm_write_block(c->vmm, fx->send_info + AUX_DSP_INFO_OFFSET, send, sizeof(send));
+  (void)vmm_write_block(c->vmm, fx->return_info + AUX_DSP_INFO_OFFSET, ret, sizeof(ret));
+}
+
+/* A mix's effects, in their process order, once its inputs are all in. A
+ * disabled Aux passes its inputs through (to other outputs, if any). */
+static void apply_effects(Audren_Renderer *s, HLE_Context *c, const Audren_Mix *mix, uint32_t n) {
+  for (int32_t order = 0; order < (int32_t)AUDREN_MAX_EFFECTS; order++) {
+    bool any = false;
+    for (uint32_t i = 0; i < s->effect_count && i < AUDREN_MAX_EFFECTS; i++) {
+      const Audren_Effect *fx = &s->effects[i];
+      if (fx->order != order || fx->mix_id != mix->mix_id || fx->type != EFFECT_TYPE_AUX) continue;
+      any = true;
+      if (fx->enabled) {
+        aux_frame(s, c, fx, mix, n);
+        continue;
+      }
+      for (uint32_t ch = 0; ch < fx->channels; ch++) {
+        const uint32_t from = mix->buffer_offset + (uint32_t)(uint8_t)fx->inputs[ch];
+        const uint32_t to = mix->buffer_offset + (uint32_t)(uint8_t)fx->outputs[ch];
+        if (from != to && from < AUDREN_MAX_MIX_BUFFERS && to < AUDREN_MAX_MIX_BUFFERS)
+          memcpy(s->mix_buffers[to], s->mix_buffers[from], sizeof(s->mix_buffers[to]));
+      }
+    }
+    if (!any && order >= (int32_t)s->effect_count) break;
+  }
+}
+
 static void render_frame(Audren_Renderer *s, HLE_Context *c) {
   const uint32_t n = s->sample_count < AUDREN_FRAME_SAMPLES ? s->sample_count : AUDREN_FRAME_SAMPLES;
   s->device_output = false;
@@ -353,11 +534,19 @@ static void render_frame(Audren_Renderer *s, HLE_Context *c) {
     Audren_Voice *v = &s->voices[i];
     if (v->used && v->state == VOICE_STARTED) render_voice(s, c, v);
   }
+  /* Splitter destinations a voice used have ramped to their volumes. */
+  for (uint32_t d = 0; d < AUDREN_MAX_SPLITTER_DESTS; d++) {
+    Audren_SplitterDest *dest = &s->splitter_dests[d];
+    if (!dest->used_this_frame) continue;
+    memcpy(dest->previous, dest->volume, sizeof(dest->previous));
+    dest->used_this_frame = false;
+  }
   /* Sub-mixes into their destinations (later entries first), then the
    * final mix's volume. */
   for (uint32_t m = s->mix_count; m-- > 0;) {
     const Audren_Mix *mix = &s->mixes[m];
     if (!mix->used || mix->mix_id == FINAL_MIX_ID) continue;
+    apply_effects(s, c, mix, n);
     const Audren_Mix *dest = find_mix(s, mix->dest_mix_id == UNUSED_MIX_ID ? FINAL_MIX_ID : mix->dest_mix_id);
     if (!dest || dest == mix) continue;
     for (uint32_t src = 0; src < mix->buffer_count && src < AUDREN_MIX_VOLUMES; src++) {
@@ -372,6 +561,7 @@ static void render_frame(Audren_Renderer *s, HLE_Context *c) {
     }
   }
   const Audren_Mix *final_mix = find_mix(s, FINAL_MIX_ID);
+  if (final_mix) apply_effects(s, c, final_mix, n);
   const float final_volume = final_mix ? final_mix->volume : 1.0f;
   bool device_written = false;
   for (uint32_t k = 0; k < s->sink_count && k < AUDREN_MAX_SINKS; k++) {
@@ -469,6 +659,59 @@ uint64_t audren_next_wake(const Audren_State *s) {
 /* RequestUpdate.                                                      */
 /* ------------------------------------------------------------------ */
 
+static void parse_splitters(Audren_Renderer *s, const uint8_t *p, uint32_t size, uint32_t revision) {
+  if (revision < REVISION_SPLITTERS || size < SPLITTER_HEADER_BYTES || rd32(p) != SPLITTER_MAGIC_HEADER) return;
+  const uint32_t info_count = rd32(p + 4u), dest_count = rd32(p + 8u);
+  uint32_t at = SPLITTER_HEADER_BYTES;
+  for (uint32_t i = 0; i < info_count; i++) {
+    if (at + SPLITTER_INFO_IDS > size || rd32(p + at) != SPLITTER_MAGIC_INFO) return;
+    const uint32_t id = rd32(p + at + 4u);
+    uint32_t n = rd32(p + at + SPLITTER_INFO_COUNT);
+    if ((uint64_t)at + SPLITTER_INFO_FIXED_BYTES + 4ull * n > size) return;
+    if (id < AUDREN_MAX_SPLITTERS) {
+      uint32_t keep = n;
+      if (revision < REVISION_SPLITTER_FIX && info_count && keep > dest_count / info_count) keep = dest_count / info_count;
+      if (keep > AUDREN_SPLITTER_DESTS_PER_INFO) keep = AUDREN_SPLITTER_DESTS_PER_INFO;
+      Audren_Splitter *sp = &s->splitters[id];
+      sp->dest_count = keep;
+      for (uint32_t k = 0; k < keep; k++) sp->dests[k] = rd32(p + at + SPLITTER_INFO_IDS + 4u * k);
+    }
+    at += SPLITTER_INFO_FIXED_BYTES + 4u * n;
+  }
+  const uint32_t dest_bytes = revision >= REVISION_SPLITTER_FLOAT_BIQUADS ? 0xA8u : revision >= REVISION_SPLITTER_BIQUADS ? 0x90u : 0x70u;
+  const uint32_t in_use_at = revision >= REVISION_SPLITTER_FLOAT_BIQUADS ? 0x9Cu : revision >= REVISION_SPLITTER_BIQUADS ? 0x84u : 0x6Cu;
+  for (uint32_t j = 0; j < dest_count; j++, at += dest_bytes) {
+    if (at + dest_bytes > size || rd32(p + at) != SPLITTER_MAGIC_DEST) return;
+    const uint32_t id = rd32(p + at + 4u);
+    if (id >= AUDREN_MAX_SPLITTER_DESTS) continue;
+    Audren_SplitterDest *d = &s->splitter_dests[id];
+    const bool in_use = p[at + in_use_at] != 0;
+    d->mix_id = rd32(p + at + SPLITTER_DEST_MIX);
+    for (uint32_t b = 0; b < AUDREN_MIX_VOLUMES; b++) d->volume[b] = rdf(p + at + SPLITTER_DEST_VOLUMES + 4u * b);
+    if (in_use && !d->in_use) memcpy(d->previous, d->volume, sizeof(d->previous)); /* no ramp up from silence */
+    d->in_use = in_use;
+  }
+}
+
+/* Logs each renderer feature the first time a game uses it - those we
+ * do not apply say so (audio a player would miss). */
+static void note_features(Audren_Renderer *s, uint32_t seen) {
+  const uint32_t fresh = seen & ~s->features_seen;
+  if (!fresh) return;
+  s->features_seen |= fresh;
+  static const char *const k_effects[FEATURE_EFFECT_TYPES] = {
+      "invalid", "buffer mixer", "aux", "delay", "reverb", "i3dl2 reverb", "biquad filter", "light limiter",
+      "capture", "compressor"};
+  for (uint32_t t = 0; t < FEATURE_EFFECT_TYPES; t++)
+    if (fresh & (1u << t))
+      log_info("[audren] game uses effect: %s (type %u)%s", k_effects[t] ? k_effects[t] : "unknown", t,
+               t == EFFECT_TYPE_AUX ? "" : " - not applied");
+  if (fresh & FEATURE_VOICE_BIQUAD) log_info("[audren] game uses voice biquad filters");
+  if (fresh & FEATURE_VOICE_SPLITTER) log_info("[audren] game sends voices through splitters");
+  if (fresh & FEATURE_SPLITTER_UNROUTED) log_info("[audren] a splitter voice has no usable destination - unheard");
+  if (fresh & FEATURE_VOICE_NO_MIX) log_info("[audren] a playing voice's destination mix is unknown - unheard");
+}
+
 /* The voice entry at `index` of an update. An entry not in use stops the
  * voice in its own slot: its id may be anything, often 0 in a slot the
  * client never set up (Hollow Knight's movie renderer sends voice 0, then
@@ -499,6 +742,22 @@ static void parse_voice(Audren_Renderer *s, HLE_Context *c, const uint8_t *p, ui
   v->extra_params = rd64(p + 0x48);
   v->extra_params_size = rd64(p + 0x50);
   v->dest_mix_id = rd32(p + 0x58);
+  v->splitter_id = rd32(p + VOICE_IN_SPLITTER);
+  for (uint32_t f = 0; f < AUDREN_VOICE_BIQUADS; f++) {
+    const uint8_t *q = p + VOICE_IN_BIQUADS + f * VOICE_BIQUAD_BYTES;
+    const bool enabled = q[0] != 0;
+    if (enabled && (!v->biquad_enabled[f] || is_new)) memset(v->biquad_z[f], 0, sizeof(v->biquad_z[f]));
+    v->biquad_enabled[f] = enabled;
+    for (uint32_t k = 0; k < 3u; k++) v->biquad_b[f][k] = (float)(int16_t)(q[2u + 2u * k] | (q[3u + 2u * k] << 8)) / BIQUAD_Q14_ONE;
+    for (uint32_t k = 0; k < 2u; k++) v->biquad_a[f][k] = (float)(int16_t)(q[8u + 2u * k] | (q[9u + 2u * k] << 8)) / BIQUAD_Q14_ONE;
+  }
+  if (v->state == VOICE_STARTED) {
+    uint32_t seen = 0;
+    if (p[VOICE_IN_BIQUADS] || p[VOICE_IN_BIQUADS + VOICE_BIQUAD_BYTES]) seen |= FEATURE_VOICE_BIQUAD;
+    if (v->dest_mix_id == UNUSED_MIX_ID && v->splitter_id != AUDREN_NO_SPLITTER && v->splitter_id != UNUSED_MIX_ID)
+      seen |= FEATURE_VOICE_SPLITTER;
+    note_features(s, seen);
+  }
   for (uint32_t i = 0; i < AUDREN_WAVEBUFS; i++) {
     const uint8_t *w = p + 0x60u + i * WAVEBUF_BYTES;
     Audren_WaveBuf *b = &v->wavebufs[i];
@@ -639,6 +898,7 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
   const uint32_t effect_count = s->effect_count;
   if (!s->logged_layout) {
     s->logged_layout = true;
+    log_info("[audren] renderer revision %u (tag %08x)", revision_number(revision), revision);
     log_debug("[audren] update: revision %u, %u effects in %u bytes, %u voices, total %u (named %llu)",
               revision_number(revision), effect_count, effects_sz, voice_count, total, (unsigned long long)named);
   }
@@ -646,8 +906,9 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
   /* Output layout. */
   memset(out, 0, AUDREN_IO_BYTES);
   const bool render_info = revision_number(revision) >= REVISION_WITH_RENDER_INFO;
+  const uint32_t effect_out_bytes = revision_number(revision) >= REVISION_EFFECT_OUT_V2 ? EFFECT_OUT_BYTES_V2 : EFFECT_OUT_BYTES;
   const uint64_t out_total = (uint64_t)HEADER_BYTES + (uint64_t)mempool_count * MEMPOOL_OUT_BYTES +
-                             (uint64_t)voice_count * VOICE_OUT_BYTES + (uint64_t)effect_count * EFFECT_OUT_BYTES +
+                             (uint64_t)voice_count * VOICE_OUT_BYTES + (uint64_t)effect_count * effect_out_bytes +
                              (uint64_t)sink_count * SINK_OUT_BYTES + PERF_OUT_BYTES + BEHAVIOR_OUT_BYTES +
                              (render_info ? RENDER_INFO_OUT_BYTES : 0u);
   if (out_total > AUDREN_IO_BYTES) return 0;
@@ -679,10 +940,28 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
    * does not - since clients free an effect's buffers only after seeing
    * it Disabled (Animal Crossing waits on every effect it switches off). */
   const uint32_t effect_in_bytes = effect_count ? effects_sz / effect_count : 0u;
-  for (uint32_t i = 0; i < effect_count; i++, o += EFFECT_OUT_BYTES) {
+  for (uint32_t i = 0; i < effect_count; i++, o += effect_out_bytes) {
     const uint64_t e = (uint64_t)at + (uint64_t)i * effect_in_bytes;
     const bool enabled = effect_in_bytes > EFFECT_IN_ENABLED && e + EFFECT_IN_ENABLED < in_size && in[e + EFFECT_IN_ENABLED];
     out[o] = enabled ? EFFECT_STATE_ENABLED : EFFECT_STATE_DISABLED;
+    if (enabled && in[e] < FEATURE_EFFECT_TYPES) note_features(s, 1u << in[e]);
+    if (i < AUDREN_MAX_EFFECTS && effect_in_bytes >= EFFECT_IN_SPECIFIC + AUX_RETURN_INFO + 8u && e + effect_in_bytes <= in_size) {
+      Audren_Effect *fx = &s->effects[i];
+      const uint8_t *q = in + e + EFFECT_IN_SPECIFIC;
+      fx->type = in[e];
+      fx->enabled = enabled;
+      fx->mix_id = rd32(in + e + EFFECT_IN_MIX);
+      fx->order = (int32_t)rd32(in + e + EFFECT_IN_ORDER);
+      if (fx->type == EFFECT_TYPE_AUX) {
+        memcpy(fx->inputs, q + AUX_INPUTS, sizeof(fx->inputs));
+        memcpy(fx->outputs, q + AUX_OUTPUTS, sizeof(fx->outputs));
+        fx->channels = rd32(q + AUX_CHANNELS);
+        if (fx->channels > AUDREN_MIX_VOLUMES) fx->channels = AUDREN_MIX_VOLUMES;
+        fx->ring_samples = rd32(q + AUX_RING_SAMPLES);
+        fx->send_info = rd64(q + AUX_SEND_INFO);
+        fx->return_info = rd64(q + AUX_RETURN_INFO);
+      }
+    }
     /* A disabled Aux resets the DSP's half of its send and return ring
      * infos (read/write offsets, lost and total counts), as the renderer
      * does; the client's half is its own. */
@@ -698,7 +977,9 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
       log_debug("[audren] effect %u: type %u new %u enabled %u -> state %u", i, in[e], in[e + 1u], in[e + 2u], out[o]);
     }
   }
-  at += effects_sz + splitters;
+  at += effects_sz;
+  parse_splitters(s, in + at, splitters, revision_number(revision));
+  at += splitters;
   /* Mixes (all of them, or only the dirty ones by slot), then sinks. */
   const bool dirty_only = mixes_sz % MIX_IN_BYTES == MIX_DIRTY_HEADER_BYTES;
   const uint32_t mix_records = (mixes_sz - (dirty_only ? MIX_DIRTY_HEADER_BYTES : 0u)) / MIX_IN_BYTES;
@@ -728,7 +1009,7 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
   wr32(out + H_BEHAVIOR, BEHAVIOR_OUT_BYTES);
   wr32(out + H_MEMPOOLS, mempool_count * MEMPOOL_OUT_BYTES);
   wr32(out + H_VOICES, voice_count * VOICE_OUT_BYTES);
-  wr32(out + H_EFFECTS, effect_count * EFFECT_OUT_BYTES);
+  wr32(out + H_EFFECTS, effect_count * effect_out_bytes);
   wr32(out + H_SINKS, sink_count * SINK_OUT_BYTES);
   wr32(out + H_PERF, PERF_OUT_BYTES);
   if (render_info) wr32(out + H_RENDER_INFO, RENDER_INFO_OUT_BYTES);
