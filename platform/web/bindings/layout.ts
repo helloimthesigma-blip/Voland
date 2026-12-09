@@ -66,4 +66,4 @@ export function guestRamView(memory: WebAssembly.Memory, layout: MemoryLayout): 
 }
 
 /** Mirrors core/common/layout.h LAYOUT_AUDIO_RING_CAPACITY_FRAMES (§14). */
-export const AUDIO_RING_CAPACITY_FRAMES = 4096;
+export const AUDIO_RING_CAPACITY_FRAMES = 8192;

@@ -10,7 +10,7 @@
  * Ring (core/audio/audio_ring.h): +0 write index, +4 read index (u32
  * frames), +8 float32 stereo frames.
  */
-import { nextRatio, type RateState } from "./ring-control";
+import { nextRatio, nextSetpoint, type RateState, type SetpointState } from "./ring-control";
 import { RateMeter, RING_NEARLY_FULL, type RingAccess, SLOW_ENTER, SLOW_FLOOR, SLOW_LEAVE, SlowStretch } from "./slow-stretch";
 
 /* The AudioWorkletGlobalScope surface this module uses (not in lib.dom). */
@@ -25,7 +25,15 @@ export interface RingOptions {
   readonly memory: WebAssembly.Memory;
   readonly ringBase: number;
   readonly capacityFrames: number;
+  /** A fixed fill for the rate controller to steer to, as a fraction of
+   * the ring (?audiofill=F); without it the setpoint adapts (nextSetpoint). */
+  readonly setpointFraction?: number;
 }
+
+/** The adaptive setpoint's range, as fractions of the ring (§14): ~43 ms
+ * to ~85 ms of an 8192-frame ring, the rest headroom for bursts. */
+const SETPOINT_BASE = 0.25;
+const SETPOINT_MAX = 0.5;
 
 const CHANNELS = 2;
 const HEADER_WORDS = 2;
@@ -38,6 +46,13 @@ class RingProcessor extends AudioWorkletProcessor {
   private rate: RateState = { integral: 0 };
   private phase = 0; // fractional position past the read index
   private underruns = 0;
+  /** Runs of silence (each counted once, however many frames it lasts). */
+  private dropouts = 0;
+  private starved = false;
+  /** Sound has reached the setpoint once: dropouts before it are the boot's silence. */
+  private primed = false;
+  private setpoint: SetpointState;
+  private readonly fixedSetpoint: boolean;
   private blocks = 0;
   private readonly meter = new RateMeter();
   private readonly stretch = new SlowStretch();
@@ -46,8 +61,10 @@ class RingProcessor extends AudioWorkletProcessor {
 
   constructor(options: { processorOptions: RingOptions }) {
     super(options);
-    const { memory, ringBase, capacityFrames } = options.processorOptions;
+    const { memory, ringBase, capacityFrames, setpointFraction } = options.processorOptions;
     this.capacity = capacityFrames;
+    this.fixedSetpoint = setpointFraction !== undefined;
+    this.setpoint = { frames: Math.round(capacityFrames * (setpointFraction ?? SETPOINT_BASE)), quietBlocks: 0 };
     this.indices = new Int32Array(memory.buffer, ringBase, HEADER_WORDS);
     this.frames = new Float32Array(memory.buffer, ringBase + HEADER_WORDS * 4, capacityFrames * CHANNELS);
     const indices = this.indices;
@@ -79,13 +96,14 @@ class RingProcessor extends AudioWorkletProcessor {
     if (this.slow) {
       this.stretch.render(this.ring, left, right, speed);
       if (++this.blocks % REPORT_EVERY_BLOCKS === 0) {
-        this.port.postMessage({ blocks: this.blocks, underruns: this.underruns, fill: (write - (Atomics.load(this.indices, 1) >>> 0)) >>> 0, ratio: 1, speed, stretching: true });
+        this.port.postMessage({ blocks: this.blocks, underruns: this.underruns, dropouts: this.dropouts, fill: (write - (Atomics.load(this.indices, 1) >>> 0)) >>> 0, ratio: 1, speed, stretching: true });
       }
       return true;
     }
     let read = Atomics.load(this.indices, 1) >>> 0;
     const fill = (write - read) >>> 0;
-    const step = nextRatio(this.rate, fill, this.capacity);
+    const step = nextRatio(this.rate, fill, this.capacity, this.setpoint.frames);
+    const dropoutsBefore = this.dropouts;
     this.rate = step.state;
     let available = fill;
     for (let i = 0; i < left.length; i++) {
@@ -93,8 +111,11 @@ class RingProcessor extends AudioWorkletProcessor {
         left[i] = 0;
         right[i] = 0;
         this.underruns++;
+        if (!this.starved) this.dropouts++;
+        this.starved = true;
         continue;
       }
+      this.starved = false;
       const a = (read % this.capacity) * CHANNELS;
       const b = ((read + 1) % this.capacity) * CHANNELS;
       const t = this.phase;
@@ -107,8 +128,14 @@ class RingProcessor extends AudioWorkletProcessor {
       available -= whole;
     }
     Atomics.store(this.indices, 1, read | 0);
+    if (fill >= this.setpoint.frames) this.primed = true;
+    if (!this.fixedSetpoint) {
+      this.setpoint = nextSetpoint(this.setpoint, this.primed && this.dropouts > dropoutsBefore,
+                                   Math.round(this.capacity * SETPOINT_BASE), Math.round(this.capacity * SETPOINT_MAX));
+    }
     if (++this.blocks % REPORT_EVERY_BLOCKS === 0) {
-      this.port.postMessage({ blocks: this.blocks, underruns: this.underruns, fill, ratio: step.ratio });
+      this.port.postMessage({ blocks: this.blocks, underruns: this.underruns, dropouts: this.dropouts, fill, ratio: step.ratio,
+                              setpoint: this.setpoint.frames });
     }
     return true;
   }

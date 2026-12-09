@@ -16,7 +16,11 @@ export interface VolandE2EBootMilestone {
 export interface VolandAudioReport {
   readonly blocks: number;
   readonly underruns: number;
+  /** Runs of silence (ring-processor.ts). */
+  readonly dropouts?: number;
   readonly fill: number;
+  /** The fill the rate controller steers to (frames; §14 adaptive setpoint). */
+  readonly setpoint?: number;
   readonly ratio: number;
   /** Below full speed the worklet time-stretches (src/audio/slow-stretch.ts). */
   readonly stretching?: boolean;

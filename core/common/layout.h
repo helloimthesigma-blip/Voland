@@ -59,7 +59,7 @@
 
 /* Audio ring: write/read index + capacity_frames x stereo x f32 (§14).
  * capacity_frames=4096 is the default (~85ms at 48kHz stereo). */
-#define LAYOUT_AUDIO_RING_CAPACITY_FRAMES ((uint64_t)4096)
+#define LAYOUT_AUDIO_RING_CAPACITY_FRAMES ((uint64_t)8192) /* ~170 ms at 48kHz: room for bursty producers (§14) */
 #define LAYOUT_AUDIO_RING_CHANNELS ((uint64_t)2)
 #define LAYOUT_AUDIO_RING_HEADER_BYTES ((uint64_t)8) /* write index + read index */
 #define LAYOUT_AUDIO_RING_SIZE \

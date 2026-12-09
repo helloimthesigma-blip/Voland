@@ -1474,7 +1474,7 @@ flowchart LR
 Rules:
 
 - The worklet **never waits** — no `Atomics.wait` on the audio thread. `process()` is invoked on the audio device's schedule; the worklet reads whatever frames are available.
-- **Dynamic rate control (the drift mechanism):** the host DAC crystal and virtual-time-paced production are free-running clocks; ppm-scale drift monotonically fills or drains the ring over a session, so a fixed-rate consumer guarantees periodic failure. The worklet resamples by a ratio adjusted from ring-fill error (PI controller, setpoint = half capacity, bounded ±1%) — RetroArch/Dolphin-proven, pitch deviation inaudible, drift absorbed continuously. Native drainers implement the same controller (§3 conformance contract).
+- **Dynamic rate control (the drift mechanism):** the host DAC crystal and virtual-time-paced production are free-running clocks; ppm-scale drift monotonically fills or drains the ring over a session, so a fixed-rate consumer guarantees periodic failure. The worklet resamples by a ratio adjusted from ring-fill error (PI controller, bounded ±1%) — RetroArch/Dolphin-proven, pitch deviation inaudible, drift absorbed continuously. Native drainers implement the same controller (§3 conformance contract).
 - **Underrun policy (backstop, not mechanism):** output silence for the shortfall and increment an underrun counter in the trace buffer. Never block, never stretch. With rate control in place, underruns indicate production stalls, not clock drift.
 - The worklet receives the `WebAssembly.Memory` and ring offsets via `processorOptions` at construction.
 
@@ -1490,9 +1490,25 @@ AUDIO_RING_BASE:
   +4   read index  (Int32, atomic; in frames, written by worklet)
   +8   Float32 data: capacity_frames × channel_count, interleaved L R L R …
 
-capacity_frames default: 4096  → ~85ms at 48kHz stereo
-low-latency target:      2048  → ~43ms; raise if underrun counter climbs
+capacity_frames default: 8192  → ~170ms at 48kHz stereo
+setpoint (adaptive):     2048  → ~43ms; +512 per dropout, up to 4096 (~85ms);
+                                 back down 256 after ~30s without one
 ```
+
+**Adaptive setpoint (2026-12-09, deviation from "setpoint = half capacity").**
+The setpoint started fixed at half of a 4096-frame ring (~43ms). A game
+whose frames take 60-155ms (Tears of the Kingdom at ~13 fps) produces its
+audio in bursts of that spacing, and measured on the mini (20 s at full
+speed, worklet counters): ~43ms of cushion underran 6-8 times (40-50ms of
+silence); steering to ~64ms of the same ring stopped the underruns but left
+~21ms of headroom, and the core then dropped 5ms blocks (≥120ms skipped,
+logged as `[audio] ring full`). Both ends need room, so the ring doubled and
+the worklet steers to a setpoint that starts at today's latency and rises
+only after real dropouts (`ring-control.ts` `nextSetpoint`; dropouts before
+the fill first reaches the setpoint are the boot's silence and do not
+count). 60 fps games keep ~43ms; a slow game settles higher. `?audiofill=F`
+pins the setpoint at fraction F of the ring for A/Bs; the worklet reports
+`dropouts` (runs of silence) and `setpoint` beside `underruns` (frames).
 
 ### Native backends: drainers, not sinks
 

@@ -682,8 +682,10 @@ async function boot(): Promise<BootResult | null> {
     muteUntilFirstPicture();
     /* A load is a user gesture: the moment browsers allow audio to start. */
     if (finalLayout && memory) {
+      /* ?audiofill=F: a fixed ring fill for the worklet to steer to, as a fraction (default: adaptive, §14). */
+      const fill = Number(new URLSearchParams(location.search).get("audiofill"));
       void startAudioOutput(memory, toByteOffset(finalLayout.audioRingBase), AUDIO_RING_CAPACITY_FRAMES,
-                            (message) => appendLogLine("info", message));
+                            (message) => appendLogLine("info", message), fill > 0.1 && fill < 0.95 ? fill : undefined);
     }
     return new Promise<GameLoadOutcome>((resolve) => {
       pendingLoad = resolve;

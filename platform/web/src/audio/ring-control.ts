@@ -13,9 +13,32 @@ export interface RateState {
   readonly integral: number;
 }
 
-export function nextRatio(state: RateState, fillFrames: number, capacityFrames: number): { ratio: number; state: RateState } {
-  const error = (fillFrames - capacityFrames / 2) / capacityFrames; // -0.5 .. 0.5
+export function nextRatio(state: RateState, fillFrames: number, capacityFrames: number,
+                          setpointFrames: number = capacityFrames / 2): { ratio: number; state: RateState } {
+  const error = (fillFrames - setpointFrames) / capacityFrames;
   const integral = Math.max(-RATE_LIMIT / KI, Math.min(RATE_LIMIT / KI, state.integral + error));
   const adjust = Math.max(-RATE_LIMIT, Math.min(RATE_LIMIT, KP * error + KI * integral));
   return { ratio: 1 + adjust, state: { integral } };
+}
+
+/**
+ * §14 adaptive setpoint: the fill the controller steers to starts low
+ * (latency) and rises by a step on each dropout once sound is flowing, up
+ * to `max` - a game whose audio arrives in bursts (one burst a slow game
+ * frame) needs that much cushion. After a quiet spell it steps back down.
+ */
+export const SETPOINT_STEP_FRAMES = 512; /* ~11 ms at 48kHz */
+export const SETPOINT_QUIET_BLOCKS = 11250; /* ~30 s of 128-frame blocks */
+
+export interface SetpointState {
+  readonly frames: number;
+  /** Blocks since the last dropout (or the last step down). */
+  readonly quietBlocks: number;
+}
+
+export function nextSetpoint(state: SetpointState, dropout: boolean, base: number, max: number): SetpointState {
+  if (dropout) return { frames: Math.min(max, state.frames + SETPOINT_STEP_FRAMES), quietBlocks: 0 };
+  const quiet = state.quietBlocks + 1;
+  if (quiet < SETPOINT_QUIET_BLOCKS || state.frames <= base) return { frames: state.frames, quietBlocks: quiet };
+  return { frames: Math.max(base, state.frames - SETPOINT_STEP_FRAMES / 2), quietBlocks: 0 };
 }

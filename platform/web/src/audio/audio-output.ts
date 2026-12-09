@@ -32,7 +32,7 @@ export function setAudioMuted(muted: boolean): void {
 }
 
 export async function startAudioOutput(memory: WebAssembly.Memory, ringBase: number, capacityFrames: number,
-                                       onLog: (message: string) => void): Promise<void> {
+                                       onLog: (message: string) => void, setpointFraction?: number): Promise<void> {
   if (context) return;
   try {
     context = new AudioContext({ sampleRate: SAMPLE_RATE, latencyHint: "interactive" });
@@ -41,7 +41,7 @@ export async function startAudioOutput(memory: WebAssembly.Memory, ringBase: num
       numberOfInputs: 0,
       numberOfOutputs: 1,
       outputChannelCount: [2],
-      processorOptions: { memory, ringBase, capacityFrames },
+      processorOptions: { memory, ringBase, capacityFrames, ...(setpointFraction === undefined ? {} : { setpointFraction }) },
     });
     gain = new GainNode(context, { gain: mutedWanted ? 0 : 1 });
     node.connect(gain);
