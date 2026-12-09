@@ -4479,7 +4479,8 @@ bool raster3d_writeback(Raster3d *r, const Gpu_Memory *mem, uint32_t id, const u
 static void log_readback_skip(const Raster3d_Gpu_Surface *s, uint64_t address, uint64_t bytes, const char *why) {
   static uint64_t logged[READBACK_SKIP_LOG_LIMIT];
   static uint32_t kinds;
-  const uint64_t kind = ((uint64_t)s->format << 40) | ((uint64_t)s->depth << 39) | ((uint64_t)s->width << 20) | s->height;
+  const uint64_t kind = ((uint64_t)(uint8_t)why[0] << 56) | ((uint64_t)s->format << 40) | ((uint64_t)s->depth << 39) |
+                        ((uint64_t)s->width << 20) | s->height;
   for (uint32_t k = 0; k < kinds; k++)
     if (logged[k] == kind) return;
   if (kinds >= READBACK_SKIP_LOG_LIMIT) return;
@@ -4521,6 +4522,7 @@ void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address
     if (gpu_stream_wait_readback(r->gpu, rec.sequence, READBACK_MAX_WAITS)) memcpy(&status, r->readback, sizeof(status));
     if (status != GPU_READBACK_OK ||
         !write_surface_texels(r, mem, s, r->readback + GPU_READBACK_PIXELS, texel_bytes)) {
+      log_readback_skip(s, address, bytes, status != GPU_READBACK_OK ? "read back failed" : "guest write failed");
       r->gpu_stats.readback_failures++;
       continue;
     }

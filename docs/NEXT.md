@@ -818,6 +818,21 @@ under `VOLAND_READBACK_ALL`, so in normal play that copy reads stale
 depth. The READBACK_ALL run above covered it, and Ultrahand still
 fizzled, so it is not the targeting failure (2026-12-08).
 
+The last GPU-to-CPU gaps, closed the same night (experiment patch in
+jobs tmp, unorm16-convert-big-readback.patch; mini out/u16w*, big1):
+- 16-bit UNORM/SNORM targets kept exactly (rgba32float) and written back
+  converted to the guest's 16-bit channels, for copies and READBACK_ALL:
+  the 192x192/96x96 R16 and 512x400 RG16 targets were then covered.
+- A 16 MiB read-back buffer, so copies out of the big colour targets read
+  fresh pixels too: two partial copies (0xb4000 and 0x50000 bytes) out of
+  the 1920x1080 sRGB / 1472x1180 RGBA8 target at 0x114ff0000, which the
+  4 MiB buffer leaves stale in normal play.
+Same fizzle and same red box with both. Every copy now read what the GPU
+drew, and every target up to 4 MiB was read back each frame; only the
+1920x1080 targets, the 1280x720 RGBA16 one and the 2048x2048 Z16 shadow
+map were not, for direct CPU reads. The selection failure is not GPU data
+the CPU reads stale.
+
 Public behaviour reference (yuzu progress report, May 2023): yuzu fixed a
 bug that "affected the light projection made by the Ultrahand ability"
 (pixelated glow, from missing barriers on attachment feedback loops).
