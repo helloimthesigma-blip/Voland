@@ -51,6 +51,45 @@
 #define DELAY_LFE 3u
 #define DELAY_ZERO_CHUNK 0x1000u
 #define EFFECT_TYPE_BIQUAD 6u
+#define EFFECT_TYPE_I3DL2 5u
+/* I3DL2 reverb parameters (relative to the specific block): f32 in
+ * millibels, seconds, percent and hertz, as I3DL2 states them; dry gain
+ * linear. */
+#define I3DL2_INPUTS 0x00u
+#define I3DL2_OUTPUTS 0x06u
+#define I3DL2_CHANNELS_MAX 0x0Cu
+#define I3DL2_CHANNELS 0x0Eu
+#define I3DL2_RATE 0x14u              /* u32 Hz */
+#define I3DL2_ROOM_HF_GAIN 0x18u
+#define I3DL2_HF_REFERENCE 0x1Cu
+#define I3DL2_DECAY_TIME 0x20u
+#define I3DL2_HF_DECAY_RATIO 0x24u
+#define I3DL2_ROOM_GAIN 0x28u
+#define I3DL2_REFLECTION_GAIN 0x2Cu
+#define I3DL2_REVERB_GAIN 0x30u
+#define I3DL2_DIFFUSION 0x34u
+#define I3DL2_REFLECTION_DELAY 0x38u
+#define I3DL2_REVERB_DELAY 0x3Cu
+#define I3DL2_DENSITY 0x40u
+#define I3DL2_DRY_GAIN 0x44u
+#define I3DL2_STATE 0x48u
+#define I3DL2_LINE_EARLY 13u
+#define I3DL2_LINE_CENTER 12u
+#define I3DL2_LINE_AP0 4u               /* 4..7, then all-pass 1 at 8..11 */
+#define I3DL2_LINE_AP1 8u
+#define I3DL2_CENTER_MS 5.0f
+#define I3DL2_GAIN_CAP_MB 5000.0f
+#define I3DL2_MB_PER_DECADE 2000.0f
+#define I3DL2_SILENT_DECADES (-5.3f)
+#define I3DL2_LOWPASS_MAX 0.99723f
+#define I3DL2_DIFFUSION_SCALE 0.006f    /* percent -> all-pass gain, 0..0.6 */
+#define I3DL2_ALLPASS1_SCALE (-0.9f)
+#define I3DL2_DECAY_DB (-60.0f)
+#define I3DL2_SHELF_GAIN 0.7071f
+#define I3DL2_TAP_SCALE 0.9998f
+#define I3DL2_TAP_OFFSET_S 0.02f
+#define I3DL2_OUT_LIMIT 256.0f          /* the console's s32 clamp at 16-bit scale */
+#define DEGREES_TO_RADIANS (3.14159265358979f / 180.0f)
 #define CLIP_REPORT_SAMPLES (48000ull * 2ull * 10ull) /* 10 s of stereo */
 #define EFFECT_TYPE_LIMITER 7u
 #define PARAM_STATE_INITIALIZED 0u
@@ -867,9 +906,290 @@ static void limiter_frame(Audren_Renderer *s, HLE_Context *c, Audren_Effect *fx,
   if (len) fx->line_pos = (fx->line_pos + n) % len;
 }
 
+/* I3DL2 tables: network line lengths at density 0 and 100, the two
+ * all-passes on each line, the early taps (fractions of the reverb delay,
+ * gains, and the output channel of each for 1, 2, 4 and 6 channels), ms. */
+static const float k_i3dl2_min_ms[4] = {5.0f, 6.0f, 13.0f, 14.0f};
+static const float k_i3dl2_max_ms[4] = {45.7042007446f, 82.7817001343f, 149.938293457f, 271.575805664f};
+static const float k_i3dl2_ap0_ms[4] = {17.0f, 13.0f, 9.0f, 7.0f};
+static const float k_i3dl2_ap1_ms[4] = {19.0f, 11.0f, 10.0f, 6.0f};
+static const uint32_t k_i3dl2_capacity[AUDREN_I3DL2_LINES] = {
+    2194, 3974, 7198, 13036, 817, 625, 433, 337, 913, 529, 481, 289, 241, 19201};
+static const float k_i3dl2_tap_time[AUDREN_I3DL2_TAPS] = {
+    0.0171360000968f, 0.0591540001333f, 0.161733001471f, 0.390186011791f, 0.425262004137f,
+    0.455410987139f,  0.689737021923f,  0.74590998888f,  0.833844006062f, 0.859502017498f,
+    0.0f,             0.0750240013003f, 0.168788000941f, 0.299901008606f, 0.337442994118f,
+    0.371903002262f,  0.599011003971f,  0.716741025448f, 0.817858994007f, 0.85166400671f};
+static const float k_i3dl2_tap_gain[AUDREN_I3DL2_TAPS] = {
+    0.67096f, 0.61027f, 1.0f,    0.3568f,  0.68361f, 0.65978f, 0.51939f, 0.24712f, 0.45945f, 0.45021f,
+    0.64196f, 0.54879f, 0.92925f, 0.3827f, 0.72867f, 0.69794f, 0.5464f,  0.24563f, 0.45214f, 0.44042f};
+static const uint8_t k_i3dl2_tap_route[4][AUDREN_I3DL2_TAPS] = {
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+    {0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1},
+    {0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 0, 0, 0, 0, 3, 3, 3},
+    {2, 0, 0, 1, 1, 1, 1, 4, 4, 4, 1, 1, 1, 0, 0, 0, 0, 5, 5, 5}};
+
+/* 10^x, 1 for x >= 0 (no boost), 0 below the -5.3 floor. */
+static float pow10_capped(float x) {
+  if (x >= 0.0f) return 1.0f;
+  if (x <= I3DL2_SILENT_DECADES) return 0.0f;
+  return powf(10.0f, x);
+}
+
+static float rd_f32(const uint8_t *p) {
+  float f;
+  memcpy(&f, p, 4);
+  return f;
+}
+
+static uint32_t samples_of_ms(float ms, float per_ms, uint32_t capacity) {
+  const float n = roundf(ms * per_ms);
+  if (!(n >= 1.0f)) return 1u;
+  return n >= (float)capacity ? capacity : (uint32_t)n;
+}
+
+/* How far back a tap of `ms` reads: n samples of delay is the sample
+ * written n + 1 ticks ago, as the taps are taken before the write. */
+static uint32_t tap_back(float ms, float per_ms, uint32_t capacity) {
+  float n = roundf(ms * per_ms);
+  if (!(n >= 0.0f)) n = 0.0f;
+  if (n > (float)(capacity - 1u)) n = (float)(capacity - 1u);
+  return (uint32_t)n + 1u;
+}
+
+static inline float line_read(const Audren_Reverb *r, const Audren_DelayLine *l) {
+  return r->samples[l->offset + (l->pos + l->capacity - l->delay) % l->capacity];
+}
+
+/* The sample written `back` ticks ago (1..capacity). */
+static inline float line_tap(const Audren_Reverb *r, const Audren_DelayLine *l, uint32_t back) {
+  return r->samples[l->offset + (l->pos + l->capacity - back) % l->capacity];
+}
+
+static inline void line_write(Audren_Reverb *r, Audren_DelayLine *l, float x) {
+  r->samples[l->offset + l->pos] = x;
+  l->pos = l->pos + 1u == l->capacity ? 0u : l->pos + 1u;
+}
+
+static inline float allpass(Audren_Reverb *r, Audren_DelayLine *l, float g, float x) {
+  const float w = line_read(r, l);
+  const float v = x - g * w;
+  line_write(r, l, v);
+  return w + g * v;
+}
+
+static void parse_i3dl2(Audren_Effect *fx, const uint8_t *entry, const uint8_t *q, uint32_t revision) {
+  const uint32_t max = (uint32_t)q[I3DL2_CHANNELS_MAX] | ((uint32_t)q[I3DL2_CHANNELS_MAX + 1u] << 8);
+  if (max != 1u && max != 2u && max != 4u && max != 6u) return; /* the console ignores the update */
+  uint32_t channels = (uint32_t)q[I3DL2_CHANNELS] | ((uint32_t)q[I3DL2_CHANNELS + 1u] << 8);
+  if (channels != 1u && channels != 2u && channels != 4u && channels != 6u) channels = max;
+  fx->channels = channels;
+  memset(fx->inputs, 0, sizeof(fx->inputs));
+  memset(fx->outputs, 0, sizeof(fx->outputs));
+  memcpy(fx->inputs, q + I3DL2_INPUTS, AUDREN_DELAY_CHANNELS);
+  memcpy(fx->outputs, q + I3DL2_OUTPUTS, AUDREN_DELAY_CHANNELS);
+  if (channels == 6u && revision < DELAY_CHANNEL_MAPPING_REVISION) {
+    for (uint32_t k = 2; k < 4; k++) { /* FL FR BL BR C LFE -> FL FR C LFE BL BR */
+      int8_t t = fx->inputs[k];
+      fx->inputs[k] = fx->inputs[k + 2u];
+      fx->inputs[k + 2u] = t;
+      t = fx->outputs[k];
+      fx->outputs[k] = fx->outputs[k + 2u];
+      fx->outputs[k + 2u] = t;
+    }
+  }
+  memcpy(fx->i3dl2_params, q, AUDREN_I3DL2_PARAMS);
+  const uint64_t workbuffer = rd64(entry + EFFECT_IN_WORKBUFFER);
+  if (entry[EFFECT_IN_NEW] || workbuffer != fx->workbuffer || q[I3DL2_STATE] == PARAM_STATE_INITIALIZED) fx->needs_init = true;
+  fx->workbuffer = workbuffer;
+}
+
+/* Coefficients from the parameters (I3DL2 units in, linear out). The
+ * console's angle quirks are kept: the input low-pass and the shelves
+ * take their angles in degrees from 256 and 64 x f / fs. */
+static void i3dl2_set(Audren_Reverb *r, const uint8_t *q) {
+  float fs = (float)rd32(q + I3DL2_RATE);
+  if (!(fs > 0.0f)) fs = (float)AUDREN_SAMPLE_RATE;
+  const float per_ms = fs / 1000.0f;
+  r->dry = rd_f32(q + I3DL2_DRY_GAIN);
+  const float room = rd_f32(q + I3DL2_ROOM_GAIN);
+  const float reflections = room + rd_f32(q + I3DL2_REFLECTION_GAIN);
+  const float reverb = room + rd_f32(q + I3DL2_REVERB_GAIN);
+  r->early_gain = pow10_capped((reflections < I3DL2_GAIN_CAP_MB ? reflections : I3DL2_GAIN_CAP_MB) / I3DL2_MB_PER_DECADE);
+  r->late_gain = pow10_capped((reverb < I3DL2_GAIN_CAP_MB ? reverb : I3DL2_GAIN_CAP_MB) / I3DL2_MB_PER_DECADE);
+  const float hf_reference = rd_f32(q + I3DL2_HF_REFERENCE);
+  const float g = pow10_capped(rd_f32(q + I3DL2_ROOM_HF_GAIN) / I3DL2_MB_PER_DECADE);
+  if (g >= 1.0f) {
+    r->lowpass_feedback = 0.0f;
+    r->lowpass_input = 1.0f;
+  } else {
+    const float theta = hf_reference * 256.0f / fs * DEGREES_TO_RADIANS;
+    const float a = 1.0f - g, b = 2.0f - 2.0f * g * cosf(theta);
+    const float disc = b * b - 4.0f * a * a;
+    const float c = sqrtf(disc > 0.0f ? disc : 0.0f);
+    float l1 = (b - c) / (2.0f * a);
+    if (!(l1 <= I3DL2_LOWPASS_MAX)) l1 = I3DL2_LOWPASS_MAX;
+    r->lowpass_feedback = l1;
+    r->lowpass_input = 1.0f - l1;
+  }
+  const float reflection_delay = rd_f32(q + I3DL2_REFLECTION_DELAY);
+  const float reverb_delay = rd_f32(q + I3DL2_REVERB_DELAY);
+  const uint32_t early_cap = r->lines[I3DL2_LINE_EARLY].capacity;
+  r->early_to_late = tap_back((reflection_delay + reverb_delay) * 1000.0f, per_ms, early_cap);
+  r->allpass_gain = rd_f32(q + I3DL2_DIFFUSION) * I3DL2_DIFFUSION_SCALE;
+  const float density = rd_f32(q + I3DL2_DENSITY) / 100.0f;
+  float decay = rd_f32(q + I3DL2_DECAY_TIME);
+  if (!(decay > 0.0f)) decay = 0.1f;
+  float ratio = rd_f32(q + I3DL2_HF_DECAY_RATIO);
+  if (!(ratio > 0.0f)) ratio = 1.0f;
+  const float phi = hf_reference * 64.0f / fs * DEGREES_TO_RADIANS;
+  const float cot = cosf(phi) / sinf(phi);
+  for (uint32_t i = 0; i < 4u; i++) {
+    Audren_DelayLine *line = &r->lines[i];
+    line->delay = samples_of_ms(k_i3dl2_min_ms[i] + density * (k_i3dl2_max_ms[i] - k_i3dl2_min_ms[i]), per_ms, line->capacity);
+    const float a = I3DL2_DECAY_DB * (float)(line->delay + r->lines[I3DL2_LINE_AP0 + i].delay + r->lines[I3DL2_LINE_AP1 + i].delay) /
+                    (decay * fs);
+    const float b = a / ratio;
+    const float d = pow10_capped((b - a) / 40.0f);
+    const float gain = pow10_capped((b + a) / 40.0f) * I3DL2_SHELF_GAIN;
+    const float den = cot + d;
+    if (!(den != 0.0f) || !isfinite(cot)) {
+      r->c0[i] = gain;
+      r->c1[i] = r->c2[i] = 0.0f;
+      continue;
+    }
+    r->c0[i] = (cot * d + 1.0f) * gain / den;
+    r->c1[i] = (1.0f - cot * d) * gain / den;
+    r->c2[i] = (cot - d) / den;
+  }
+  const float tap_ms = (reverb_delay * I3DL2_TAP_SCALE + I3DL2_TAP_OFFSET_S) * 1000.0f;
+  for (uint32_t j = 0; j < AUDREN_I3DL2_TAPS; j++)
+    r->taps[j] = tap_back(reflection_delay * 1000.0f + tap_ms * k_i3dl2_tap_time[j], per_ms, early_cap);
+}
+
+static void i3dl2_init(Audren_Reverb *r, const uint8_t *q) {
+  float fs = (float)rd32(q + I3DL2_RATE);
+  if (!(fs > 0.0f)) fs = (float)AUDREN_SAMPLE_RATE;
+  const float per_ms = fs / 1000.0f;
+  uint32_t offset = 0;
+  for (uint32_t i = 0; i < AUDREN_I3DL2_LINES; i++) {
+    r->lines[i] = (Audren_DelayLine){offset, k_i3dl2_capacity[i], 0u, k_i3dl2_capacity[i]};
+    offset += k_i3dl2_capacity[i];
+  }
+  for (uint32_t i = 0; i < 4u; i++) {
+    r->lines[I3DL2_LINE_AP0 + i].delay = samples_of_ms(k_i3dl2_ap0_ms[i], per_ms, r->lines[I3DL2_LINE_AP0 + i].capacity);
+    r->lines[I3DL2_LINE_AP1 + i].delay = samples_of_ms(k_i3dl2_ap1_ms[i], per_ms, r->lines[I3DL2_LINE_AP1 + i].capacity);
+  }
+  r->lines[I3DL2_LINE_CENTER].delay = samples_of_ms(I3DL2_CENTER_MS, per_ms, r->lines[I3DL2_LINE_CENTER].capacity);
+  memset(r->samples, 0, sizeof(r->samples));
+  r->lowpass = 0.0f;
+  memset(r->shelf, 0, sizeof(r->shelf));
+  i3dl2_set(r, q);
+}
+
+/* One I3DL2 frame. Per sample: the early line's 20 taps (before this
+ * sample goes in) make the reflections; the mono sum, low-passed, goes
+ * into the early line; a tap further back feeds the late network - four
+ * lines, each through a high-frequency shelf, a mixing matrix, and two
+ * all-passes back into itself. Out: reflections + late + dry. */
+static void i3dl2_frame(Audren_Renderer *s, Audren_Reverb *r, const Audren_Effect *fx, const Audren_Mix *mix, uint32_t n) {
+  const uint32_t C = fx->channels;
+  const uint32_t layout = C == 1u ? 0u : (C == 2u ? 1u : (C == 4u ? 2u : 3u));
+  float x[AUDREN_DELAY_CHANNELS][AUDREN_FRAME_SAMPLES];
+  float *y[AUDREN_DELAY_CHANNELS];
+  for (uint32_t ch = 0; ch < C; ch++) {
+    const uint32_t from = mix->buffer_offset + (uint32_t)(uint8_t)fx->inputs[ch];
+    const uint32_t to = mix->buffer_offset + (uint32_t)(uint8_t)fx->outputs[ch];
+    if (from >= AUDREN_MAX_MIX_BUFFERS || to >= AUDREN_MAX_MIX_BUFFERS) return;
+    memcpy(x[ch], s->mix_buffers[from], sizeof(float) * n);
+    y[ch] = s->mix_buffers[to];
+  }
+  Audren_DelayLine *early = &r->lines[I3DL2_LINE_EARLY];
+  const float g0 = r->allpass_gain, g1 = r->allpass_gain * I3DL2_ALLPASS1_SCALE;
+  bool finite = true;
+  for (uint32_t i = 0; i < n; i++) {
+    float e[AUDREN_DELAY_CHANNELS] = {0};
+    const float to_late = line_tap(r, early, r->early_to_late);
+    for (uint32_t j = 0; j < AUDREN_I3DL2_TAPS; j++) {
+      const float t = line_tap(r, early, r->taps[j]) * k_i3dl2_tap_gain[j];
+      e[k_i3dl2_tap_route[layout][j]] += t;
+      if (C == 6u) e[DELAY_LFE] += t;
+    }
+    float sum = 0.0f;
+    for (uint32_t ch = 0; ch < C; ch++) sum += x[ch][i];
+    r->lowpass = sum * r->lowpass_input + r->lowpass * r->lowpass_feedback;
+    line_write(r, early, r->lowpass);
+    float f[4], a[4];
+    for (uint32_t l = 0; l < 4u; l++) {
+      const float rd = line_read(r, &r->lines[l]);
+      f[l] = rd * r->c0[l] + r->shelf[l];
+      r->shelf[l] = f[l] * r->c2[l] + rd * r->c1[l];
+    }
+    const float u = to_late * r->late_gain;
+    const float m[4] = {f[1] + f[2] + u, -f[0] - f[3] + u, f[0] - f[3] + u, f[1] - f[2] + u};
+    for (uint32_t l = 0; l < 4u; l++) {
+      const float v = allpass(r, &r->lines[I3DL2_LINE_AP0 + l], g0, m[l]);
+      a[l] = allpass(r, &r->lines[I3DL2_LINE_AP1 + l], g1, v);
+      line_write(r, &r->lines[l], a[l]);
+    }
+    float late[AUDREN_DELAY_CHANNELS] = {a[0], a[1], a[2], a[3], 0.0f, 0.0f};
+    if (C == 6u) {
+      Audren_DelayLine *center = &r->lines[I3DL2_LINE_CENTER];
+      late[2] = line_read(r, center);
+      line_write(r, center, 0.5f * (a[2] - a[3]));
+      late[3] = a[3];
+      late[4] = a[2];
+      late[5] = a[3];
+    }
+    for (uint32_t ch = 0; ch < C; ch++) {
+      float out = e[ch] * r->early_gain + late[ch] + r->dry * x[ch][i];
+      if (!isfinite(out)) finite = false;
+      out = out > I3DL2_OUT_LIMIT ? I3DL2_OUT_LIMIT : (out < -I3DL2_OUT_LIMIT ? -I3DL2_OUT_LIMIT : out);
+      y[ch][i] = out;
+    }
+  }
+  if (!finite) {
+    /* coefficients that blew up: start the state over, pass this frame dry */
+    log_warn("[audren] i3dl2 reverb went non-finite; reset");
+    memset(r->samples, 0, sizeof(r->samples));
+    r->lowpass = 0.0f;
+    memset(r->shelf, 0, sizeof(r->shelf));
+    for (uint32_t ch = 0; ch < C; ch++)
+      for (uint32_t i = 0; i < n; i++) y[ch][i] = x[ch][i];
+  }
+}
+
+/* The reverb slot of effect `index`, set up (or re-set) as its parameters
+ * ask; NULL when the pool is full. */
+static Audren_Reverb *i3dl2_slot(Audren_Renderer *s, Audren_Effect *fx, uint32_t index) {
+  Audren_Reverb *r = NULL;
+  for (uint32_t k = 0; k < AUDREN_REVERBS_PER_RENDERER && !r; k++)
+    if (s->reverbs[k].owner == index + 1u) r = &s->reverbs[k];
+  if (!r) {
+    for (uint32_t k = 0; k < AUDREN_REVERBS_PER_RENDERER && !r; k++)
+      if (!s->reverbs[k].owner) r = &s->reverbs[k];
+    if (!r) {
+      if (!s->reverb_pool_full_logged) log_warn("[audren] more than %u I3DL2 reverbs; the rest pass dry", AUDREN_REVERBS_PER_RENDERER);
+      s->reverb_pool_full_logged = true;
+      return NULL;
+    }
+    r->owner = index + 1u;
+    fx->needs_init = true;
+  }
+  if (fx->needs_init) {
+    i3dl2_init(r, fx->i3dl2_params);
+    memcpy(fx->i3dl2_applied, fx->i3dl2_params, sizeof(fx->i3dl2_applied));
+    fx->needs_init = false;
+  } else if (memcmp(fx->i3dl2_applied, fx->i3dl2_params, sizeof(fx->i3dl2_applied)) != 0) {
+    i3dl2_set(r, fx->i3dl2_params);
+    memcpy(fx->i3dl2_applied, fx->i3dl2_params, sizeof(fx->i3dl2_applied));
+  }
+  return r;
+}
+
 /* A mix's effects, in their process order, once its inputs are all in. A
- * disabled Aux, delay, filter or limiter passes its inputs through (to
- * other outputs, if any). */
+ * disabled Aux, delay, filter, limiter or reverb passes its inputs through
+ * (to other outputs, if any). */
 static void apply_effects(Audren_Renderer *s, HLE_Context *c, const Audren_Mix *mix, uint32_t n) {
   for (int32_t order = 0; order < (int32_t)AUDREN_MAX_EFFECTS; order++) {
     bool any = false;
@@ -877,7 +1197,7 @@ static void apply_effects(Audren_Renderer *s, HLE_Context *c, const Audren_Mix *
       Audren_Effect *fx = &s->effects[i];
       if (fx->order != order || fx->mix_id != mix->mix_id) continue;
       if (fx->type != EFFECT_TYPE_AUX && fx->type != EFFECT_TYPE_DELAY && fx->type != EFFECT_TYPE_BIQUAD &&
-          fx->type != EFFECT_TYPE_LIMITER)
+          fx->type != EFFECT_TYPE_LIMITER && fx->type != EFFECT_TYPE_I3DL2)
         continue;
       if (fx->type == EFFECT_TYPE_BIQUAD && !fx->biquad_active) continue;
       any = true;
@@ -896,6 +1216,13 @@ static void apply_effects(Audren_Renderer *s, HLE_Context *c, const Audren_Mix *
       if (fx->enabled && fx->type == EFFECT_TYPE_LIMITER && fx->channels && (!fx->needs_init || limiter_init(c, fx))) {
         limiter_frame(s, c, fx, mix, n);
         continue;
+      }
+      if (fx->enabled && fx->type == EFFECT_TYPE_I3DL2 && fx->channels) {
+        Audren_Reverb *r = i3dl2_slot(s, fx, i);
+        if (r) {
+          i3dl2_frame(s, r, fx, mix, n);
+          continue;
+        }
       }
       for (uint32_t ch = 0; ch < fx->channels; ch++) {
         const uint32_t from = mix->buffer_offset + (uint32_t)(uint8_t)fx->inputs[ch];
@@ -1099,7 +1426,8 @@ static void note_features(Audren_Renderer *s, uint32_t seen) {
   for (uint32_t t = 0; t < FEATURE_EFFECT_TYPES; t++)
     if (fresh & (1u << t))
       log_info("[audren] game uses effect: %s (type %u)%s", k_effects[t] ? k_effects[t] : "unknown", t,
-               t == EFFECT_TYPE_AUX || t == EFFECT_TYPE_DELAY || t == EFFECT_TYPE_BIQUAD || t == EFFECT_TYPE_LIMITER
+               t == EFFECT_TYPE_AUX || t == EFFECT_TYPE_DELAY || t == EFFECT_TYPE_BIQUAD || t == EFFECT_TYPE_LIMITER ||
+                       t == EFFECT_TYPE_I3DL2
                    ? ""
                    : " - not applied");
   if (fresh & FEATURE_VOICE_BIQUAD) log_info("[audren] game uses voice biquad filters");
@@ -1351,6 +1679,7 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
       if (fx->type == EFFECT_TYPE_DELAY) parse_delay(fx, in + e, q, revision_number(revision));
       if (fx->type == EFFECT_TYPE_BIQUAD) parse_biquad_effect(fx, q, revision_number(revision));
       if (fx->type == EFFECT_TYPE_LIMITER) parse_limiter(fx, in + e, q);
+      if (fx->type == EFFECT_TYPE_I3DL2) parse_i3dl2(fx, in + e, q, revision_number(revision));
       if (fx->type == EFFECT_TYPE_LIMITER && effect_out_bytes == EFFECT_OUT_BYTES_V2) {
         for (uint32_t ch = 0; ch < AUDREN_DELAY_CHANNELS; ch++) {
           memcpy(out + o + LIMITER_RESULT_MAX + 4u * ch, &fx->limiter_max_sample[ch], 4);
@@ -1383,6 +1712,12 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
     }
   }
   at += effects_sz;
+  /* A reverb slot goes back to the pool once its effect is gone. */
+  for (uint32_t k = 0; k < AUDREN_REVERBS_PER_RENDERER; k++) {
+    const uint32_t owner = s->reverbs[k].owner;
+    if (owner && (owner - 1u >= effect_count || owner - 1u >= AUDREN_MAX_EFFECTS || s->effects[owner - 1u].type != EFFECT_TYPE_I3DL2))
+      s->reverbs[k].owner = 0;
+  }
   parse_splitters(s, in + at, splitters, revision_number(revision));
   at += splitters;
   /* Mixes (all of them, or only the dirty ones by slot), then sinks. */
@@ -1461,6 +1796,8 @@ static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IP
   s->open = true;
   s->started = false;
   s->revision = revision;
+  for (uint32_t k = 0; k < AUDREN_REVERBS_PER_RENDERER; k++) s->reverbs[k].owner = 0;
+  s->reverb_pool_full_logged = false;
   s->sample_rate = rate ? rate : AUDREN_SAMPLE_RATE;
   s->sample_count = count ? count : AUDREN_FRAME_SAMPLES;
   s->mix_buffer_count = mix_buffers;

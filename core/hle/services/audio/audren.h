@@ -55,6 +55,11 @@
 #define AUDREN_NO_SPLITTER 0xFFFFFFFFu
 #define AUDREN_MAX_EFFECTS 64u
 #define AUDREN_DELAY_CHANNELS 6u
+#define AUDREN_REVERBS_PER_RENDERER 2u
+#define AUDREN_I3DL2_LINES 14u            /* 4 network lines, 2 x 4 all-passes, centre, early */
+#define AUDREN_I3DL2_SAMPLES 50268u       /* all of them at 48 kHz, each one sample over */
+#define AUDREN_I3DL2_TAPS 20u
+#define AUDREN_I3DL2_PARAMS 0x4Cu
 
 /* Splitters (§14): a voice with no destination mix of its own sends each
  * channel to a list of destinations, each a mix and its 24 volumes;
@@ -107,7 +112,32 @@ typedef struct Audren_Effect {
   float limiter_gain[AUDREN_DELAY_CHANNELS];
   float limiter_max_sample[AUDREN_DELAY_CHANNELS];  /* statistics (revision 9 on) */
   float limiter_min_gain[AUDREN_DELAY_CHANNELS];
+  /* I3DL2 reverb: its parameters as sent, and as last applied. */
+  uint8_t i3dl2_params[AUDREN_I3DL2_PARAMS];
+  uint8_t i3dl2_applied[AUDREN_I3DL2_PARAMS];
 } Audren_Effect;
+
+/* A delay line inside a reverb's sample block. */
+typedef struct Audren_DelayLine {
+  uint32_t offset;
+  uint32_t capacity;
+  uint32_t pos;    /* the next write */
+  uint32_t delay;  /* 1..capacity */
+} Audren_DelayLine;
+
+/* An I3DL2 reverb's state: lines, filters and the coefficients from its
+ * parameters. Host-side, since its 20 early taps and network read lines
+ * sample by sample. */
+typedef struct Audren_Reverb {
+  uint32_t owner;  /* effect index + 1; 0: free */
+  Audren_DelayLine lines[AUDREN_I3DL2_LINES];
+  float lowpass, lowpass_feedback, lowpass_input;
+  float shelf[4], c0[4], c1[4], c2[4];
+  float early_gain, late_gain, allpass_gain, dry;
+  uint32_t early_to_late;
+  uint32_t taps[AUDREN_I3DL2_TAPS];
+  float samples[AUDREN_I3DL2_SAMPLES];
+} Audren_Reverb;
 
 typedef struct Audren_Splitter {
   uint32_t dest_count;
@@ -219,6 +249,8 @@ typedef struct Audren_Renderer {
   Audren_Splitter splitters[AUDREN_MAX_SPLITTERS];
   Audren_SplitterDest splitter_dests[AUDREN_MAX_SPLITTER_DESTS];
   Audren_Effect effects[AUDREN_MAX_EFFECTS];
+  Audren_Reverb reverbs[AUDREN_REVERBS_PER_RENDERER];
+  bool reverb_pool_full_logged;
 } Audren_Renderer;
 
 typedef struct Audren_State {

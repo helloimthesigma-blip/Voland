@@ -1607,7 +1607,13 @@ static void test_web_applet_closes(void) {
 /* filtered: voice biquad 0 halves the signal (b0 0.5) and biquad 1 adds
  * half its last output (a1 +0.5: the game sends the feedback terms
  * already negated, and they are added), two filters in series (§14). */
-enum { AUDREN_PLAIN, AUDREN_UNMIXED, AUDREN_FILTERED, AUDREN_SPLIT, AUDREN_AUX, AUDREN_DELAY, AUDREN_BIQUAD_FX, AUDREN_LIMITER };
+enum { AUDREN_PLAIN, AUDREN_UNMIXED, AUDREN_FILTERED, AUDREN_SPLIT, AUDREN_AUX, AUDREN_DELAY, AUDREN_BIQUAD_FX, AUDREN_LIMITER, AUDREN_I3DL2_EARLY, AUDREN_I3DL2_LATE };
+
+/* i3dl2_early: an I3DL2 reverb with only its reflections on (late and dry
+ * at -100 dB / 0, input low-pass open, delays 0): each channel is the sum
+ * of its routed taps, gain x the mono sum that many samples back - taps
+ * at 20 ms x the tap table. i3dl2_late: the late network on, dry 1 - the
+ * output stays finite and bounded and is not the dry signal. */
 
 /* biquad_fx: a biquad filter effect on the final mix (Q14, b0 0.5, a1
  * +0.5 - added). limiter: a light limiter with instant attack and release
@@ -1626,7 +1632,8 @@ static void test_audren(int mode) {
   const bool unmixed = mode == AUDREN_UNMIXED, filtered = mode == AUDREN_FILTERED, split = mode == AUDREN_SPLIT;
   const bool aux = mode == AUDREN_AUX, delay = mode == AUDREN_DELAY;
   const bool biquad_fx = mode == AUDREN_BIQUAD_FX, limiter = mode == AUDREN_LIMITER;
-  const bool effect = aux || delay || biquad_fx || limiter;
+  const bool i3dl2_early = mode == AUDREN_I3DL2_EARLY, i3dl2_late = mode == AUDREN_I3DL2_LATE;
+  const bool effect = aux || delay || biquad_fx || limiter || i3dl2_early || i3dl2_late;
   const uint32_t manager = service("audren:u");
   /* AudioRendererParameter {48000, 240, mix buffers 2, submixes 0, voices 2,
    * sinks 1, effects 0, ..., revision @0x30} + pad + work size + aruid. */
@@ -1740,6 +1747,35 @@ static void test_audren(int mode) {
     put16(q + 0x12, 8192);  /* a1 +0.5 */
     q[0x16] = 2;            /* channels */
     q[0x17] = 0;            /* parameters initialized */
+    p += EFFECT_BYTES;
+  }
+  if (i3dl2_early || i3dl2_late) {
+    p[0x00] = 5;  /* I3DL2 reverb */
+    p[0x01] = 1;
+    p[0x02] = 1;
+    put64(p + 0x08, SCRATCH(0x28000));
+    put64(p + 0x10, 0x1000);
+    uint8_t *q = p + 0x20;
+    q[0x00] = 0;
+    q[0x01] = 1;
+    q[0x06] = 0;
+    q[0x07] = 1;
+    put16(q + 0x0C, 2);
+    put16(q + 0x0E, 2);
+    put32(q + 0x14, 48000);
+    putf(q + 0x18, 0.0f);                          /* room HF gain: open */
+    putf(q + 0x1C, 5000.0f);                       /* HF reference */
+    putf(q + 0x20, 1.5f);                          /* decay time */
+    putf(q + 0x24, 0.5f);                          /* HF decay ratio */
+    putf(q + 0x28, 0.0f);                          /* room gain */
+    putf(q + 0x2C, i3dl2_early ? 0.0f : -10000.0f); /* reflections */
+    putf(q + 0x30, i3dl2_early ? -10000.0f : 0.0f); /* reverb */
+    putf(q + 0x34, 100.0f);                        /* diffusion */
+    putf(q + 0x38, 0.0f);                          /* reflection delay */
+    putf(q + 0x3C, 0.0f);                          /* reverb delay */
+    putf(q + 0x40, 100.0f);                        /* density */
+    putf(q + 0x44, i3dl2_early ? 0.0f : 1.0f);     /* dry */
+    q[0x48] = 0;                                   /* initialized */
     p += EFFECT_BYTES;
   }
   if (limiter) {
@@ -1874,6 +1910,36 @@ static void test_audren(int mode) {
       z = 0.0f * x + 0.5f * y + 0.0f;
     }
     CHECK(ring[2 * 100] == y && ring[2 * 100 + 1] == y * 0.5f);
+  } else if (i3dl2_early) {
+    static const float time[20] = {0.0171360000968f, 0.0591540001333f, 0.161733001471f, 0.390186011791f, 0.425262004137f,
+                                   0.455410987139f,  0.689737021923f,  0.74590998888f,  0.833844006062f, 0.859502017498f,
+                                   0.0f,             0.0750240013003f, 0.168788000941f, 0.299901008606f, 0.337442994118f,
+                                   0.371903002262f,  0.599011003971f,  0.716741025448f, 0.817858994007f, 0.85166400671f};
+    static const float gain[20] = {0.67096f, 0.61027f, 1.0f,    0.3568f,  0.68361f, 0.65978f, 0.51939f, 0.24712f, 0.45945f, 0.45021f,
+                                   0.64196f, 0.54879f, 0.92925f, 0.3827f, 0.72867f, 0.69794f, 0.5464f,  0.24563f, 0.45214f, 0.44042f};
+    static const int route[20] = {0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1};
+    static const int at[] = {30, 100, 150, 200, 250};
+    int checked = 0; /* points under full scale (the device clamps the rest) */
+    for (int k = 0; k < 5; k++) {
+      float want[2] = {0.0f, 0.0f};
+      for (int j = 0; j < 20; j++) {
+        const float ms = 0.0f * 1000.0f + ((0.0f * 0.9998f + 0.02f) * 1000.0f) * time[j];
+        const int back = (int)roundf(ms * 48.0f) + 1;
+        const int from = at[k] - back;
+        if (from >= 0) want[route[j]] += gain[j] * ((float)pcm[from] / 32768.0f * 1.5f);
+      }
+      if (want[0] >= 1.0f || want[1] >= 1.0f) continue;
+      checked++;
+      for (int c = 0; c < 2; c++) CHECK(fabsf(ring[2 * at[k] + c] - want[c]) <= 1e-4f * (fabsf(want[c]) + 1e-3f));
+    }
+    CHECK(checked >= 3);
+  } else if (i3dl2_late) {
+    bool differs = false;
+    for (int n = 0; n < 480; n++) {
+      CHECK(isfinite(ring[2 * n]) && fabsf(ring[2 * n]) < 4.0f);
+      if (fabsf(ring[2 * n] - (float)pcm[n] / 32768.0f) > 1e-4f) differs = true;
+    }
+    CHECK(differs);
   } else if (limiter) {
     const float threshold = 1000.0f / 32768.0f;
     for (int n = 0; n < 50; n++) CHECK(ring[2 * n] == 0.0f);
@@ -2137,6 +2203,8 @@ int main(void) {
   test_audren(AUDREN_DELAY);
   test_audren(AUDREN_BIQUAD_FX);
   test_audren(AUDREN_LIMITER);
+  test_audren(AUDREN_I3DL2_EARLY);
+  test_audren(AUDREN_I3DL2_LATE);
   test_audren_sessions();
   test_sd_manifest();
   test_system_queries();

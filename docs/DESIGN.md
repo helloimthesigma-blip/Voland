@@ -1563,8 +1563,24 @@ Applied now:
 - *Clipping report:* `[audren] clipped N of M output samples in the last
   10 s`, for windows where the device mix went past full scale - steady
   clipping means a filter or effect here is wrong.
-Not yet applied (dry signal passes): reverb and I3DL2 reverb; volumes of a
-voice's own mix still change at frame edges without a ramp.
+- *I3DL2 reverb:* per sample, 20 taps on a 400 ms early line (taps at
+  the reflection delay + the reverb delay x a tap table, routed to
+  channels by a per-layout table; in 6 channels LFE takes all of them)
+  make the reflections; the channels' sum, through a one-pole high-cut
+  from the room HF gain, goes into that line; a tap at the reflection +
+  reverb delay feeds the late network: four lines (lengths by density),
+  each through a first-order shelf (decay time, HF ratio), a +-1 mixing
+  matrix and two all-passes (diffusion) back into itself. Out:
+  reflections x reflection gain + late (+ a 5 ms delayed centre in 6
+  channels) + dry. Gains are millibels (10^(mB/2000), never above 1).
+  The ~50k samples of lines per reverb are host state - two reverbs per
+  renderer, in the renderer (saved with it) - since the taps read lines
+  sample by sample. The console's off-by-one line quirks are not kept; its
+  degree-based filter angles are. A frame that goes non-finite resets the
+  reverb and passes dry (`[audren] i3dl2 reverb went non-finite`).
+Not yet applied (dry signal passes): the plain reverb effect (no test
+game uses it); volumes of a voice's own mix still change at frame edges
+without a ramp.
 
 **Two system producers, one mix (2026-12-09).** The audio renderer (audren)
 and the audio-out session (audout) both play on hardware at once - a game
