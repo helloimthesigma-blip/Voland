@@ -810,6 +810,15 @@ help: same fizzle, Fuse still finds nothing (mini out/fzu1-*.png).
 Writing those back would need a format conversion in the readback, not
 tried.
 
+Public behaviour reference (yuzu progress report, May 2023): yuzu fixed a
+bug that "affected the light projection made by the Ultrahand ability"
+(pixelated glow, from missing barriers on attachment feedback loops).
+So the red box is most likely that projection light drawn wrong, a
+visual bug separate from the selection failure. The May and June 2023
+reports list no fix for object selection, Fuse or Recall: TOTK's
+targeting needed nothing special there, which points away from GPU
+readback and toward the CPU or a service.
+
 
 Next: find where the highlight light's position and scissor come from
 (the guest writes cb14 at the CPU address the detector logs; watch it
