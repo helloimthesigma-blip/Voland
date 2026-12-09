@@ -94,6 +94,13 @@
 #define CLIP_REPORT_SAMPLES (48000ull * 2ull * 10ull) /* 10 s of stereo */
 #define EFFECT_TYPE_LIMITER 7u
 #define EFFECT_TYPE_REVERB 4u
+#define EFFECT_TYPE_BUFFER_MIXER 1u
+/* Buffer mixer parameters (relative to the specific block). */
+#define MIXER_INPUTS 0x00u               /* s8[24] */
+#define MIXER_OUTPUTS 0x18u              /* s8[24] */
+#define MIXER_VOLUMES 0x30u              /* f32[24] */
+#define MIXER_COUNT 0x90u                /* u32 */
+#define MIXER_PARAM_BYTES 0x94u
 /* Plain reverb parameters (relative to the specific block): channels as
  * I3DL2's; the rest Q14 (the rate in kHz, times in ms and s). */
 #define REVERB_RATE 0x10u
@@ -1427,6 +1434,20 @@ static Audren_Reverb *reverb_slot(Audren_Renderer *s, Audren_Effect *fx, uint32_
   return r;
 }
 
+/* A buffer mixer: each entry adds its input x volume into its output, in
+ * order (a later entry sees earlier ones); volume 0 is skipped. Float,
+ * where the console rounds the volume to Q15 (Q23 from revision 7). */
+static void mixer_frame(Audren_Renderer *s, const Audren_Effect *fx, const Audren_Mix *mix, uint32_t n) {
+  for (uint32_t k = 0; k < fx->channels; k++) {
+    const float v = fx->mixer_volume[k];
+    if (v == 0.0f) continue;
+    const uint32_t from = mix->buffer_offset + (uint32_t)(uint8_t)fx->inputs[k];
+    const uint32_t to = mix->buffer_offset + (uint32_t)(uint8_t)fx->outputs[k];
+    if (from >= AUDREN_MAX_MIX_BUFFERS || to >= AUDREN_MAX_MIX_BUFFERS) continue;
+    for (uint32_t i = 0; i < n; i++) s->mix_buffers[to][i] += s->mix_buffers[from][i] * v;
+  }
+}
+
 /* A mix's effects, in their process order, once its inputs are all in. A
  * disabled Aux, delay, filter, limiter or reverb passes its inputs through
  * (to other outputs, if any). */
@@ -1437,10 +1458,15 @@ static void apply_effects(Audren_Renderer *s, HLE_Context *c, const Audren_Mix *
       Audren_Effect *fx = &s->effects[i];
       if (fx->order != order || fx->mix_id != mix->mix_id) continue;
       if (fx->type != EFFECT_TYPE_AUX && fx->type != EFFECT_TYPE_DELAY && fx->type != EFFECT_TYPE_BIQUAD &&
-          fx->type != EFFECT_TYPE_LIMITER && fx->type != EFFECT_TYPE_I3DL2 && fx->type != EFFECT_TYPE_REVERB)
+          fx->type != EFFECT_TYPE_LIMITER && fx->type != EFFECT_TYPE_I3DL2 && fx->type != EFFECT_TYPE_REVERB &&
+          fx->type != EFFECT_TYPE_BUFFER_MIXER)
         continue;
       if (fx->type == EFFECT_TYPE_BIQUAD && !fx->biquad_active) continue;
       any = true;
+      if (fx->type == EFFECT_TYPE_BUFFER_MIXER) { /* disabled: nothing at all, not a copy */
+        if (fx->enabled) mixer_frame(s, fx, mix, n);
+        continue;
+      }
       if (fx->enabled && fx->type == EFFECT_TYPE_AUX) {
         aux_frame(s, c, fx, mix, n);
         continue;
@@ -1677,7 +1703,7 @@ static void note_features(Audren_Renderer *s, uint32_t seen) {
     if (fresh & (1u << t))
       log_info("[audren] game uses effect: %s (type %u)%s", k_effects[t] ? k_effects[t] : "unknown", t,
                t == EFFECT_TYPE_AUX || t == EFFECT_TYPE_DELAY || t == EFFECT_TYPE_BIQUAD || t == EFFECT_TYPE_LIMITER ||
-                       t == EFFECT_TYPE_I3DL2 || t == EFFECT_TYPE_REVERB
+                       t == EFFECT_TYPE_I3DL2 || t == EFFECT_TYPE_REVERB || t == EFFECT_TYPE_BUFFER_MIXER
                    ? ""
                    : " - not applied");
   if (fresh & FEATURE_VOICE_BIQUAD) log_info("[audren] game uses voice biquad filters");
@@ -1950,6 +1976,17 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
       if (fx->type == EFFECT_TYPE_LIMITER) parse_limiter(fx, in + e, q);
       if (fx->type == EFFECT_TYPE_I3DL2) parse_reverb(fx, in + e, q, revision_number(revision), I3DL2_STATE);
       if (fx->type == EFFECT_TYPE_REVERB) parse_reverb(fx, in + e, q, revision_number(revision), REVERB_STATE);
+      if (fx->type == EFFECT_TYPE_BUFFER_MIXER) {
+        if (effect_in_bytes >= EFFECT_IN_SPECIFIC + MIXER_PARAM_BYTES) {
+          memcpy(fx->inputs, q + MIXER_INPUTS, AUDREN_MIX_VOLUMES);
+          memcpy(fx->outputs, q + MIXER_OUTPUTS, AUDREN_MIX_VOLUMES);
+          memcpy(fx->mixer_volume, q + MIXER_VOLUMES, sizeof(fx->mixer_volume));
+          const uint32_t count = rd32(q + MIXER_COUNT);
+          fx->channels = count < AUDREN_MIX_VOLUMES ? count : AUDREN_MIX_VOLUMES;
+        } else {
+          fx->channels = 0;
+        }
+      }
       if (fx->type == EFFECT_TYPE_LIMITER && effect_out_bytes == EFFECT_OUT_BYTES_V2) {
         for (uint32_t ch = 0; ch < AUDREN_DELAY_CHANNELS; ch++) {
           memcpy(out + o + LIMITER_RESULT_MAX + 4u * ch, &fx->limiter_max_sample[ch], 4);

@@ -114,6 +114,8 @@ typedef struct Audren_Effect {
   float limiter_gain[AUDREN_DELAY_CHANNELS];
   float limiter_max_sample[AUDREN_DELAY_CHANNELS];  /* statistics (revision 9 on) */
   float limiter_min_gain[AUDREN_DELAY_CHANNELS];
+  /* Buffer mixer: inputs[i] x mixer_volume[i] added into outputs[i], for i < channels. */
+  float mixer_volume[AUDREN_MIX_VOLUMES];
   /* I3DL2 or plain reverb: its parameters as sent, and as last applied. */
   uint8_t i3dl2_params[AUDREN_I3DL2_PARAMS];
   uint8_t i3dl2_applied[AUDREN_I3DL2_PARAMS];

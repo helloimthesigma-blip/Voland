@@ -1607,7 +1607,7 @@ static void test_web_applet_closes(void) {
 /* filtered: voice biquad 0 halves the signal (b0 0.5) and biquad 1 adds
  * half its last output (a1 +0.5: the game sends the feedback terms
  * already negated, and they are added), two filters in series (§14). */
-enum { AUDREN_PLAIN, AUDREN_UNMIXED, AUDREN_FILTERED, AUDREN_SPLIT, AUDREN_AUX, AUDREN_DELAY, AUDREN_BIQUAD_FX, AUDREN_LIMITER, AUDREN_I3DL2_EARLY, AUDREN_I3DL2_LATE, AUDREN_RAMP, AUDREN_REVERB_EARLY, AUDREN_REVERB_LATE };
+enum { AUDREN_PLAIN, AUDREN_UNMIXED, AUDREN_FILTERED, AUDREN_SPLIT, AUDREN_AUX, AUDREN_DELAY, AUDREN_BIQUAD_FX, AUDREN_LIMITER, AUDREN_I3DL2_EARLY, AUDREN_I3DL2_LATE, AUDREN_RAMP, AUDREN_REVERB_EARLY, AUDREN_REVERB_LATE, AUDREN_MIXER };
 
 /* ramp: after one frame at voice volume 1 and right-channel mix 0.5, an
  * update sets 0.5 and 0.25 - the second frame ramps from the old volumes
@@ -1619,6 +1619,11 @@ enum { AUDREN_PLAIN, AUDREN_UNMIXED, AUDREN_FILTERED, AUDREN_SPLIT, AUDREN_AUX, 
  * of its routed taps, gain x the mono sum that many samples back - taps
  * at 20 ms x the tap table. i3dl2_late: the late network on, dry 1 - the
  * output stays finite and bounded and is not the dry signal. */
+
+/* mixer: a buffer mixer on the final mix - entry 0 adds buffer 0 x 0.5
+ * into buffer 1, entry 1 (volume 0) would zero-add buffer 1 into 0, entry
+ * 2 is past the count: the right channel hears 0.5 + 0.5 of the left's
+ * voice, the left is untouched. */
 
 /* reverb_early: a plain reverb with only its reflections on (early mode
  * 0, early gain 1, pre-delay 0, late gain 0, wet 1, dry 0): each channel
@@ -1645,7 +1650,8 @@ static void test_audren(int mode) {
   const bool biquad_fx = mode == AUDREN_BIQUAD_FX, limiter = mode == AUDREN_LIMITER;
   const bool i3dl2_early = mode == AUDREN_I3DL2_EARLY, i3dl2_late = mode == AUDREN_I3DL2_LATE;
   const bool reverb_early = mode == AUDREN_REVERB_EARLY, reverb_late = mode == AUDREN_REVERB_LATE;
-  const bool effect = aux || delay || biquad_fx || limiter || i3dl2_early || i3dl2_late || reverb_early || reverb_late;
+  const bool mixer = mode == AUDREN_MIXER;
+  const bool effect = aux || delay || biquad_fx || limiter || i3dl2_early || i3dl2_late || reverb_early || reverb_late || mixer;
   const bool ramp = mode == AUDREN_RAMP;
   const uint32_t manager = service("audren:u");
   /* AudioRendererParameter {48000, 240, mix buffers 2, submixes 0, voices 2,
@@ -1789,6 +1795,23 @@ static void test_audren(int mode) {
     putf(q + 0x40, 100.0f);                        /* density */
     putf(q + 0x44, i3dl2_early ? 0.0f : 1.0f);     /* dry */
     q[0x48] = 0;                                   /* initialized */
+    p += EFFECT_BYTES;
+  }
+  if (mixer) {
+    p[0x00] = 1;  /* buffer mixer */
+    p[0x01] = 1;
+    p[0x02] = 1;
+    uint8_t *q = p + 0x20;
+    q[0x00] = 0;               /* entry 0: buffer 0 -> 1 */
+    q[0x18] = 1;
+    putf(q + 0x30, 0.5f);
+    q[0x01] = 1;               /* entry 1: buffer 1 -> 0, volume 0 (skipped) */
+    q[0x19] = 0;
+    putf(q + 0x34, 0.0f);
+    q[0x02] = 0;               /* entry 2: past the count */
+    q[0x1A] = 1;
+    putf(q + 0x38, 4.0f);
+    put32(q + 0x90, 2);
     p += EFFECT_BYTES;
   }
   if (reverb_early || reverb_late) {
@@ -1987,6 +2010,9 @@ static void test_audren(int mode) {
       for (int c = 0; c < 2; c++) CHECK(fabsf(ring[2 * at[k] + c] - want[c]) <= 1e-4f * (fabsf(want[c]) + 1e-3f));
     }
     CHECK(checked >= 3);
+  } else if (mixer) {
+    CHECK(ring[2 * 100] == 5000.0f / 32768.0f && ring[2 * 100 + 1] == 5000.0f / 32768.0f);
+    CHECK(ring[2 * 300] == 15000.0f / 32768.0f && ring[2 * 300 + 1] == 15000.0f / 32768.0f);
   } else if (reverb_early) {
     static const float time[10] = {0.0f, 3.5f, 2.799988f, 3.899963f, 2.699951f, 13.399963f, 7.899963f, 8.399963f, 9.899963f, 12.0f};
     static const float gain[10] = {0.699951f, 0.679993f, 0.699951f, 0.679993f, 0.699951f * 0.5f,
@@ -2287,6 +2313,7 @@ int main(void) {
   test_audren(AUDREN_RAMP);
   test_audren(AUDREN_REVERB_EARLY);
   test_audren(AUDREN_REVERB_LATE);
+  test_audren(AUDREN_MIXER);
   test_audren_sessions();
   test_sd_manifest();
   test_system_queries();

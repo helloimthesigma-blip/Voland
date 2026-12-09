@@ -1596,8 +1596,12 @@ Applied now:
   Q14; early/late modes past the tables clamp to the last (the console
   reads past them), lines are at least one sample (its 0-length line
   wraps at -1). No test game uses it (all four games' effects: Aux,
-  delay, biquad, limiter, I3DL2); the buffer mixer, capture and
-  compressor are likewise unused and not applied.
+  delay, biquad, limiter, I3DL2).
+- *Buffer mixer:* each of its first N entries adds input x volume into
+  its output buffer, in order (later entries see earlier ones); volume 0
+  is skipped; disabled does nothing (no copy). Float, where the console
+  rounds volumes to Q15 (Q23 from revision 7). Unused by the test games.
+Not applied: capture and compressor (unused by the test games).
 
 **Two system producers, one mix (2026-12-09).** The audio renderer (audren)
 and the audio-out session (audout) both play on hardware at once - a game
