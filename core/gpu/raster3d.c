@@ -7227,7 +7227,23 @@ static void readback_all(Raster3d *r, const Gpu_Memory *mem) {
     used++;
     if (s->read_back == s->written) continue;
     fresh++;
-    if (bytes > (uint64_t)g_readback_all) continue;
+    if (bytes > (uint64_t)g_readback_all || bytes > RASTER_READBACK_BYTES || !gpu_surface_writes_back(s)) {
+      /* What this pass cannot cover: one line per kind (a target the CPU
+       * reads among them would still read stale bytes). */
+      static uint64_t uncovered[READBACK_ALL_LOG_LIMIT];
+      static uint32_t kinds;
+      const uint64_t kind = ((uint64_t)s->format << 40) | ((uint64_t)s->depth << 39) | ((uint64_t)s->width << 20) | s->height;
+      bool known = false;
+      for (uint32_t k = 0; k < kinds; k++) known = known || uncovered[k] == kind;
+      if (!known && kinds < READBACK_ALL_LOG_LIMIT) {
+        uncovered[kinds++] = kind;
+        log_info("[gpu] readback-all: NOT covered %s %ux%u format 0x%x (gpu fmt %u, %u B/px) at gpu %llx: %s",
+                 s->depth ? "depth" : "colour", s->width, s->height, s->format, s->gpu_format, s->bytes_per_pixel,
+                 (unsigned long long)s->address,
+                 bytes > RASTER_READBACK_BYTES || bytes > (uint64_t)g_readback_all ? "too big" : "format not written back");
+      }
+      continue;
+    }
     small++;
     const uint64_t before = r->gpu_stats.readbacks;
     raster3d_gpu_read_back(r, mem, s->address, s->guest_bytes);

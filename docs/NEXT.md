@@ -789,6 +789,27 @@ How the light is masked, from the replay's shaders and records:
   PATCH_TAG (replay tool) puts "dbg_tag = N.0;" before each occurrence
   of a text.
 
+**Which abilities fail (2026-12-08 evening, Lookout Landing interior,
+main).** Ascend works: under the ceiling it found the roof and Link rose
+through it. The pickup prompt finds a dropped Stone Axe ("A Take").
+Fuse onto a world object fails like Ultrahand: with the axe a metre
+from Link, Fuse active shows no "Fuse" prompt and A fuses nothing (the
+blue box moves about instead). So what fails is choosing a world object
+as an ability's target (Ultrahand, Fuse, Recall's rewind), not ray
+queries in general. The earlier "Fuse works" was fusing from the
+inventory and onto arrows.
+
+`VOLAND_READBACK_ALL` now also logs (`--log-match readback`) each kind of
+target it cannot cover. In this scene: three large ones (1920x1080
+RGBA8 sRGB and RGB10A2, 1280x720 RGBA16_UNORM, over the 4 MiB readback
+buffer) and three small 16-bit UNORM ones that are never written back
+because the GPU keeps them as rgba16float (512x400 RG16, 192x192 and
+96x96 R16). Depth targets were all covered. Storing the 16-bit UNORM
+targets exactly (rgba32float, experiment patch in jobs tmp) did not
+help: same fizzle, Fuse still finds nothing (mini out/fzu1-*.png).
+Writing those back would need a format conversion in the readback, not
+tried.
+
 
 Next: find where the highlight light's position and scissor come from
 (the guest writes cb14 at the CPU address the detector logs; watch it
