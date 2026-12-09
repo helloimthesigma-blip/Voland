@@ -1607,7 +1607,12 @@ static void test_web_applet_closes(void) {
 /* filtered: voice biquad 0 halves the signal (b0 0.5) and biquad 1 adds
  * half its last output (a1 +0.5: the game sends the feedback terms
  * already negated, and they are added), two filters in series (§14). */
-enum { AUDREN_PLAIN, AUDREN_UNMIXED, AUDREN_FILTERED, AUDREN_SPLIT, AUDREN_AUX, AUDREN_DELAY, AUDREN_BIQUAD_FX, AUDREN_LIMITER, AUDREN_I3DL2_EARLY, AUDREN_I3DL2_LATE };
+enum { AUDREN_PLAIN, AUDREN_UNMIXED, AUDREN_FILTERED, AUDREN_SPLIT, AUDREN_AUX, AUDREN_DELAY, AUDREN_BIQUAD_FX, AUDREN_LIMITER, AUDREN_I3DL2_EARLY, AUDREN_I3DL2_LATE, AUDREN_RAMP };
+
+/* ramp: after one frame at voice volume 1 and right-channel mix 0.5, an
+ * update sets 0.5 and 0.25 - the second frame ramps from the old volumes
+ * to the new across its 240 samples; the first starts at its volumes (no
+ * fade-in). */
 
 /* i3dl2_early: an I3DL2 reverb with only its reflections on (late and dry
  * at -100 dB / 0, input low-pass open, delays 0): each channel is the sum
@@ -1634,6 +1639,7 @@ static void test_audren(int mode) {
   const bool biquad_fx = mode == AUDREN_BIQUAD_FX, limiter = mode == AUDREN_LIMITER;
   const bool i3dl2_early = mode == AUDREN_I3DL2_EARLY, i3dl2_late = mode == AUDREN_I3DL2_LATE;
   const bool effect = aux || delay || biquad_fx || limiter || i3dl2_early || i3dl2_late;
+  const bool ramp = mode == AUDREN_RAMP;
   const uint32_t manager = service("audren:u");
   /* AudioRendererParameter {48000, 240, mix buffers 2, submixes 0, voices 2,
    * sinks 1, effects 0, ..., revision @0x30} + pad + work size + aruid. */
@@ -1883,6 +1889,14 @@ static void test_audren(int mode) {
   audio_ring_reset();
   (void)call(renderer, 5, NULL, 0, NULL); /* Start */
   const uint64_t t0 = g_emu.scheduler.ticks;
+  if (ramp) {
+    audren_update(g_emu.audren, &g_emu.hle, t0 + AUDREN_TICKS_PER_FRAME);
+    putf(voice + 0x20, 0.5f);   /* voice volume 1 -> 0.5 */
+    putf(channels + 8, 0.25f);  /* channel resource 0, right: 0.5 -> 0.25 */
+    voice[0x08] = 0;
+    CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x10000), in, sizeof(in)));
+    (void)call(renderer, 4, NULL, 0, &m);
+  }
   audren_update(g_emu.audren, &g_emu.hle, t0 + 2u * AUDREN_TICKS_PER_FRAME);
   CHECK(event->signaled && g_emu.audren->renderers[0].frames_rendered == 2);
   audio_ring_mix_flush(AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_RENDERER));
@@ -1910,6 +1924,11 @@ static void test_audren(int mode) {
       z = 0.0f * x + 0.5f * y + 0.0f;
     }
     CHECK(ring[2 * 100] == y && ring[2 * 100 + 1] == y * 0.5f);
+  } else if (ramp) {
+    CHECK(ring[2 * 0] == 0.0f && ring[2 * 100] == 5000.0f / 32768.0f && ring[2 * 100 + 1] == 2500.0f / 32768.0f);
+    CHECK(ring[2 * 240] == 12000.0f / 32768.0f && ring[2 * 240 + 1] == 6000.0f / 32768.0f); /* t = 0: the old volumes */
+    const float x = 18000.0f / 32768.0f; /* sample 360: halfway through the second frame */
+    CHECK(ring[2 * 360] == x * 0.75f && ring[2 * 360 + 1] == x * 0.75f * 0.375f);
   } else if (i3dl2_early) {
     static const float time[20] = {0.0171360000968f, 0.0591540001333f, 0.161733001471f, 0.390186011791f, 0.425262004137f,
                                    0.455410987139f,  0.689737021923f,  0.74590998888f,  0.833844006062f, 0.859502017498f,
@@ -2205,6 +2224,7 @@ int main(void) {
   test_audren(AUDREN_LIMITER);
   test_audren(AUDREN_I3DL2_EARLY);
   test_audren(AUDREN_I3DL2_LATE);
+  test_audren(AUDREN_RAMP);
   test_audren_sessions();
   test_sd_manifest();
   test_system_queries();

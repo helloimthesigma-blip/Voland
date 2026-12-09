@@ -90,6 +90,7 @@
 #define I3DL2_TAP_OFFSET_S 0.02f
 #define I3DL2_OUT_LIMIT 256.0f          /* the console's s32 clamp at 16-bit scale */
 #define DEGREES_TO_RADIANS (3.14159265358979f / 180.0f)
+#define CHANNEL_IN_USE 0x64u /* u8 in a channel resource (id, 24 volumes, in use) */
 #define CLIP_REPORT_SAMPLES (48000ull * 2ull * 10ull) /* 10 s of stereo */
 #define EFFECT_TYPE_LIMITER 7u
 #define PARAM_STATE_INITIALIZED 0u
@@ -499,6 +500,10 @@ static void render_voice(Audren_Renderer *s, HLE_Context *c, Audren_Voice *v) {
     v->primed = true;
   }
   const uint32_t channels = v->format == PCM_ADPCM ? 1u : (v->channel_count ? v->channel_count : 1u);
+  if (!v->volume_primed) {
+    v->previous_volume = v->volume;
+    v->volume_primed = true;
+  }
   static Splitter_Route routes[AUDREN_VOICE_CHANNELS];
   uint32_t routed = 0;
   for (uint32_t ch = 0; split && ch < channels && ch < AUDREN_VOICE_CHANNELS; ch++) {
@@ -508,6 +513,9 @@ static void render_voice(Audren_Renderer *s, HLE_Context *c, Audren_Voice *v) {
   if (split && !routed) note_features(s, FEATURE_SPLITTER_UNROUTED);
   const float frame_samples = (float)(s->sample_count < AUDREN_FRAME_SAMPLES ? s->sample_count : AUDREN_FRAME_SAMPLES);
   for (uint32_t i = 0; i < s->sample_count && i < AUDREN_FRAME_SAMPLES; i++) {
+    /* volumes ramp from last frame's across this one, as on the console */
+    const float t = (float)i / frame_samples;
+    const float volume = v->previous_volume + (v->volume - v->previous_volume) * t;
     for (uint32_t ch = 0; (dest || split) && ch < channels && ch < AUDREN_VOICE_CHANNELS; ch++) {
       float x = v->cur[ch] + (v->next[ch] - v->cur[ch]) * v->frac;
       for (uint32_t f = 0; f < AUDREN_VOICE_BIQUADS; f++) {
@@ -520,10 +528,9 @@ static void render_voice(Audren_Renderer *s, HLE_Context *c, Audren_Voice *v) {
         z[1] = v->biquad_b[f][2] * x + v->biquad_a[f][1] * y;
         x = y;
       }
-      const float sample = x * v->volume;
-      if (split) { /* each destination's volumes ramp from last frame's across this one */
+      const float sample = x * volume;
+      if (split) { /* each destination's volumes ramp too */
         const Splitter_Route *r = &routes[ch];
-        const float t = (float)i / frame_samples;
         for (uint32_t k = 0; k < r->count; k++) {
           const Audren_SplitterDest *d = r->dests[k];
           const Audren_Mix *m = r->mixes[k];
@@ -538,9 +545,12 @@ static void render_voice(Audren_Renderer *s, HLE_Context *c, Audren_Voice *v) {
       const uint32_t resource = v->channel_ids[ch];
       if (resource >= AUDREN_MAX_CHANNELS) continue;
       const float *mix = s->channel_mix[resource];
+      const float *was = s->channel_mix_previous[resource];
+      s->channel_used_this_frame[resource] = true;
       for (uint32_t b = 0; b < dest->buffer_count && b < AUDREN_MIX_VOLUMES; b++) {
         const uint32_t target = dest->buffer_offset + b;
-        if (mix[b] != 0.0f && target < AUDREN_MAX_MIX_BUFFERS) s->mix_buffers[target][i] += sample * mix[b];
+        const float gain = was[b] + (mix[b] - was[b]) * t;
+        if (gain != 0.0f && target < AUDREN_MAX_MIX_BUFFERS) s->mix_buffers[target][i] += sample * gain;
       }
     }
     v->frac += ratio;
@@ -1243,7 +1253,14 @@ static void render_frame(Audren_Renderer *s, HLE_Context *c) {
     Audren_Voice *v = &s->voices[i];
     if (v->used && v->state == VOICE_STARTED) render_voice(s, c, v);
   }
-  /* Splitter destinations a voice used have ramped to their volumes. */
+  /* Voices, channel resources and splitter destinations used have ramped
+   * to their volumes. */
+  for (uint32_t i = 0; i < s->voice_count && i < AUDREN_MAX_VOICES; i++) s->voices[i].previous_volume = s->voices[i].volume;
+  for (uint32_t r = 0; r < AUDREN_MAX_CHANNELS; r++) {
+    if (!s->channel_used_this_frame[r]) continue;
+    memcpy(s->channel_mix_previous[r], s->channel_mix[r], sizeof(s->channel_mix_previous[r]));
+    s->channel_used_this_frame[r] = false;
+  }
   for (uint32_t d = 0; d < AUDREN_MAX_SPLITTER_DESTS; d++) {
     Audren_SplitterDest *dest = &s->splitter_dests[d];
     if (!dest->used_this_frame) continue;
@@ -1455,6 +1472,7 @@ static void parse_voice(Audren_Renderer *s, HLE_Context *c, const uint8_t *p, ui
   v->used = true;
   const uint32_t head = (uint32_t)(int16_t)(p[0x40] | (p[0x41] << 8)) & 3u;
   if (is_new) reset_voice_progress(v, head);
+  if (is_new) v->volume_primed = false;
   v->state = p[0x0A];
   v->format = p[0x0B];
   v->sample_rate = rd32(p + 0x0C);
@@ -1474,6 +1492,19 @@ static void parse_voice(Audren_Renderer *s, HLE_Context *c, const uint8_t *p, ui
     v->biquad_enabled[f] = enabled;
     for (uint32_t k = 0; k < 3u; k++) v->biquad_b[f][k] = (float)(int16_t)(q[2u + 2u * k] | (q[3u + 2u * k] << 8)) / BIQUAD_Q14_ONE;
     for (uint32_t k = 0; k < 2u; k++) v->biquad_a[f][k] = (float)(int16_t)(q[8u + 2u * k] | (q[9u + 2u * k] << 8)) / BIQUAD_Q14_ONE;
+    /* Diagnostics: the first few coefficient sets a game uses, once each. */
+    if (enabled && v->state == VOICE_STARTED && s->biquad_log_count < AUDREN_BIQUAD_LOG) {
+      uint64_t key = 0;
+      memcpy(&key, q + 2u, 8);
+      key ^= (uint64_t)(q[10] | (q[11] << 8)) << 48;
+      bool seen = false;
+      for (uint32_t k = 0; k < s->biquad_log_count; k++) seen = seen || s->biquad_logged[k] == key;
+      if (!seen) {
+        s->biquad_logged[s->biquad_log_count++] = key;
+        log_info("[audren] voice biquad b %.4f %.4f %.4f a %.4f %.4f", (double)v->biquad_b[f][0], (double)v->biquad_b[f][1],
+                 (double)v->biquad_b[f][2], (double)v->biquad_a[f][0], (double)v->biquad_a[f][1]);
+      }
+    }
   }
   if (v->state == VOICE_STARTED) {
     uint32_t seen = 0;
@@ -1648,6 +1679,10 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
     const uint32_t id = rd32(in + at);
     if (id >= AUDREN_MAX_CHANNELS) continue;
     for (uint32_t b = 0; b < AUDREN_MIX_VOLUMES; b++) s->channel_mix[id][b] = rdf(in + at + 4u + 4u * b);
+    const bool in_use = in[at + CHANNEL_IN_USE] != 0;
+    if (in_use && !s->channel_in_use[id]) /* no ramp up from silence */
+      memcpy(s->channel_mix_previous[id], s->channel_mix[id], sizeof(s->channel_mix_previous[id]));
+    s->channel_in_use[id] = in_use;
   }
   /* Voices. */
   for (uint32_t i = 0; i < voice_count; i++, at += VOICE_IN_BYTES) parse_voice(s, c, in + at, i);
@@ -1659,10 +1694,11 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
     wr32(out + o + 8u, v->consumed);
     v->consumed_reported = v->consumed;
   }
-  /* Effects: no DSP effect is applied, but each reports the usage state a
-   * renderer would - Enabled while the client enables it, Disabled once it
-   * does not - since clients free an effect's buffers only after seeing
-   * it Disabled (Animal Crossing waits on every effect it switches off). */
+  /* Effects: each reports the usage state a renderer would - Enabled
+   * while the client enables it, Disabled once it does not - since clients
+   * free an effect's buffers only after seeing it Disabled (Animal
+   * Crossing waits on every effect it switches off); the ones applied
+   * (§14) take their parameters here. */
   const uint32_t effect_in_bytes = effect_count ? effects_sz / effect_count : 0u;
   for (uint32_t i = 0; i < effect_count; i++, o += effect_out_bytes) {
     const uint64_t e = (uint64_t)at + (uint64_t)i * effect_in_bytes;
@@ -1812,6 +1848,9 @@ static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IP
   memset(s->mixes, 0, sizeof(s->mixes));
   memset(s->sinks, 0, sizeof(s->sinks));
   memset(s->channel_mix, 0, sizeof(s->channel_mix));
+  memset(s->channel_mix_previous, 0, sizeof(s->channel_mix_previous));
+  memset(s->channel_in_use, 0, sizeof(s->channel_in_use));
+  memset(s->channel_used_this_frame, 0, sizeof(s->channel_used_this_frame));
   s->mix_count = 0;
   (void)ipc_response_push_object(res, &state->renderer, index);
   return HLE_RESULT_SUCCESS;

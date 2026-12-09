@@ -1578,9 +1578,13 @@ Applied now:
   sample by sample. The console's off-by-one line quirks are not kept; its
   degree-based filter angles are. A frame that goes non-finite resets the
   reverb and passes dry (`[audren] i3dl2 reverb went non-finite`).
+- *Volume ramps:* a voice's volume and its channel resources' mix
+  volumes ramp from last frame's to this update's across the frame (as
+  splitter destinations do), so a game's volume moves do not click at
+  frame edges. A new voice, or a resource coming into use, starts at its
+  volumes (no fade-in).
 Not yet applied (dry signal passes): the plain reverb effect (no test
-game uses it); volumes of a voice's own mix still change at frame edges
-without a ramp.
+game uses it).
 
 **Two system producers, one mix (2026-12-09).** The audio renderer (audren)
 and the audio-out session (audout) both play on hardware at once - a game

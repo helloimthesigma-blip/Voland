@@ -55,6 +55,7 @@
 #define AUDREN_NO_SPLITTER 0xFFFFFFFFu
 #define AUDREN_MAX_EFFECTS 64u
 #define AUDREN_DELAY_CHANNELS 6u
+#define AUDREN_BIQUAD_LOG 8u
 #define AUDREN_REVERBS_PER_RENDERER 2u
 #define AUDREN_I3DL2_LINES 14u            /* 4 network lines, 2 x 4 all-passes, centre, early */
 #define AUDREN_I3DL2_SAMPLES 50268u       /* all of them at 48 kHz, each one sample over */
@@ -162,6 +163,8 @@ typedef struct Audren_Voice {
   uint32_t sample_rate;
   float pitch;
   float volume;
+  float previous_volume;   /* last frame's: a change ramps across the next frame */
+  bool volume_primed;      /* false: the next frame starts at its volume (no fade-in) */
   uint32_t channel_count;
   uint32_t channel_ids[AUDREN_VOICE_CHANNELS];
   uint32_t dest_mix_id;
@@ -226,6 +229,8 @@ typedef struct Audren_Renderer {
   bool logged_layout;     /* diagnostics: the first update's layout was logged */
   bool device_output;     /* the frame just rendered fed a device sink (output holds it) */
   uint8_t effect_log[64]; /* diagnostics: last logged type|enabled per effect */
+  uint64_t biquad_logged[AUDREN_BIQUAD_LOG]; /* diagnostics: voice biquad coefficient sets already logged */
+  uint32_t biquad_log_count;
   uint32_t features_seen;  /* diagnostics: AUDREN_FEATURE_* bits logged so far */
   uint32_t revision;
   uint32_t sample_rate;
@@ -240,6 +245,9 @@ typedef struct Audren_Renderer {
   uint64_t tick_remainder;
   uint64_t frames_rendered;
   float channel_mix[AUDREN_MAX_CHANNELS][AUDREN_MIX_VOLUMES];
+  float channel_mix_previous[AUDREN_MAX_CHANNELS][AUDREN_MIX_VOLUMES]; /* ramps, as the voice volume */
+  bool channel_in_use[AUDREN_MAX_CHANNELS];
+  bool channel_used_this_frame[AUDREN_MAX_CHANNELS];
   Audren_Voice voices[AUDREN_MAX_VOICES];
   Audren_Mix mixes[AUDREN_MAX_MIXES];
   uint32_t mix_count;
