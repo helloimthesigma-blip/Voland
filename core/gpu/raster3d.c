@@ -4470,6 +4470,24 @@ bool raster3d_writeback(Raster3d *r, const Gpu_Memory *mem, uint32_t id, const u
  * Tears of the Kingdom puts a 384x376 Z16 target over its 736x720 Z16
  * heightfield. */
 #define READBACK_MAX_SURFACES 16u
+/* Kinds of target a copy's read-back had to leave stale, logged once each. */
+#define READBACK_SKIP_LOG_LIMIT 16u
+
+/* Logs (once per kind) a target drawn since its last readback that a copy
+ * reads but the readback cannot cover: the copy then reads the stale bytes
+ * guest memory holds. */
+static void log_readback_skip(const Raster3d_Gpu_Surface *s, uint64_t address, uint64_t bytes, const char *why) {
+  static uint64_t logged[READBACK_SKIP_LOG_LIMIT];
+  static uint32_t kinds;
+  const uint64_t kind = ((uint64_t)s->format << 40) | ((uint64_t)s->depth << 39) | ((uint64_t)s->width << 20) | s->height;
+  for (uint32_t k = 0; k < kinds; k++)
+    if (logged[k] == kind) return;
+  if (kinds >= READBACK_SKIP_LOG_LIMIT) return;
+  logged[kinds++] = kind;
+  log_info("[gpu] readback: a copy of %llx+%llx reads %s target %ux%u format 0x%x at %llx, left stale: %s",
+           (unsigned long long)address, (unsigned long long)bytes, s->depth ? "depth" : "colour", s->width, s->height,
+           s->format, (unsigned long long)s->address, why);
+}
 
 void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes) {
   if (!r || !r->gpu || !bytes || !gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK)) return;
@@ -4478,7 +4496,11 @@ void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address
   for (uint32_t i = 0; i < r->gpu_surface_end && count < READBACK_MAX_SURFACES; i++) {
     if (r->gpu_surface_span[i][0] >= address + bytes || address >= r->gpu_surface_span[i][1]) continue;
     const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
-    if (!s->in_use || s->read_back == s->written || !gpu_surface_writes_back(s)) continue;
+    if (!s->in_use || s->read_back == s->written) continue;
+    if (!gpu_surface_writes_back(s)) {
+      if (!s->stale && s->cpu_address) log_readback_skip(s, address, bytes, "format not written back");
+      continue;
+    }
     uint32_t k = count++;
     for (; k > 0u && (int32_t)(r->gpu_surfaces[order[k - 1u]].written - s->written) > 0; k--) order[k] = order[k - 1u]; /* ticks wrap */
     order[k] = i;
@@ -4486,7 +4508,10 @@ void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address
   for (uint32_t n = 0; n < count; n++) {
     Raster3d_Gpu_Surface *s = &r->gpu_surfaces[order[n]];
     const uint64_t texel_bytes = (uint64_t)s->width * s->height * s->bytes_per_pixel;
-    if (texel_bytes > RASTER_READBACK_BYTES) continue;
+    if (texel_bytes > RASTER_READBACK_BYTES) {
+      log_readback_skip(s, address, bytes, "over RASTER_READBACK_BYTES");
+      continue;
+    }
     const Gpu_Rec_Readback rec = {s->id, s->width, s->height, s->bytes_per_pixel,
                                   (uint64_t)(uintptr_t)r->readback, ++r->readback_sequence, 0u};
     const uint32_t pending = 0u;

@@ -810,6 +810,14 @@ help: same fizzle, Fuse still finds nothing (mini out/fzu1-*.png).
 Writing those back would need a format conversion in the readback, not
 tried.
 
+A copy's read-back (DMA, raster3d_gpu_read_back) now logs each kind of
+target it has to leave stale (`--log-match readback`). In the same scene
+one copy of 0x3c0000 bytes reads the Z32F depth targets aliased at one
+address (1280x720, 1024x576, 256x144, 64x64): Z32F is written back only
+under `VOLAND_READBACK_ALL`, so in normal play that copy reads stale
+depth. The READBACK_ALL run above covered it, and Ultrahand still
+fizzled, so it is not the targeting failure (2026-12-08).
+
 Public behaviour reference (yuzu progress report, May 2023): yuzu fixed a
 bug that "affected the light projection made by the Ultrahand ability"
 (pixelated glow, from missing barriers on attachment feedback loops).
