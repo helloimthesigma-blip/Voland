@@ -833,6 +833,15 @@ drew, and every target up to 4 MiB was read back each frame; only the
 map were not, for direct CPU reads. The selection failure is not GPU data
 the CPU reads stale.
 
+Not a time budget either. Pacing (emulator.c pace()) adds the wall
+clock's lead to virtual time between slices, so a search the game times
+with the system tick could look far over budget and be dropped every
+frame while one-shot queries (Ascend, the pickup prompt) work. With
+`?pacing=0` (cycle time only, slow motion) and again with
+`?pacing=0&cores=0` (one core, no clock taken from another core) Fuse and
+Ultrahand fizzle the same (mini out/slo1-*, slo0-*; scripts out/fzs.sh,
+out/fzs0.sh).
+
 Public behaviour reference (yuzu progress report, May 2023): yuzu fixed a
 bug that "affected the light projection made by the Ultrahand ability"
 (pixelated glow, from missing barriers on attachment feedback loops).
