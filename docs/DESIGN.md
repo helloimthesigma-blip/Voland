@@ -1512,6 +1512,20 @@ pins the setpoint at fraction F of the ring for A/Bs; the worklet reports
 
 ### Native backends: drainers, not sinks
 
+**Two system producers, one mix (2026-12-09).** The audio renderer (audren)
+and the audio-out session (audout) both play on hardware at once - a game
+can play a movie's soundtrack through audout while its renderer runs.
+Each used to append its own frames to the ring, so with both active the
+ring received twice real time: about half was dropped as "ring full" and
+what played alternated between the two (ACNH's intro movie: 65 s of
+audio dropped in 88 s; 0.6 s with the mix). Now each producer queues the frames its elapsed
+virtual time made into its own stream (`audio_ring_mix`; silence while
+it has nothing to play, so a started producer is a clock), and one flush
+per device update (`audio_ring_mix_flush`) writes as many frames as every
+live stream has queued, summed and clamped. What one stream keeps is
+under a 240-frame render block; more than two blocks (a catch-up that
+audren's 100 ms cap cut short) is dropped so the streams stay aligned.
+
 One producer path everywhere: **the DSP always writes the ring.** Native backends are ring *drainers* — a callback or thread pulling frames from the same ring into the platform API — exactly what the worklet is on web. This deletes the `submit_frames` push path (two producer conventions is how they drift) and makes the underrun counter meaningful on every platform.
 
 ```c

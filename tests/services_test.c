@@ -1702,6 +1702,7 @@ static void test_audren(bool unmixed) {
   const uint64_t t0 = g_emu.scheduler.ticks;
   audren_update(g_emu.audren, &g_emu.hle, t0 + 2u * AUDREN_TICKS_PER_FRAME);
   CHECK(event->signaled && g_emu.audren->renderers[0].frames_rendered == 2);
+  audio_ring_mix_flush(AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_RENDERER));
   static float ring[FRAMES * 2];
   CHECK(audio_ring_drain(ring, FRAMES) == FRAMES);
   if (unmixed) CHECK(ring[2 * 100] == 0.0f && ring[2 * 100 + 1] == 0.0f);
@@ -1775,6 +1776,48 @@ static void test_audren_sessions(void) {
   close_handle(c);
 }
 
+/* §14 mixing: the renderer and audio-out play at once, so their frames
+ * are summed (clamped), as many as both have made; the rest waits for the
+ * next flush, a stream far ahead is trimmed, and nothing live drains. */
+static void fill_frames(float *frames, uint32_t count, float value) {
+  for (uint32_t i = 0; i < count * 2u; i++) frames[i] = value;
+}
+
+static void test_audio_mix(void) {
+  static float in[2000 * 2];
+  static float ring[2000 * 2];
+  const uint32_t both = AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_RENDERER) | AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_AUDOUT);
+  audio_ring_reset();
+  fill_frames(in, 240, 0.25f);
+  audio_ring_mix(AUDIO_RING_STREAM_RENDERER, in, 240);
+  fill_frames(in, 300, 0.5f);
+  audio_ring_mix(AUDIO_RING_STREAM_AUDOUT, in, 300);
+  audio_ring_mix_flush(both);
+  CHECK(audio_ring_drain(ring, 2000) == 240); /* not 540: summed, not appended */
+  CHECK(ring[0] == 0.75f && ring[2 * 239 + 1] == 0.75f);
+
+  /* Audio-out's 60 left over meet the renderer's next block. */
+  fill_frames(in, 240, 0.75f);
+  audio_ring_mix(AUDIO_RING_STREAM_RENDERER, in, 240);
+  audio_ring_mix_flush(both);
+  CHECK(audio_ring_drain(ring, 2000) == 60);
+  CHECK(ring[0] == 1.0f); /* 1.25 clamped */
+  /* Nothing live: the renderer's other 180 drain alone. */
+  audio_ring_mix_flush(0);
+  CHECK(audio_ring_drain(ring, 2000) == 180 && ring[0] == 0.75f);
+
+  /* Silence keeps a stream in step; a stream far ahead loses its surplus. */
+  const uint64_t dropped = audio_ring_dropped();
+  audio_ring_mix(AUDIO_RING_STREAM_AUDOUT, NULL, 2000);
+  fill_frames(in, 240, 0.25f);
+  audio_ring_mix(AUDIO_RING_STREAM_RENDERER, in, 240);
+  audio_ring_mix_flush(both);
+  CHECK(audio_ring_drain(ring, 2000) == 240 && ring[0] == 0.25f);
+  CHECK(audio_ring_dropped() - dropped == 2000 - 240 - 480);
+  audio_ring_mix_flush(0);
+  CHECK(audio_ring_drain(ring, 2000) == 480);
+}
+
 static void test_audout(void) {
   const uint32_t manager = service("audout:u");
   const uint32_t open_in[4] = {48000, 0x00020000, 0, 0};
@@ -1817,6 +1860,7 @@ static void test_audout(void) {
   CHECK(!event->signaled && g_emu.audout.played_frames == 240);
   audout_update(&g_emu.audout, &g_emu.hle, t0 + 480u * AUDOUT_TICKS_PER_FRAME + 399u); /* the rest, +399 ticks */
   CHECK(event->signaled && g_emu.audout.played_frames == 480 && g_emu.audout.tick_remainder == 399);
+  audio_ring_mix_flush(AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_AUDOUT));
   static float ring[FRAMES * 2];
   CHECK(audio_ring_drain(ring, FRAMES) == FRAMES);
   CHECK(ring[0] == 0.0f && ring[2 * 100] == 5000.0f / 32768.0f && ring[2 * 100 + 1] == -5000.0f / 32768.0f);
@@ -1891,6 +1935,7 @@ int main(void) {
   test_fs();
   test_time();
   test_set_apm_am();
+  test_audio_mix();
   test_audout();
   test_audren(false);
   test_audren(true);

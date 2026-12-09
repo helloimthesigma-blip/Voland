@@ -1174,6 +1174,9 @@ static void update_devices(Emulator* emulator) {
    * virtual time. */
   audout_update(&emulator->audout, &emulator->hle, emulator->scheduler.ticks);
   if (emulator->audren) audren_update(emulator->audren, &emulator->hle, emulator->scheduler.ticks);
+  /* Both play at once: summed, not one after the other (§14). */
+  audio_ring_mix_flush((emulator->audout.open && emulator->audout.started ? AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_AUDOUT) : 0u) |
+                       (emulator->audren && audren_live(emulator->audren) ? AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_RENDERER) : 0u));
   {
     const uint64_t vsync = vi_next_wake(&emulator->vi);
     const uint64_t audio = emulator->audren ? audren_next_wake(emulator->audren) : UINT64_MAX;

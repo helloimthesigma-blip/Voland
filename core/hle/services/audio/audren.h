@@ -160,6 +160,10 @@ void audren_init(Audren_State *state);
 Error audren_register(Audren_State *state, SM_Registry *registry);
 /* Renders the frames due by `now_ticks` and signals the frame event. */
 void audren_update(Audren_State *state, HLE_Context *context, uint64_t now_ticks);
+
+/* A session is open and started: the renderer's mix stream is live
+ * (audio_ring_mix_flush, §14). */
+bool audren_live(const Audren_State *state);
 /* Tick of the next frame (SCHEDULER_WAIT_FOREVER-like UINT64_MAX when
  * stopped): lets the scheduler wake threads waiting on the event. */
 uint64_t audren_next_wake(const Audren_State *state);

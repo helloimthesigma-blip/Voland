@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "audio/audio_ring.h"
+#include "common/log.h"
 #include "hle/kernel/scheduler.h"
 #include "hle/services/service_util.h"
 
@@ -414,7 +415,7 @@ static void render_frame(Audren_Renderer *s, HLE_Context *c) {
 /* Renders one session's frames due by now; their device output is added
  * into `mix` frame by frame. Returns how many frames were rendered. */
 static uint64_t update_renderer(Audren_Renderer *s, HLE_Context *c, uint64_t now_ticks,
-                                float mix[AUDREN_MAX_FRAMES_PER_UPDATE][AUDREN_FRAME_SAMPLES * 2u], uint64_t *mixed) {
+                                float mix[AUDREN_MAX_FRAMES_PER_UPDATE][AUDREN_FRAME_SAMPLES * 2u]) {
   if (!s->open || !s->started) {
     s->last_ticks = now_ticks;
     return 0;
@@ -428,7 +429,6 @@ static uint64_t update_renderer(Audren_Renderer *s, HLE_Context *c, uint64_t now
     render_frame(s, c);
     if (!s->device_output) continue;
     for (uint32_t i = 0; i < AUDREN_FRAME_SAMPLES * 2u; i++) mix[f][i] += s->output[i];
-    if (f + 1u > *mixed) *mixed = f + 1u;
   }
   if (frames && s->system_event) hle_signal_event(c, s->system_event);
   return frames;
@@ -436,13 +436,22 @@ static uint64_t update_renderer(Audren_Renderer *s, HLE_Context *c, uint64_t now
 
 void audren_update(Audren_State *s, HLE_Context *c, uint64_t now_ticks) {
   memset(s->device_mix, 0, sizeof(s->device_mix));
-  uint64_t mixed = 0;
-  for (uint32_t r = 0; r < AUDREN_MAX_RENDERERS; r++) (void)update_renderer(&s->renderers[r], c, now_ticks, s->device_mix, &mixed);
-  for (uint64_t f = 0; f < mixed; f++) {
+  uint64_t due = 0; /* frames the started sessions rendered: the stream's time, silent where none had output */
+  for (uint32_t r = 0; r < AUDREN_MAX_RENDERERS; r++) {
+    const uint64_t frames = update_renderer(&s->renderers[r], c, now_ticks, s->device_mix);
+    if (frames > due) due = frames;
+  }
+  for (uint64_t f = 0; f < due; f++) {
     float *frame = s->device_mix[f];
     for (uint32_t i = 0; i < AUDREN_FRAME_SAMPLES * 2u; i++) frame[i] = frame[i] > 1.0f ? 1.0f : (frame[i] < -1.0f ? -1.0f : frame[i]);
-    (void)audio_ring_write(frame, AUDREN_FRAME_SAMPLES);
+    audio_ring_mix(AUDIO_RING_STREAM_RENDERER, frame, AUDREN_FRAME_SAMPLES);
   }
+}
+
+bool audren_live(const Audren_State *s) {
+  for (uint32_t r = 0; r < AUDREN_MAX_RENDERERS; r++)
+    if (s->renderers[r].open && s->renderers[r].started) return true;
+  return false;
 }
 
 uint64_t audren_next_wake(const Audren_State *s) {
@@ -853,6 +862,7 @@ static HLE_ServiceResult cmd_start(HLE_Context *c, Service_Object *self, const I
     s->started = true;
     s->last_ticks = c->scheduler ? c->scheduler->ticks : 0;
     s->tick_remainder = 0;
+    log_info("[audren] a renderer started");
   }
   return HLE_RESULT_SUCCESS;
 }

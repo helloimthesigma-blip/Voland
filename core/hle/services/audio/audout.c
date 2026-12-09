@@ -47,12 +47,15 @@ static void play(Audout_State *s, HLE_Context *c, uint64_t frames) {
       s->frames[i * 2u] = left_sample;
       s->frames[i * 2u + 1u] = right_sample;
     }
-    (void)audio_ring_write(s->frames, (uint32_t)n);
+    audio_ring_mix(AUDIO_RING_STREAM_AUDOUT, s->frames, (uint32_t)n);
     b->consumed += n * frame_bytes;
     s->played_frames += n;
     frames -= n;
     if (b->consumed + frame_bytes > b->size) release_head(s, c);
   }
+  /* Out of buffers: the session plays silence, keeping its stream in
+   * step with the renderer's (audio_ring_mix). */
+  if (frames > 0) audio_ring_mix(AUDIO_RING_STREAM_AUDOUT, NULL, (uint32_t)frames);
 }
 
 void audout_update(Audout_State *s, HLE_Context *c, uint64_t now_ticks) {
@@ -126,6 +129,7 @@ static HLE_ServiceResult cmd_start(HLE_Context *c, Service_Object *self, const I
     s->started = true;
     s->last_ticks = c->scheduler ? c->scheduler->ticks : 0;
     s->tick_remainder = 0;
+    log_info("[audout] started: %u channel(s)", s->channels);
   }
   return HLE_RESULT_SUCCESS;
 }
