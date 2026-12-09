@@ -93,6 +93,39 @@
 #define CHANNEL_IN_USE 0x64u /* u8 in a channel resource (id, 24 volumes, in use) */
 #define CLIP_REPORT_SAMPLES (48000ull * 2ull * 10ull) /* 10 s of stereo */
 #define EFFECT_TYPE_LIMITER 7u
+#define EFFECT_TYPE_REVERB 4u
+/* Plain reverb parameters (relative to the specific block): channels as
+ * I3DL2's; the rest Q14 (the rate in kHz, times in ms and s). */
+#define REVERB_RATE 0x10u
+#define REVERB_EARLY_MODE 0x14u
+#define REVERB_EARLY_GAIN 0x18u
+#define REVERB_PRE_DELAY 0x1Cu
+#define REVERB_LATE_MODE 0x20u
+#define REVERB_LATE_GAIN 0x24u
+#define REVERB_DECAY_TIME 0x28u
+#define REVERB_HF_DECAY_RATIO 0x2Cu
+#define REVERB_COLOURATION 0x30u
+#define REVERB_BASE_GAIN 0x34u
+#define REVERB_WET_GAIN 0x38u
+#define REVERB_DRY_GAIN 0x3Cu
+#define REVERB_STATE 0x40u
+#define REVERB_MODES 5u
+#define REVERB_LINE_PRE 8u               /* after 4 network lines and 4 all-passes */
+#define REVERB_LINE_CENTER 9u
+#define REVERB_LINES 10u
+#define REVERB_PRE_DELAY_MS 350.0f
+#define REVERB_CENTER_MS 5.0f
+#define REVERB_KHZ 48.0f                 /* line capacities: the renderer's rate */
+#define REVERB_ALLPASS_MAX 0.5999755859375f
+#define REVERB_DECAY_MIN 0.0001f
+#define REVERB_DECAY_DECADES (-3.0f)     /* -60 dB over the decay time */
+#define REVERB_HF_RATIO_MIN 0.001f
+#define REVERB_HF_RATIO_MAX 0.999f
+#define REVERB_HF_FLAT 0.9949f
+#define REVERB_HF_ANGLE 1280.0f          /* degrees x kHz */
+#define REVERB_COEF_MIN 0.0001f
+#define REVERB_LINE_GAIN 0.70709228515625f
+#define REVERB_LFE_GAIN 0.2f
 #define PARAM_STATE_INITIALIZED 0u
 #define PARAM_STATE_UPDATED 2u
 /* Biquad filter effect parameters (relative to the specific block): Q14
@@ -988,7 +1021,9 @@ static inline float allpass(Audren_Reverb *r, Audren_DelayLine *l, float g, floa
   return w + g * v;
 }
 
-static void parse_i3dl2(Audren_Effect *fx, const uint8_t *entry, const uint8_t *q, uint32_t revision) {
+/* An I3DL2 or plain reverb's parameters (the same channel fields; the
+ * state byte at `state`). */
+static void parse_reverb(Audren_Effect *fx, const uint8_t *entry, const uint8_t *q, uint32_t revision, uint32_t state) {
   const uint32_t max = (uint32_t)q[I3DL2_CHANNELS_MAX] | ((uint32_t)q[I3DL2_CHANNELS_MAX + 1u] << 8);
   if (max != 1u && max != 2u && max != 4u && max != 6u) return; /* the console ignores the update */
   uint32_t channels = (uint32_t)q[I3DL2_CHANNELS] | ((uint32_t)q[I3DL2_CHANNELS + 1u] << 8);
@@ -1010,7 +1045,7 @@ static void parse_i3dl2(Audren_Effect *fx, const uint8_t *entry, const uint8_t *
   }
   memcpy(fx->i3dl2_params, q, AUDREN_I3DL2_PARAMS);
   const uint64_t workbuffer = rd64(entry + EFFECT_IN_WORKBUFFER);
-  if (entry[EFFECT_IN_NEW] || workbuffer != fx->workbuffer || q[I3DL2_STATE] == PARAM_STATE_INITIALIZED) fx->needs_init = true;
+  if (entry[EFFECT_IN_NEW] || workbuffer != fx->workbuffer || q[state] == PARAM_STATE_INITIALIZED) fx->needs_init = true;
   fx->workbuffer = workbuffer;
 }
 
@@ -1169,9 +1204,192 @@ static void i3dl2_frame(Audren_Renderer *s, Audren_Reverb *r, const Audren_Effec
   }
 }
 
-/* The reverb slot of effect `index`, set up (or re-set) as its parameters
- * ask; NULL when the pool is full. */
-static Audren_Reverb *i3dl2_slot(Audren_Renderer *s, Audren_Effect *fx, uint32_t index) {
+/* Plain reverb tables, ms: early tap times per early mode (then the late
+ * network's input tap), their gains, the network and all-pass line lengths
+ * per late mode and at most, and each tap's channel for 2, 4 and 6. */
+static const float k_reverb_early_ms[REVERB_MODES][AUDREN_REVERB_TAPS + 1u] = {
+    {0.0f, 3.5f, 2.799988f, 3.899963f, 2.699951f, 13.399963f, 7.899963f, 8.399963f, 9.899963f, 12.0f, 12.5f},
+    {0.0f, 11.799988f, 5.5f, 11.199951f, 10.399963f, 38.099976f, 22.199951f, 29.599976f, 21.199951f, 24.799988f, 40.0f},
+    {0.0f, 41.5f, 20.5f, 41.299988f, 0.0f, 29.5f, 33.799988f, 45.199951f, 46.799988f, 0.0f, 50.0f},
+    {33.099976f, 43.299988f, 22.799988f, 37.899963f, 14.899963f, 35.299988f, 17.899963f, 34.199951f, 0.0f, 43.299988f, 50.0f},
+    {0}};
+static const float k_reverb_early_gain[REVERB_MODES][AUDREN_REVERB_TAPS] = {
+    {0.699951f, 0.679993f, 0.699951f, 0.679993f, 0.699951f, 0.679993f, 0.699951f, 0.679993f, 0.679993f, 0.679993f},
+    {0.699951f, 0.679993f, 0.699951f, 0.679993f, 0.699951f, 0.679993f, 0.679993f, 0.679993f, 0.679993f, 0.679993f},
+    {0.5f, 0.699951f, 0.699951f, 0.679993f, 0.5f, 0.679993f, 0.679993f, 0.699951f, 0.679993f, 0.0f},
+    {0.929993f, 0.919983f, 0.869995f, 0.859985f, 0.939941f, 0.809998f, 0.799988f, 0.769958f, 0.759949f, 0.649963f},
+    {0}};
+static const float k_reverb_line_ms[REVERB_MODES][4] = {
+    {53.953247f, 79.192566f, 116.23877f, 130.615295f},
+    {53.953247f, 79.192566f, 116.23877f, 170.615295f},
+    {5.0f, 10.0f, 5.0f, 10.0f},
+    {47.029968f, 71.0f, 103.0f, 170.0f},
+    {53.953247f, 79.192566f, 116.23877f, 170.615295f}};
+static const float k_reverb_allpass_ms[REVERB_MODES][4] = {
+    {7.0f, 9.0f, 13.0f, 17.0f}, {7.0f, 9.0f, 13.0f, 17.0f}, {1.0f, 1.0f, 1.0f, 1.0f}, {7.0f, 7.0f, 13.0f, 9.0f}, {7.0f, 9.0f, 13.0f, 17.0f}};
+static const float k_reverb_line_max_ms[4] = {53.9532470703125f, 79.19256591796875f, 116.23876953125f, 170.61529541015625f};
+static const float k_reverb_allpass_max_ms[4] = {7.0f, 9.0f, 13.0f, 17.0f};
+static const uint8_t k_reverb_tap_route[3][AUDREN_REVERB_TAPS] = {
+    {0, 0, 1, 1, 0, 1, 0, 0, 1, 1}, {0, 0, 1, 1, 0, 1, 2, 2, 3, 3}, {0, 0, 1, 1, 2, 2, 4, 4, 5, 5}};
+
+static float q14_param(const uint8_t *q, uint32_t at) { return (float)(int32_t)rd32(q + at) / DELAY_Q14; }
+
+static float reverb_khz(const uint8_t *q) {
+  const float khz = q14_param(q, REVERB_RATE);
+  return khz >= 1.0f / DELAY_Q14 ? khz : REVERB_KHZ;
+}
+
+static uint32_t reverb_mode(const uint8_t *q, uint32_t at) {
+  const uint32_t m = rd32(q + at);
+  return m < REVERB_MODES ? m : REVERB_MODES - 1u; /* the console reads past its tables */
+}
+
+/* A line `ms` long, at least 1 sample (the console's 0 wraps at -1). */
+static uint32_t reverb_length(float ms, float khz, uint32_t capacity) {
+  const float n = floorf(ms * khz);
+  if (!(n >= 1.0f)) return 1u;
+  return n >= (float)capacity ? capacity : (uint32_t)n;
+}
+
+/* Coefficients from the parameters: early taps, network lengths, decay,
+ * high-frequency damping. Filter memories start over. */
+static void reverb_set(Audren_Reverb *r, const uint8_t *q, uint32_t channels) {
+  const float khz = reverb_khz(q);
+  const uint32_t early = reverb_mode(q, REVERB_EARLY_MODE), late = reverb_mode(q, REVERB_LATE_MODE);
+  float pre = q14_param(q, REVERB_PRE_DELAY);
+  if (!(pre >= 0.0f)) pre = 0.0f;
+  const uint32_t pre_cap = r->lines[REVERB_LINE_PRE].capacity;
+  const float early_gain = q14_param(q, REVERB_EARLY_GAIN);
+  for (uint32_t j = 0; j < AUDREN_REVERB_TAPS; j++) {
+    r->taps[j] = tap_back(pre + k_reverb_early_ms[early][j], khz, pre_cap);
+    const float g = early_gain * k_reverb_early_gain[early][j];
+    r->tap_gain[j] = g < 0.0f ? 0.0f : (g > 1.0f ? 1.0f : g);
+  }
+  if (channels == 2u) {
+    r->tap_gain[4] *= 0.5f;
+    r->tap_gain[5] *= 0.5f;
+  }
+  r->early_to_late = tap_back(pre + k_reverb_early_ms[early][AUDREN_REVERB_TAPS], khz, pre_cap);
+  r->late_gain = q14_param(q, REVERB_LATE_GAIN);
+  r->base = q14_param(q, REVERB_BASE_GAIN);
+  r->wet = q14_param(q, REVERB_WET_GAIN);
+  r->dry = q14_param(q, REVERB_DRY_GAIN);
+  float colour = q14_param(q, REVERB_COLOURATION);
+  colour = colour < 0.0f ? 0.0f : (colour > 1.0f ? 1.0f : colour);
+  r->allpass_gain = REVERB_ALLPASS_MAX * (1.0f - colour);
+  float decay = q14_param(q, REVERB_DECAY_TIME);
+  if (!(decay > 0.0f)) decay = REVERB_DECAY_MIN;
+  float ratio = q14_param(q, REVERB_HF_DECAY_RATIO);
+  ratio = ratio < REVERB_HF_RATIO_MIN ? REVERB_HF_RATIO_MIN : (ratio > REVERB_HF_RATIO_MAX ? REVERB_HF_RATIO_MAX : ratio);
+  const float cosine = cosf(REVERB_HF_ANGLE / khz * DEGREES_TO_RADIANS);
+  for (uint32_t i = 0; i < 4u; i++) {
+    r->lines[i].delay = reverb_length(k_reverb_line_ms[late][i], khz, r->lines[i].capacity);
+    r->lines[4u + i].delay = reverb_length(k_reverb_allpass_ms[late][i], khz, r->lines[4u + i].capacity);
+    /* decades lost per pass through the longest line and its all-pass, per ms */
+    const float b =
+        REVERB_DECAY_DECADES * (floorf(k_reverb_line_max_ms[i] * khz) + floorf(k_reverb_allpass_max_ms[i] * khz)) / (decay * khz);
+    float c = 0.0f, d = 1.0f;
+    if (ratio <= REVERB_HF_FLAT) {
+      float e = pow10_capped((1.0f / ratio - 1.0f) * 2.0f / 100.0f * b / 10.0f);
+      e = e < REVERB_COEF_MIN ? REVERB_COEF_MIN : (e > 1.0f ? 1.0f : e);
+      float f = 1.0f - e;
+      if (f < REVERB_COEF_MIN) f = REVERB_COEF_MIN;
+      const float g = 2.0f - 2.0f * cosine * e;
+      const float disc = g * g - 4.0f * f * f;
+      const float h = sqrtf(disc > 0.0f ? disc : 0.0f);
+      c = (g - h) / (2.0f * f);
+      d = 1.0f - c;
+    }
+    r->c0[i] = c;                                                /* low-pass feedback */
+    r->c1[i] = pow10_capped(b / 1000.0f) * d * REVERB_LINE_GAIN; /* line gain */
+    r->shelf[i] = 0.0f;
+  }
+}
+
+static void reverb_init(Audren_Reverb *r, const uint8_t *q, uint32_t channels) {
+  uint32_t offset = 0;
+  for (uint32_t i = 0; i < REVERB_LINES; i++) {
+    const float ms = i < 4u ? k_reverb_line_max_ms[i]
+                            : (i < REVERB_LINE_PRE ? k_reverb_allpass_max_ms[i - 4u]
+                                                   : (i == REVERB_LINE_PRE ? REVERB_PRE_DELAY_MS : REVERB_CENTER_MS));
+    const uint32_t capacity = (uint32_t)floorf(ms * REVERB_KHZ) + 1u;
+    r->lines[i] = (Audren_DelayLine){offset, capacity, 0u, capacity - 1u};
+    offset += capacity;
+  }
+  r->lines[REVERB_LINE_CENTER].delay = reverb_length(REVERB_CENTER_MS, reverb_khz(q), r->lines[REVERB_LINE_CENTER].capacity);
+  memset(r->samples, 0, sizeof(r->samples));
+  reverb_set(r, q, channels);
+}
+
+/* One plain reverb frame. Per sample: ten early taps off the pre-delay
+ * line (before this sample goes in), the base-gained mono sum into it, a
+ * tap further back into the four-line network (damped, mixed, an
+ * all-pass per line, back in), out: dry + wet x (early + late). */
+static void reverb_frame(Audren_Renderer *s, Audren_Reverb *r, const Audren_Effect *fx, const Audren_Mix *mix, uint32_t n) {
+  const uint32_t C = fx->channels;
+  float x[AUDREN_DELAY_CHANNELS][AUDREN_FRAME_SAMPLES];
+  float *y[AUDREN_DELAY_CHANNELS];
+  for (uint32_t ch = 0; ch < C; ch++) {
+    const uint32_t from = mix->buffer_offset + (uint32_t)(uint8_t)fx->inputs[ch];
+    const uint32_t to = mix->buffer_offset + (uint32_t)(uint8_t)fx->outputs[ch];
+    if (from >= AUDREN_MAX_MIX_BUFFERS || to >= AUDREN_MAX_MIX_BUFFERS) return;
+    memcpy(x[ch], s->mix_buffers[from], sizeof(float) * n);
+    y[ch] = s->mix_buffers[to];
+  }
+  Audren_DelayLine *pre = &r->lines[REVERB_LINE_PRE];
+  const float k = r->allpass_gain;
+  const uint32_t route = C == 2u ? 0u : (C == 4u ? 1u : 2u);
+  bool finite = true;
+  for (uint32_t i = 0; i < n; i++) {
+    float e[AUDREN_DELAY_CHANNELS] = {0};
+    for (uint32_t j = 0; j < AUDREN_REVERB_TAPS; j++) {
+      const float t = line_tap(r, pre, r->taps[j]) * r->tap_gain[j];
+      e[C == 1u ? 0u : k_reverb_tap_route[route][j]] += t;
+      if (C == 6u) e[DELAY_LFE] += t;
+    }
+    if (C == 6u) e[DELAY_LFE] *= REVERB_LFE_GAIN;
+    const float to_late = line_tap(r, pre, r->early_to_late) * r->late_gain;
+    float sum = 0.0f;
+    for (uint32_t ch = 0; ch < C; ch++) sum += x[ch][i];
+    line_write(r, pre, sum * r->base);
+    float p[4], a[4];
+    for (uint32_t l = 0; l < 4u; l++) {
+      r->shelf[l] = r->shelf[l] * r->c0[l] + line_read(r, &r->lines[l]) * r->c1[l];
+      p[l] = r->shelf[l];
+    }
+    const float m[4] = {p[2] + p[1] + to_late, -p[0] - p[3] + to_late, p[0] - p[3] + to_late, p[1] - p[2] + to_late};
+    for (uint32_t l = 0; l < 4u; l++) {
+      a[l] = allpass(r, &r->lines[4u + l], k, m[l]);
+      line_write(r, &r->lines[l], a[l]);
+    }
+    float late[AUDREN_DELAY_CHANNELS] = {a[0], a[1], a[2], a[3], 0.0f, 0.0f};
+    if (C == 6u) {
+      Audren_DelayLine *center = &r->lines[REVERB_LINE_CENTER];
+      late[2] = line_read(r, center);
+      line_write(r, center, 0.5f * (a[2] - a[3]));
+      late[3] = a[3];
+      late[4] = a[2];
+      late[5] = a[3];
+    }
+    for (uint32_t ch = 0; ch < C; ch++) {
+      float out = x[ch][i] * r->dry + (e[ch] + late[ch]) * r->wet;
+      if (!isfinite(out)) finite = false;
+      out = out > I3DL2_OUT_LIMIT ? I3DL2_OUT_LIMIT : (out < -I3DL2_OUT_LIMIT ? -I3DL2_OUT_LIMIT : out);
+      y[ch][i] = out;
+    }
+  }
+  if (!finite) {
+    log_warn("[audren] reverb went non-finite; reset");
+    memset(r->samples, 0, sizeof(r->samples));
+    memset(r->shelf, 0, sizeof(r->shelf));
+    for (uint32_t ch = 0; ch < C; ch++)
+      for (uint32_t i = 0; i < n; i++) y[ch][i] = x[ch][i];
+  }
+}
+
+/* The reverb slot (I3DL2 or plain) of effect `index`, set up (or re-set)
+ * as its parameters ask; NULL when the pool is full. */
+static Audren_Reverb *reverb_slot(Audren_Renderer *s, Audren_Effect *fx, uint32_t index) {
   Audren_Reverb *r = NULL;
   for (uint32_t k = 0; k < AUDREN_REVERBS_PER_RENDERER && !r; k++)
     if (s->reverbs[k].owner == index + 1u) r = &s->reverbs[k];
@@ -1179,19 +1397,31 @@ static Audren_Reverb *i3dl2_slot(Audren_Renderer *s, Audren_Effect *fx, uint32_t
     for (uint32_t k = 0; k < AUDREN_REVERBS_PER_RENDERER && !r; k++)
       if (!s->reverbs[k].owner) r = &s->reverbs[k];
     if (!r) {
-      if (!s->reverb_pool_full_logged) log_warn("[audren] more than %u I3DL2 reverbs; the rest pass dry", AUDREN_REVERBS_PER_RENDERER);
+      if (!s->reverb_pool_full_logged) log_warn("[audren] more than %u reverbs; the rest pass dry", AUDREN_REVERBS_PER_RENDERER);
       s->reverb_pool_full_logged = true;
       return NULL;
     }
     r->owner = index + 1u;
+    r->kind = fx->type;
     fx->needs_init = true;
   }
+  if (r->kind != fx->type) {
+    r->kind = fx->type;
+    fx->needs_init = true;
+  }
+  const bool plain = fx->type == EFFECT_TYPE_REVERB;
   if (fx->needs_init) {
-    i3dl2_init(r, fx->i3dl2_params);
+    if (plain)
+      reverb_init(r, fx->i3dl2_params, fx->channels);
+    else
+      i3dl2_init(r, fx->i3dl2_params);
     memcpy(fx->i3dl2_applied, fx->i3dl2_params, sizeof(fx->i3dl2_applied));
     fx->needs_init = false;
   } else if (memcmp(fx->i3dl2_applied, fx->i3dl2_params, sizeof(fx->i3dl2_applied)) != 0) {
-    i3dl2_set(r, fx->i3dl2_params);
+    if (plain)
+      reverb_set(r, fx->i3dl2_params, fx->channels);
+    else
+      i3dl2_set(r, fx->i3dl2_params);
     memcpy(fx->i3dl2_applied, fx->i3dl2_params, sizeof(fx->i3dl2_applied));
   }
   return r;
@@ -1207,7 +1437,7 @@ static void apply_effects(Audren_Renderer *s, HLE_Context *c, const Audren_Mix *
       Audren_Effect *fx = &s->effects[i];
       if (fx->order != order || fx->mix_id != mix->mix_id) continue;
       if (fx->type != EFFECT_TYPE_AUX && fx->type != EFFECT_TYPE_DELAY && fx->type != EFFECT_TYPE_BIQUAD &&
-          fx->type != EFFECT_TYPE_LIMITER && fx->type != EFFECT_TYPE_I3DL2)
+          fx->type != EFFECT_TYPE_LIMITER && fx->type != EFFECT_TYPE_I3DL2 && fx->type != EFFECT_TYPE_REVERB)
         continue;
       if (fx->type == EFFECT_TYPE_BIQUAD && !fx->biquad_active) continue;
       any = true;
@@ -1227,10 +1457,13 @@ static void apply_effects(Audren_Renderer *s, HLE_Context *c, const Audren_Mix *
         limiter_frame(s, c, fx, mix, n);
         continue;
       }
-      if (fx->enabled && fx->type == EFFECT_TYPE_I3DL2 && fx->channels) {
-        Audren_Reverb *r = i3dl2_slot(s, fx, i);
+      if (fx->enabled && (fx->type == EFFECT_TYPE_I3DL2 || fx->type == EFFECT_TYPE_REVERB) && fx->channels) {
+        Audren_Reverb *r = reverb_slot(s, fx, i);
         if (r) {
-          i3dl2_frame(s, r, fx, mix, n);
+          if (fx->type == EFFECT_TYPE_REVERB)
+            reverb_frame(s, r, fx, mix, n);
+          else
+            i3dl2_frame(s, r, fx, mix, n);
           continue;
         }
       }
@@ -1444,7 +1677,7 @@ static void note_features(Audren_Renderer *s, uint32_t seen) {
     if (fresh & (1u << t))
       log_info("[audren] game uses effect: %s (type %u)%s", k_effects[t] ? k_effects[t] : "unknown", t,
                t == EFFECT_TYPE_AUX || t == EFFECT_TYPE_DELAY || t == EFFECT_TYPE_BIQUAD || t == EFFECT_TYPE_LIMITER ||
-                       t == EFFECT_TYPE_I3DL2
+                       t == EFFECT_TYPE_I3DL2 || t == EFFECT_TYPE_REVERB
                    ? ""
                    : " - not applied");
   if (fresh & FEATURE_VOICE_BIQUAD) log_info("[audren] game uses voice biquad filters");
@@ -1715,7 +1948,8 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
       if (fx->type == EFFECT_TYPE_DELAY) parse_delay(fx, in + e, q, revision_number(revision));
       if (fx->type == EFFECT_TYPE_BIQUAD) parse_biquad_effect(fx, q, revision_number(revision));
       if (fx->type == EFFECT_TYPE_LIMITER) parse_limiter(fx, in + e, q);
-      if (fx->type == EFFECT_TYPE_I3DL2) parse_i3dl2(fx, in + e, q, revision_number(revision));
+      if (fx->type == EFFECT_TYPE_I3DL2) parse_reverb(fx, in + e, q, revision_number(revision), I3DL2_STATE);
+      if (fx->type == EFFECT_TYPE_REVERB) parse_reverb(fx, in + e, q, revision_number(revision), REVERB_STATE);
       if (fx->type == EFFECT_TYPE_LIMITER && effect_out_bytes == EFFECT_OUT_BYTES_V2) {
         for (uint32_t ch = 0; ch < AUDREN_DELAY_CHANNELS; ch++) {
           memcpy(out + o + LIMITER_RESULT_MAX + 4u * ch, &fx->limiter_max_sample[ch], 4);
@@ -1751,7 +1985,7 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
   /* A reverb slot goes back to the pool once its effect is gone. */
   for (uint32_t k = 0; k < AUDREN_REVERBS_PER_RENDERER; k++) {
     const uint32_t owner = s->reverbs[k].owner;
-    if (owner && (owner - 1u >= effect_count || owner - 1u >= AUDREN_MAX_EFFECTS || s->effects[owner - 1u].type != EFFECT_TYPE_I3DL2))
+    if (owner && (owner - 1u >= effect_count || owner - 1u >= AUDREN_MAX_EFFECTS || s->effects[owner - 1u].type != s->reverbs[k].kind))
       s->reverbs[k].owner = 0;
   }
   parse_splitters(s, in + at, splitters, revision_number(revision));

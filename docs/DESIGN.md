@@ -1583,8 +1583,21 @@ Applied now:
   splitter destinations do), so a game's volume moves do not click at
   frame edges. A new voice, or a resource coming into use, starts at its
   volumes (no fade-in).
-Not yet applied (dry signal passes): the plain reverb effect (no test
-game uses it).
+- *Plain reverb:* the I3DL2 reverb's simpler sibling (Q14 parameters,
+  the rate in kHz), in the same host slot pool. Ten early taps on a
+  350 ms pre-delay line (pre-delay + an early-mode table; gains x early
+  gain, stereo halves taps 4-5; 6 channels route pairs and give LFE all
+  taps x 0.2), the channels' sum x base gain into that line, a tap at the
+  late-mode delay x late gain into four network lines (late-mode lengths)
+  - each a one-pole damped decay (-60 dB over the decay time across the
+  longest line and its all-pass; damping from the HF ratio), a +-1 matrix
+  and one all-pass (colouration) back in. Out: dry + wet x (early + late),
+  centre through a 5 ms line in 6 channels. Float where the console is
+  Q14; early/late modes past the tables clamp to the last (the console
+  reads past them), lines are at least one sample (its 0-length line
+  wraps at -1). No test game uses it (all four games' effects: Aux,
+  delay, biquad, limiter, I3DL2); the buffer mixer, capture and
+  compressor are likewise unused and not applied.
 
 **Two system producers, one mix (2026-12-09).** The audio renderer (audren)
 and the audio-out session (audout) both play on hardware at once - a game

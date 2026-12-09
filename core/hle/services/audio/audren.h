@@ -60,6 +60,7 @@
 #define AUDREN_I3DL2_LINES 14u            /* 4 network lines, 2 x 4 all-passes, centre, early */
 #define AUDREN_I3DL2_SAMPLES 50268u       /* all of them at 48 kHz, each one sample over */
 #define AUDREN_I3DL2_TAPS 20u
+#define AUDREN_REVERB_TAPS 10u          /* the plain reverb's early taps */
 #define AUDREN_I3DL2_PARAMS 0x4Cu
 
 /* Splitters (§14): a voice with no destination mix of its own sends each
@@ -113,7 +114,7 @@ typedef struct Audren_Effect {
   float limiter_gain[AUDREN_DELAY_CHANNELS];
   float limiter_max_sample[AUDREN_DELAY_CHANNELS];  /* statistics (revision 9 on) */
   float limiter_min_gain[AUDREN_DELAY_CHANNELS];
-  /* I3DL2 reverb: its parameters as sent, and as last applied. */
+  /* I3DL2 or plain reverb: its parameters as sent, and as last applied. */
   uint8_t i3dl2_params[AUDREN_I3DL2_PARAMS];
   uint8_t i3dl2_applied[AUDREN_I3DL2_PARAMS];
 } Audren_Effect;
@@ -129,14 +130,19 @@ typedef struct Audren_DelayLine {
 /* An I3DL2 reverb's state: lines, filters and the coefficients from its
  * parameters. Host-side, since its 20 early taps and network read lines
  * sample by sample. */
+/* A host reverb slot: an I3DL2 reverb, or a plain reverb (fewer, shorter
+ * lines in the same sample pool; kind says which). */
 typedef struct Audren_Reverb {
   uint32_t owner;  /* effect index + 1; 0: free */
+  uint8_t kind;    /* the owner's effect type */
   Audren_DelayLine lines[AUDREN_I3DL2_LINES];
   float lowpass, lowpass_feedback, lowpass_input;
   float shelf[4], c0[4], c1[4], c2[4];
   float early_gain, late_gain, allpass_gain, dry;
   uint32_t early_to_late;
   uint32_t taps[AUDREN_I3DL2_TAPS];
+  float tap_gain[AUDREN_REVERB_TAPS];  /* plain reverb */
+  float wet, base;                     /* plain reverb */
   float samples[AUDREN_I3DL2_SAMPLES];
 } Audren_Reverb;
 
