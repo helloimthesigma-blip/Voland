@@ -915,7 +915,7 @@ self.addEventListener("message", (event: MessageEvent<MainToGPUMessage>) => {
     const executor = activeExecutor;
     log("info", `debug-dump-targets: ${executor ? "reading back" : "no WebGPU executor"}`);
     if (!executor) return;
-    executor.debugTargets().then((targets) => {
+    executor.debugTargets(event.data.minTexels).then((targets) => {
       log("info", `debug-dump-targets: ${targets.length} target(s)`);
       const reply: GPUToMainMessage = { type: "debug-targets", targets };
       self.postMessage(reply, targets.flatMap((t) => (t.floats ? [t.rgba.buffer, t.floats.buffer] : [t.rgba.buffer])));

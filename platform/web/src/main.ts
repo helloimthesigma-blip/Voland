@@ -371,16 +371,16 @@ async function boot(): Promise<BootResult | null> {
   let debugShownResolve: ((report: string) => void) | null = null;
   (globalThis as unknown as {
     __volandDebug?: {
-      dumpTargets: () => Promise<readonly DebugTargetImage[]>;
+      dumpTargets: (minTexels?: number) => Promise<readonly DebugTargetImage[]>;
       recordGpu: (presents: number, url: string) => Promise<{ readonly bytes: number; readonly error: string }>;
       nanScan: () => Promise<string>;
       shownFrames: (reset: boolean) => Promise<string>;
     };
   }).__volandDebug = {
-    dumpTargets: (): Promise<readonly DebugTargetImage[]> =>
+    dumpTargets: (minTexels?: number): Promise<readonly DebugTargetImage[]> =>
       new Promise((resolve) => {
         debugTargetsResolve = resolve;
-        gpuWorker.postMessage({ type: "debug-dump-targets" } satisfies MainToGPUMessage);
+        gpuWorker.postMessage((minTexels === undefined ? { type: "debug-dump-targets" } : { type: "debug-dump-targets", minTexels }) satisfies MainToGPUMessage);
       }),
     nanScan: (): Promise<string> =>
       new Promise((resolve) => {

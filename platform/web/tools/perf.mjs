@@ -87,7 +87,7 @@
  *   contains NAME, the rest of the line), "export-saves FILE" (the Saves
  *   panel's backup tar, for --restore-saves), "sleep MS", "go"
  *   (measure now). Each
- *   command prints "drive: N done ...". "targets DIR [PREFIX]" writes every render target as .pam; "pageshot FILE" the whole page; "dom FILE" its HTML.
+ *   command prints "drive: N done ...". "targets DIR [PREFIX [MIN_TEXELS]]" writes every render target (of at least MIN_TEXELS, default 256x256) as .pam; "pageshot FILE" the whole page; "dom FILE" its HTML.
  *   "gpurecord FILE N": the GPU stream from the next present for N presents, as a file
  *   tools/replay-gpu-stream.mjs replays (the core re-creates everything it uses at the start).
  * - --headed: a visible browser window (someone can take over the game
@@ -359,14 +359,14 @@ async function recordGpu(page, file, presents) {
 /* CDP sessions on the workers whose URLs match `patterns` (in order). */
 /** Every GPU render target as DIR/PREFIX-tex<id>-<w>x<h>-<format>.pam (RGBA8; float formats clamped, and
  * unclamped as .f32). */
-async function dumpTargets(page, dir, prefix) {
+async function dumpTargets(page, dir, prefix, minTexels) {
   /* One target per round trip: all of them in one reply passed Node's
    * string limit (Super Mario Odyssey: 4,500 targets, float copies). */
-  const count = await page.evaluate(async () => {
-    const list = await globalThis.__volandDebug.dumpTargets();
+  const count = await page.evaluate(async (min) => {
+    const list = await globalThis.__volandDebug.dumpTargets(min);
     globalThis.__volandDumped = list;
     return list.length;
-  });
+  }, minTexels);
   mkdirSync(dir, { recursive: true });
   for (let k = 0; k < count; k++) {
     const t = await page.evaluate((i) => {
@@ -910,7 +910,7 @@ async function main() {
         let lines = [];
         try { lines = readFileSync(opts.drive, "utf8").split("\n").map((l) => l.trim()).filter(Boolean); } catch { /* not yet */ }
         if (done >= lines.length) { await sleep(200); continue; }
-        const [cmd, arg, arg2] = lines[done].split(/\s+/);
+        const [cmd, arg, arg2, arg3] = lines[done].split(/\s+/);
         let note = "";
         if (cmd === "press") {
           await page.keyboard.down(arg);
@@ -1028,7 +1028,7 @@ async function main() {
           const r = await recordGpu(page, arg, Number(arg2 ?? "6"));
           note = `${(r.bytes / 1048576).toFixed(0)} MiB${r.error ? ` (${r.error})` : ""}`;
         } else if (cmd === "targets") {
-          note = `${await dumpTargets(page, arg, arg2 ?? "t")} render targets`;
+          note = `${await dumpTargets(page, arg, arg2 ?? "t", arg3 === undefined ? undefined : Number(arg3))} render targets`;
         } else if (cmd === "stats") {
           const now = await sample();
           /* Totals since load, so two "stats" bracket a stall: game-file

@@ -4411,11 +4411,26 @@ static bool gpu_surface_writes_back(const Raster3d_Gpu_Surface *s) {
   return direct && (uint64_t)s->width * s->height * s->bytes_per_pixel <= RASTER_MAX_SURFACE_BYTES;
 }
 
+/* A save state cannot keep `s`'s GPU-only texels: logged, so a state
+ * that loads wrong points at the target it left out. */
+#define WRITEBACK_SKIP_LOG_MAX 24u
+static void log_writeback_skip(const Raster3d_Gpu_Surface *s, uint32_t *logged) {
+  if (!s->in_use || s->stale || !s->cpu_address || *logged >= WRITEBACK_SKIP_LOG_MAX) return;
+  (*logged)++;
+  const uint64_t bytes = (uint64_t)s->width * s->height * s->bytes_per_pixel;
+  log_info("[gpu] save state leaves out %s target 0x%llx %ux%u format 0x%x (GPU format %u)%s", s->depth ? "depth" : "colour",
+           (unsigned long long)s->cpu_address, s->width, s->height, s->format, s->gpu_format,
+           bytes > RASTER_MAX_SURFACE_BYTES ? ", over the size limit" : ", not stored byte for byte");
+}
+
 uint32_t raster3d_writeback_list(const Raster3d *r, Raster3d_Writeback *out, uint32_t max) {
   uint32_t slots[RASTER_GPU_SURFACES];
-  uint32_t count = 0;
+  uint32_t count = 0, logged = 0;
   for (uint32_t i = 0; i < RASTER_GPU_SURFACES && count < max; i++) {
-    if (!gpu_surface_writes_back(&r->gpu_surfaces[i])) continue;
+    if (!gpu_surface_writes_back(&r->gpu_surfaces[i])) {
+      log_writeback_skip(&r->gpu_surfaces[i], &logged);
+      continue;
+    }
     /* Insertion by last drawn: of two surfaces over the same bytes, the
      * newer one's texels are written last. */
     uint32_t at = count++;

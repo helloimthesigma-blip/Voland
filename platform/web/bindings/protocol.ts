@@ -254,7 +254,7 @@ export type MainToGPUMessage =
    * is opened and pre-built (workers/shader-cache.ts). */
   | { readonly type: "title"; readonly titleId: string }
   /* Debugging only (perf.mjs --dump-targets-at): read back every render target. */
-  | { readonly type: "debug-dump-targets" }
+  | { readonly type: "debug-dump-targets"; readonly minTexels?: number }
   /* Diagnostics: render targets holding NaN or infinite texels (debug-nan-scanned). */
   | { readonly type: "debug-nan-scan" }
   /* Diagnostics (tools/perf.mjs measure): the times between frames shown
