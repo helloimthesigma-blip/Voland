@@ -69,6 +69,11 @@ void jit_set_hot_threshold(uint32_t executions);
  * are removed (0: the default, JIT_MAX_LIVE_REGIONS in jit.c). */
 void jit_set_max_live_regions(uint32_t regions);
 
+/* Guest registers a region may keep in wasm locals, for regions compiled
+ * from now on (0: the default, 8; docs/JIT.md "Guest registers").
+ * JIT_LOCAL_REGS in the environment overrides it. */
+void jit_set_local_regs(uint32_t count);
+
 /* Diagnostics: count interpreter fallbacks per opcode (register fields
  * masked out) and print the commonest `top` to stderr. */
 void jit_set_fallback_profile(bool enabled);

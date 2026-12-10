@@ -7245,14 +7245,19 @@ static void emit_tlb_store(Ctx *c) {
  * written in the state where the code uses them. Keeping all of them in
  * locals - live across the region's dispatch loop - asked V8 for far more
  * registers than it has, and every region entry and exit moved them all.
- * JIT_LOCAL_REGS=N in the environment changes the count (A/B runs; 32 is
+ * jit_set_local_regs changes the count (the browser sets it per title);
+ * JIT_LOCAL_REGS=N in the environment overrides both (A/B runs; 32 is
  * every register, the behaviour before 0.5.6). */
 #define LOCAL_REG_MIN_USES 2u
 #define LOCAL_REGS_DEFAULT 8u
+static uint32_t g_local_regs; /* jit_set_local_regs; 0 = LOCAL_REGS_DEFAULT */
+void jit_set_local_regs(uint32_t count) { __atomic_store_n(&g_local_regs, count, __ATOMIC_RELAXED); }
 static uint32_t local_regs_max(void) {
-  static int max = -1;
-  if (max < 0) max = getenv("JIT_LOCAL_REGS") ? atoi(getenv("JIT_LOCAL_REGS")) : (int)LOCAL_REGS_DEFAULT;
-  return (uint32_t)max;
+  static int env = -2; /* -2: not read yet, -1: unset */
+  if (env == -2) env = getenv("JIT_LOCAL_REGS") ? atoi(getenv("JIT_LOCAL_REGS")) : -1;
+  if (env >= 0) return (uint32_t)env;
+  const uint32_t set = __atomic_load_n(&g_local_regs, __ATOMIC_RELAXED);
+  return set ? set : LOCAL_REGS_DEFAULT;
 }
 static void choose_local_registers(Ctx *c, const Ctx *analysis) {
   const uint32_t max = local_regs_max();

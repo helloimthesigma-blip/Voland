@@ -147,7 +147,11 @@ rounds each): 4 beat 8 in Super Mario Odyssey's New Donk City
 there (51.0-51.9 both). Mario Kart 8 Deluxe races were within noise
 (53.0-54.1 against 52.6-54.0), and Tears of the Kingdom at Lookout
 Landing leaned the other way (12.9-15.4 against 13.6-15.1, two rounds
-of three). With no game clearly better overall, 8 stays.
+of three). 8 stays the default, and the browser sets 4 for Super
+Mario Odyssey alone (`jit_set_local_regs`, by title in
+`cpu.worker.ts`), which also won at Seaside (53.0-53.7 against
+51.6-52.5) and Luncheon (52.7-53.2 against 51.9-52.5): nine rounds
+of nine. `JIT_LOCAL_REGS` in the environment still overrides it.
 
 **Where regions spill (2026-12-10).** Super Mario Odyssey's regions
 (800k slices of `voland-cli` under Node with `--jit-dump`, compiled by

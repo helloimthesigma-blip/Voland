@@ -86,6 +86,7 @@ EXPORT void emulator_set_docked_ffi(int docked);
 EXPORT void emulator_set_gpu_mode_ffi(uint32_t on);
 EXPORT void emulator_set_gpu_compression_ffi(uint32_t mask);
 EXPORT void emulator_set_cpu_percent_ffi(uint32_t percent);
+EXPORT void emulator_set_jit_local_regs_ffi(uint32_t count);
 EXPORT uint32_t emulator_set_host_cores_ffi(uint32_t cores);
 EXPORT uint32_t emulator_set_gpu_async_ffi(uint32_t on);
 EXPORT uint32_t emulator_set_render_workers_ffi(uint32_t count);
@@ -797,6 +798,14 @@ EXPORT void emulator_set_gpu_compression_ffi(uint32_t mask)
 EXPORT void emulator_set_cpu_percent_ffi(uint32_t percent)
 {
   if (g_initialised) emulator_set_cpu_percent(&g_emulator, percent);
+}
+
+/* Guest registers a compiled region keeps in wasm locals (jit_set_local_regs;
+ * 0: the default). Set per title on every load, before the guest runs. */
+EXPORT void emulator_set_jit_local_regs_ffi(uint32_t count)
+{
+  jit_set_local_regs(count);
+  if (count) log_info("[jit] up to %u guest registers in a region's locals", count);
 }
 
 /* pl:u's font (§1.6: a font the platform may ship, never Nintendo's).

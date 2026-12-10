@@ -941,7 +941,15 @@ int main(int argc, char **argv) {
   g_jit_cpu->set_svc_handler(g_jit, on_svc);
   g_ref_cpu->set_undefined_handler(g_ref, on_undefined);
   g_jit_cpu->set_undefined_handler(g_jit, on_undefined);
-  for (uint32_t i = 0; i < iterations; i++) run_case(i);
+  /* Every stream compiles fresh regions: cycle the count of guest registers
+   * kept in locals (jit_set_local_regs) - the default, a title's smaller
+   * count, one, and all of them - so each is checked against the
+   * interpreter (JIT_LOCAL_REGS in the environment pins one instead). */
+  static const uint32_t local_regs[] = {0u, 4u, 1u, 32u};
+  for (uint32_t i = 0; i < iterations; i++) {
+    jit_set_local_regs(local_regs[i % (sizeof(local_regs) / sizeof(local_regs[0]))]);
+    run_case(i);
+  }
   const Jit_Stats *stats = jit_stats();
   printf("[jit_diff_test] %u streams, seed %llx: passed (%llu blocks compiled, %llu compiled-block entries, "
          "%llu interpreted blocks, %llu module bytes)\n",

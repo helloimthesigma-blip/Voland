@@ -445,6 +445,18 @@ const TITLE_CPU_PERCENT: ReadonlyMap<string, number> = new Map();
 /** ?cpuspeed=N (set-cpu-speed); null = the title's default. */
 let requestedCpuPercent: number | null = null;
 
+/** Guest registers a JIT region keeps in wasm locals, by title (others get
+ * the core's default, 8; ?env=JIT_LOCAL_REGS=N overrides both):
+ * - Super Mario Odyssey: 4. Its main thread is bound by compiled code, and
+ *   with fewer registers live across a region V8 spills less: New Donk
+ *   City +1.8%, Seaside +2.4%, Luncheon +1.4% (all nine rounds won;
+ *   docs/JIT.md "Guest registers"). */
+const TITLE_JIT_LOCAL_REGS: ReadonlyMap<string, number> = new Map([["0100000000010000", 4]]);
+
+function applyJitLocalRegs(target: SwitchCoreExports): void {
+  target._emulator_set_jit_local_regs_ffi((loadedTitleId !== null ? TITLE_JIT_LOCAL_REGS.get(loadedTitleId) : undefined) ?? 0);
+}
+
 function applyCpuSpeed(target: SwitchCoreExports): void {
   const percent = requestedCpuPercent ?? (loadedTitleId !== null ? TITLE_CPU_PERCENT.get(loadedTitleId) : undefined) ?? 100;
   target._emulator_set_cpu_percent_ffi(percent);
@@ -1379,6 +1391,7 @@ function loadGame(file: File): CPUToMainMessage {
 
   loadedTitleId = formatTitleId(core._emulator_program_id_ffi());
   void attachJitHotList(core, coreMemory, loadedTitleId);
+  applyJitLocalRegs(core); /* every load: a title loaded before may have set another count */
   if (requestedHostCores === null) applyHostCores(core); /* the default may depend on the title */
   if (requestedCpuPercent === null) applyCpuSpeed(core);
   if (requestedFreePlacement === null) applyPlacement(core);
