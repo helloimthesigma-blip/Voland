@@ -10,8 +10,8 @@
  * usage: node tools/run-guard-test.mjs     exit 0 = all checks passed
  */
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -19,6 +19,15 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const GUARD = pathToFileURL(join(HERE, "run-guard.mjs")).href;
 const SENTINEL = join(HERE, "gpu-sentinel.sh");
 const TAG = `voland-runguard-selftest-${process.pid}`;
+
+/* This machine's own sentinel, once tripped by a real GPU fault, stops
+ * every test browser until a person clears the trip - this test's too, at
+ * a random point. Its checks mean nothing there, so it says so and skips. */
+const MACHINE_TRIP = join(process.env.VOLAND_SENTINEL_DIR ?? join(homedir(), ".voland-sentinel"), "tripped");
+if (existsSync(MACHINE_TRIP)) {
+  console.log(`skipped: this machine's GPU sentinel is tripped (${MACHINE_TRIP}); it stops every test browser until the trip is cleared`);
+  process.exit(0);
+}
 const state = mkdtempSync(join(tmpdir(), "run-guard-test-"));
 const env = { ...process.env, VOLAND_SENTINEL_DIR: state, VOLAND_SENTINEL_PREDICATE: `eventMessage CONTAINS "${TAG}"` };
 let failures = 0;
