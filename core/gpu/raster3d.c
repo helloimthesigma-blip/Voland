@@ -4423,28 +4423,40 @@ static void log_writeback_skip(const Raster3d_Gpu_Surface *s, uint32_t *logged) 
            bytes > RASTER_MAX_SURFACE_BYTES ? ", over the size limit" : ", not stored byte for byte");
 }
 
+/* Writeback order: least recently drawn first, by slot on a tie. */
+static const Raster3d *g_writeback_order_of;
+static int writeback_order(const void *a, const void *b) {
+  const Raster3d_Gpu_Surface *x = &g_writeback_order_of->gpu_surfaces[*(const uint32_t *)a];
+  const Raster3d_Gpu_Surface *y = &g_writeback_order_of->gpu_surfaces[*(const uint32_t *)b];
+  if (x->written != y->written) return x->written < y->written ? -1 : 1;
+  return *(const uint32_t *)a < *(const uint32_t *)b ? -1 : 1;
+}
+
 uint32_t raster3d_writeback_list(const Raster3d *r, Raster3d_Writeback *out, uint32_t max) {
-  uint32_t slots[RASTER_GPU_SURFACES];
+  static uint32_t slots[RASTER_GPU_SURFACES]; /* the CPU thread's, with the GPU thread drained */
   uint32_t count = 0, logged = 0;
-  for (uint32_t i = 0; i < RASTER_GPU_SURFACES && count < max; i++) {
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) {
     if (!gpu_surface_writes_back(&r->gpu_surfaces[i])) {
       log_writeback_skip(&r->gpu_surfaces[i], &logged);
       continue;
     }
-    /* Insertion by last drawn: of two surfaces over the same bytes, the
-     * newer one's texels are written last. */
-    uint32_t at = count++;
-    while (at > 0 && r->gpu_surfaces[slots[at - 1u]].written > r->gpu_surfaces[i].written) {
-      slots[at] = slots[at - 1u];
-      at--;
-    }
-    slots[at] = i;
+    slots[count++] = i;
   }
-  for (uint32_t i = 0; i < count; i++) {
+  /* By last drawn: of two surfaces over the same bytes, the newer one's
+   * texels are written last. Past `max`, the most recently drawn are
+   * kept (a list cut at the table's first slots held Super Mario
+   * Odyssey's long-dead boot targets, and left out the environment
+   * probes it lights the world with: a state loaded in a fresh page
+   * drew a black world). */
+  g_writeback_order_of = r;
+  qsort(slots, count, sizeof(slots[0]), writeback_order);
+  const uint32_t first = count > max ? count - max : 0u;
+  if (first) log_warn("[gpu] save state: %u of %u GPU surfaces left out (list of %u)", first, count, max);
+  for (uint32_t i = first; i < count; i++) {
     const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[slots[i]];
-    out[i] = (Raster3d_Writeback){s->id, s->width, s->height, s->bytes_per_pixel};
+    out[i - first] = (Raster3d_Writeback){s->id, s->width, s->height, s->bytes_per_pixel};
   }
-  return count;
+  return count - first;
 }
 
 /* Texels (rows of width * bytes_per_pixel, top first) into `s`'s guest

@@ -513,8 +513,9 @@ typedef struct Raster3d_Writeback {
   uint32_t height;
   uint32_t bytes_per_pixel;
 } Raster3d_Writeback;
-/* Up to `max` into `out`, least recently drawn first (aliases: the newest
- * lands last); returns how many. */
+/* Up to `max` into `out` (the most recently drawn, when there are more),
+ * least recently drawn first (aliases: the newest lands last); returns
+ * how many. A `max` of RASTER_GPU_SURFACES never leaves one out. */
 uint32_t raster3d_writeback_list(const Raster3d *r, Raster3d_Writeback *out, uint32_t max);
 /* Writes GPU surface `id`'s texels (rows of width * bytes_per_pixel, top
  * first) into its guest memory, laid out as the guest reads it. False

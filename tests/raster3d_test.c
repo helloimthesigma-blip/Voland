@@ -1520,6 +1520,12 @@ static void test_gpu_writeback(Raster3d *r) {
   for (uint32_t i = 0; i < count; i++)
     listed |= list[i].id == id && list[i].width == RT_SIZE && list[i].height == RT_SIZE && list[i].bytes_per_pixel == 4u;
   CHECK(id && listed, "the drawn target is listed for writeback (id %u, %u listed)", id, count);
+  /* A list too short for every target keeps the most recently drawn
+   * (cut at the table's first slots, Super Mario Odyssey's environment
+   * probes were left out of states for long-dead boot targets). */
+  Raster3d_Writeback newest;
+  CHECK(count < 2u || (raster3d_writeback_list(r, &newest, 1u) == 1u && newest.id == list[count - 1u].id),
+        "a list of one keeps the most recently drawn (%u listed)", count);
   static uint8_t texels[RT_SIZE * RT_SIZE * 4u];
   for (uint32_t y = 0; y < RT_SIZE; y++)
     for (uint32_t x = 0; x < RT_SIZE; x++) {

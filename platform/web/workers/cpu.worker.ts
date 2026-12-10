@@ -1200,7 +1200,10 @@ async function saveState(auto: boolean): Promise<CPUToMainMessage> {
  * what guest memory holds. */
 let gpuRingHeader = 0;
 let readbackResolve: ((pixels: readonly (ArrayBuffer | null)[]) => void) | null = null;
-const WRITEBACK_MAX_SURFACES = 2048; /* core/gpu/raster3d.c RASTER_GPU_SURFACES */
+/* core/gpu/raster3d.h RASTER_GPU_SURFACES: the whole table (2048 left out
+ * Super Mario Odyssey's environment probes, and a state loaded in a fresh
+ * page drew a black world). */
+const WRITEBACK_MAX_SURFACES = 16384;
 const WRITEBACK_ENTRY_WORDS = 4;     /* Raster3d_Writeback: id, width, height, bytes per pixel */
 const READBACK_TIMEOUT_MS = 30000;
 async function writebackGpuSurfaces(c: SwitchCoreExports, memory: WebAssembly.Memory): Promise<void> {
