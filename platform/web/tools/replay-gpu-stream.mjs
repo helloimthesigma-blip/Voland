@@ -77,6 +77,7 @@ function transpile(path) {
 }
 const bundle = `${transpile("bindings/gpu-records.ts")}\n${transpile("workers/shader-cache.ts")}\n` +
   `${transpile("workers/gpu-pass-timer.ts")}\nwindow.PassTimer = PassTimer;\n` +
+  `${transpile("workers/pipeline-lru.ts")}\n${transpile("workers/skip-building.ts")}\n` +
   `${transpile("workers/gpu-executor.ts")}\nwindow.GpuExecutor = GpuExecutor;`;
 
 const streamBytes = statSync(file).size;
@@ -370,6 +371,28 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
         for (const id of globalThis.TEX_NAN.slice(1)) {
           const t = ex.textures.get(id);
           if (!t) { console.log(`texnan ${id}: missing`); continue; }
+          if (t.format === "depth16unorm") {
+            /* A depth array (shadow cascades): per layer the depth range, mean, and the share still at the clear (1.0). */
+            for (let layer = 0; layer < t.texture.depthOrArrayLayers; layer++) {
+              const bytesPerRow = Math.ceil((t.width * 2) / 256) * 256;
+              const buffer = device.createBuffer({ size: bytesPerRow * t.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+              const enc = device.createCommandEncoder();
+              enc.copyTextureToBuffer({ texture: t.texture, aspect: "depth-only", origin: [0, 0, layer] }, { buffer, bytesPerRow }, [t.width, t.height, 1]);
+              device.queue.submit([enc.finish()]);
+              await buffer.mapAsync(GPUMapMode.READ);
+              const d = new DataView(buffer.getMappedRange());
+              let min = 65535, max = 0, sum = 0, cleared = 0;
+              for (let y = 0; y < t.height; y++)
+                for (let x = 0; x < t.width; x++) {
+                  const v = d.getUint16(y * bytesPerRow + x * 2, true);
+                  min = Math.min(min, v); max = Math.max(max, v); sum += v; if (v === 65535) cleared++;
+                }
+              buffer.destroy();
+              const n = t.width * t.height;
+              console.log(`texnan ${id} layer ${layer} ${t.width}x${t.height} depth16: min ${(min / 65535).toFixed(4)} max ${(max / 65535).toFixed(4)} mean ${(sum / n / 65535).toFixed(4)} cleared ${(100 * cleared / n).toFixed(1)}%`);
+            }
+            continue;
+          }
           const texel = TEXEL_BYTES[t.format];
           if (!texel) { console.log(`texnan ${id}: ${t.format} not read`); continue; }
           for (let layer = 0; layer < t.texture.depthOrArrayLayers; layer++)

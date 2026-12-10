@@ -115,6 +115,10 @@ void tex_init_tables(void);
 /* Bytes per element and block size (1x1, or 4x4 for BCn). Returns false
  * for unsupported formats. */
 bool tex_format_info(uint32_t format, uint32_t *bytes_per_element, uint32_t *block_width, uint32_t *block_height);
+/* Fixed-point depth (Z16 and the Z24 formats, not ZF32): a depth compare
+ * clamps its reference to [0, 1] first, as GL and Vulkan specify for
+ * UNORM depth (a reference past the far plane compares as 1.0). */
+bool tex_format_unorm_depth(uint32_t format);
 
 /* Size in guest memory of level 0 of one layer, and the layer stride
  * (the whole mip chain, block aligned). */

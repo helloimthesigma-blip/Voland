@@ -697,7 +697,7 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
             "    lf = clamp(lc, 0.0, f32(nl - 1u)); lv = u32(floor(lf + 0.5)); if (lc > 0.0) { lin = (fl & %uu) != 0u; } }\n"
             "  var q = q0; if (lv > 0u) { q = vec3<f32>(q0.xy * vec2<f32>(t%u_size(lv)) /\n"
             "    vec2<f32>(t%u_size(0u)), q0.z); }\n"
-            "  let cmp = shadow && (fl & %uu) != 0u;\n"
+            "  let cmp = shadow && (fl & %uu) != 0u; let dr = select(dref, clamp(dref, 0.0, 1.0), (fl & %uu) != 0u);\n"
             "  var o: vec4<u32>;\n"
             "%s"
             "  {\n"
@@ -709,7 +709,7 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
             "    let t00 = t%u_raw(wx0, wy0, l, lv);\n"
             "    if (near) {\n"
             "      o = t00;\n"
-            "      if (cmp) { let r = select(0u, 0x3f800000u, tcmp(cf, dref, F(t00.x))); o = vec4<u32>(r, r, r, t00.w); }\n"
+            "      if (cmp) { let r = select(0u, 0x3f800000u, tcmp(cf, dr, F(t00.x))); o = vec4<u32>(r, r, r, t00.w); }\n"
             "    } else {\n"
             "      let wx1 = wrapi(x0 + 1, dm.x, mx); let wy1 = wrapi(y0 + 1, dm.y, my);\n"
             "      let t10 = t%u_raw(wx1, wy0, l, lv);\n"
@@ -718,8 +718,8 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
             "      var a = bitcast<vec4<f32>>(t00); var b = bitcast<vec4<f32>>(t10);\n"
             "      var cc = bitcast<vec4<f32>>(t01); var d = bitcast<vec4<f32>>(t11);\n"
             "      if (cmp) {\n"
-            "        a = vec4<f32>(select(0.0, 1.0, tcmp(cf, dref, a.x))); b = vec4<f32>(select(0.0, 1.0, tcmp(cf, dref, b.x)));\n"
-            "        cc = vec4<f32>(select(0.0, 1.0, tcmp(cf, dref, cc.x))); d = vec4<f32>(select(0.0, 1.0, tcmp(cf, dref, d.x)));\n"
+            "        a = vec4<f32>(select(0.0, 1.0, tcmp(cf, dr, a.x))); b = vec4<f32>(select(0.0, 1.0, tcmp(cf, dr, b.x)));\n"
+            "        cc = vec4<f32>(select(0.0, 1.0, tcmp(cf, dr, cc.x))); d = vec4<f32>(select(0.0, 1.0, tcmp(cf, dr, d.x)));\n"
             "      }\n"
             "      let ax = x - fx; let ay = y - fy;\n"
             "      let top = a + (b - a) * ax; let bottom = cc + (d - cc) * ax;\n"
@@ -729,7 +729,7 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
             "  return swz(o, sw);\n"
             "}\n",
             i, pw + WGSL_TEXP_FLAGS, pw + WGSL_TEXP_SWIZZLE, pw + WGSL_TEXP_COMPARE, i, i, WGSL_TEXP_LINEAR,
-            pw + WGSL_TEXP_MIN_LOD, pw + WGSL_TEXP_MAX_LOD, WGSL_TEXP_MIN_LINEAR, i, i, WGSL_TEXP_DEPTH_COMPARE, hw_tap,
+            pw + WGSL_TEXP_MIN_LOD, pw + WGSL_TEXP_MAX_LOD, WGSL_TEXP_MIN_LINEAR, i, i, WGSL_TEXP_DEPTH_COMPARE, WGSL_TEXP_DREF_CLAMP, hw_tap,
             filterable ? "true" : "false", i, pw + WGSL_TEXP_WRAP, i, i, i, i);
   }
   /* 3D textures arrive as layers (their slices): blend the two around r
@@ -771,11 +771,15 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
           "  for (var k = 0u; k < 4u; k = k + 1u) {\n"
           "    let tx = t%u_texel(xs[k], ys[k], l, 0u);\n"
           "    o[k] = swz(tx, sw)[comp & 3u];\n"
-          "    if (shadow && (fl & %uu) != 0u) { o[k] = select(0u, 0x3f800000u, tcmp(cf, dref, F(tx.x))); }\n"
+          "    if (shadow && (fl & %uu) != 0u) {\n"
+          "      let dr = select(dref, clamp(dref, 0.0, 1.0), (fl & %uu) != 0u);\n"
+          "      o[k] = select(0u, 0x3f800000u, tcmp(cf, dr, F(tx.x)));\n"
+          "    }\n"
           "  }\n"
           "  return o;\n"
           "}\n",
-          i, pw + WGSL_TEXP_FLAGS, pw + WGSL_TEXP_SWIZZLE, pw + WGSL_TEXP_COMPARE, i, i, WGSL_TEXP_DEPTH_COMPARE);
+          i, pw + WGSL_TEXP_FLAGS, pw + WGSL_TEXP_SWIZZLE, pw + WGSL_TEXP_COMPARE, i, i, WGSL_TEXP_DEPTH_COMPARE,
+          WGSL_TEXP_DREF_CLAMP);
   out_add(o,
           "fn t%u_fetch(x: i32, y: i32, l: i32) -> vec4<u32> {\n"
           "  let dm = t%u_size(0u);\n"

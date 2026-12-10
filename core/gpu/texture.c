@@ -971,6 +971,15 @@ static void apply_swizzle(const Tex_Image *img, const uint32_t texel[4], uint32_
   for (uint32_t c = 0; c < 4; c++) out[c] = swizzle_one(texel, sw[c]);
 }
 
+bool tex_format_unorm_depth(uint32_t format) {
+  return format == FMT_Z16 || format == FMT_Z24S8 || format == FMT_X8Z24 || format == FMT_S8Z24;
+}
+
+/* The compare's reference (tex_format_unorm_depth: clamped). */
+static float compare_ref(const Tex_Image *img, float dref) {
+  return tex_format_unorm_depth(img->header.format) ? fminf(fmaxf(dref, 0.0f), 1.0f) : dref;
+}
+
 static bool compare(uint32_t func, float ref, float value) {
   switch (func & 7u) {
   case 0: return false;
@@ -1096,11 +1105,12 @@ static void tex_sample_layer(const Tex_Image *img, const Tex_Sampler *s, const f
   const int32_t ox = offset ? offset[0] : 0, oy = offset ? offset[1] : 0;
   const bool linear = s && s->mag_filter == 2u && !is_integer_type(img->header.data_type[0]);
   const bool do_compare = shadow && s && s->depth_compare;
+  const float ref = compare_ref(img, dref);
   uint32_t texel[4];
   if (!linear) {
     texel_at(img, s, texel_coord(floorf(u)) + ox, texel_coord(floorf(v)) + oy, lay, texel);
     if (do_compare) {
-      texel[0] = u32f(compare(s->compare_func, dref, f32(texel[0])) ? 1.0f : 0.0f);
+      texel[0] = u32f(compare(s->compare_func, ref, f32(texel[0])) ? 1.0f : 0.0f);
       texel[1] = texel[2] = texel[0];
     }
     apply_swizzle(img, texel, out);
@@ -1137,10 +1147,10 @@ static void tex_sample_layer(const Tex_Image *img, const Tex_Sampler *s, const f
   for (uint32_t c = 0; c < 4; c++) {
     float a = f32(t00[c]), b = f32(t10[c]), cc = f32(t01[c]), d = f32(t11[c]);
     if (do_compare) {
-      a = compare(s->compare_func, dref, f32(t00[0])) ? 1.0f : 0.0f;
-      b = compare(s->compare_func, dref, f32(t10[0])) ? 1.0f : 0.0f;
-      cc = compare(s->compare_func, dref, f32(t01[0])) ? 1.0f : 0.0f;
-      d = compare(s->compare_func, dref, f32(t11[0])) ? 1.0f : 0.0f;
+      a = compare(s->compare_func, ref, f32(t00[0])) ? 1.0f : 0.0f;
+      b = compare(s->compare_func, ref, f32(t10[0])) ? 1.0f : 0.0f;
+      cc = compare(s->compare_func, ref, f32(t01[0])) ? 1.0f : 0.0f;
+      d = compare(s->compare_func, ref, f32(t11[0])) ? 1.0f : 0.0f;
     }
     const float top = a + (b - a) * ax, bottom = cc + (d - cc) * ax;
     texel[c] = u32f(top + (bottom - top) * ay);
@@ -1212,7 +1222,8 @@ void tex_gather(const Tex_Image *img, const Tex_Sampler *s, const float coords[3
     texel_at(img, s, xs[i], ys[i], lay, texel);
     apply_swizzle(img, texel, sw);
     out[i] = sw[component & 3u];
-    if (shadow && s && s->depth_compare) out[i] = u32f(compare(s->compare_func, dref, f32(texel[0])) ? 1.0f : 0.0f);
+    if (shadow && s && s->depth_compare)
+      out[i] = u32f(compare(s->compare_func, compare_ref(img, dref), f32(texel[0])) ? 1.0f : 0.0f);
   }
 }
 

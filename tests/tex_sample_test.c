@@ -10,6 +10,10 @@
  *
  * Also: a BC6H (unsigned) texture decodes to half-float RGBA texels that
  * read back as its block's values (SSBU lights with BC6H cube maps).
+ *
+ * Also: a depth compare against fixed-point depth (Z16, Z24) clamps its
+ * reference to [0, 1]; against ZF32 it does not. TOTK's water past its
+ * nearest shadow cascade compared 1.65 <= 1.0 (the border) and was black.
  */
 #define CHECK_NAME "tex_sample_test"
 #include "check.h"
@@ -24,6 +28,37 @@
 #define SIDE 4u
 #define BC6H_UF16_FORMAT 0x11u
 #define DXN2_FORMAT 0x28u /* BC5 */
+#define ZF32_FORMAT 0x2fu
+#define Z16_FORMAT 0x3au
+#define COMPARE_LEQUAL 3u
+
+/* One cleared texel (depth 1.0) of `format` compared LEQUAL against `dref`. */
+static float compare_cleared(uint32_t format, float dref) {
+  static const uint16_t z16 = 0xffffu;
+  static const float zf32 = 1.0f;
+  Tex_Image img;
+  memset(&img, 0, sizeof(img));
+  img.header.type = TEX_TYPE_2D;
+  img.header.format = format;
+  for (uint32_t c = 0; c < 4u; c++) img.header.swizzle[c] = (uint8_t)(TEX_SOURCE_R + c);
+  img.format = format;
+  img.width = img.height = img.layers = 1;
+  img.bytes_per_texel = format == Z16_FORMAT ? sizeof(z16) : sizeof(zf32);
+  img.row_bytes = img.bytes_per_texel;
+  img.layer_bytes = img.bytes_per_texel;
+  img.texels = format == Z16_FORMAT ? (const uint8_t *)&z16 : (const uint8_t *)&zf32;
+  img.valid = true;
+  Tex_Sampler s;
+  memset(&s, 0, sizeof(s));
+  s.depth_compare = true;
+  s.compare_func = COMPARE_LEQUAL;
+  const float centre[3] = {0.5f, 0.5f, 0.0f};
+  uint32_t out[4];
+  tex_sample(&img, &s, centre, 0.0f, dref, true, NULL, out);
+  float r;
+  memcpy(&r, &out[0], sizeof(r));
+  return r;
+}
 
 static uint8_t g_texels[SIDE * SIDE * 4u];
 
@@ -196,5 +231,11 @@ int main(void) {
     CHECK(!tex_texel_address(&h3, 16u, 0, 0, &off, &bytes));
   }
   printf("[tex_sample_test] passed\n");
+  /* The compare's reference: clamped for fixed-point depth only. */
+  CHECK(tex_format_unorm_depth(Z16_FORMAT) && !tex_format_unorm_depth(ZF32_FORMAT));
+  CHECK(compare_cleared(Z16_FORMAT, 1.65f) == 1.0f);
+  CHECK(compare_cleared(Z16_FORMAT, 0.5f) == 1.0f);
+  CHECK(compare_cleared(ZF32_FORMAT, 1.65f) == 0.0f);
+  CHECK(compare_cleared(ZF32_FORMAT, 0.5f) == 1.0f);
   return 0;
 }
