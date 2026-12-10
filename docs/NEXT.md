@@ -394,6 +394,12 @@ not move: Gerudo is bound by the guest CPU, and neither lever below
 would raise it there. Keep them for scenes where the GPU thread is the
 measured limit.
 
+Rito Village (2026-12-10, mini, the owner's 100% save, the frame-skip
+setting switched in one session): skip 0 / 3 / 0 gave 13.7 / 3.92 drawn
+(15.7 game frames) / 16.0 fps, GPU thread 68% / 40% / 76% busy, full
+game speed throughout. Rito is guest-CPU bound too, although its GPU
+thread looks the busiest part.
+
 Measure the ceiling first. On 2026-11-20 a timer build that never
 re-checked textures or vertex-pool pages once synced gained only +5% in
 the cave, and frame-skip tests there showed the guest CPU as the bound.
