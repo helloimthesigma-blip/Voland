@@ -868,6 +868,13 @@ RomFS twice (the game reads it as raw storage, so its own file lookups
 cannot fail in the service) and 42 save files, of which only the seven
 slots' `caption.sav` (load-menu thumbnails) were not there.
 
+Not motion input or the console mode either (2026-12-10). The six-axis
+sensors (added 2026-12-06, before the failure was first seen) reported
+as not connected (an experiment build): same fizzle. Docked
+(`VOLAND_DOCKED=1`, the axe dropped from the menu): Fuse shows no
+prompt and Ultrahand the same red box (mini out/nsx1-*, dck2-*; the
+docked menu needs longer waits, out/fzd.sh).
+
 Next: find where the highlight light's position and scissor come from
 (the guest writes cb14 at the CPU address the detector logs; watch it
 with `VOLAND_WATCH_WORD`), and whether the scissor rectangle we apply
