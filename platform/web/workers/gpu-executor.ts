@@ -873,6 +873,7 @@ export class GpuExecutor {
   async readbackSurfaces(surfaces: readonly GpuReadbackSurface[]): Promise<(ArrayBuffer | null)[]> {
     this.flush();
     const out: (ArrayBuffer | null)[] = surfaces.map(() => null);
+    const skipped = { missing: 0, fallback: 0, noRender: 0, size: 0, failed: 0 };
     for (let first = 0; first < surfaces.length; first += READBACK_BATCH) {
       const batch: { index: number; buffer: GPUBuffer; row: number; bytesPerRow: number; height: number }[] = [];
       const enc = this.device.createCommandEncoder();
@@ -880,7 +881,10 @@ export class GpuExecutor {
       for (let i = first; i < Math.min(first + READBACK_BATCH, surfaces.length); i++) {
         const s = surfaces[i];
         const t = s ? this.textures.get(s.id) : undefined;
-        if (!s || !t || t.fallback || !t.renderView || t.width !== s.width || t.height !== s.height) continue;
+        if (!s || !t) { skipped.missing++; continue; }
+        if (t.fallback) { skipped.fallback++; continue; }
+        if (!t.renderView) { skipped.noRender++; continue; }
+        if (t.width !== s.width || t.height !== s.height) { skipped.size++; continue; }
         const row = s.width * s.bytesPerPixel;
         const bytesPerRow = Math.ceil(row / COPY_ROW_ALIGN) * COPY_ROW_ALIGN;
         const buffer = this.device.createBuffer({ size: bytesPerRow * s.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -900,11 +904,14 @@ export class GpuExecutor {
           out[b.index] = rows.buffer;
           b.buffer.unmap();
         } catch {
-          /* left null: that surface keeps what guest memory holds */
+          skipped.failed++; /* left null: that surface keeps what guest memory holds */
         }
         b.buffer.destroy();
       }
     }
+    const left = skipped.missing + skipped.fallback + skipped.noRender + skipped.size + skipped.failed;
+    if (left) this.host.log("info", `save state readback: ${left} of ${surfaces.length} not read: ${skipped.missing} without a texture, ` +
+      `${skipped.fallback} in a fallback format, ${skipped.noRender} not render targets, ${skipped.size} of another size, ${skipped.failed} failed`);
     return out;
   }
 
