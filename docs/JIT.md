@@ -151,7 +151,9 @@ of three). 8 stays the default, and the browser sets 4 for Super
 Mario Odyssey alone (`jit_set_local_regs`, by title in
 `cpu.worker.ts`), which also won at Seaside (53.0-53.7 against
 51.6-52.5) and Luncheon (52.7-53.2 against 51.9-52.5): nine rounds
-of nine. `JIT_LOCAL_REGS` in the environment still overrides it.
+of nine; 3 and 6 measured the same as 4 there (New Donk City, three
+rounds each: 51.58 and 51.03 against 51.60 and 50.93), so the gain is
+in leaving 8. `JIT_LOCAL_REGS` in the environment still overrides it.
 More is no help where 4 lost: Tears of the Kingdom at Lookout Landing
 with 12 ran 12.9-14.6 fps against 13.9-14.4 with 8 (8 won two rounds
 of three).
