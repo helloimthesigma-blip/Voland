@@ -236,6 +236,7 @@ function texelBytes(format: GPUTextureFormat): number {
 }
 const DEBUG_TEXEL_BYTES: Readonly<Record<string, number>> = {
   "rgba8unorm": 4, "rgba8unorm-srgb": 4, "bgra8unorm": 4, "rgb10a2unorm": 4, "rgba16float": 8, "rg11b10ufloat": 4, "r16float": 2,
+  "rgba32float": 16,
 };
 function debugHalf(h: number): number {
   const e = (h >> 10) & 31, m = h & 1023, sign = h & 0x8000 ? -1 : 1;
@@ -806,7 +807,8 @@ export class GpuExecutor {
   readonly prof = { write: 0, finish: 0, submit: 0 };
   /** The last flush's parts (ms) and the bytes it wrote, for the GPU worker's slow-flush warning. */
   lastFlush = { endPass: 0, write: 0, finish: 0, submit: 0, bytes: 0 };
-  /** Debugging (perf.mjs --dump-targets-at): every colour render target as
+  /** Debugging (perf.mjs --dump-targets-at): every colour render target (and
+   * sampled rgba32float texture: a loaded state's half-float targets) as
    * RGBA8 (float formats clamped to [0, 1]), then every cube texture,
    * one image per mip level with its faces stacked (format "FORMAT-cube-mL").
    * Contents are as of wherever the stream is, usually mid-frame: a target
@@ -819,7 +821,9 @@ export class GpuExecutor {
     this.tracePresents = TRACE_PRESENTS;
     const out: DebugTarget[] = [];
     for (const [id, t] of this.textures) {
-      if (!t.renderView || !DEBUG_TEXEL_BYTES[t.format] || t.width * t.height < minTexels) continue;
+      /* Sampled-only rgba32float textures too: half-float targets the
+       * guest's memory holds (a loaded save state's) arrive decoded so. */
+      if ((!t.renderView && t.format !== "rgba32float") || !DEBUG_TEXEL_BYTES[t.format] || t.width * t.height < minTexels) continue;
       out.push(await this.debugRead(id, t.texture, t.format, 0, t.width, t.height, 1));
     }
     for (const [id, t] of this.textures) {
@@ -856,6 +860,7 @@ export class GpuExecutor {
         }
         let c: number[];
         if (format === "rgba16float") c = [0, 2, 4, 6].map((k) => debugHalf(dv.getUint16(at + k, true)));
+        else if (format === "rgba32float") c = [0, 4, 8, 12].map((k) => dv.getFloat32(at + k, true));
         else if (format === "r16float") { const v = debugHalf(dv.getUint16(at, true)); c = [v, v, v, 1]; }
         else { const w = dv.getUint32(at, true); c = [debugSmall(w & 2047, 6), debugSmall((w >> 11) & 2047, 6), debugSmall(w >>> 22, 5), 1]; }
         for (let k = 0; k < 4; k++) {
