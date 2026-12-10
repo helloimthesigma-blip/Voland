@@ -109,7 +109,9 @@ Bindings follow the header:
   pool now (below).
 - **TEXTURE** (kind 2, binding 1 + i): texture id. The pixel program reads
   it with `textureLoad` and does wrap, border, filtering, depth compare
-  and swizzle itself, from the draw constants.
+  and swizzle itself, from the draw constants. A compare against
+  fixed-point depth (Z16, Z24; flag `WGSL_TEXP_DREF_CLAMP`) clamps its
+  reference to [0, 1] first, as GL and Vulkan do; ZF32 does not.
 - **SAMPLER** (kind 3, binding 17 + i): a hardware sampler for texture i
   where that gives the reference's result; its state word is bit 0
   magnification linear, 2 bits per axis u, v, w (0 repeat, 1 mirror, 2
