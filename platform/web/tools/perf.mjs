@@ -75,7 +75,7 @@
  *   milliseconds), "shot FILE.png", "slices N" (wait for N more guest slices), "threads" (guest threads to the log), "stats" (totals since load: slices, virtual time, presents, file reads, GPU waits), "click TESTID" (e.g.
  *   state-save, state-load), "status TESTID" (prints its text), "pad SLOT BUTTON MS" (hold
  *   standard-mapping BUTTON, 1 = A and 0 = B as bound by default, on a --fake-pads pad; "paddown" / "padup"
- *   SLOT BUTTON hold it across commands), "select TESTID VALUE" (a
+ *   SLOT BUTTON hold it across commands; "padaxis SLOT AXIS VALUE" sets a stick axis, -1..1),"select TESTID VALUE" (a
  *   setting, e.g. frame-skip 2), "cpuspeed PERCENT" (the virtual CPU
  *   clock, as ?cpuspeed=), "measure S" (fps and virtual-time rate over S
  *   wall seconds), "profile-start" / "profile-stop" (the CPU and GPU
@@ -931,6 +931,18 @@ async function main() {
             await sleep(Number(hold ?? 150));
             await setButton(false);
           }
+        } else if (cmd === "padaxis") {
+          /* padaxis SLOT AXIS VALUE: a --fake-pads stick axis (standard mapping: 0/1 left x/y, 2/3 right x/y;
+           * -1..1, y down positive), held until set again. */
+          const [, , , value] = lines[done].split(/\s+/);
+          const ok = await page.evaluate(([slot, axis, v]) => {
+            const pad = window.__voland_fake_pads__?.[slot];
+            if (!pad || axis < 0 || axis >= pad.axes.length) return false;
+            pad.axes[axis] = v;
+            pad.timestamp = performance.now();
+            return true;
+          }, [Number(arg), Number(arg2), Number(value ?? 0)]);
+          if (!ok) note = `no fake pad axis ${arg2} in slot ${arg} (--fake-pads)`;
         } else if (cmd === "keydown") {
           await page.keyboard.down(arg); /* held across later commands (a measure while driving) */
         } else if (cmd === "keyup") {
