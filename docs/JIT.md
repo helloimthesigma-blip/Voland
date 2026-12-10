@@ -141,6 +141,36 @@ registers. Super Mario Odyssey's New Donk City (C++, main thread bound,
 2026-11-23): 12 gave 47.6 fps against 48.5-48.6 at 8. `tests/jit_bench.c` in a Chromium worker was the same or
 slightly faster at 8 in every case.
 
+Fewer than 8 again, 2026-12-10 (the mini, alternating pairs, three
+rounds each): 4 beat 8 in Super Mario Odyssey's New Donk City
+(51.77-52.02 against 50.71-51.14 fps, all three rounds) and tied 2
+there (51.0-51.9 both). Mario Kart 8 Deluxe races were within noise
+(53.0-54.1 against 52.6-54.0), and Tears of the Kingdom at Lookout
+Landing leaned the other way (12.9-15.4 against 13.6-15.1, two rounds
+of three). With no game clearly better overall, 8 stays.
+
+**Where regions spill (2026-12-10).** Super Mario Odyssey's regions
+(800k slices of `voland-cli` under Node with `--jit-dump`, compiled by
+`node --no-liftoff --no-wasm-lazy-compilation --no-wasm-bounds-checks
+--print-wasm-code`, which is close to Chromium's code) are 24% stack
+loads and stores. The share is highest at the start of each function
+(32% in its first quarter, 20% in its last, where V8 puts deferred
+code), so the spills are not confined to cold paths. Two sources show
+in the code. The prologue computes each state field's address
+(`state + offset`), and V8 keeps that value for the exits inside the
+loop, spilled across the whole region. And each dispatch target begins
+by reloading the loop's register assignment.
+
+A switch that reloaded the state pointer at every dispatch-loop
+iteration (from a `self` field set at each run() entry) stopped V8
+from keeping those addresses live. It took the same regions' machine
+code down 10% and their stack operations 9%, but it lost in the game:
+New Donk City 49.9-50.5 against 50.2-51.3 fps (all three rounds), and
+Mario Kart 8 Deluxe races 50.8-52.9 against 57.8. The reload is a load
+on every block's critical path. Static code size again did not predict
+speed (see also "Cold code is not what the front end pays for" under
+"V8 quirks").
+
 What did not help (each tried in the browser and reverted, 2026-11-10):
 a page-indexed translation array behind the one-entry caches (it took
 ~95% of the page-table walks away but cost ~7% fps), calls that return
