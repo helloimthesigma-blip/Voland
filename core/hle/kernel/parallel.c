@@ -31,6 +31,7 @@ Parallel_Stats parallel_stats(const Parallel *p) {
   const Parallel_Stats none = {0, 0, 0, 0, 0};
   return none;
 }
+uint64_t parallel_ready_stats_ns(void) { return 0; }
 #ifdef __EMSCRIPTEN__
 /* The driver is Emscripten's main runtime thread (the CPU worker), and
  * every syscall a core makes - a log line's write to stderr - is proxied
@@ -210,6 +211,25 @@ static uint64_t now_ns(void) {
   return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+uint64_t parallel_ready_stats_ns(void) {
+  static int on = -1;
+  if (on < 0) on = getenv("VOLAND_READY_STATS") && atoi(getenv("VOLAND_READY_STATS")) != 0;
+  return on ? now_ns() : 0;
+}
+
+/* A thread a core is about to run: the wait since its wake-up, if timed. */
+static void note_ready_wait(Sched_Thread *thread) {
+  if (!thread->ready_since_ns) return;
+  /* In the browser each worker's monotonic clock has its own origin, a
+   * few us apart: a wake-up stamped on another core can read as later. */
+  const uint64_t now = now_ns();
+  const uint64_t waited = now > thread->ready_since_ns ? now - thread->ready_since_ns : 0;
+  thread->ready_since_ns = 0;
+  thread->ready_wait_ns += waited;
+  if (waited > thread->ready_wait_max_ns) thread->ready_wait_max_ns = waited;
+  thread->readies++;
+}
+
 /* Takes the kernel lock, adding the wait to *waited. */
 static void lock_kernel(Parallel *p, uint64_t *waited) {
   if (pthread_mutex_trylock(&p->kernel) == 0) return;
@@ -313,6 +333,7 @@ static uint64_t run_slice_on_core(Parallel *p, Core *core) {
       continue;
     }
     Sched_Thread *thread = &sched->threads[index];
+    note_ready_wait(thread);
     thread->on_core = true;
     thread->last_core = core->index;
     thread->work_epoch_seen = sched->work_epoch;
@@ -472,6 +493,7 @@ static void run_free_on_core(Parallel *p, Core *core) {
     }
     leave_pacing(p, core);
     Sched_Thread *thread = &sched->threads[index];
+    note_ready_wait(thread);
     thread->on_core = true;
     thread->last_core = core->index;
     thread->work_epoch_seen = sched->work_epoch;

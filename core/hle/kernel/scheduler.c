@@ -286,6 +286,7 @@ void scheduler_wake(Scheduler *sched, Sched_Thread *thread, uint32_t result) {
   thread->wait = WAIT_NONE;
   thread->wake_at = SCHEDULER_WAIT_FOREVER;
   thread->wait_handle_count = 0;
+  thread->ready_since_ns = parallel_ready_stats_ns();
   regs_of(thread, sched->backend)->x[0] = result;
   preempt_for(sched, thread);
 }

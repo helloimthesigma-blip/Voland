@@ -77,6 +77,11 @@ void parallel_set_pace_hook(Parallel *p, void (*pace)(void *ctx));
 void parallel_set_run_hook(Parallel *p, void (*ran)(void *ctx, uint32_t thread));
 
 /* scheduler_kernel_enter/exit in parallel mode. */
+/* Diagnostics: the host's monotonic clock in ns, or 0 unless
+ * VOLAND_READY_STATS=1 (read once; each read is a call out to JS in the
+ * browser). */
+uint64_t parallel_ready_stats_ns(void);
+
 void parallel_kernel_enter(Parallel *p, const CPU_State *state);
 void parallel_kernel_exit(Parallel *p);
 /* GPU work (scheduler.h scheduler_gpu_*). */

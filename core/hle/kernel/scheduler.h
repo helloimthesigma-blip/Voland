@@ -106,6 +106,12 @@ typedef struct Sched_Thread {
   uint32_t waited_lock_count[SCHEDULER_WAITED_HANDLES];
   uint32_t waited_handle[SCHEDULER_WAITED_HANDLES];
   uint64_t waited_handle_ticks[SCHEDULER_WAITED_HANDLES];
+  /* Diagnostics (VOLAND_READY_STATS=1, parallel mode): host time from
+   * scheduler_wake to the thread's next run on a core, since the last
+   * [threads] dump - how long a woken thread waits for a host core. */
+  uint64_t ready_since_ns; /* 0: not timed */
+  uint64_t ready_wait_ns, ready_wait_max_ns;
+  uint32_t readies;
   uint64_t hist_block[SCHEDULER_PC_HIST_BLOCKS];
   uint64_t hist_hits[SCHEDULER_PC_HIST_BLOCKS];
 } Sched_Thread;

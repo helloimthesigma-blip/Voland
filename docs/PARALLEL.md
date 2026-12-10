@@ -411,6 +411,22 @@ forks and joins. Lookout Landing, 4 alternating pairs: 13.47 fps against
 Odyssey running in Tostarena 49.9 against 50.5 (3/3 pairs lost: the
 spinning cores take host time from its one busy thread).
 
+What a wake-up costs, measured (2026-12-10): `VOLAND_READY_STATS=1`
+times each thread from `scheduler_wake` to its next run on a core, and
+perf's `threads` drive command prints it per thread ("woken to
+running"). In a Mario Kart 8 Deluxe race (mini, 10.6 s) the main thread
+waited 2.6 s: 1.16 s in 40,877 contended `ArbitrateLock`s and 1.45 s on
+condition variables, mostly for its two job threads. Of that, only
+0.33 s was the wake-up itself (41,184 of them, 8 us on average, at most
+0.2 ms): about 3% of the thread, the most a spin could win. The rest is
+the job threads holding the locks it wants (one lock word took ~17,000
+waits from each of the three). Lower-priority threads wait longer for
+a core, as Horizon's scheduler has them do: two per-frame threads at
+priorities 46 and 47, on the core where a priority-44 job thread runs,
+waited 1.8 and 2.2 ms on average (once 48 ms). The clocks of two
+workers differ by a few microseconds in the browser, so a negative
+delta counts as 0.
+
 Animal Crossing on an M1 (4 performance cores; 2026-11-30, island, 20 s
 each, single runs, noise ~0.6 fps) shows the same shape. It ran 17.6-18.2
 fps at full speed, against ~31 on the mini; the game asks for 30.

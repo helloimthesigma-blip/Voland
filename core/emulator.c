@@ -1540,6 +1540,7 @@ Emulator_Status emulator_run_slice(Emulator* emulator, uint64_t cycle_budget) {
 }
 
 #define EMULATOR_NS_PER_MS 1000000ull
+#define EMULATOR_NS_PER_US 1000ull
 static uint64_t host_now_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -2054,7 +2055,15 @@ void emulator_dump_threads(Emulator *emulator, bool backtrace) {
                       th->waited_lock_count[h]);
       }
       if (n > 0) log_warn("[threads]   waited (ms, waits):%s", line);
+      if (th->readies) { /* VOLAND_READY_STATS */
+        log_warn("[threads]   woken to running: %.1f ms over %u wake-ups (mean %.1f us, max %.1f us)",
+                 (double)th->ready_wait_ns / EMULATOR_NS_PER_MS, th->readies,
+                 (double)th->ready_wait_ns / th->readies / EMULATOR_NS_PER_US, (double)th->ready_wait_max_ns / EMULATOR_NS_PER_US);
+      }
       Sched_Thread *reset = &emulator->scheduler.threads[i];
+      reset->ready_wait_ns = 0;
+      reset->ready_wait_max_ns = 0;
+      reset->readies = 0;
       memset(reset->waited, 0, sizeof(reset->waited));
       memset(reset->waits, 0, sizeof(reset->waits));
       memset(reset->waited_lock, 0, sizeof(reset->waited_lock));
