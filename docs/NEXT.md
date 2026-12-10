@@ -852,6 +852,16 @@ targeting needed nothing special there, which points away from GPU
 readback and toward the CPU or a service.
 
 
+Not the 1280x720 RGBA16_UNORM target either (2026-12-10). It was the
+one colour target the runs above never wrote back: too big for a 4 MiB
+`VOLAND_READBACK_ALL`, and kept as rgba16float, which cannot hold 16-bit
+values exactly - the shape an object-ID picking buffer would have. With
+the exact rgba32float storage and conversion (jobs tmp
+unorm16-1210.patch) and `VOLAND_READBACK_ALL=0x1000000`, every drawn
+target was read back each frame ("159 small enough, 159 read", nothing
+left uncovered), and Fuse and Ultrahand fizzled the same (mini
+out/u16big-*). No GPU target the guest drew is now unexplored.
+
 Not missing game files either (2026-12-10): a boot and Continue into
 Lookout Landing with `VOLAND_LOG_LEVEL=debug` opened the program's
 RomFS twice (the game reads it as raw storage, so its own file lookups
