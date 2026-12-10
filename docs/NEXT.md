@@ -852,6 +852,12 @@ targeting needed nothing special there, which points away from GPU
 readback and toward the CPU or a service.
 
 
+Not missing game files either (2026-12-10): a boot and Continue into
+Lookout Landing with `VOLAND_LOG_LEVEL=debug` opened the program's
+RomFS twice (the game reads it as raw storage, so its own file lookups
+cannot fail in the service) and 42 save files, of which only the seven
+slots' `caption.sav` (load-menu thumbnails) were not there.
+
 Next: find where the highlight light's position and scissor come from
 (the guest writes cb14 at the CPU address the detector logs; watch it
 with `VOLAND_WATCH_WORD`), and whether the scissor rectangle we apply
