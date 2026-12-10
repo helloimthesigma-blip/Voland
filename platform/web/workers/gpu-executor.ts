@@ -26,6 +26,7 @@
 import type { GpuReadbackSurface } from "@bindings/protocol";
 import type { PassTimer } from "./gpu-pass-timer";
 import { type CacheContents, type PipelineSpec, type ShaderCacheStore, roundBiasSlope, specKey, wgslHash } from "./shader-cache";
+import { lruVictims } from "./pipeline-lru";
 import { SKIP_HISTORY_MASK, skipAllowed } from "./skip-building";
 import {
   BIND_DATA,
@@ -1452,7 +1453,7 @@ export class GpuExecutor {
       const { desc, layout } = this.pipelineDescriptor(spec, module, vsModule);
       this.device.pushErrorScope("validation");
       this.device.pushErrorScope("internal");
-      this.pipelines.set(key, { pipeline: this.device.createRenderPipeline(desc), layout });
+      this.admitPipeline(key, { pipeline: this.device.createRenderPipeline(desc), layout });
       this.stats.prewarmed++;
       void this.device.popErrorScope().then((error) => {
         if (error) this.refuse(key, spec.wgsl, spec.vs?.wgsl ?? "", error.message);
@@ -1637,8 +1638,7 @@ export class GpuExecutor {
           this.refuse(key, wgsl, vsWgsl, error.message);
           return;
         }
-        this.pipelines.set(key, { pipeline, layout });
-        this.evictPipelines();
+        this.admitPipeline(key, { pipeline, layout });
         this.stats.pipelines++;
         this.stats.ahead++;
         this.newPipelines++;
@@ -2004,9 +2004,7 @@ export class GpuExecutor {
       return hit;
     }
     const made = make();
-    made.used = ++this.pipelineUses;
-    this.pipelines.set(key, made);
-    this.evictPipelines();
+    this.admitPipeline(key, made);
     this.stats.pipelines++;
     this.newPipelines++;
     return made;
@@ -2014,14 +2012,18 @@ export class GpuExecutor {
 
   /** Chrome's GPU process fell over near 1,900 live pipelines: past
    * PIPELINE_LIMIT the least recently used go (rebuilt if drawn with again). */
-  /** Least recently used first, down to PIPELINE_LIMIT (rare: a sort only when over it). */
-  private evictPipelines(): void {
-    if (this.pipelines.size <= PIPELINE_LIMIT) return;
-    const byAge = [...this.pipelines].sort((a, b) => (a[1].used ?? 0) - (b[1].used ?? 0));
-    for (const [key, p] of byAge) {
-      if (this.pipelines.size <= PIPELINE_LIMIT) break;
-      this.pipelines.delete(key);
-      p.evicted = true;
+  /** Puts `made` in as the most recently used (pipeline-lru.ts: unstamped,
+   * a pipeline built ahead was the first evicted, and its draws were
+   * skipped for good), then drops the least recently used down to
+   * PIPELINE_LIMIT (rare: a sort only when over it). */
+  private admitPipeline(key: string, made: CachedPipeline): void {
+    made.used = ++this.pipelineUses;
+    made.evicted = false;
+    this.pipelines.set(key, made);
+    for (const old of lruVictims(this.pipelines, PIPELINE_LIMIT, key)) {
+      const p = this.pipelines.get(old);
+      if (p) p.evicted = true;
+      this.pipelines.delete(old);
       this.stats.pipelinesEvicted++;
     }
   }
