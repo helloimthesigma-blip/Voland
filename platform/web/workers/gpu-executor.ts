@@ -141,6 +141,7 @@ const PREWARM_WINDOW_MS = 2000;
 const PREWARM_MIN_RATE = 20;
 /** Presents logged after a debug target dump (which ones the screen shows). */
 const TRACE_PRESENTS = 6;
+const TRACE_FRAME_PRESENTS = 2; /* a target dump traces draws to the second present: one whole frame */
 const HISTORY_BITS = 32;
 /** At most this many cached pipelines are prewarmed (the newest): under
  * PIPELINE_LIMIT, and far from the ~1,900 live pipelines that took
@@ -615,6 +616,7 @@ export class GpuExecutor {
   private pass: GPURenderPassEncoder | null = null;
   /** Diagnostics: log each draw of the frame after a target dump, up to its present. */
   private traceFrame = false;
+  private traceFramePresents = 0; /* presents that end the traced draws: the partial frame, then one whole frame */
   private tracePresents = 0; /* presents still to log after a target dump (diagnostics) */
   private passKey = "";
   /* Diagnostics: a pass end that blocks (the GPU process busy) is logged
@@ -813,6 +815,7 @@ export class GpuExecutor {
   async debugTargets(minTexels = DEBUG_MIN_TEXELS): Promise<DebugTarget[]> {
     this.flush();
     this.traceFrame = true;
+    this.traceFramePresents = TRACE_FRAME_PRESENTS;
     this.tracePresents = TRACE_PRESENTS;
     const out: DebugTarget[] = [];
     for (const [id, t] of this.textures) {
@@ -2888,7 +2891,8 @@ export class GpuExecutor {
       this.tracePresents--;
       this.host.log("info", `trace present ${p.id} ${src ? `${src.format} ${src.width}x${src.height}` : "missing"} rect ${p.rect.join(",")} flags ${p.flags}`);
     }
-    this.traceFrame = false;
+    if (this.traceFramePresents > 0) this.traceFramePresents--;
+    this.traceFrame = this.traceFramePresents > 0;
     if (!src || width <= 0 || height <= 0) return;
     this.materialize(p.id);
     const target = this.host.presentTarget(width, height);
