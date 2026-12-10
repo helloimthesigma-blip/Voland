@@ -400,6 +400,14 @@ setting switched in one session): skip 0 / 3 / 0 gave 13.7 / 3.92 drawn
 game speed throughout. Rito is guest-CPU bound too, although its GPU
 thread looks the busiest part.
 
+Fast travel (2026-12-10, mini, Lookout Landing to its Skyview Tower, a
+screenshot a second): the loading screen lasts 22-24 s, against roughly
+10 s on a Switch. Not file reads (the session's 6,000 reads, 880 MiB,
+took 3.4 s in all) and not the JIT's live cap: the cores evict ~5,000
+regions per 10 s while loading, yet a cap of 98,304 loaded in 21-24 s
+like the default 40,960 (22-24 s, 4 loads each). Loading is guest CPU
+work, about as much slower than a Switch as play is.
+
 Measure the ceiling first. On 2026-11-20 a timer build that never
 re-checked textures or vertex-pool pages once synced gained only +5% in
 the cave, and frame-skip tests there showed the guest CPU as the bound.
