@@ -32,6 +32,8 @@
 #define RT_LAYER_COUNT_MASK 0xffffu
 #define RT_LAYERS_VOLUME (1u << 16)
 #define RT_ARRAY_PITCH_SHIFT 2u
+#define RT_MEMORY_BLOCK_DEPTH_SHIFT 8u /* RT word 5 (MEMORY): block width 0-3, height 4-7, depth 8-11, pitch 12 */
+#define BLOCK_DEPTH_LOG2_MAX 5u
 #define REG_VIEWPORT 0x280u         /* scale x/y/z, offset x/y/z */
 #define REG_VIEWPORT_SWIZZLE 0x286u /* viewport 0's swizzle (WGSL_VP_SWIZZLE layout) */
 #define REG_VIEWPORT_CLIP 0x300u    /* horizontal, vertical */
@@ -590,12 +592,14 @@ typedef struct Surface_Desc {
   uint32_t bytes_per_pixel;
   bool block_linear;
   uint32_t block_height_log2;
+  uint32_t block_depth_log2; /* a 3D target's slice: its blocks lie this many GOBs deep apart */
   uint32_t pitch;
   bool depth;
 } Surface_Desc;
 
 static uint64_t surface_guest_bytes(const Surface_Desc *d) {
-  if (d->block_linear) return block_linear_size(d->width * d->bytes_per_pixel, d->height, d->block_height_log2);
+  if (d->block_linear)
+    return block_linear_size_d(d->width * d->bytes_per_pixel, d->height, d->block_height_log2, d->block_depth_log2);
   return (uint64_t)d->pitch * d->height;
 }
 
@@ -609,6 +613,10 @@ static bool color_target_desc(const uint32_t *regs, uint32_t target, Surface_Des
   out->bytes_per_pixel = f->bytes;
   out->block_linear = ((rt[5] >> 12) & 1u) == 0;
   out->block_height_log2 = (rt[5] >> 4) & 0xfu;
+  /* A slice of a 3D target (Super Mario Odyssey's lighting volumes, 16
+   * GOBs deep): its blocks lie apart by the block depth. */
+  out->block_depth_log2 = out->block_linear ? (rt[5] >> RT_MEMORY_BLOCK_DEPTH_SHIFT) & 0xfu : 0u;
+  if (out->block_depth_log2 > BLOCK_DEPTH_LOG2_MAX) out->block_depth_log2 = BLOCK_DEPTH_LOG2_MAX;
   if (out->block_linear) {
     out->width = rt[2] & 0xfffffffu;
   } else {
@@ -669,7 +677,8 @@ static void surface_write_back(Raster3d *r, Raster3d_Surface *s, const Gpu_Memor
   const uint32_t row = s->width * s->bytes_per_pixel;
   if (s->block_linear) {
     /* Keep the padding the guest had: start from its bytes when known. */
-    pitch_to_block_linear(s->pixels, row, r->staging, row, s->height, s->block_height_log2);
+    if (s->block_depth_log2 && !mem->read(mem->user, s->address, r->staging, s->guest_bytes)) return; /* the other slices */
+    pitch_to_block_linear_d(s->pixels, row, r->staging, row, s->height, s->block_height_log2, s->block_depth_log2);
     (void)mem->write(mem->user, s->address, r->staging, s->guest_bytes);
   } else {
     for (uint32_t y = 0; y < s->height; y++)
@@ -683,7 +692,7 @@ static void surface_load(Raster3d *r, Raster3d_Surface *s, const Gpu_Memory *mem
   const uint32_t row = s->width * s->bytes_per_pixel;
   if (s->block_linear) {
     if (mem->read(mem->user, s->address, r->staging, s->guest_bytes))
-      block_linear_to_pitch(r->staging, s->pixels, row, row, s->height, s->block_height_log2);
+      block_linear_to_pitch_d(r->staging, s->pixels, row, row, s->height, s->block_height_log2, s->block_depth_log2);
     else
       memset(s->pixels, 0, (size_t)row * s->height);
   } else {
@@ -732,7 +741,8 @@ static Raster3d_Surface *surface_get(Raster3d *r, const Surface_Desc *d, const G
     Raster3d_Surface *s = &r->surfaces[i];
     if (s->in_use && s->address == d->address) {
       if (s->width == d->width && s->height == d->height && s->format == d->format && s->depth == d->depth &&
-          s->block_linear == d->block_linear && s->block_height_log2 == d->block_height_log2) {
+          s->block_linear == d->block_linear && s->block_height_log2 == d->block_height_log2 &&
+          s->block_depth_log2 == d->block_depth_log2) {
         s->last_used = r->tick;
         if (load) surface_load(r, s, mem);
         return s;
@@ -761,6 +771,7 @@ static Raster3d_Surface *surface_get(Raster3d *r, const Surface_Desc *d, const G
   victim->bytes_per_pixel = d->bytes_per_pixel;
   victim->block_linear = d->block_linear;
   victim->block_height_log2 = d->block_height_log2;
+  victim->block_depth_log2 = d->block_depth_log2;
   victim->pitch = d->pitch;
   victim->depth = d->depth;
   victim->guest_bytes = surface_guest_bytes(d);
@@ -4206,6 +4217,16 @@ static uint32_t gpu_native_format(const Raster3d *r, const Tex_Header *h) {
       h->type != TEX_TYPE_CUBE && h->type != TEX_TYPE_CUBE_ARRAY)
     return GPU_FMT_NONE;
   if (h->layout != TEX_LAYOUT_BLOCK_LINEAR && h->layout != TEX_LAYOUT_PITCH) return GPU_FMT_NONE;
+  /* An RGBA8 cube map with mip levels: as it is, the guest's own levels.
+   * Decoded, a cube keeps level 0 alone (rendered mips are 2D only), and
+   * Super Mario Odyssey's environment probes - rendered level by level,
+   * the small levels prefiltered light the world is lit by - loaded from
+   * a save state in a fresh page lit the world dark. */
+  if ((h->type == TEX_TYPE_CUBE || h->type == TEX_TYPE_CUBE_ARRAY) && h->levels > 1u && h->format == TEX_FORMAT_A8B8G8R8) {
+    bool unorm = true;
+    for (uint32_t c = 0; c < 4u; c++) unorm &= h->data_type[c] == TEX_DATA_UNORM;
+    if (unorm) return h->srgb ? GPU_FMT_RGBA8_SRGB : GPU_FMT_RGBA8_UNORM;
+  }
   const uint32_t packed = gpu_packed_format(h);
   if (packed != GPU_FMT_NONE || !r->gpu_compression) return packed;
   uint32_t bytes = 0, bw = 0, bh = 0;
@@ -4347,7 +4368,7 @@ static void gpu_surface_upload(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_M
   if ((uint64_t)row * s->height > RASTER_MAX_SURFACE_BYTES) return;
   if (s->block_linear) {
     if (!mem->read(mem->user, s->address, r->staging, s->guest_bytes)) return;
-    block_linear_to_pitch(r->staging, pixels, row, row, s->height, s->block_height_log2);
+    block_linear_to_pitch_d(r->staging, pixels, row, row, s->height, s->block_height_log2, s->block_depth_log2);
   } else {
     for (uint32_t y = 0; y < s->height; y++)
       if (!mem->read(mem->user, s->address + (uint64_t)y * s->pitch, pixels + (uint64_t)y * row, row))
@@ -4374,15 +4395,19 @@ static void gpu_surface_upload_range(Raster3d *r, Raster3d_Gpu_Surface *s, const
   if (s->block_linear) {
     const uint32_t block_lines = BLOCK_LINEAR_GOB_HEIGHT << s->block_height_log2;
     const uint64_t gobs_x = (row + BLOCK_LINEAR_GOB_WIDTH - 1u) / BLOCK_LINEAR_GOB_WIDTH;
-    const uint64_t block_row_bytes = gobs_x * BLOCK_LINEAR_GOB_WIDTH * block_lines;
+    /* A 3D target's slice: a block row spans the block depth's slices. */
+    const uint64_t block_row_bytes = (gobs_x * BLOCK_LINEAR_GOB_WIDTH * block_lines) << s->block_depth_log2;
     const uint64_t first = lo / block_row_bytes, last = (hi + block_row_bytes - 1u) / block_row_bytes;
     y0 = (uint32_t)(first * block_lines);
     y1 = (uint32_t)(last * block_lines);
     if (y1 > s->height) y1 = s->height;
     if (y0 >= y1) return;
-    const uint64_t bytes = (last - first) * block_row_bytes;
-    if (!mem->read(mem->user, s->address + first * block_row_bytes, r->staging, bytes)) return;
-    block_linear_to_pitch(r->staging, pixels, row, row, y1 - y0, s->block_height_log2);
+    const uint64_t start = first * block_row_bytes;
+    if (start >= s->guest_bytes) return;
+    const uint64_t bytes = (last - first) * block_row_bytes < s->guest_bytes - start ? (last - first) * block_row_bytes
+                                                                                    : s->guest_bytes - start;
+    if (!mem->read(mem->user, s->address + start, r->staging, bytes)) return;
+    block_linear_to_pitch_d(r->staging, pixels, row, row, y1 - y0, s->block_height_log2, s->block_depth_log2);
   } else {
     y0 = (uint32_t)(lo / s->pitch);
     y1 = (uint32_t)((hi + s->pitch - 1u) / s->pitch);
@@ -4473,7 +4498,7 @@ static bool write_surface_texels(Raster3d *r, const Gpu_Memory *mem, const Raste
   /* The guest's own bytes first: block padding past the image keeps them. */
   if (s->guest_bytes > RASTER_MAX_SURFACE_BYTES || !mem->read(mem->user, s->address, r->staging, s->guest_bytes))
     return false;
-  pitch_to_block_linear(pixels, row, r->staging, row, s->height, s->block_height_log2);
+  pitch_to_block_linear_d(pixels, row, r->staging, row, s->height, s->block_height_log2, s->block_depth_log2);
   return mem->write(mem->user, s->address, r->staging, s->guest_bytes);
 }
 
@@ -4594,7 +4619,8 @@ static bool surface_same_bytes(const Raster3d_Gpu_Surface *s, const Surface_Desc
   (void)gpu_color_format(d->format, &new_direct);
   return old_direct && new_direct && s->width == d->width && s->height == d->height &&
          s->bytes_per_pixel == d->bytes_per_pixel && s->block_linear == d->block_linear &&
-         (s->block_linear ? s->block_height_log2 == d->block_height_log2 : s->pitch == d->pitch);
+         (s->block_linear ? s->block_height_log2 == d->block_height_log2 && s->block_depth_log2 == d->block_depth_log2
+                          : s->pitch == d->pitch);
 }
 
 /* A live surface's GPU bytes (its texels; RASTER_GPU_SURFACE_BUDGET). */
@@ -4717,6 +4743,7 @@ static Raster3d_Gpu_Surface *gpu_surface_get(Raster3d *r, const Surface_Desc *d,
   victim->bytes_per_pixel = d->bytes_per_pixel;
   victim->block_linear = d->block_linear;
   victim->block_height_log2 = d->block_height_log2;
+  victim->block_depth_log2 = d->block_depth_log2;
   victim->pitch = d->pitch;
   victim->guest_bytes = surface_guest_bytes(d);
   r->gpu_surface_span[victim_slot][0] = victim->address;
@@ -4818,10 +4845,20 @@ static uint32_t gpu_new_id(Raster3d *r);
 static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_Surface *first) {
   if (h->layout != TEX_LAYOUT_BLOCK_LINEAR) return 0;
   uint32_t layers = 0, levels = 1;
-  uint64_t layer_stride = 0;
-  if (h->type == TEX_TYPE_3D && h->depth >= 2u && h->depth <= (1u << h->block_depth_log2)) {
+  uint64_t layer_stride = 0, slab = 0;
+  uint32_t slab_log2 = 32u; /* layers per slab: a 3D texture's block depth (none: one slab) */
+  if (h->type == TEX_TYPE_3D && h->depth >= 2u) {
     layers = h->depth;
     layer_stride = (uint64_t)GOB_BYTES << h->block_height_log2;
+    /* Deeper than one block (Super Mario Odyssey's 32-deep lighting
+     * volumes, 16 to a block): slices past the block's depth lie a whole
+     * slab - the level's blocks that deep - further on. */
+    uint32_t element = 0, bw = 0, bh = 0;
+    slab_log2 = h->block_depth_log2;
+    if (h->depth > (1u << slab_log2)) {
+      if (!tex_format_info(h->format, &element, &bw, &bh) || bw != 1u || bh != 1u) return 0;
+      slab = block_linear_size(h->width * element, h->height, h->block_height_log2) << slab_log2;
+    }
   } else if (h->type == TEX_TYPE_CUBE && tex_layer_count(h) == CUBE_FACES) {
     layers = CUBE_FACES;
     layer_stride = tex_layer_stride(h);
@@ -4843,6 +4880,9 @@ static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_
   memset(level_at, 0, sizeof(level_at)); /* level 0 is the header's own */
   bool level_ok[GATHER_MAX_LEVELS] = {true};
   for (uint32_t v = 1; v < levels; v++) level_ok[v] = tex_level_layout(h, v, &level_at[v]);
+#define GATHER_LAYER_AT(k) \
+  (slab_log2 < 32u ? ((uint64_t)(k) >> slab_log2) * slab + ((uint64_t)(k) & ((1u << slab_log2) - 1u)) * layer_stride \
+                   : (uint64_t)(k) * layer_stride)
   /* The sources: whether any was written since the last copies, and
    * which surfaces they are now. */
   uint32_t written = 0;
@@ -4851,7 +4891,7 @@ static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_
     for (uint32_t v = 0; v < levels; v++) {
       if (!level_ok[v]) continue;
       const Tex_Level_Layout l = level_at[v];
-      const Raster3d_Gpu_Surface *s = gpu_surface_at(r, h->address + k * layer_stride + (v ? l.offset : 0u), v ? l.width : h->width);
+      const Raster3d_Gpu_Surface *s = gpu_surface_at(r, h->address + GATHER_LAYER_AT(k) + (v ? l.offset : 0u), v ? l.width : h->width);
       if (!s) continue;
       if (!written || (int32_t)(s->written - written) > 0) written = s->written; /* ticks wrap */
       sources = sources * 1099511628211ull + s->id; /* FNV prime: an order-dependent mix */
@@ -4880,7 +4920,7 @@ static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_
     for (uint32_t v = 0; v < levels; v++) {
       if (!level_ok[v]) continue;
       const Tex_Level_Layout l = level_at[v];
-      const Raster3d_Gpu_Surface *s = gpu_surface_at(r, h->address + k * layer_stride + (v ? l.offset : 0u), v ? l.width : h->width);
+      const Raster3d_Gpu_Surface *s = gpu_surface_at(r, h->address + GATHER_LAYER_AT(k) + (v ? l.offset : 0u), v ? l.width : h->width);
       const uint32_t w = g->width >> v ? g->width >> v : 1u, hh = g->height >> v ? g->height >> v : 1u;
       if (!s || s->gpu_format != g->gpu_format || (v ? s->width < w || s->height < hh : s->width != w || s->height != hh))
         continue;
@@ -4898,6 +4938,7 @@ static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_
   g->sources = sources;
   return g->id;
 }
+#undef GATHER_LAYER_AT
 
 /* A surface found for sampling (or a copy, or a present) is in use too:
  * the table's least-recently-used eviction must not drop a target that is

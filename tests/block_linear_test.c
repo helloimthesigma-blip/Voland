@@ -47,10 +47,51 @@ static void test_round_trip(void) {
   }
 }
 
+/* A 3D surface's slices (blocks 2^bd GOBs deep): slice z of a block
+ * starts z GOBs (of the block's height) into it, so slice z is the
+ * block-depth layout at base + z * (GOB << bh). The slices of one slab
+ * fill it exactly once, and each reads back as written. */
+#define VOL_W 128u /* bytes: 2 GOBs */
+#define VOL_H 40u  /* 3 block rows at bh 1: the last partial */
+#define VOL_BD 2u
+#define VOL_SLICES (1u << VOL_BD)
+static uint8_t g_vol_owner[1u << 16];
+static void test_volume_slices(void) {
+  static uint8_t pitch[VOL_SLICES][VOL_W * VOL_H], back[VOL_W * VOL_H];
+  const uint32_t bh = 1u;
+  const uint64_t slab = block_linear_size(VOL_W, VOL_H, bh) << VOL_BD;
+  CHECK(slab <= sizeof(g_tiled));
+  CHECK(block_linear_size_d(VOL_W, VOL_H, bh, VOL_BD) + (uint64_t)(VOL_SLICES - 1u) * (BLOCK_LINEAR_GOB_BYTES << bh) == slab);
+  CHECK(block_linear_size_d(VOL_W, VOL_H, bh, 0) == block_linear_size(VOL_W, VOL_H, bh));
+  memset(g_tiled, 0, sizeof(g_tiled));
+  memset(g_vol_owner, 0, sizeof(g_vol_owner));
+  for (uint32_t z = 0; z < VOL_SLICES; z++) {
+    for (uint32_t i = 0; i < VOL_W * VOL_H; i++) pitch[z][i] = (uint8_t)(i * 3u + z * 41u + 1u);
+    const uint64_t at = (uint64_t)z * (BLOCK_LINEAR_GOB_BYTES << bh);
+    pitch_to_block_linear_d(pitch[z], VOL_W, g_tiled + at, VOL_W, VOL_H, bh, VOL_BD);
+    for (uint32_t y = 0; y < VOL_H; y++)
+      for (uint32_t x = 0; x < VOL_W; x++) g_vol_owner[at + block_linear_offset_d(x, y, VOL_W, bh, VOL_BD)]++;
+  }
+  uint32_t once = 0, more = 0;
+  for (uint64_t i = 0; i < slab; i++) {
+    once += g_vol_owner[i] == 1u;
+    more += g_vol_owner[i] > 1u;
+  }
+  CHECK(more == 0 && once == VOL_SLICES * VOL_W * VOL_H);
+  for (uint32_t z = 0; z < VOL_SLICES; z++) {
+    memset(back, 0, sizeof(back));
+    block_linear_to_pitch_d(g_tiled + (uint64_t)z * (BLOCK_LINEAR_GOB_BYTES << bh), back, VOL_W, VOL_W, VOL_H, bh, VOL_BD);
+    CHECK(memcmp(back, pitch[z], sizeof(back)) == 0);
+  }
+  /* Block depth 0 is the 2D layout. */
+  CHECK(block_linear_offset_d(37, 29, W, 2u, 0) == block_linear_offset(37, 29, W, 2u));
+}
+
 int main(void) {
   test_gob_formula();
   test_block_order();
   test_round_trip();
+  test_volume_slices();
   printf("[block_linear_test] passed\n");
   return 0;
 }

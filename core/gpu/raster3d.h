@@ -153,6 +153,7 @@ typedef struct Raster3d_Surface {
   uint32_t bytes_per_pixel;
   bool block_linear;
   uint32_t block_height_log2;
+  uint32_t block_depth_log2; /* a 3D surface's slice (block_linear.h block_linear_size_d) */
   uint32_t pitch;   /* guest row pitch (pitch layout) */
   uint64_t guest_bytes;
   uint32_t last_used;
@@ -225,6 +226,7 @@ typedef struct Raster3d_Gpu_Surface {
   uint32_t bytes_per_pixel;
   bool block_linear;
   uint32_t block_height_log2;
+  uint32_t block_depth_log2; /* a 3D surface's slice (block_linear.h block_linear_size_d) */
   uint32_t pitch;
   uint64_t guest_bytes;
   uint32_t last_used;

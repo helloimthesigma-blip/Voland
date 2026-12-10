@@ -38,4 +38,19 @@ void block_linear_to_pitch(const uint8_t *src, uint8_t *dst, uint32_t dst_stride
 void pitch_to_block_linear(const uint8_t *src, uint32_t src_stride, uint8_t *dst, uint32_t width_bytes,
                            uint32_t height, uint32_t block_height_log2);
 
+/* One slice of a 3D block-linear surface whose blocks are also
+ * 2^block_depth_log2 GOBs deep: the slice's GOBs are those of a 2D
+ * surface, but block after block lies 2^block_depth_log2 blocks apart
+ * (the other slices of the block in between). Super Mario Odyssey
+ * renders its 32x32x32 lighting volumes slice by slice so (16 deep).
+ * block_depth_log2 0 is the 2D surface above. */
+uint64_t block_linear_size_d(uint32_t width_bytes, uint32_t height, uint32_t block_height_log2,
+                             uint32_t block_depth_log2);
+uint64_t block_linear_offset_d(uint32_t x_bytes, uint32_t y, uint32_t width_bytes, uint32_t block_height_log2,
+                               uint32_t block_depth_log2);
+void block_linear_to_pitch_d(const uint8_t *src, uint8_t *dst, uint32_t dst_stride, uint32_t width_bytes,
+                             uint32_t height, uint32_t block_height_log2, uint32_t block_depth_log2);
+void pitch_to_block_linear_d(const uint8_t *src, uint32_t src_stride, uint8_t *dst, uint32_t width_bytes,
+                             uint32_t height, uint32_t block_height_log2, uint32_t block_depth_log2);
+
 #endif /* SWITCH_GPU_BLOCK_LINEAR_H */

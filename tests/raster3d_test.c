@@ -1336,6 +1336,7 @@ static bool g_twice_noted;     /* ... and the poke reported as a GPU-side write 
 static uint32_t g_twice_word;  /* ... this 32-bit word instead of 7.0f (0: the float) */
 static uint32_t g_twice_ps;    /* ... with this pixel program, every channel written (0: the same draw) */
 static bool g_gpu_rt_bl;       /* gpu_draw_topology: into RT_BL (block linear) instead of RT */
+static uint32_t g_gpu_rt_block_depth_log2; /* RT_BL is a slice of a 3D target this deep (blocks) */
 static uint64_t g_gpu_rt_offset; /* ... this far past RT_BL */
 static uint32_t g_base_instance; /* gpu_draw_topology: REG_BASE_INSTANCE */
 static bool g_masked_targets;    /* gpu_draw_topology: every colour channel masked (CT_WRITE 0) */
@@ -1353,6 +1354,7 @@ static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_
   gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
   raster3d_set_gpu(r, &stream);
   base_state(g_gpu_rt_bl ? RT_BL + g_gpu_rt_offset : RT, g_gpu_rt_bl, g_ps_override ? g_ps_override : g_gpu_textured ? PS_TEX_OFFSET : PS_OFFSET);
+  g_regs[0x205] |= g_gpu_rt_block_depth_log2 << 8; /* MEMORY: block depth (bits 8-11) */
   g_regs[REG_PROVOKING_VERTEX_TEST] = g_provoking_vertex;
   g_regs[REG_PRIMITIVE_RESTART_TEST] = g_restart_index != 0;
   g_regs[REG_PRIMITIVE_RESTART_TEST + 1u] = g_restart_index;
@@ -1541,6 +1543,47 @@ static void test_gpu_writeback(Raster3d *r) {
       same = g[0] == x && g[1] == y && g[2] == 0xab && g[3] == 0xcd;
     }
   CHECK(same, "guest memory holds the written-back texels, block linear");
+}
+
+/* A slice of a 3D target 4 GOBs deep (Super Mario Odyssey's lighting
+ * volumes are 16): its texels written back land block after block 4
+ * blocks apart, and the other slices' GOBs in between keep their bytes. */
+#define SLICE_RT_OFFSET 0x150000u /* RT_BL + this: bytes no earlier test drew */
+#define SLICE_DEPTH_LOG2 2u
+#define SLICE_KEEP 0x5au
+static void test_gpu_writeback_volume_slice(Raster3d *r) {
+  const uint64_t at = RT_BL + SLICE_RT_OFFSET;
+  const uint64_t span = block_linear_size_d(RT_SIZE * 4u, RT_SIZE, 1, SLICE_DEPTH_LOG2);
+  CHECK(at + span <= GPU_BASE + GPU_BYTES, "the slice fits the test's memory");
+  g_gpu_rt_bl = true;
+  g_gpu_rt_offset = SLICE_RT_OFFSET;
+  g_gpu_rt_block_depth_log2 = SLICE_DEPTH_LOG2;
+  (void)gpu_draw_once(r, FRONT_CW_REG);
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+  g_gpu_rt_block_depth_log2 = 0;
+  uint32_t id = 0;
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++)
+    if (r->gpu_surfaces[i].in_use && r->gpu_surfaces[i].address == at && !r->gpu_surfaces[i].depth) id = r->gpu_surfaces[i].id;
+  CHECK(id != 0, "the slice target is a GPU surface");
+  memset(g_gpu + (at - GPU_BASE), SLICE_KEEP, (size_t)span);
+  static uint8_t texels[RT_SIZE * RT_SIZE * 4u];
+  for (uint32_t y = 0; y < RT_SIZE; y++)
+    for (uint32_t x = 0; x < RT_SIZE; x++) {
+      uint8_t *t = texels + (y * RT_SIZE + x) * 4u;
+      t[0] = (uint8_t)x; t[1] = (uint8_t)y; t[2] = 0x12; t[3] = 0x34;
+    }
+  CHECK(raster3d_writeback(r, &k_mem, id, texels, sizeof(texels)), "the slice's writeback is accepted");
+  bool same = true;
+  for (uint32_t y = 0; y < RT_SIZE && same; y++)
+    for (uint32_t x = 0; x < RT_SIZE && same; x++) {
+      const uint8_t *g = g_gpu + (at - GPU_BASE) + block_linear_offset_d(x * 4u, y, RT_SIZE * 4u, 1, SLICE_DEPTH_LOG2);
+      same = g[0] == x && g[1] == y && g[2] == 0x12 && g[3] == 0x34;
+    }
+  CHECK(same, "the slice's texels land in the 3D layout");
+  const uint64_t other_slice = BLOCK_LINEAR_GOB_BYTES << 1; /* slice 1 of the first block */
+  CHECK(g_gpu[at - GPU_BASE + other_slice] == SLICE_KEEP && g_gpu[at - GPU_BASE + span - 1u] != SLICE_KEEP,
+        "the other slices keep their bytes; the slice reaches its last block");
 }
 
 /* GPU mode, copies out of a render target (raster3d_gpu_read_back, stream
@@ -1854,6 +1897,15 @@ static void test_gpu_gathered_cube(Raster3d *r) {
   g_gpu_textured = true;
   seen = gpu_draw_once(r, FRONT_CW_REG);
   CHECK(seen.copies == 12u, "gathered cube after a face was drawn: copied again (%u)", seen.copies);
+  /* No targets left (a state loaded in a fresh page): the cube loads from
+   * guest memory with its own levels, not level 0 alone - Super Mario
+   * Odyssey's probes keep the light it prefilters into their small levels. */
+  raster3d_gpu_forget(r);
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.count == 1 && seen.copies == 0u && seen.last_texture_levels == 2u &&
+            seen.last_texture_format == GPU_FMT_RGBA8_UNORM,
+        "cube from guest memory: %u copies, a %u-level texture of format %u", seen.copies, seen.last_texture_levels,
+        seen.last_texture_format);
   g_tic_rt_bl_width = 0;
   g_tic_rt_bl_height = RT_SIZE;
   g_tic_rt_bl_cube_levels = 0;
@@ -3004,6 +3056,7 @@ int main(void) {
   test_gpu_reinterpret(&r);
   test_gpu_upload_keeps_bytes(&r);
   test_gpu_writeback(&r);
+  test_gpu_writeback_volume_slice(&r);
   test_gpu_read_back(&r);
   test_gpu_read_back_aliases(&r);
   test_gpu_surface_budget(&r);
