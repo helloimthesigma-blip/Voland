@@ -152,6 +152,9 @@ Mario Odyssey alone (`jit_set_local_regs`, by title in
 `cpu.worker.ts`), which also won at Seaside (53.0-53.7 against
 51.6-52.5) and Luncheon (52.7-53.2 against 51.9-52.5): nine rounds
 of nine. `JIT_LOCAL_REGS` in the environment still overrides it.
+More is no help where 4 lost: Tears of the Kingdom at Lookout Landing
+with 12 ran 12.9-14.6 fps against 13.9-14.4 with 8 (8 won two rounds
+of three).
 
 **Where regions spill (2026-12-10).** Super Mario Odyssey's regions
 (800k slices of `voland-cli` under Node with `--jit-dump`, compiled by
