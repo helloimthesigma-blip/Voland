@@ -151,6 +151,39 @@ int main(void) {
   CHECK(ioctl(as, IOWR(0x41u, 0x05u, 8), d) == 0);
   CHECK(ioctl(as, IOWR(0x41u, 0x05u, 8), d) == NV_BAD_VALUE); /* already unmapped */
 
+  /* Freed VA goes back to the same memory: mapped again with the same
+   * kind, the buffer gets its old VA (Super Mario Odyssey re-creates its
+   * memory pools and expects its render targets where they were); another
+   * kind, or a second map while the first holds it, gets a new VA. */
+  {
+    uint64_t va[3];
+    const uint32_t kinds[3] = {0xFFFFFFFFu, 0xFEu, 0xFFFFFFFFu};
+    for (uint32_t i = 0; i < 3u; i++) {
+      memset(d, 0, sizeof(d));
+      wr32(d + 4, kinds[i]); wr32(d + 8, handle);
+      CHECK(ioctl(as, IOWR(0x41u, 0x06u, 40), d) == 0);
+      va[i] = rd64(d + 32);
+    }
+    CHECK(va[0] == gpu_va);
+    CHECK(va[1] != gpu_va && va[2] != gpu_va && va[1] != va[2]);
+    uint64_t guest = 0, run = 0;
+    CHECK(nvdrv_gpu_translate(&g_emu.nvdrv, va[0] + 0x40, &guest, &run) && guest == stack + 0x10040);
+    for (uint32_t i = 0; i < 3u; i++) {
+      memset(d, 0, sizeof(d));
+      wr64(d, va[i]);
+      CHECK(ioctl(as, IOWR(0x41u, 0x05u, 8), d) == 0);
+    }
+    /* Another buffer of the same size never takes them. */
+    memset(d, 0, sizeof(d));
+    wr32(d + 4, 0xFFFFFFFFu); wr32(d + 8, handle); wr64(d + 16, 0x1000); wr64(d + 24, 0xF000);
+    CHECK(ioctl(as, IOWR(0x41u, 0x06u, 40), d) == 0);
+    const uint64_t other = rd64(d + 32);
+    CHECK(other != va[0] && other != va[1] && other != va[2]);
+    memset(d, 0, sizeof(d));
+    wr64(d, other);
+    CHECK(ioctl(as, IOWR(0x41u, 0x05u, 8), d) == 0);
+  }
+
   /* The GPU page table (nvdrv.h): fixed-VA maps (flag 1) of the buffer.
    * A whole granule; two mappings sharing one; a newer mapping over an
    * older one wins, and unmapping it brings the older one back. */

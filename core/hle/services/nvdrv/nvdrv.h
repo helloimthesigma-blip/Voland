@@ -56,6 +56,9 @@
  * each twice, a plain and a compressible-kind view). */
 #define NVMAP_MAX_HANDLES 8192u
 #define NVDRV_MAX_GPU_MAPPINGS 16384u
+/* GPU VA freed by UNMAP_BUFFER that the same memory may take again
+ * (Nvdrv_State.va_freed); past this many, freed VA is not reused. */
+#define NVDRV_MAX_VA_FREED 4096u
 #define NVDRV_MAX_EVENTS 64u
 /* Event slots belong to an nvhost-ctrl fd: the SDK opens it more than
  * once (NVN and the multimedia library), each with its own table counting
@@ -138,7 +141,20 @@ typedef struct Gpu_Mapping {
   uint64_t buffer_offset;
   uint64_t guest_base; /* the handle's memory when mapped: the mapping keeps it after FREE (0: look it up) */
   uint64_t seq;        /* map order: where mappings overlap, the newest is the one in effect */
+  uint64_t va_bytes;   /* VA the allocator gave it (size to page end), handed back at UNMAP; 0: the guest chose the VA */
+  uint32_t kind;       /* MAP_BUFFER_EX kind: part of what a freed VA is kept for */
 } Gpu_Mapping;
+
+/* A GPU VA range an allocator-placed mapping held until UNMAP_BUFFER:
+ * the same memory (guest address and size) mapped again with the same
+ * kind gets it back. */
+typedef struct Gpu_Va_Freed {
+  uint64_t guest; /* guest VA of the mapped bytes (handle memory + buffer offset) */
+  uint64_t size;
+  uint64_t gpu_va;
+  uint64_t bytes; /* the VA range, to the page end */
+  uint32_t kind;
+} Gpu_Va_Freed;
 
 typedef struct Nv_Event_Slot {
   Kernel_Event *event;  /* from QueryEvent; NULL until queried */
@@ -163,6 +179,12 @@ typedef struct Nvdrv_State {
   uint16_t pt_l2[NVDRV_PT_L2_TABLES][NVDRV_PT_L2_ENTRIES];  /* slot + 1, 0, or NVDRV_PT_MIXED */
   uint32_t pt_l2_used;
   uint64_t next_gpu_va;
+  /* VA that UNMAP_BUFFER freed: Super Mario Odyssey frees and re-creates
+   * ~300 memory pools over the same memory every ~30 s, and a VA that
+   * only grew put its ~2,500 render targets at new addresses each time
+   * (each made and uploaded again: a ~200 ms hitch). */
+  Gpu_Va_Freed va_freed[NVDRV_MAX_VA_FREED];
+  uint32_t va_freed_count;
   Syncpoints syncpoints;
   Nv_Event_Slot events[NVDRV_EVENT_ROWS][NVDRV_MAX_EVENTS];
   bool ctrl_used[NVDRV_MAX_CTRL_FDS]; /* event rows held by an open nvhost-ctrl fd */

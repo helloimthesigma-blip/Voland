@@ -399,11 +399,34 @@ static uint32_t as_remap(Nvdrv_State *s, uint8_t *d, uint32_t bytes) {
     while (i < NVDRV_MAX_GPU_MAPPINGS && s->mappings[i].in_use) i++;
     if (i == NVDRV_MAX_GPU_MAPPINGS) return NV_INSUFFICIENT_MEMORY;
     s->mappings[i] = (Gpu_Mapping){true, gpu_va, size, handle, buffer_offset, h->allocated ? h->address : 0u,
-                                   ++s->mapping_seq};
+                                   ++s->mapping_seq, 0u, 0u}; /* the guest chose the VA */
     if (i + 1u > s->mapping_end) s->mapping_end = i + 1u;
     pt_map(s, i);
   }
   return NV_SUCCESS;
+}
+
+/* The VA an earlier mapping of the same memory (guest address, size and
+ * kind) held, taken back from the freed list - if one was freed, it is
+ * aligned to `page_size` and still free. 0: none. */
+static uint64_t va_reuse(Nvdrv_State *s, uint64_t guest, uint64_t size, uint32_t kind, uint64_t page_size, uint64_t *bytes) {
+  for (uint32_t i = 0; i < s->va_freed_count; i++) {
+    const Gpu_Va_Freed *f = &s->va_freed[i];
+    if (f->guest != guest || f->size != size || f->kind != kind || (f->gpu_va & (page_size - 1u))) continue;
+    const uint64_t va = f->gpu_va;
+    *bytes = f->bytes;
+    s->va_freed[i] = s->va_freed[--s->va_freed_count];
+    return va;
+  }
+  return 0;
+}
+
+/* UNMAP_BUFFER of mapping `m`: VA the allocator placed it at is kept for
+ * the same memory to take again. A VA nothing takes back stays unused,
+ * as every freed VA once did - the space is far larger than a title maps. */
+static void va_free(Nvdrv_State *s, const Gpu_Mapping *m) {
+  if (!m->va_bytes || !m->guest_base || s->va_freed_count == NVDRV_MAX_VA_FREED) return;
+  s->va_freed[s->va_freed_count++] = (Gpu_Va_Freed){m->guest_base + m->buffer_offset, m->size, m->gpu_va, m->va_bytes, m->kind};
 }
 
 static uint32_t as_gpu_ioctl(Nvdrv_State *s, uint32_t nr, uint8_t *d) {
@@ -435,6 +458,7 @@ static uint32_t as_gpu_ioctl(Nvdrv_State *s, uint32_t nr, uint8_t *d) {
     for (uint32_t i = 0; i < s->mapping_end; i++) {
       if (s->mappings[i].in_use && s->mappings[i].gpu_va == rd64(d)) {
         pt_unmap(s, i);
+        va_free(s, &s->mappings[i]);
         s->mappings[i].in_use = false;
         return NV_SUCCESS;
       }
@@ -460,21 +484,27 @@ static uint32_t as_gpu_ioctl(Nvdrv_State *s, uint32_t nr, uint8_t *d) {
     if (size == 0) size = h->size;
     uint32_t page_size = rd32(d + 12);
     if (page_size == 0) page_size = GPU_SMALL_PAGE_SIZE;
-    uint64_t gpu_va;
+    const uint32_t kind = rd32(d + 4);
+    const uint64_t buffer_offset = rd64(d + 16), guest_base = h->allocated ? h->address : 0u;
+    uint64_t gpu_va = 0, va_bytes = 0;
     if (flags & 1u) {
       gpu_va = rd64(d + 32);
     } else {
-      gpu_va = align_up(s->next_gpu_va, page_size);
-      s->next_gpu_va = align_up(gpu_va + size, page_size);
+      if (guest_base) gpu_va = va_reuse(s, guest_base + buffer_offset, size, kind, page_size, &va_bytes);
+      if (!gpu_va) {
+        gpu_va = align_up(s->next_gpu_va, page_size);
+        s->next_gpu_va = align_up(gpu_va + size, page_size);
+        va_bytes = s->next_gpu_va - gpu_va;
+      }
     }
     for (uint32_t i = 0; i < NVDRV_MAX_GPU_MAPPINGS; i++) {
       Gpu_Mapping *m = &s->mappings[i];
       if (m->in_use) continue;
-      *m = (Gpu_Mapping){true, gpu_va, size, handle, rd64(d + 16), h->allocated ? h->address : 0u, ++s->mapping_seq};
+      *m = (Gpu_Mapping){true, gpu_va, size, handle, buffer_offset, guest_base, ++s->mapping_seq, va_bytes, kind};
       if (i + 1u > s->mapping_end) s->mapping_end = i + 1u;
       pt_map(s, i);
       log_debug("[as] MAP_BUFFER_EX flags 0x%x kind 0x%x handle %u page 0x%x buf_off 0x%llx size 0x%llx -> va 0x%llx",
-                flags, rd32(d + 4), handle, page_size, (unsigned long long)rd64(d + 16), (unsigned long long)size,
+                flags, kind, handle, page_size, (unsigned long long)buffer_offset, (unsigned long long)size,
                 (unsigned long long)gpu_va);
       wr32(d + 12, page_size);
       wr64(d + 32, gpu_va);
