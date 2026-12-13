@@ -44,7 +44,7 @@ Error address_space_init(NPDM_Address_Space type, uint64_t code_size,
     end = ADDRESS_SPACE_36_END;
     alias_size = ADDRESS_SPACE_36_ALIAS_SIZE;
     heap_size = ADDRESS_SPACE_36_HEAP_SIZE;
-    stack_size = ADDRESS_SPACE_36_STACK_SIZE;
+    stack_size = 0; /* the low window's rest, below */
     tls_io_size = ADDRESS_SPACE_36_TLS_IO_SIZE;
   } else if (type == NPDM_ADDRESS_SPACE_32_BIT || type == NPDM_ADDRESS_SPACE_32_BIT_NO_RESERVED) {
     const bool reserved = type == NPDM_ADDRESS_SPACE_32_BIT;
@@ -77,6 +77,27 @@ Error address_space_init(NPDM_Address_Space type, uint64_t code_size,
     out->heap.base = ADDRESS_SPACE_32_CODE_END + alias_size;
     out->heap.size = heap_size;
     (void)aslr_seed; /* the modules keep the region's base, as 32-bit Horizon titles see them */
+    return OK;
+  }
+
+  if (type == NPDM_ADDRESS_SPACE_64_BIT_36) {
+    const uint64_t code_bytes = align_up_page(code_size);
+    if (code_bytes < code_size || code_bytes >= ADDRESS_SPACE_36_CODE_END - start)
+      return ERR(RESULT_INVALID_ARGUMENT, "address_space_init: code region does not fit");
+    out->type = type;
+    out->aslr.base = start;
+    out->aslr.size = end - start;
+    out->code.base = start;
+    out->code.size = code_bytes;
+    out->stack.base = start + code_bytes;
+    out->stack.size = ADDRESS_SPACE_36_CODE_END - out->stack.base;
+    out->alias.base = ADDRESS_SPACE_36_CODE_END;
+    out->alias.size = alias_size;
+    out->heap.base = out->alias.base + alias_size;
+    out->heap.size = heap_size;
+    out->tls_io.base = out->heap.base + heap_size;
+    out->tls_io.size = tls_io_size;
+    (void)aslr_seed; /* the window's base, as for 32-bit titles (address_space.h) */
     return OK;
   }
 
@@ -131,5 +152,7 @@ bool address_region_contains(const Address_Region *region, uint64_t gva, uint64_
 Address_Region address_space_map_stack_region(const Address_Space *as) {
   if (as->type == NPDM_ADDRESS_SPACE_32_BIT || as->type == NPDM_ADDRESS_SPACE_32_BIT_NO_RESERVED)
     return (Address_Region){ADDRESS_SPACE_32_START, ADDRESS_SPACE_32_CODE_END - ADDRESS_SPACE_32_START};
+  if (as->type == NPDM_ADDRESS_SPACE_64_BIT_36)
+    return (Address_Region){ADDRESS_SPACE_36_START, ADDRESS_SPACE_36_CODE_END - ADDRESS_SPACE_36_START};
   return as->stack;
 }

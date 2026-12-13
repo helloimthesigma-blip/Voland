@@ -11,6 +11,8 @@
 #include "common/arena.h"
 #include "emulator.h"
 #include "hle/hle.h"
+#include "hle/kernel/handle_table.h"
+#include "hle/kernel/shared_memory.h"
 #include "hle/kernel/svc_memory.h"
 #include "loader_fixtures.h"
 
@@ -27,7 +29,7 @@ static const uint32_t k_caps[] = {0x7u | (44u << 4) | (28u << 10) | (0u << 16) |
 /* One tiny "main" module (.text only) is enough process to exercise the
  * memory SVCs against a real address_space/vmm/pages - this test is not
  * re-testing the loader (process_test.c already does that thoroughly). */
-static void bootstrap_minimal(Emulator *emu) {
+static void bootstrap_minimal(Emulator *emu, uint8_t address_space_type) {
   static uint8_t text[PAGE];
   memset(text, 0xC3, sizeof(text));
   Fixture_NSO_Params nso_params;
@@ -50,7 +52,7 @@ static void bootstrap_minimal(Emulator *emu) {
 
   Fixture_NPDM_Params npdm_params;
   memset(&npdm_params, 0, sizeof(npdm_params));
-  npdm_params.flags = (uint8_t)(0x01 | (3u << 1)); /* 39-bit address space */
+  npdm_params.flags = (uint8_t)(0x01 | (address_space_type << 1)); /* 64-bit, the given address space */
   npdm_params.main_thread_priority = 44;
   npdm_params.main_thread_stack_size = STACK_BYTES;
   npdm_params.name = "SvcMemTest";
@@ -111,7 +113,7 @@ static void set_svc_args3(CPU_Register_File *regs, uint64_t x0, uint64_t x1, uin
 
 int main(void) {
   static Emulator emu; /* static: larger than a default 8 MB stack */
-  bootstrap_minimal(&emu);
+  bootstrap_minimal(&emu, NPDM_ADDRESS_SPACE_64_BIT_39);
   const Process *process = &emu.process;
   CPU_Register_File *regs = emu.cpu_backend->get_register_file(emu.cpu_state);
   const Address_Region heap = process->address_space.heap;
@@ -523,6 +525,55 @@ int main(void) {
    * down explicitly first, same as process_test.c. */
   process_teardown(&emu.process, emu.vmm, &emu.pages);
   emulator_destroy(&emu);
+
+  /* A 36-bit process (titles built before system 2.0): its SDK maps
+   * thread stacks at addresses it picks anywhere in the low window
+   * [128MB, 2GB) - Breath of the Wild's picks were all refused and it
+   * aborted - and never above it. */
+  {
+    static Emulator emu36;
+    bootstrap_minimal(&emu36, NPDM_ADDRESS_SPACE_64_BIT_36);
+    CPU_Register_File *r36 = emu36.cpu_backend->get_register_file(emu36.cpu_state);
+    const Address_Space *as = &emu36.process.address_space;
+    CHECK(as->code.base == ADDRESS_SPACE_36_START && as->alias.base == ADDRESS_SPACE_36_CODE_END);
+    set_svc_args3(r36, 0, GRANULE, 0);
+    hle_on_svc(emu36.cpu_state, 0x01, &emu36.hle);
+    CHECK(r36->x[0] == HLE_RESULT_SUCCESS);
+    const uint64_t picked = 0x6b8a4000ull; /* one of the game's own picks */
+    set_svc_args3(r36, picked, as->heap.base, 4u * PAGE);
+    hle_on_svc(emu36.cpu_state, 0x04, &emu36.hle);
+    CHECK(r36->x[0] == HLE_RESULT_SUCCESS);
+    set_svc_args3(r36, ADDRESS_SPACE_36_CODE_END, as->heap.base + 4u * PAGE, PAGE); /* above the window */
+    hle_on_svc(emu36.cpu_state, 0x04, &emu36.hle);
+    CHECK(r36->x[0] == HLE_RESULT_INVALID_MEMORY_RANGE);
+    set_svc_args3(r36, picked, as->heap.base, 4u * PAGE);
+    hle_on_svc(emu36.cpu_state, 0x05, &emu36.hle); /* UnmapMemory */
+    CHECK(r36->x[0] == HLE_RESULT_SUCCESS);
+    /* Its SDK also maps shared memory at picks anywhere in the space (it
+     * never asks where heap and alias are) and tries again only after a
+     * pick that found memory in use - which a pick inside them must be. */
+    Kernel_Shared_Memory *shm = NULL;
+    CHECK_OK(shared_memory_create(&emu36.shared_memory, emu36.vmm, 0x40000, SHARED_MEMORY_PERM_R, &shm));
+    uint32_t shm_handle = 0;
+    CHECK_OK(handle_table_add(&emu36.process.handles, KERNEL_OBJECT_SHARED_MEMORY, shm, &shm_handle));
+    const uint64_t shm_picks[2] = {as->heap.base + as->heap.size / 2u, as->alias.base + PAGE * 16u};
+    for (uint32_t i = 0; i < 2u; i++) {
+      set_svc_args3(r36, shm_handle, shm_picks[i], 0x40000);
+      r36->x[3] = SHARED_MEMORY_PERM_R;
+      hle_on_svc(emu36.cpu_state, 0x13, &emu36.hle);
+      CHECK(r36->x[0] == HLE_RESULT_INVALID_MEMORY_STATE);
+    }
+    const uint64_t free_pick = 0xddf404000ull; /* where its retry landed */
+    set_svc_args3(r36, shm_handle, free_pick, 0x40000);
+    r36->x[3] = SHARED_MEMORY_PERM_R;
+    hle_on_svc(emu36.cpu_state, 0x13, &emu36.hle);
+    CHECK(r36->x[0] == HLE_RESULT_SUCCESS);
+    set_svc_args3(r36, shm_handle, free_pick, 0x40000);
+    hle_on_svc(emu36.cpu_state, 0x14, &emu36.hle); /* UnmapSharedMemory */
+    CHECK(r36->x[0] == HLE_RESULT_SUCCESS);
+    process_teardown(&emu36.process, emu36.vmm, &emu36.pages);
+    emulator_destroy(&emu36);
+  }
   printf("[" CHECK_NAME "] ok\n");
   return 0;
 }

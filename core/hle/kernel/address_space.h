@@ -9,9 +9,10 @@
  * MapMemory, GetInfo - the next §25 checkboxes) reads region bases and
  * sizes from it and never recomputes them.
  *
- * Every NPDM address-space type is laid out: 39-bit (every modern title),
- * 36-bit (titles built before system 2.0) and the two 32-bit types
- * (AArch32 titles) carve the same region kinds with different sizes.
+ * Every NPDM address-space type is laid out: 39-bit (every modern title)
+ * as below; 36-bit (titles built before system 2.0) and the two 32-bit
+ * types (AArch32 titles) carve the same region kinds, with code and
+ * thread stacks sharing a low window (see their constants).
  *
  * 39-bit layout, as Horizon lays it out (observed behavior; the numbers
  * are the kernel's per-address-space-type region sizes):
@@ -52,15 +53,20 @@
 #define ADDRESS_SPACE_39_TLS_IO_SIZE ((uint64_t)0x1000000000) /* 64GB */
 
 /* The 36-bit layout (NPDM_ADDRESS_SPACE_64_BIT_36: early titles built
- * before system 2.0): the same order inside [ADDRESS_SPACE_36_START,
- * 2^36), with regions sized to fit 64GB. Guests learn every region's
- * bounds from svcGetInfo, so what matters is that they are consistent and
- * below 2^36. */
+ * before system 2.0), carved like the 32-bit ones: code and thread stacks
+ * share the low window [ADDRESS_SPACE_36_START, ADDRESS_SPACE_36_CODE_END)
+ * - code at its base, the stack region after it to the window's end -
+ * and alias, heap and TLS/IO follow above the window. Those SDKs predate
+ * svcGetInfo's stack-region query: they pick MapMemory stack destinations
+ * anywhere in the low window themselves (Breath of the Wild aborted when
+ * every pick was refused), and the window is where they expect their
+ * code (with its code shifted to 0xbd7a00000, the game's rtld jumped to
+ * 0). So, as for 32-bit titles, no ASLR shift. */
 #define ADDRESS_SPACE_36_START ((uint64_t)0x8000000)        /* 128MB */
+#define ADDRESS_SPACE_36_CODE_END ((uint64_t)0x80000000)    /* 2GB */
 #define ADDRESS_SPACE_36_END ((uint64_t)1 << 36)            /* 64GB */
 #define ADDRESS_SPACE_36_ALIAS_SIZE ((uint64_t)0x180000000)  /* 6GB */
 #define ADDRESS_SPACE_36_HEAP_SIZE ((uint64_t)0x180000000)   /* 6GB */
-#define ADDRESS_SPACE_36_STACK_SIZE ((uint64_t)0x80000000)   /* 2GB */
 #define ADDRESS_SPACE_36_TLS_IO_SIZE ((uint64_t)0x80000000)  /* 2GB */
 
 /* The 32-bit layouts (NPDM_ADDRESS_SPACE_32_BIT and _32_BIT_NO_RESERVED,
@@ -115,7 +121,8 @@ bool address_region_contains(const Address_Region *region, uint64_t gva, uint64_
  * a 32-bit space, where Horizon's stack region is the whole low gigabyte
  * [2MB, 1GB) (free pages only; the modules and TLS pages are in use) - a
  * 32-bit SDK probes for a free range anywhere in it, so a Mario Kart 8
- * Deluxe stack landed above Voland's own stack placement and was refused. */
+ * Deluxe stack landed above Voland's own stack placement and was refused.
+ * A 36-bit space likewise: its whole low window [128MB, 2GB). */
 Address_Region address_space_map_stack_region(const Address_Space *as);
 
 #endif /* SWITCH_HLE_KERNEL_ADDRESS_SPACE_H */

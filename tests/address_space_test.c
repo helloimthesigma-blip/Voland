@@ -16,8 +16,15 @@ static void check_well_formed_36(const Address_Space *as) {
   CHECK(as->type == NPDM_ADDRESS_SPACE_64_BIT_36);
   CHECK(as->alias.size == ADDRESS_SPACE_36_ALIAS_SIZE);
   CHECK(as->heap.size == ADDRESS_SPACE_36_HEAP_SIZE);
-  CHECK(as->stack.size == ADDRESS_SPACE_36_STACK_SIZE);
   CHECK(as->tls_io.size == ADDRESS_SPACE_36_TLS_IO_SIZE);
+  /* Code at the low window's base, the stack region its rest; the rest
+   * above it (pre-2.0 SDKs pick stack destinations in the window). */
+  CHECK(as->code.base == ADDRESS_SPACE_36_START);
+  CHECK(as->stack.base == as->code.base + as->code.size);
+  CHECK(as->stack.base + as->stack.size == ADDRESS_SPACE_36_CODE_END);
+  CHECK(as->alias.base == ADDRESS_SPACE_36_CODE_END);
+  const Address_Region window = address_space_map_stack_region(as);
+  CHECK(window.base == ADDRESS_SPACE_36_START && window.base + window.size == ADDRESS_SPACE_36_CODE_END);
 }
 
 static bool page_aligned(const Address_Region *r) {
@@ -102,19 +109,18 @@ int main(void) {
   CHECK_CODE(address_space_init(NPDM_ADDRESS_SPACE_64_BIT_39, UINT64_MAX, 0, &as),
              RESULT_INVALID_ARGUMENT);
 
-  /* The 36-bit layout: same shape, every region below 2^36. */
+  /* The 36-bit layout: code and stacks in the low window, every region
+   * below 2^36, no ASLR shift (a seed changes nothing). */
   CHECK_OK(address_space_init(NPDM_ADDRESS_SPACE_64_BIT_36, CODE_BYTES, 0, &as));
   check_well_formed_36(&as);
-  CHECK(as.code.base == ADDRESS_SPACE_36_START);
   CHECK(as.heap.base == as.alias.base + ADDRESS_SPACE_36_ALIAS_SIZE);
+  CHECK(as.tls_io.base + as.tls_io.size <= ADDRESS_SPACE_36_END);
   CHECK_OK(address_space_init(NPDM_ADDRESS_SPACE_64_BIT_36, CODE_BYTES, 0x1234, &as));
   check_well_formed_36(&as);
-  CHECK((as.code.base - ADDRESS_SPACE_36_START) % ADDRESS_SPACE_ASLR_GRANULE == 0);
-  const uint64_t fixed_36 = ADDRESS_SPACE_36_ALIAS_SIZE + ADDRESS_SPACE_36_HEAP_SIZE +
-                            ADDRESS_SPACE_36_STACK_SIZE + ADDRESS_SPACE_36_TLS_IO_SIZE;
-  const uint64_t max_code_36 = (ADDRESS_SPACE_36_END - ADDRESS_SPACE_36_START) - fixed_36;
+  const uint64_t max_code_36 = ADDRESS_SPACE_36_CODE_END - ADDRESS_SPACE_36_START - VMM_PAGE_SIZE;
   CHECK_OK(address_space_init(NPDM_ADDRESS_SPACE_64_BIT_36, max_code_36, 0, &as));
-  CHECK(as.tls_io.base + as.tls_io.size == ADDRESS_SPACE_36_END);
+  check_well_formed_36(&as);
+  CHECK(as.stack.size == VMM_PAGE_SIZE);
   CHECK_CODE(address_space_init(NPDM_ADDRESS_SPACE_64_BIT_36, max_code_36 + VMM_PAGE_SIZE, 0, &as),
              RESULT_INVALID_ARGUMENT);
 

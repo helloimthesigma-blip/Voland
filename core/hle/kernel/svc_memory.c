@@ -694,9 +694,15 @@ void hle_svc_map_shared_memory(HLE_Context *context, CPU_State *cpu_state) {
    * stopped at boot when a pick landed in the stack region); a pick over
    * something already mapped fails below with InvalidCurrentMemory, which
    * it tries again after. */
-  if (!address_region_contains(&as->aslr, addr, size) || overlaps_region(&as->heap, addr, size) ||
-      overlaps_region(&as->alias, addr, size)) {
+  if (!address_region_contains(&as->aslr, addr, size)) {
     regs->x[0] = HLE_RESULT_INVALID_MEMORY_RANGE;
+    return;
+  }
+  if (overlaps_region(&as->heap, addr, size) || overlaps_region(&as->alias, addr, size)) {
+    /* A pre-2.0 SDK (36-bit space) picks anywhere in the space - it never
+     * asks where heap and alias are - and tries again only after a pick
+     * found memory in use: so to it they are memory in use. */
+    regs->x[0] = as->type == NPDM_ADDRESS_SPACE_64_BIT_36 ? HLE_RESULT_INVALID_MEMORY_STATE : HLE_RESULT_INVALID_MEMORY_RANGE;
     return;
   }
   if (object->mapped_gva || process->shared_mapping_count >= PROCESS_MAX_SHARED_MAPPINGS) {
