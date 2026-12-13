@@ -527,9 +527,9 @@ interface CachedBindGroup {
 /* Debugging: texture k's parameter words in a draw's constants (core/gpu/wgsl.h:
  * WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * k): flags (hex), swizzle as
  * four TEX_SOURCE_* digits x, y, z, w (0 zero, 2-5 r-a, 6-7 one), levels, and
- * the sampler's min/max LOD. */
+ * the sampler's min/max LOD; wrap as hex digits u, v, w (TSC address modes). */
 const TRACE_TEX_PARAMS = 184, TRACE_TEX_PARAM_WORDS = 13, TRACE_SWIZZLE_DIGITS = 4;
-const TRACE_TEXP_FLAGS = 0, TRACE_TEXP_SWIZZLE = 2, TRACE_TEXP_LEVELS = 3, TRACE_TEXP_MIN_LOD = 6, TRACE_TEXP_MAX_LOD = 7;
+const TRACE_TEXP_FLAGS = 0, TRACE_TEXP_WRAP = 1, TRACE_TEXP_SWIZZLE = 2, TRACE_TEXP_LEVELS = 3, TRACE_TEXP_MIN_LOD = 6, TRACE_TEXP_MAX_LOD = 7;
 function traceTexParams(data: Uint8Array | null, k: number): string {
   const base = 4 * (TRACE_TEX_PARAMS + TRACE_TEX_PARAM_WORDS * k);
   if (!data || base + 4 * TRACE_TEX_PARAM_WORDS > data.length) return "-";
@@ -537,7 +537,7 @@ function traceTexParams(data: Uint8Array | null, k: number): string {
   const word = (i: number): number => dv.getUint32(4 * i, true);
   let swz = "";
   for (let c = 0; c < TRACE_SWIZZLE_DIGITS; c++) swz += String((word(TRACE_TEXP_SWIZZLE) >>> (4 * c)) & 0xf);
-  return `f${word(TRACE_TEXP_FLAGS).toString(16)}:${swz}:m${word(TRACE_TEXP_LEVELS)}:lod${dv.getFloat32(4 * TRACE_TEXP_MIN_LOD, true)}-${dv.getFloat32(4 * TRACE_TEXP_MAX_LOD, true)}`;
+  return `f${word(TRACE_TEXP_FLAGS).toString(16)}:w${word(TRACE_TEXP_WRAP).toString(16)}:${swz}:m${word(TRACE_TEXP_LEVELS)}:lod${dv.getFloat32(4 * TRACE_TEXP_MIN_LOD, true)}-${dv.getFloat32(4 * TRACE_TEXP_MAX_LOD, true)}`;
 }
 
 function sameNumbers(a: readonly number[], b: readonly number[]): boolean {

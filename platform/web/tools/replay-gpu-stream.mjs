@@ -142,12 +142,15 @@ if (process.env.CB_TABLE) await page.evaluate((n) => { globalThis.CB_TABLE = n; 
 if (process.env.TRACE_WRITES) await page.evaluate((t) => { globalThis.TRACE_WRITES = t; }, process.env.TRACE_WRITES.split(",").map(Number));
 if (process.env.TRACE_SIZES) await page.evaluate(() => { globalThis.TRACE_SIZES = true; });
 if (process.env.PASS_TIMES) await page.evaluate(() => { globalThis.PASS_TIMES = true; });
+/* TRACE_FRAME=1: the executor's per-draw trace (shader, targets, blend, texture params: flags, swizzle, levels) for every draw. */
+if (process.env.TRACE_FRAME) await page.evaluate(() => { globalThis.TRACE_FRAME = true; });
 if (process.env.LIVE_CHECK) await page.evaluate(() => { globalThis.LIVE_CHECK = true; });
 if (process.env.STOP_AT) await page.evaluate((n) => { globalThis.STOP_AT = n; }, Number(process.env.STOP_AT));
 if (process.env.SKIP_RECORDS) await page.evaluate((t) => { globalThis.SKIP_RECORDS = t; }, process.env.SKIP_RECORDS.split(",").map(Number));
 if (process.env.LIVE_FROM) await page.evaluate((n) => { globalThis.LIVE_FROM = n; }, Number(process.env.LIVE_FROM));
 if (process.env.FLUSH_EVERY) await page.evaluate((n) => { globalThis.FLUSH_EVERY = n; }, Number(process.env.FLUSH_EVERY));
 if (process.env.UPLOAD_HEX) await page.evaluate((t) => { globalThis.UPLOAD_HEX = t; }, process.env.UPLOAD_HEX.split(",").map(Number));
+if (process.env.UPLOAD_HEX_ALL) await page.evaluate(() => { globalThis.UPLOAD_HEX_ALL = true; });
 if (process.env.DEPTH_CMP) await page.evaluate((t) => { globalThis.DEPTH_CMP = Object.fromEntries(t.split(",").map((e) => e.split(":").map(Number))); }, process.env.DEPTH_CMP);
 if (process.env.NO_DEPTH) await page.evaluate(() => { globalThis.NO_DEPTH = true; });
 if (process.env.SKIP_TYPES) await page.evaluate((t) => { globalThis.SKIP_TYPES = t; }, process.env.SKIP_TYPES.split(",").map(Number));
@@ -311,6 +314,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
   };
   let lastAlive = -1, dead = false;
   const ex = new window.GpuExecutor(device, host);
+  if (globalThis.TRACE_FRAME) { ex.traceFrame = true; ex.traceFramePresents = 1e9; }
   if (globalThis.PASS_TIMES && device.features.has("timestamp-query")) {
     ex.timePasses(new window.PassTimer(device));
     globalThis.PASS_TIMER_ON = true;
@@ -440,12 +444,16 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
           if (globalThis.TRACE_WRITES.includes(dv.getUint32(8 + 36 * k, true)))
             console.log(`writes ${dv.getUint32(8 + 36 * k, true)} present ${presents} record ${records} shader ${dv.getUint32(0, true)} vs ${dv.getUint32(408, true)}`);
       }
-      if (globalThis.UPLOAD_HEX && type === 3) {
-        /* Gpu_Rec_Texture_Write: id, x, y, width, height, layer, bytes_per_row, data_bytes, then the rows. */
+      if (globalThis.UPLOAD_HEX && (type === 3 || type === 13)) {
+        /* Gpu_Rec_Texture_Write: id, x, y, width, height, layer, bytes_per_row, data_bytes, then the rows;
+         * Gpu_Rec_Texture_Write_Level (13): id, level, layer, y, width, height, bytes_per_row, data_bytes.
+         * UPLOAD_HEX_ALL=1 prints all of each upload's data, not its first 64 bytes. */
         const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
         if (globalThis.UPLOAD_HEX.includes(dv.getUint32(0, true))) {
-          const head = Array.from(payload.subarray(32, 32 + 64), (b) => b.toString(16).padStart(2, "0")).join("");
-          console.log(`upload ${dv.getUint32(0, true)} present ${presents} record ${records} layer ${dv.getUint32(20, true)}: ${head}`);
+          const n = globalThis.UPLOAD_HEX_ALL ? dv.getUint32(28, true) : 64;
+          const head = Array.from(payload.subarray(32, 32 + n), (b) => b.toString(16).padStart(2, "0")).join("");
+          const where = type === 3 ? `layer ${dv.getUint32(20, true)}` : `level ${dv.getUint32(4, true)} layer ${dv.getUint32(8, true)} ${dv.getUint32(16, true)}x${dv.getUint32(20, true)}`;
+          console.log(`upload ${dv.getUint32(0, true)} present ${presents} record ${records} ${where}: ${head}`);
         }
       }
       if (globalThis.TRACE_SHAPES && (type === 1 || type === 13) && presents + 1 === globalThis.TRACE_SHAPES) {
