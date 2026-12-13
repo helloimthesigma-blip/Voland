@@ -684,8 +684,14 @@ core nothing changes.
 
 - **Store-exclusive is a host compare-and-swap** against the bytes the
   load-exclusive read (`Interp_State.exclusive_value`). It succeeds only
-  if the monitor is set on the same address and size and memory still
-  holds those bytes.
+  if the monitor is set on the same address and memory still holds
+  those bytes.
+  - The sizes need not match (CONSTRAINED UNPREDICTABLE; the Switch's
+    and the M1's cores pass it). Breath of the Wild counts with LDXR X /
+    STXR W on one address; failing that store looped two actor threads
+    forever. A store narrower than its load compares the low bytes read;
+    a wider one compares the rest with memory as it is at the store (the
+    JIT sends that case through the interpreter).
   - A store by another host thread in between makes it fail, never
     lost.
   - ABA: a bare CAS would pass when another core changed the bytes and

@@ -20,6 +20,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "common/vmm.h"
 #include "cpu/cpu.h"
@@ -52,7 +53,7 @@ typedef struct Interp_State {
 
   /* Local exclusive monitor (§7: per-thread, cleared at run() entry; the
    * run loop never yields while it is held, up to a grace cap). A
-   * store-exclusive passes only on the same address and size. */
+   * store-exclusive passes only on the same address (any size). */
   bool exclusive_valid;
   uint64_t exclusive_address;
   /* What the load-exclusive read (`exclusive_size` bytes): in multicore
@@ -260,6 +261,19 @@ static inline uint32_t *interp_exclusive_seq_slot(uint64_t address) {
  * head in between - the ABA this exists to fail (Tears of the Kingdom's
  * resource loaders then shared a block: file data over a live object). A
  * claim that finds the lock held fails the store, as hardware may. */
+/* What a multicore store-exclusive of `total` bytes compares memory with:
+ * the bytes its load-exclusive read (`loaded` of them), and past those -
+ * a store wider than its load - memory as it is now. A size mismatch is
+ * CONSTRAINED UNPREDICTABLE, but Breath of the Wild counts with LDXR X /
+ * STXR W on one address, and real cores (the Switch's, the M1) let that
+ * store pass; failing it looped those threads forever. */
+static inline void interp_exclusive_expected(uint8_t *expected, const uint8_t *value, uint32_t loaded,
+                                             const uint8_t *host, uint32_t total) {
+  const uint32_t kept = loaded < total ? loaded : total;
+  memcpy(expected, value, kept);
+  if (kept < total) memcpy(expected + kept, host + kept, total - kept);
+}
+
 #define INTERP_EXCLUSIVE_SEQ_LOCK 0x80000000u
 static inline bool interp_exclusive_claim(uint32_t *seq, uint32_t seen) {
   uint32_t expected = seen;

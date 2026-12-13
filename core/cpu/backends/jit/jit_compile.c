@@ -6452,13 +6452,19 @@ static void emit_store_exclusive_shared(Ctx *c, uint32_t element, uint32_t t, ui
   lget(c, L_ADDR);
   op(c, WASM_OP_I64_EQ);
   op(c, WASM_OP_I32_AND);
+  hint(c, true);
+  open_if(c, WASM_BLOCK_VOID); /* the monitor holds this address */
+  /* A store wider than its load (interp_exclusive_expected) compares the
+   * extra bytes with memory as it is: the interpreter does that one. A
+   * narrower one compares the low bytes of what was read, as below. */
   lget(c, L_STATE);
   mem(c, WASM_OP_I32_LOAD, ALIGN_4, OFF_EXCLUSIVE_SIZE);
   i32c(c, element);
-  op(c, WASM_OP_I32_EQ);
-  op(c, WASM_OP_I32_AND);
-  hint(c, true);
-  open_if(c, WASM_BLOCK_VOID); /* the monitor holds this address and size */
+  op(c, WASM_OP_I32_LT_U);
+  hint(c, false);
+  open_if(c, WASM_BLOCK_VOID);
+  leave_via_interpreter(c);
+  end_(c);
   /* Claim the granule's sequence (interp_exclusive_claim): unlocked when
    * the load saw it, and still what it saw - one compare-and-swap. */
   emit_exclusive_seq_address(c);
@@ -6593,20 +6599,15 @@ static bool c_exclusive(Ctx *c, uint32_t insn) {
     emit_store_exclusive_shared(c, element, t, NO_PAIR, rs, true);
     return true;
   }
-  /* STXR / STLXR: stores iff the monitor holds this address and size
-   * (the interpreter's rule); the status register and the monitor's
-   * clearing happen either way. A failing store still checks translation
-   * (a 1-byte read probe). */
+  /* STXR / STLXR: stores iff the monitor holds this address, whatever
+   * the sizes (the interpreter's rule); the status register and the
+   * monitor's clearing happen either way. A failing store still checks
+   * translation (a 1-byte read probe). */
   lget(c, L_STATE);
   mem(c, WASM_OP_I32_LOAD8_U, ALIGN_1, OFF_EXCLUSIVE_VALID);
   state_load64(c, OFF_EXCLUSIVE_ADDRESS);
   lget(c, L_ADDR);
   op(c, WASM_OP_I64_EQ);
-  op(c, WASM_OP_I32_AND);
-  lget(c, L_STATE);
-  mem(c, WASM_OP_I32_LOAD, ALIGN_4, OFF_EXCLUSIVE_SIZE);
-  i32c(c, element);
-  op(c, WASM_OP_I32_EQ);
   op(c, WASM_OP_I32_AND);
   ltee(c, L_PASS);
   open_if(c, WASM_BLOCK_VOID);

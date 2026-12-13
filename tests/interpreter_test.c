@@ -315,6 +315,39 @@ static void test_exclusive_pair(void) {
   CHECK(value == 8);
 }
 
+/* A store-exclusive of another size than its load, on the same address,
+ * passes (CONSTRAINED UNPREDICTABLE; the Switch's and the M1's cores pass
+ * it, and Breath of the Wild's actor threads count with LDXR X / STXR W -
+ * failing it looped them forever). Serial and multicore alike.
+ * {code[3], memory before, memory after}. */
+static void test_exclusive_mixed_sizes(void) {
+  static const struct {
+    uint32_t code[3];
+    uint64_t before, after;
+  } k_vectors[] = {
+      /* ldxr x1, [x0]; add w1, w1, #1; stxr w2, w1, [x0]: 4 bytes stored */
+      {{0xC85F7C01u, 0x11000421u, 0x88027C01u}, 0x1122334455667788ull, 0x1122334455667789ull},
+      /* ldxr w1, [x0]; add x1, x1, #1; stxr w2, x1, [x0]: 8 bytes stored */
+      {{0x885F7C01u, 0x91000421u, 0xC8027C01u}, 0x1122334455667788ull, 0x0000000055667789ull},
+  };
+  for (int multicore = 0; multicore < 2; multicore++) {
+    cpu_set_multicore(multicore != 0);
+    for (size_t i = 0; i < sizeof(k_vectors) / sizeof(k_vectors[0]); i++) {
+      load_code(k_vectors[i].code, 3);
+      reset_state();
+      CHECK_OK(vmm_write64(g_vmm, DATA_GVA, k_vectors[i].before));
+      g_cpu->set_reg(g_state, 0, DATA_GVA);
+      g_cpu->set_reg(g_state, 2, 7);
+      CHECK(g_cpu->run(g_state, 3) == CPU_EXIT_CYCLES_ELAPSED);
+      uint64_t value = 0;
+      CHECK_OK(vmm_read64(g_vmm, DATA_GVA, &value));
+      CHECK(g_cpu->get_reg(g_state, 2) == 0);
+      CHECK(value == k_vectors[i].after);
+    }
+  }
+  cpu_set_multicore(false);
+}
+
 /* The exclusive-access watch (cpu.h) notes plain stores that overlap its
  * word too - the MK8 hang's lock word read a value no recorded exclusive
  * or kernel step wrote. A store that ends right before the word is not
@@ -400,6 +433,7 @@ int main(void) {
   test_undefined_and_faults();
   test_system_registers();
   test_exclusive_pair();
+  test_exclusive_mixed_sizes();
   test_watch_plain_store();
   test_bounded_run();
 

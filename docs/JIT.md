@@ -1104,7 +1104,7 @@ TurboFan compiles cost more than the time spent in Liftoff code.
   - LDM/STM in all four modes, using one softmmu walk for the whole run, with POP-PC returns;
   - B/BL, BX/BLX (register);
   - SXT/UXT(A)B/H, BFI/BFC/UBFX/SBFX, CLZ, REV/REV16;
-  - LDREX/STREX, LDAEX/STLEX (byte, halfword, word) and LDA/STL, with the interpreter's per-thread monitor (exact address and size);
+  - LDREX/STREX, LDAEX/STLEX (byte, halfword, word) and LDA/STL, with the interpreter's per-thread monitor (exact address, any size: docs/PARALLEL.md);
   - MRC/MCR of TPIDRURO and TPIDRURW;
   - VLDR/VSTR, VLDM/VSTM (VPUSH/VPOP), VLD1/VST1 of one to four D registers (one walk; a page crossing goes to the interpreter), VMOV (core registers, immediate), VMRS APSR_nzcv;
   - Advanced SIMD on wasm SIMD128 (Qn is V[n]): F32 VADD/VSUB/VMUL/VMLA/VMLS, vector and by scalar; VAND/VBIC/VORR/VORN/VEOR/VBSL/VBIT/VBIF; integer VADD/VSUB and VMUL.I16/I32; VEXT; VDUP (scalar and core); VMOV/VMVN/VORR/VBIC (immediate); VMOV to and from scalars; VLD1/VST1 of one lane and VLD1 to all lanes; VTRN/VUZP/VZIP and VTBL (byte shuffles and swizzles); F32 VPADD, VMAX/VMIN, VCEQ/VCGE/VCGT (register) and VCGT/VCGE/VCEQ/VCLE/VCLT #0 (native when every input is normal or zero: nothing rounds, flushes or raises), VCVT.F32.S32/U32 (IXC already set), VRECPS/VRSQRTS (AArch32's are unfused - FPRecipStep/FPRSqrtStep round the product - so single-precision wasm operations with VMLS's guards). Advanced SIMD floats always use the standard FPSCR value (flush to zero, default NaN), so the fast arm needs every input normal or zero, every result normal or an exact zero, and IXC already set;
@@ -1150,7 +1150,8 @@ shows it next to the backend name.
   FZ alone (TOTK) keeps the scalar and vector FP fast paths, guarded on
   that FPCR and on no subnormal input or result. TOTK under Node: direct
   SIMD&FP calls 751 M -> 77 M, 255 -> 211 s to the same slice.
-  Store-exclusives need the same address and size in every mode.
+  Store-exclusives need the same address and size in every mode
+  (since 2026-12-13 the same address only, any size: docs/PARALLEL.md).
 - **0.5.2** (2026-10-25) - CRC32 and CRC32C (B/H/W/X) compile inline:
   unrolled byte-at-a-time table steps instead of a round trip through
   the interpreter. TOTK hashes its resource names with CRC32B; under Node

@@ -2348,18 +2348,14 @@ static bool a32_synchronization(Ctx *c, uint32_t insn) {
     emit_multicore_fence(c);
     return true;
   }
-  /* STREX: stores iff the monitor holds this address and size; Rd = 0 on
-   * success, 1 otherwise; the monitor clears either way. */
+  /* STREX: stores iff the monitor holds this address (any size, as the
+   * interpreter); Rd = 0 on success, 1 otherwise; the monitor clears
+   * either way. */
   lget(c, L_STATE);
   mem(c, WASM_OP_I32_LOAD8_U, ALIGN_1, OFF_EXCLUSIVE_VALID);
   state_load64(c, OFF_EXCLUSIVE_ADDRESS);
   lget(c, L_ADDR);
   op(c, WASM_OP_I64_EQ);
-  op(c, WASM_OP_I32_AND);
-  lget(c, L_STATE);
-  mem(c, WASM_OP_I32_LOAD, ALIGN_4, OFF_EXCLUSIVE_SIZE);
-  i32c(c, size);
-  op(c, WASM_OP_I32_EQ);
   op(c, WASM_OP_I32_AND);
   ltee(c, L_PASS);
   open_if(c, WASM_BLOCK_VOID);

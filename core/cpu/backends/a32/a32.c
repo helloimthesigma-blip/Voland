@@ -362,7 +362,7 @@ static void watch_store_exclusive(A32_State *a, uint32_t address, uint32_t desir
 
 static Interp_Status store_exclusive_shared(A32_State *a, uint32_t address, uint32_t size, uint32_t rd, uint32_t rt) {
   uint32_t *seq = interp_exclusive_seq_slot(address); /* the ABA check (interp_internal.h) */
-  const bool monitor = a->s.exclusive_valid && a->s.exclusive_address == address && a->s.exclusive_size == size;
+  const bool monitor = a->s.exclusive_valid && a->s.exclusive_address == address; /* any size, as in A64 */
   bool pass = monitor && interp_exclusive_claim(seq, a->s.exclusive_seq);
   const uint32_t v[2] = {a32_reg(a, rt), size == 8u ? a32_reg(a, rt + 1u) : 0u};
   if (pass) {
@@ -373,7 +373,9 @@ static Interp_Status store_exclusive_shared(A32_State *a, uint32_t address, uint
       a->s.fault_address = fault.gva;
       return INTERP_FAULT;
     }
-    pass = interp_compare_and_swap(host, a->s.exclusive_value, v, size);
+    uint8_t expected[sizeof(a->s.exclusive_value)];
+    interp_exclusive_expected(expected, (const uint8_t *)a->s.exclusive_value, a->s.exclusive_size, host, size);
+    pass = interp_compare_and_swap(host, expected, v, size);
     if (cpu_watching_range(address, size))
       watch_store_exclusive(a, address, v[0], CPU_WATCH_MONITOR | CPU_WATCH_GRANULE | (pass ? CPU_WATCH_STORED : 0u));
     interp_exclusive_release(seq, a->s.exclusive_seq, pass);
@@ -443,7 +445,7 @@ static Interp_Status synchronization(A32_State *a, uint32_t insn) {
   }
   if (multicore) return store_exclusive_shared(a, address, size, rd, rt);
   /* STREX: Rd = 0 on success, 1 when the monitor was lost. */
-  if (a->s.exclusive_valid && a->s.exclusive_address == address && a->s.exclusive_size == size) {
+  if (a->s.exclusive_valid && a->s.exclusive_address == address) {
     const uint32_t v[2] = {a32_reg(a, rt), size == 8u ? a32_reg(a, rt + 1u) : 0u};
     if (!a32_write(a, address, v, size)) return INTERP_FAULT;
     a32_set_reg(a, rd, 0);

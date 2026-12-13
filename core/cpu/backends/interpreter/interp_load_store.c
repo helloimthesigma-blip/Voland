@@ -312,17 +312,17 @@ bool interp_compare_and_swap(uint8_t *host, const void *expected, const void *de
 }
 
 /* Store-exclusive in multicore mode (docs/PARALLEL.md): it succeeds iff
- * this thread's monitor is set on the same address and size and memory
- * still holds what the load-exclusive read - a host compare-and-swap, so
- * a racing store by another host thread makes it fail instead of being
- * lost. (ABA-tolerant, as every CAS-based monitor is.) */
+ * this thread's monitor is set on the same address and memory still holds
+ * what the load-exclusive read - a host compare-and-swap, so a racing
+ * store by another host thread makes it fail instead of being lost.
+ * (ABA-tolerant, as every CAS-based monitor is.) The sizes need not match
+ * (see interp_exclusive_expected). */
 uint32_t interp_exclusive_seq[INTERP_EXCLUSIVE_SEQ_SLOTS];
 
 static Interp_Status store_exclusive_shared(Interp_State *s, uint64_t address, uint32_t total, uint32_t element,
                                             bool pair, uint32_t t, uint32_t t2, uint32_t rs) {
   uint32_t *seq = interp_exclusive_seq_slot(address);
-  bool pass = s->exclusive_valid && s->exclusive_address == address && s->exclusive_size == total &&
-              interp_exclusive_claim(seq, s->exclusive_seq);
+  bool pass = s->exclusive_valid && s->exclusive_address == address && interp_exclusive_claim(seq, s->exclusive_seq);
   VMM_Fault fault;
   if (pass) {
     /* Aligned to `total` (checked by the caller), so within one page. */
@@ -335,7 +335,9 @@ static Interp_Status store_exclusive_shared(Interp_State *s, uint64_t address, u
     uint8_t data[MAX_ACCESS_BYTES];
     store_le(data, xreg(s, t), element);
     if (pair) store_le(data + element, xreg(s, t2), element);
-    pass = interp_compare_and_swap(host, s->exclusive_value, data, total);
+    uint8_t expected[MAX_ACCESS_BYTES];
+    interp_exclusive_expected(expected, (const uint8_t *)s->exclusive_value, s->exclusive_size, host, total);
+    pass = interp_compare_and_swap(host, expected, data, total);
     interp_exclusive_release(seq, s->exclusive_seq, pass);
   } else {
     /* Hardware still checks translation on a failing store-exclusive. */
@@ -404,12 +406,12 @@ static Interp_Status exclusive(Interp_State *s, uint32_t insn) {
   if (cpu_multicore()) return store_exclusive_shared(s, address, total, element, o1, t, t2, rs);
 
   /* Store-exclusive: succeeds iff this thread's monitor is set on the
-   * same address and size (another address in the granule, or another
-   * size, is CONSTRAINED UNPREDICTABLE; failing matches the multicore
+   * same address, whatever the two sizes (another address in the granule
+   * is CONSTRAINED UNPREDICTABLE; failing matches the multicore
    * compare-and-swap, so the two modes cannot be told apart). The status
    * register is written in either case, and the monitor is cleared
    * either way. A failing store writes no memory. */
-  const bool pass = s->exclusive_valid && s->exclusive_address == address && s->exclusive_size == total;
+  const bool pass = s->exclusive_valid && s->exclusive_address == address;
   if (pass) {
     store_le(data, xreg(s, t), element);
     if (o1) store_le(data + element, xreg(s, t2), element);
