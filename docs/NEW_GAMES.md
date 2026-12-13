@@ -56,6 +56,12 @@ titles).
     default: ~3x serial's progress per virtual second (1300 frames by 150 s
     virtual vs 400) at 3.3 fps. `?cores=0` goes back to serial.
 
+- **Serial scheduling and pure spins:** on one host core (the CLI's
+  default) the pick is global priority order, so a thread spinning in
+  plain code with no SVC starves runnable threads of other guest cores.
+  Breath of the Wild's MainThread (priority 44) spins on a save job that
+  its SaveMgrThread (46) never gets to run. Use `--host-cores 3` in the
+  CLI for it; the browser's default of three cores is fine.
 - **Video:** NVDEC decodes H.264, VP8 and VP9 (through WebCodecs; VP9
   headers are rebuilt from the picture setup and NVDEC's probability
   tables). The native CLI has no VP9 decoder: VOLAND_VIDEO_PATTERN=1
