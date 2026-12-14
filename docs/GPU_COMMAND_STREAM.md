@@ -234,20 +234,20 @@ culling there. The pipeline takes `unclippedDepth` (the
 Tears of the Kingdom draws its light tiles' depth as quads at z = -1 this
 way; clipped, its lights failed their depth test.
 
-The register's bit 1 (PIXEL_MIN_Z) and bit 2 (PIXEL_MAX_Z) choose, per
-plane, between culling a pixel past it (1) and clamping its depth (0).
-WebGPU has one switch for both planes, so only a near clamp sets the
-flag, and the far plane then clamps too. A far clamp alone is clipped:
-a pixel past the far plane, at the far value, seldom passes a depth test
-against a buffer cleared to that value either way. Tears of the Kingdom
-uses 0x181d (near clamp, far cull) on most draws and 0x101a (near cull,
-far clamp) on the rest. Until 2026-12-06 Voland read bits 3 and 4, set in
-both, and clamped everything. One 0x101a pass draws a 736x720 Z16
-heightfield of the ground around the player, a volume a few metres deep.
-Clamped, every hill above it wrote depth 0 instead of keeping the clear.
-The splash particles that collide with it then sat "under the ground",
-read a transform that is not there and became NaN: white blobs in Zora's
-Domain water.
+SET_VIEWPORT_CLIP_CONTROL's fields (NVIDIA's open-gpu-doc class headers):
+bit 0 MIN_Z_ZERO_MAX_Z_ONE, bits 1-2 GEOMETRY_GUARDBAND_Z, bit 3
+PIXEL_MIN_Z and bit 4 PIXEL_MAX_Z (0 clip, 1 clamp), bits 11-13
+GEOMETRY_CLIP (0 WZERO, 1 PASSTHRU, 2 FRUSTUM_XY, 3 FRUSTUM_XYZ,
+4 WZERO_NO_Z_CULL, 5 FRUSTUM_Z, 6 WZERO_TRI_FILL_OR_CLIP). Depth is
+clamped at a plane only when the geometry clip mode has no z (not 3 or 5)
+and that plane's PIXEL_*_Z says clamp. WebGPU has one switch for both
+planes, so only a near clamp sets the flag, and the far plane then clamps
+too. Breath of the Wild and Tears of the Kingdom use 0x181d (x/y/z clip)
+on most draws and 0x101a (x/y clip, both planes clamped) for a 736x720 Z16
+heightfield of the ground around the player: hills above that volume
+write the near depth. Breath of the Wild's sun shafts test against it, so
+clipped (as Voland read bits 1/2 as cull switches from 2026-12-06 to
+2026-12-14) the underground Shrine of Resurrection filled with sunlit haze.
 
 ### Vertex pulling (version 5)
 

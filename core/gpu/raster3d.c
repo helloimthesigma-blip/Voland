@@ -110,8 +110,20 @@
  * the near / far plane is culled (1) or has its depth clamped (0). A
  * register never written (0) keeps clipping at both. */
 #define REG_VIEW_VOLUME_CLIP_CONTROL 0x64fu
-#define CLIP_CONTROL_MIN_Z_CULL (1u << 1)
-#define CLIP_CONTROL_MAX_Z_CULL (1u << 2)
+/* SET_VIEWPORT_CLIP_CONTROL, per NVIDIA's class headers: bits 11-13 pick
+ * the planes geometry is clipped against; only FRUSTUM_XYZ (3) and
+ * FRUSTUM_Z (5) include z. Past a plane geometry is not clipped at, bit 3
+ * (PIXEL_MIN_Z) / bit 4 (PIXEL_MAX_Z) clamp the pixel's depth (1) or
+ * discard it (0). Bits 1-2 are the z guardband, not a cull switch. Breath
+ * of the Wild and Tears of the Kingdom draw their heightfield around the
+ * player with 0x101a (x/y clip, clamp): hills above it write the near
+ * depth, which is what keeps sun shafts out of BOTW's underground shrine. */
+#define CLIP_CONTROL_PIXEL_MIN_Z_CLAMP (1u << 3)
+#define CLIP_CONTROL_PIXEL_MAX_Z_CLAMP (1u << 4)
+#define CLIP_CONTROL_GEOMETRY_SHIFT 11u
+#define CLIP_CONTROL_GEOMETRY_MASK 7u
+#define CLIP_GEOMETRY_FRUSTUM_XYZ 3u
+#define CLIP_GEOMETRY_FRUSTUM_Z 5u
 #define REG_CT_WRITE 0x680u
 #define REG_STREAM 0x700u           /* + 4j: format, address hi, lo, frequency */
 #define REG_BLEND_TARGET 0x780u     /* + 8j: separate, color op/src/dst, alpha op/src/dst */
@@ -2905,8 +2917,10 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs) {
   rs->lower_left = (regs[REG_WINDOW_ORIGIN] & WINDOW_ORIGIN_LOWER_LEFT) != 0;
   rs->z_zero_to_one = (regs[REG_Z_CLIP_RANGE] & 1u) != 0;
   const uint32_t clip_control = regs[REG_VIEW_VOLUME_CLIP_CONTROL];
-  rs->clamp_near = clip_control != 0u && (clip_control & CLIP_CONTROL_MIN_Z_CULL) == 0u;
-  rs->clamp_far = clip_control != 0u && (clip_control & CLIP_CONTROL_MAX_Z_CULL) == 0u;
+  const uint32_t geometry_clip = (clip_control >> CLIP_CONTROL_GEOMETRY_SHIFT) & CLIP_CONTROL_GEOMETRY_MASK;
+  const bool z_clipped = geometry_clip == CLIP_GEOMETRY_FRUSTUM_XYZ || geometry_clip == CLIP_GEOMETRY_FRUSTUM_Z;
+  rs->clamp_near = !z_clipped && (clip_control & CLIP_CONTROL_PIXEL_MIN_Z_CLAMP) != 0u;
+  rs->clamp_far = !z_clipped && (clip_control & CLIP_CONTROL_PIXEL_MAX_Z_CLAMP) != 0u;
   rs->cull = (regs[REG_CULL_ENABLE] & 1u) != 0;
   rs->cull_face = regs[REG_CULL_FACE];
   /* Flip y swaps the facing when the y flip happens outside the viewport

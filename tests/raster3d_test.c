@@ -77,8 +77,8 @@ static int g_failures;
 #define REG_CULL_FACE_TEST 0x648u
 #define REG_VIEW_VOLUME_CLIP_CONTROL_TEST 0x64fu
 #define CLIP_CONTROL_CLAMP_NEAR_TEST (1u << 3)
-#define CLIP_CONTROL_NEAR_CLAMP_FAR_CULL_TEST 0x181du /* Tears of the Kingdom's values */
-#define CLIP_CONTROL_NEAR_CULL_FAR_CLAMP_TEST 0x101au
+#define CLIP_CONTROL_XYZ_CLIP_TEST 0x181du /* BOTW / TOTK: x/y/z clip (most draws) */
+#define CLIP_CONTROL_XY_CLIP_CLAMP_TEST 0x101au /* x/y clip, depth clamped (heightfield, shadows) */
 #define REG_DEPTH_MODE_TEST 0x35fu /* bit 0: z in [0, 1] */
 #define CULL_BACK_REG 0x405u
 #define FRONT_CW_REG 0x900u
@@ -2519,10 +2519,9 @@ static void test_gpu_colour_stores(Raster3d *r) {
 
 /* A triangle in front of the near plane (z -0.5, depth range [0, 1]) is
  * clipped away, unless SET_VIEW_VOLUME_CLIP_CONTROL clamps depth there:
- * then it draws (Tears of the Kingdom's tile-depth quads at z -1). In GPU
- * mode the draw asks for unclipped depth. With bit 1 set the near plane
- * culls instead (Tears of the Kingdom's 0x101a: its heightfield around
- * the player, which keeps the clear above the volume). */
+ * then it draws. In GPU mode the draw asks for unclipped depth. Only a
+ * geometry clip mode without z (bits 11-13 not 3 or 5) with PIXEL_MIN_Z
+ * clamp (bit 3) clamps: 0x101a (x/y clip) does, 0x181d (x/y/z) clips. */
 static void test_depth_clamp(Raster3d *r) {
   base_state(RT, false, PS_OFFSET);
   g_regs[REG_DEPTH_MODE_TEST] = 1;
@@ -2540,14 +2539,14 @@ static void test_depth_clamp(Raster3d *r) {
   raster3d_flush(r, &k_mem);
   CHECK(rgba_is(pixel(RT, false, 10, 10), 255, 0, 0, 255), "depth clamped at the near plane: drawn");
   clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
-  g_regs[REG_VIEW_VOLUME_CLIP_CONTROL_TEST] = CLIP_CONTROL_NEAR_CULL_FAR_CLAMP_TEST;
+  g_regs[REG_VIEW_VOLUME_CLIP_CONTROL_TEST] = CLIP_CONTROL_XYZ_CLIP_TEST;
   draw_arrays(r, 4, 3);
   raster3d_flush(r, &k_mem);
-  CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 0, 255, 255), "0x101a: culled at the near plane");
-  g_regs[REG_VIEW_VOLUME_CLIP_CONTROL_TEST] = CLIP_CONTROL_NEAR_CLAMP_FAR_CULL_TEST;
+  CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 0, 255, 255), "0x181d: clipped at the near plane");
+  g_regs[REG_VIEW_VOLUME_CLIP_CONTROL_TEST] = CLIP_CONTROL_XY_CLIP_CLAMP_TEST;
   draw_arrays(r, 4, 3);
   raster3d_flush(r, &k_mem);
-  CHECK(rgba_is(pixel(RT, false, 10, 10), 255, 0, 0, 255), "0x181d: clamped at the near plane, drawn");
+  CHECK(rgba_is(pixel(RT, false, 10, 10), 255, 0, 0, 255), "0x101a: clamped at the near plane, drawn");
   g_regs[REG_VIEW_VOLUME_CLIP_CONTROL_TEST] = 0;
   for (uint32_t i = 0; i < 3u; i++) putf(VERTICES + 32u * i + 8u, 0.0f);
   g_clip_control = CLIP_CONTROL_CLAMP_NEAR_TEST;
@@ -2557,15 +2556,15 @@ static void test_depth_clamp(Raster3d *r) {
   CHECK(clamped.count == 1 && (clamped.last.flags & GPU_DRAW_UNCLIPPED_DEPTH) && clipped.count == 1 &&
             !(clipped.last.flags & GPU_DRAW_UNCLIPPED_DEPTH),
         "GPU mode: unclipped depth with the clamp (flags 0x%x / 0x%x)", clamped.last.flags, clipped.last.flags);
-  g_clip_control = CLIP_CONTROL_NEAR_CLAMP_FAR_CULL_TEST;
-  const Seen_Draw near_clamped = gpu_draw_once(r, FRONT_CW_REG);
-  g_clip_control = CLIP_CONTROL_NEAR_CULL_FAR_CLAMP_TEST;
-  const Seen_Draw far_clamped = gpu_draw_once(r, FRONT_CW_REG);
+  g_clip_control = CLIP_CONTROL_XY_CLIP_CLAMP_TEST;
+  const Seen_Draw xy_clamped = gpu_draw_once(r, FRONT_CW_REG);
+  g_clip_control = CLIP_CONTROL_XYZ_CLIP_TEST;
+  const Seen_Draw xyz_clipped = gpu_draw_once(r, FRONT_CW_REG);
   g_clip_control = 0;
-  CHECK(near_clamped.count == 1 && (near_clamped.last.flags & GPU_DRAW_UNCLIPPED_DEPTH) && far_clamped.count == 1 &&
-            !(far_clamped.last.flags & GPU_DRAW_UNCLIPPED_DEPTH),
-        "GPU mode: unclipped only with the near clamp (0x181d flags 0x%x, 0x101a flags 0x%x)", near_clamped.last.flags,
-        far_clamped.last.flags);
+  CHECK(xy_clamped.count == 1 && (xy_clamped.last.flags & GPU_DRAW_UNCLIPPED_DEPTH) && xyz_clipped.count == 1 &&
+            !(xyz_clipped.last.flags & GPU_DRAW_UNCLIPPED_DEPTH),
+        "GPU mode: unclipped only without a z clip (0x101a flags 0x%x, 0x181d flags 0x%x)", xy_clamped.last.flags,
+        xyz_clipped.last.flags);
 }
 
 /* ---- compute: a block of two lane groups meeting at BAR.SYNC --------- */
