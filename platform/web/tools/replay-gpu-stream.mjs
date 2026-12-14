@@ -33,7 +33,8 @@
  * TRACE_SHAPES; dispatches are listed too); TRACE_VERTEX_WORDS=1 prints the first six CPU-transformed
  * vertices whole and the raw binding list of draws without a vertex stage;
  * TEX_NAN=record:id,... counts NaN / Inf texels per layer and level of
- * those textures just before that record; UPLOAD_HEX=id,... prints the
+ * those textures just before that record (TEX_NAN_GRID=1: a depth16
+ * texture also as a coarse grid of digits, depth * 9, "." cleared); UPLOAD_HEX=id,... prints the
  * first 64 bytes of every upload to those textures. PASS_TIMES=1 times
  * every pass with timestamp queries (workers/gpu-pass-timer.ts, as the
  * page's ?gputime=1) and prints the report after each present.
@@ -124,6 +125,7 @@ if (process.env.TEX_INFO) await page.evaluate((t) => { globalThis.TEX_INFO = t; 
 /* NAN_SCAN=P1,P2,...: after those presents, each float render target holding NaN or infinite texels (count, first texel). */
 if (process.env.NAN_SCAN) await page.evaluate((t) => { globalThis.NAN_SCAN = t; }, process.env.NAN_SCAN.split(",").map(Number));
 if (process.env.TRACE_TARGET) await page.evaluate((n) => { globalThis.TRACE_TARGET = n; }, Number(process.env.TRACE_TARGET));
+if (process.env.TEX_NAN_GRID) await page.evaluate(() => { globalThis.TEX_NAN_GRID = true; });
 if (process.env.SYNC_DRAWS) await page.evaluate(() => { globalThis.SYNC_DRAWS = true; });
 if (process.env.NO_CULL) await page.evaluate(() => { globalThis.NO_CULL = true; });
 if (process.env.SOLID_SHADERS) await page.evaluate((t) => { globalThis.SOLID_SHADERS = t; }, process.env.SOLID_SHADERS.split(",").map(Number));
@@ -391,6 +393,13 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
                   const v = d.getUint16(y * bytesPerRow + x * 2, true);
                   min = Math.min(min, v); max = Math.max(max, v); sum += v; if (v === 65535) cleared++;
                 }
+              if (globalThis.TEX_NAN_GRID) { /* a coarse map: one digit (depth * 9) per 16x16 texels, '.' = cleared */
+                for (let y = 8; y < t.height; y += 16) {
+                  let row = "";
+                  for (let x = 8; x < t.width; x += 16) { const v = d.getUint16(y * bytesPerRow + x * 2, true); row += v === 65535 ? "." : String(Math.floor(v / 65535 * 9.999)); }
+                  console.log(`texgrid ${id} layer ${layer} ${row}`);
+                }
+              }
               buffer.destroy();
               const n = t.width * t.height;
               console.log(`texnan ${id} layer ${layer} ${t.width}x${t.height} depth16: min ${(min / 65535).toFixed(4)} max ${(max / 65535).toFixed(4)} mean ${(sum / n / 65535).toFixed(4)} cleared ${(100 * cleared / n).toFixed(1)}%`);

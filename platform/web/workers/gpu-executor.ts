@@ -331,7 +331,11 @@ export interface ExecutorStats {
  * (fused weapons sat on black squares in the inventory). Such a draw
  * tests against a proxy of the colour targets' size, filled from the
  * depth buffer's corner when its pass begins and written back when a pass
- * that wrote depth ends. WebGPU copies depth only as whole subresources,
+ * that wrote depth ends. A depth buffer smaller than the targets is legal
+ * too: Breath of the Wild marches its 96x45 sun-shaft slices against an
+ * 80x45 one; the pass then draws only over the overlap (the proxy's copies
+ * and every scissor stop there). Without depth the march never stopped at
+ * the walls and the Shrine of Resurrection filled with haze. WebGPU copies depth only as whole subresources,
  * so both copies are draws writing frag_depth. Ids from DEPTH_PROXY_ID_BASE
  * up never meet the producer's (which count up from 1). */
 const DEPTH_PROXY_ID_BASE = 0x7f000000;
@@ -1735,19 +1739,17 @@ export class GpuExecutor {
     if (proxy?.dirty) {
       proxy.dirty = false;
       const source = this.textures.get(proxy.source);
-      if (source) this.blitDepth(proxy.tex, source, proxy.source, proxy.tex.width, proxy.tex.height);
+      if (source) this.blitDepth(proxy.tex, source, proxy.source, Math.min(proxy.tex.width, source.width), Math.min(proxy.tex.height, source.height));
     }
   }
 
-  /** The proxy a draw tests against when its depth buffer `source` is
-   * larger than its colour targets (DEPTH_PROXY_ID_BASE); null when the
-   * depth buffer is smaller (the console would draw less than the targets). */
-  private depthProxyFor(sourceId: number, source: Tex, width: number, height: number): DepthProxy | null {
-    if (source.width < width || source.height < height) return null;
+  /** The proxy a draw tests against when its depth buffer `source` is not
+   * its colour targets' size (DEPTH_PROXY_ID_BASE). */
+  private depthProxyFor(sourceId: number, width: number, height: number, format: GPUTextureFormat): DepthProxy {
     const key = `${sourceId}:${width}x${height}`;
     let proxy = this.depthProxies.get(key);
     if (!proxy) {
-      proxy = { id: this.nextProxyId++, source: sourceId, tex: this.makeTex(source.format, width, height, 1, true, false), dirty: false };
+      proxy = { id: this.nextProxyId++, source: sourceId, tex: this.makeTex(format, width, height, 1, true, false), dirty: false };
       this.depthProxies.set(key, proxy);
       this.proxyById.set(proxy.id, proxy);
       this.textures.set(proxy.id, proxy.tex);
@@ -1867,10 +1869,10 @@ export class GpuExecutor {
     if (this.pass && this.passKey === key) return this.pass;
     /* A depth proxy starts each pass as a copy of its depth buffer's corner. */
     const proxy = this.proxyById.get(depthId) ?? null;
+    const proxySource = proxy ? this.textures.get(proxy.source) : undefined;
     if (proxy) {
       this.endPass("targets");
-      const source = this.textures.get(proxy.source);
-      if (source) this.blitDepth(source, proxy.tex, proxy.id, proxy.tex.width, proxy.tex.height);
+      if (proxySource) this.blitDepth(proxySource, proxy.tex, proxy.id, Math.min(proxy.tex.width, proxySource.width), Math.min(proxy.tex.height, proxySource.height));
     }
     let size: [number, number] | null = null;
     const colors: (GPURenderPassColorAttachment | null)[] = colorIds.map((id) => {
@@ -1891,6 +1893,8 @@ export class GpuExecutor {
     if (dt) size = [dt.width, dt.height];
     if (!size) return null;
     const pass = this.beginPass(key, colors, depth, size);
+    /* A depth buffer smaller than the targets: the console draws only where both are (scissor()). */
+    if (proxySource) this.passSize = [Math.min(this.passSize[0], proxySource.width), Math.min(this.passSize[1], proxySource.height)];
     this.passColorIds = colorIds.slice();
     this.passDepthId = depthId;
     this.passProxy = proxy;
@@ -2508,9 +2512,9 @@ export class GpuExecutor {
     }
     let depthTex = d.depthId && !(globalThis as { NO_DEPTH?: boolean }).NO_DEPTH ? this.textures.get(d.depthId) : undefined;
     let depthId = depthTex?.renderView ? d.depthId : 0;
-    /* A depth buffer larger than the colour targets: a proxy their size. */
+    /* A depth buffer of another size than the colour targets: a proxy their size. */
     if (depthId && depthTex && colorSize && (depthTex.width !== colorSize.width || depthTex.height !== colorSize.height)) {
-      const proxy = d.stencil ? null : this.depthProxyFor(depthId, depthTex, colorSize.width, colorSize.height);
+      const proxy = d.stencil ? null : this.depthProxyFor(depthId, colorSize.width, colorSize.height, depthTex.format);
       if (proxy) {
         /* A clear of the depth buffer still pending lands before the proxy copies it. */
         if (this.pendingDepth.has(depthId)) {

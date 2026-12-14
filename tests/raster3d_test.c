@@ -1758,7 +1758,9 @@ static void test_gpu_depth_equal(Raster3d *r) {
 /* GPU mode: a depth buffer larger than the colour target is bound, and
  * the draw keeps the colour target's size (Tears of the Kingdom's weapon
  * icons: 144x144 colour over a 160x144 depth buffer, which its light
- * volumes test against); a smaller one is not bound. */
+ * volumes test against). A smaller one is bound too (Breath of the Wild's
+ * 96x45 sun-shaft slices over an 80x45 depth buffer); the consumer draws
+ * only over the overlap. */
 #define ZETA_LARGER (RT_SIZE + 16u)
 #define ZETA_SMALLER (RT_SIZE / 2u)
 static void test_gpu_depth_larger(Raster3d *r) {
@@ -1770,7 +1772,9 @@ static void test_gpu_depth_larger(Raster3d *r) {
         "larger depth buffer: the draw keeps the colour size (scissor %dx%d)", seen.last.scissor[2], seen.last.scissor[3]);
   g_zeta_size = ZETA_SMALLER;
   seen = gpu_draw_once(r, FRONT_CW_REG);
-  CHECK(seen.count == 1 && seen.last.depth_id == 0u, "smaller depth buffer: drawn without it");
+  CHECK(seen.count == 1 && seen.last.depth_id != 0u && seen.last.depth_test == 1u &&
+            seen.last.scissor[2] <= (int32_t)RT_SIZE && seen.last.scissor[3] <= (int32_t)RT_SIZE,
+        "smaller depth buffer: bound, the draw keeps the colour size");
   g_zeta_size = 0;
   g_depth_func = 0;
 }
