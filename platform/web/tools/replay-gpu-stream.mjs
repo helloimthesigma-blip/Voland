@@ -467,7 +467,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
         /* Uploads (Gpu_Rec_Texture_Write: id, x, y, width, height), copies (src, dst) and reinterprets (src, dst). */
         const dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
         const u = (k) => dv.getUint32(4 * k, true);
-        console.log(type === 3 ? `upload ${u(0)} at ${u(1)},${u(2)} ${u(3)}x${u(4)}` : type === 7 ? `copy ${u(0)} -> ${u(1)}`
+        console.log(type === 3 ? `upload ${u(0)} at ${u(1)},${u(2)} ${u(3)}x${u(4)}` : type === 7 ? `copy ${u(0)} -> ${u(1)} src ${[2, 3, 4, 5].map((k) => dv.getInt32(4 * k, true))} dst ${[6, 7, 8, 9].map((k) => dv.getInt32(4 * k, true))}${payload.byteLength >= 48 ? ` layer ${u(11)}` : ""}${payload.byteLength >= 52 ? ` level ${u(12)}` : ""}`
           : type === 14 ? `pool ${u(0)} ${u(1)}` : `reinterpret ${u(0)} -> ${u(1)}`);
       }
       if (globalThis.TRACE_SHAPES && type === 5 && presents + 1 === globalThis.TRACE_SHAPES) {
@@ -516,6 +516,8 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
             for (let i = 0; i < Math.min(size, globalThis.CB_DUMP.words); i++)
               vals.push(globalThis.CB_HEX ? P.getUint32(4 * (base + i), true).toString(16) : P.getFloat32(4 * (base + i), true).toPrecision(5));
             console.log(`cb${s} record ${records} (${size} words): ${vals.join(" ")}`);
+            /* The header and vertex preview below need the vertex-pulling words (to D[360]); a full-screen pass's data is shorter. */
+            if (D.byteLength < 4 * 360) { at += 16 + dv.getUint32(at + 8, true); continue; }
             const hdr = [];
             for (let i = 284; i < 360; i++) hdr.push(w(i).toString(16));
             console.log(`D[284..360] record ${records}: ${hdr.join(" ")}`);
