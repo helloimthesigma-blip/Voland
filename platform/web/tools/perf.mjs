@@ -72,7 +72,7 @@
  * - --drive FILE: after the warm-up, take commands appended to FILE (one
  *   per line) before measuring - to steer a game by eye, e.g. through
  *   menus to the scene to profile: "press KEY MS" (hold KEY for MS wall
- *   milliseconds), "shot FILE.png", "slices N" (wait for N more guest slices), "threads" (guest threads to the log), "stats" (totals since load: slices, virtual time, presents, file reads, GPU waits), "click TESTID" (e.g.
+ *   milliseconds), "shot FILE.png", "slices N" (wait for N more guest slices), "presents N" (for N more presented frames), "threads" (guest threads to the log), "stats" (totals since load: slices, virtual time, presents, file reads, GPU waits), "click TESTID" (e.g.
  *   state-save, state-load), "status TESTID" (prints its text), "pad SLOT BUTTON MS" (hold
  *   standard-mapping BUTTON, 1 = A and 0 = B as bound by default, on a --fake-pads pad; "paddown" / "padup"
  *   SLOT BUTTON hold it across commands; "padaxis SLOT AXIS VALUE" sets a stick axis, -1..1),"select TESTID VALUE" (a
@@ -985,6 +985,13 @@ async function main() {
            * whatever the host's speed. */
           const until = (await sample()).perf.slices + Number(arg);
           while ((await sample()).perf.slices < until) await sleep(100);
+        } else if (cmd === "presents") {
+          /* N more presented frames: game logic that steps once a frame (a
+           * key held across "keydown" / "presents N" / "keyup" walks the
+           * same distance at any host speed). */
+          const presented = () => page.evaluate(() => window.__VOLAND_STATS__?.presents ?? 0);
+          const until = (await presented()) + Number(arg);
+          while ((await presented()) < until) await sleep(20);
         } else if (cmd === "select") {
           /* Settings sit on the Settings tab, which another tab hides in
            * play: waiting for a hidden control hung the drive until its

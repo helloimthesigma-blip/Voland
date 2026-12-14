@@ -221,7 +221,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
     return (1 + m / (1 << mbits)) * 2 ** (e - 15);
   };
   const byte = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(255, Math.round(v * 255))) : v > 0 ? 255 : 0);
-  const TEXEL_BYTES = { "rgba8unorm": 4, "rgba8unorm-srgb": 4, "bgra8unorm": 4, "rgb10a2unorm": 4, "rgba16float": 8, "rg11b10ufloat": 4, "r16float": 2, "rgba32float": 16, "r32float": 4 };
+  const TEXEL_BYTES = { "rgba8unorm": 4, "rgba8unorm-srgb": 4, "bgra8unorm": 4, "rgb10a2unorm": 4, "rgba16float": 8, "rg11b10ufloat": 4, "r16float": 2, "rgba32float": 16, "r32float": 4, "r8unorm": 1, "rg8unorm": 2 };
   /* Every RGBA8 and float render target, as it is now. */
   const dumpAll = (index) => {
     for (const [id, t] of ex.textures) {
@@ -426,8 +426,9 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
                   if (t.format === "rg11b10ufloat") { const v = d.getUint32(at, true); c = [small(v & 2047, 6), small((v >> 11) & 2047, 6), small(v >>> 22, 5)]; }
                   else if (t.format === "rgba16float") c = [0, 2, 4, 6].map((k) => half(d.getUint16(at + k, true)));
                   else if (t.format === "r32float") c = [d.getFloat32(at, true)];
+                  else if (t.format === "r16float") c = [half(d.getUint16(at, true))];
                   else if (t.format === "rgba32float") c = [0, 4, 8, 12].map((k) => d.getFloat32(at + k, true));
-                  else c = [0, 1, 2, 3].map((k) => d.getUint8(at + k) / 255);
+                  else c = Array.from({ length: texel }, (_, k) => d.getUint8(at + k) / 255);
                   c.forEach((v, k) => { if (Number.isNaN(v)) nan[k]++; else if (!Number.isFinite(v)) inf[k]++; else max[k] = Math.max(max[k], v); });
                 }
               buffer.destroy();

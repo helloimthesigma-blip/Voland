@@ -1502,6 +1502,51 @@ static void test_gpu_upload_keeps_bytes(Raster3d *r) {
         first, second, one);
 }
 
+/* GPU mode, save states: an R16_UNORM target (the GPU keeps it as
+ * RGBA16F) is listed with half-float texels and written back converted
+ * to the guest's 16 bits (Breath of the Wild's terrain heightmaps). */
+#define WRITEBACK_R16_OFFSET 0x80000u /* RT_BL + this: bytes no earlier test drew */
+#define R16_UNORM_FORMAT 0xEEu
+#define HALF_TEXEL_BYTES_TEST 8u
+#define HALF_ONE 0x3c00u
+#define HALF_HALF 0x3800u
+#define UNORM16_HALF 0x8000u /* 0.5 rounds to 32768 */
+#define UNORM16_ONE 0xffffu
+static void test_gpu_writeback_r16(Raster3d *r) {
+  g_rt_format = R16_UNORM_FORMAT;
+  g_gpu_rt_bl = true;
+  g_gpu_rt_offset = WRITEBACK_R16_OFFSET;
+  (void)gpu_draw_once(r, FRONT_CW_REG);
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+  g_rt_format = 0xD5;
+  const uint64_t at = RT_BL + WRITEBACK_R16_OFFSET;
+  static Raster3d_Writeback list[RASTER_GPU_SURFACES];
+  const uint32_t count = raster3d_writeback_list(r, list, RASTER_GPU_SURFACES);
+  uint32_t id = 0;
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++)
+    if (r->gpu_surfaces[i].in_use && r->gpu_surfaces[i].address == at && !r->gpu_surfaces[i].depth) id = r->gpu_surfaces[i].id;
+  bool listed = false;
+  for (uint32_t i = 0; i < count; i++) listed |= list[i].id == id && list[i].bytes_per_pixel == HALF_TEXEL_BYTES_TEST;
+  CHECK(id && listed, "an R16_UNORM target is listed with RGBA16F texels (id %u)", id);
+  static uint16_t halves[RT_SIZE * RT_SIZE * 4u];
+  for (uint32_t i = 0; i < RT_SIZE * RT_SIZE; i++) {
+    halves[4u * i] = (i & 1u) ? HALF_ONE : HALF_HALF;
+    halves[4u * i + 1u] = halves[4u * i + 2u] = 0u;
+    halves[4u * i + 3u] = HALF_ONE;
+  }
+  CHECK(!raster3d_writeback(r, &k_mem, id, (const uint8_t *)halves, sizeof(halves) / 2u), "a guest-sized R16 writeback is refused");
+  CHECK(raster3d_writeback(r, &k_mem, id, (const uint8_t *)halves, sizeof(halves)), "the R16 writeback is accepted");
+  bool same = true;
+  for (uint32_t y = 0; y < RT_SIZE && same; y++)
+    for (uint32_t x = 0; x < RT_SIZE && same; x++) {
+      uint16_t v;
+      memcpy(&v, g_gpu + (at - GPU_BASE) + block_linear_offset(x * 2u, y, RT_SIZE * 2u, 1), sizeof(v));
+      same = v == (((y * RT_SIZE + x) & 1u) ? UNORM16_ONE : UNORM16_HALF);
+    }
+  CHECK(same, "guest memory holds the R16 texels converted from half floats");
+}
+
 /* GPU mode, save states: a drawn target is listed for writeback, and its
  * texels handed back land in guest memory in the target's own layout
  * (block linear here); a size that does not fit is refused. */
@@ -3059,6 +3104,7 @@ int main(void) {
   test_gpu_reinterpret(&r);
   test_gpu_upload_keeps_bytes(&r);
   test_gpu_writeback(&r);
+  test_gpu_writeback_r16(&r);
   test_gpu_writeback_volume_slice(&r);
   test_gpu_read_back(&r);
   test_gpu_read_back_aliases(&r);

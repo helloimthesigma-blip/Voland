@@ -4450,6 +4450,50 @@ static bool gpu_surface_writes_back(const Raster3d_Gpu_Surface *s) {
   return direct && (uint64_t)s->width * s->height * s->bytes_per_pixel <= RASTER_MAX_SURFACE_BYTES;
 }
 
+/* Save states: a 16-bit normalized colour target the GPU keeps as RGBA16F
+ * (R16_UNORM and kin have no exact WebGPU twin) is read back as half
+ * floats and converted to the guest's channels. Breath of the Wild draws
+ * its terrain heightmaps into R16_UNORM targets once, as terrain streams
+ * in; a state without them loaded to a white screen (the sun shafts found
+ * no terrain above the Shrine of Resurrection). The GPU texels hold 11
+ * bits of each 16-bit value, so a loaded state keeps that precision. */
+#define HALF_TEXEL_BYTES 8u
+#define HALF_CHANNEL_BYTES 2u
+#define UNORM16_MAX 65535.0f
+#define SNORM16_MAX 32767.0f
+#define NORM16_BITS 16u
+static const Color_Format *writes_back_from_half(const Raster3d_Gpu_Surface *s) {
+  if (s->depth || !s->in_use || s->stale || !s->cpu_address || s->gpu_format != GPU_FMT_RGBA16_FLOAT) return NULL;
+  bool direct = false;
+  (void)gpu_color_format(s->format, &direct);
+  const Color_Format *f = direct ? NULL : color_format(s->format);
+  if (!f || (f->kind != KIND_UNORM && f->kind != KIND_SNORM)) return NULL;
+  for (uint32_t c = 0; c < f->count; c++)
+    if (f->bits[c] != NORM16_BITS) return NULL;
+  /* The converted texels go through the readback buffer. */
+  const uint64_t bytes = (uint64_t)s->width * s->height * f->bytes;
+  return bytes <= RASTER_READBACK_BYTES && bytes <= RASTER_MAX_SURFACE_BYTES ? f : NULL;
+}
+
+/* `pixels` RGBA16F texels into `out` in format `f` (16-bit normalized). */
+static void half_texels_to_norm16(const uint8_t *pixels, uint64_t count, const Color_Format *f, uint8_t *out) {
+  for (uint64_t i = 0; i < count; i++) {
+    for (uint32_t c = 0; c < f->count; c++) {
+      float v = 0.0f;
+      if (f->channel[c] != CH_PAD) {
+        uint16_t h;
+        memcpy(&h, pixels + i * HALF_TEXEL_BYTES + f->channel[c] * HALF_CHANNEL_BYTES, sizeof(h));
+        v = half_to_float(h);
+        if (v != v) v = 0.0f; /* NaN */
+      }
+      uint16_t q;
+      if (f->kind == KIND_UNORM) q = (uint16_t)lrintf((v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f) * UNORM16_MAX);
+      else q = (uint16_t)(int16_t)lrintf((v > -1.0f ? (v < 1.0f ? v : 1.0f) : -1.0f) * SNORM16_MAX);
+      memcpy(out + i * f->bytes + c * sizeof(q), &q, sizeof(q));
+    }
+  }
+}
+
 /* A save state cannot keep `s`'s GPU-only texels: logged, so a state
  * that loads wrong points at the target it left out. */
 #define WRITEBACK_SKIP_LOG_MAX 24u
@@ -4475,7 +4519,7 @@ uint32_t raster3d_writeback_list(const Raster3d *r, Raster3d_Writeback *out, uin
   static uint32_t slots[RASTER_GPU_SURFACES]; /* the CPU thread's, with the GPU thread drained */
   uint32_t count = 0, logged = 0;
   for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) {
-    if (!gpu_surface_writes_back(&r->gpu_surfaces[i])) {
+    if (!gpu_surface_writes_back(&r->gpu_surfaces[i]) && !writes_back_from_half(&r->gpu_surfaces[i])) {
       log_writeback_skip(&r->gpu_surfaces[i], &logged);
       continue;
     }
@@ -4493,7 +4537,9 @@ uint32_t raster3d_writeback_list(const Raster3d *r, Raster3d_Writeback *out, uin
   if (first) log_warn("[gpu] save state: %u of %u GPU surfaces left out (list of %u)", first, count, max);
   for (uint32_t i = first; i < count; i++) {
     const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[slots[i]];
-    out[i - first] = (Raster3d_Writeback){s->id, s->width, s->height, s->bytes_per_pixel};
+    /* A converted one is read back as the GPU keeps it (raster3d_writeback converts). */
+    const uint32_t bpp = gpu_surface_writes_back(s) ? s->bytes_per_pixel : HALF_TEXEL_BYTES;
+    out[i - first] = (Raster3d_Writeback){s->id, s->width, s->height, bpp};
   }
   return count - first;
 }
@@ -4519,8 +4565,14 @@ static bool write_surface_texels(Raster3d *r, const Gpu_Memory *mem, const Raste
 bool raster3d_writeback(Raster3d *r, const Gpu_Memory *mem, uint32_t id, const uint8_t *pixels, uint64_t bytes) {
   for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) {
     const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
-    if (s->id != id || !gpu_surface_writes_back(s)) continue;
-    return write_surface_texels(r, mem, s, pixels, bytes);
+    if (s->id != id) continue;
+    if (gpu_surface_writes_back(s)) return write_surface_texels(r, mem, s, pixels, bytes);
+    const Color_Format *f = writes_back_from_half(s);
+    const uint64_t count = (uint64_t)s->width * s->height;
+    if (!f || bytes != count * HALF_TEXEL_BYTES) return false;
+    uint8_t *converted = r->readback + GPU_READBACK_PIXELS;
+    half_texels_to_norm16(pixels, count, f, converted);
+    return write_surface_texels(r, mem, s, converted, count * f->bytes);
   }
   return false;
 }
@@ -4974,7 +5026,11 @@ static Raster3d_Gpu_Surface *gpu_surface_at(Raster3d *r, uint64_t address, uint3
     Raster3d_Gpu_Surface *s = &r->gpu_surfaces[at - 1u];
     if (s->in_use && s->address == address && (!width || s->width == width) && (!best || s->written > best->written)) best = s;
   }
-  for (uint32_t at = head; at && !best; at = r->gpu_surface_next[at - 1u]) { /* a GOB-padded target */
+  /* A GOB-padded target: of those too the one written last (Breath of the
+   * Wild draws its 16x12 and 4x3 exposure levels into 32-wide targets at
+   * one address; the first found was last frame's 4x3, so the 8x6 level
+   * averaged stale texels - after a state load, garbage: a white screen). */
+  for (uint32_t at = best ? 0u : head; at; at = r->gpu_surface_next[at - 1u]) {
     Raster3d_Gpu_Surface *s = &r->gpu_surfaces[at - 1u];
     if (s->in_use && s->address == address && surface_width_matches(s, width) && (!best || s->written > best->written)) best = s;
   }
