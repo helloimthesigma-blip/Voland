@@ -609,6 +609,16 @@ static void set_pred(Sm_Thread *t, uint32_t p, Sm_Mask m, Sm_Mask value) {
 
 static void set_mask(Sm_Mask *flag, Sm_Mask m, Sm_Mask value) { *flag = (Sm_Mask)((*flag & ~m) | (value & m)); }
 
+/* FSET / ISET with .CC (bit 47): the condition code from the result -
+ * zero and sign, no carry or overflow (wgsl.c set_cc_from_set). */
+#define SET_CC_BIT 47u
+static void set_cc_from_set(Sm_Thread *t, Sm_Mask m, Sm_Mask zero, Sm_Mask sign) {
+  set_mask(&t->cc_zero, m, zero);
+  set_mask(&t->cc_sign, m, sign);
+  set_mask(&t->cc_carry, m, 0);
+  set_mask(&t->cc_overflow, m, 0);
+}
+
 static uint32_t cbuf_read(const Sm_Env *env, uint32_t slot, uint32_t offset) {
   if (slot >= SM_CBUF_SLOTS || !env->cbuf[slot]) return 0;
   if ((uint64_t)offset + 4u > env->cbuf_size[slot]) return 0;
@@ -1623,11 +1633,15 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t cond = BITS(w, 48, 4), bop = BITS(w, 45, 2), aa = BIT(w, 54), na = BIT(w, 43), ab = BIT(w, 44),
                    nb = BIT(w, 53);
     const uint32_t yes = BIT(w, 52) ? u32f(1.0f) : 0xffffffffu;
+    Sm_Mask zero = 0, sign = 0;
     FOR_LANES(m) {
       const bool r = bool_op(bop, fcompare(cond, fmod_abs_neg(f32(a[l]), aa, na), fmod_abs_neg(f32(b[l]), ab, nb)),
                              LANE(pc, l) != 0);
       d[l] = r ? yes : 0u;
+      if (!r) zero |= (Sm_Mask)(1u << l);
+      if (r && (yes >> 31)) sign |= (Sm_Mask)(1u << l);
     }
+    if (BIT(w, SET_CC_BIT)) set_cc_from_set(t, m, zero, sign);
     return;
   }
   case SM_OP_FSETP: {
@@ -1932,7 +1946,14 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t cond = BITS(w, 49, 3), bop = BITS(w, 45, 2);
     const bool is_signed = BIT(w, 48) != 0;
     const uint32_t yes = BIT(w, 44) ? u32f(1.0f) : 0xffffffffu;
-    LANES_ASSIGN(m, d, bool_op(bop, icompare(cond, a[l], b[l], is_signed), LANE(pc, l) != 0) ? yes : 0u);
+    Sm_Mask zero = 0, sign = 0;
+    FOR_LANES(m) {
+      const bool r = bool_op(bop, icompare(cond, a[l], b[l], is_signed), LANE(pc, l) != 0);
+      d[l] = r ? yes : 0u;
+      if (!r) zero |= (Sm_Mask)(1u << l);
+      if (r && (yes >> 31)) sign |= (Sm_Mask)(1u << l);
+    }
+    if (BIT(w, SET_CC_BIT)) set_cc_from_set(t, m, zero, sign);
     return;
   }
   case SM_OP_ISETP: {

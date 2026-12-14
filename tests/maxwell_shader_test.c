@@ -748,6 +748,40 @@ static void test_conditional_exit(void) {
   CHECK(run() && g_thread.r[0][0] == 1u, "EXIT (T) ends the program");
 }
 
+/* FSET RZ.CC sets the condition code a following BRA CC.NEU tests:
+ * compilers emit it purely to feed the branch (Breath of the Wild's sky
+ * scattering LUT; without it the ground-hit path ran for rays looking
+ * up). r1 < 0 makes the FSET result non-zero (Z clear), so the branch
+ * skips the second MOV. */
+#define FSET_CC (1ull << 47)
+#define COND_LT 1u
+#define CC_NEU 13u
+static uint64_t FSET_R(uint32_t d, uint32_t a, uint32_t b, uint32_t cond) {
+  return op_top(0x5800) | GUARD | ((uint64_t)cond << 48) | (PT << 39) | rb(b) | ra(a) | rd(d);
+}
+
+static void test_fset_cc_branch(void) {
+  for (uint32_t pass = 0; pass < 2u; pass++) {
+    Builder b;
+    begin(&b, SM_STAGE_PIXEL);
+    emit(&b, MOV32I(0, 1));
+    emit(&b, FSET_R((uint32_t)RZ, 1, (uint32_t)RZ, COND_LT) | FSET_CC);
+    const uint32_t bra_at = next_index(&b);
+    emit(&b, 0); /* BRA CC.NEU done */
+    emit(&b, MOV32I(0, 2));
+    const uint32_t done_at = next_index(&b);
+    emit(&b, EXIT());
+    const uint64_t w = (BRA(offset_to(bra_at, done_at), (uint32_t)PT, false) & ~0x1full) | CC_NEU;
+    memcpy(b.bytes + SM_SPH_BYTES + 8u * bra_at, &w, 8);
+    load(&b);
+    sm_thread_reset(&g_thread, 1);
+    g_thread.r[1][0] = f_bits(pass ? -1.0f : 1.0f);
+    CHECK(run(), "FSET.CC program runs (pass %u)", pass);
+    CHECK(g_thread.r[0][0] == (pass ? 1u : 2u), "FSET.CC r1 %s 0: branch %s (r0=%u)", pass ? "<" : ">=",
+          pass ? "taken" : "not taken", g_thread.r[0][0]);
+  }
+}
+
 /* Half-precision pairs: each vector runs `insn` with R0 = a, R1 = b,
  * R2 = c, R3 = d (the destination, or HFMA2.32I's addend), c[2][0x10] =
  * cb, then checks R3 and, for HSETP2, P0/P1. Halves are written
@@ -925,6 +959,7 @@ int main(void) {
   test_global_load_sizes();
   test_derivatives();
   test_conditional_exit();
+  test_fset_cc_branch();
   test_half_precision();
   test_fmz();
   test_ffma_fused();

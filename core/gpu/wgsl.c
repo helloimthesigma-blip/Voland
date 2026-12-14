@@ -206,6 +206,16 @@ static void set_pred(Tr *t, uint32_t p, const char *value) {
   if (p < SM_PT) EMIT("p%u = %s; ", p, value);
 }
 
+/* FSET / ISET with .CC (bit 47) write the condition code from their
+ * result `r` (in scope): zero and sign, no carry or overflow. Compilers
+ * emit FSET RZ.CC purely to feed a following BRA CC test (Breath of the
+ * Wild's sky scattering LUT took its ground-hit path for rays looking up
+ * without it: a grey half sky). */
+#define SET_CC_BIT 47u
+static void set_cc_from_set(Tr *t, uint64_t w) {
+  if (BIT(w, SET_CC_BIT)) EMIT("ccz = r == 0u; ccs = (r >> 31u) != 0u; ccc = false; cco = false; ");
+}
+
 /* Condition-code test for control instructions (maxwell_shader.c cc_test). */
 static Ex cc_test(uint32_t cond) {
   switch (cond) {
@@ -1557,9 +1567,10 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
   case SM_OP_FSET: {
     const Ex a = fmod_an(fl(reg(t, REG_A(w))), BIT(w, 54), BIT(w, 43));
     const Ex b = fmod_an(fl(op_b(t, in)), BIT(w, 44), BIT(w, 53));
-    EMIT("%s = select(0u, 0x%xu, bop(%uu, fcmp(%uu, %s, %s), %s)); ", reg_dst(t, REG_D(w)).s,
-         BIT(w, 52) ? F32_ONE : 0xffffffffu, BITS(w, 45, 2), BITS(w, 48, 4), a.s, b.s,
-         pred(BITS(w, 39, 3), BIT(w, 42)).s);
+    EMIT("{ let r = select(0u, 0x%xu, bop(%uu, fcmp(%uu, %s, %s), %s)); %s = r; ", BIT(w, 52) ? F32_ONE : 0xffffffffu,
+         BITS(w, 45, 2), BITS(w, 48, 4), a.s, b.s, pred(BITS(w, 39, 3), BIT(w, 42)).s, reg_dst(t, REG_D(w)).s);
+    set_cc_from_set(t, w);
+    EMIT("} ");
     return;
   }
   case SM_OP_FSETP: {
@@ -1720,9 +1731,11 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
     return;
   }
   case SM_OP_ISET: {
-    EMIT("%s = select(0u, 0x%xu, bop(%uu, icmp(%uu, %s, %s, %s), %s)); ", reg_dst(t, REG_D(w)).s,
-         BIT(w, 44) ? F32_ONE : 0xffffffffu, BITS(w, 45, 2), BITS(w, 49, 3), reg(t, REG_A(w)).s, op_b(t, in).s,
-         BIT(w, 48) ? "true" : "false", pred(BITS(w, 39, 3), BIT(w, 42)).s);
+    EMIT("{ let r = select(0u, 0x%xu, bop(%uu, icmp(%uu, %s, %s, %s), %s)); %s = r; ", BIT(w, 44) ? F32_ONE : 0xffffffffu,
+         BITS(w, 45, 2), BITS(w, 49, 3), reg(t, REG_A(w)).s, op_b(t, in).s, BIT(w, 48) ? "true" : "false",
+         pred(BITS(w, 39, 3), BIT(w, 42)).s, reg_dst(t, REG_D(w)).s);
+    set_cc_from_set(t, w);
+    EMIT("} ");
     return;
   }
   case SM_OP_ISETP: {
