@@ -3192,10 +3192,10 @@ static void test_gpu_compute(Raster3d *r) {
 }
 
 /* GPU mode: a compute program run on the CPU that samples a GPU render
- * target reads it back first - from its second run, once the first has
- * shown which targets it samples - and sees what the GPU drew, not the
- * guest copy nor its own cached texture of it. (Tears of the Kingdom's
- * splash particles collide this way with a heightfield drawn each frame.)
+ * target reads it back first - its first run too - and sees what the GPU
+ * drew, not the guest copy nor its own cached texture of it. (Tears of the
+ * Kingdom's splash particles collide this way with a heightfield drawn
+ * each frame, Breath of the Wild's with its terrain heights.)
  * The consumer answers with readback_consumer's pattern: texel (x, y) is
  * bytes x, y, 0x5a, 0x70 + the readback's number. */
 #define CS_TEX_OUT (GPU_CS_OUT + 0x100u)
@@ -3252,7 +3252,13 @@ static void test_gpu_compute_reads_back(Raster3d *r) {
   raster3d_set_gpu(r, &stream);
   g_readbacks = 0;
   raster3d_begin_submission(r);
-  raster3d_compute(r, &launch, cregs, &k_mem); /* the first run learns the target */
+  memset(g_gpu + (target - GPU_BASE), 0, RT_SIZE * RT_SIZE * 4u); /* the guest copy says nothing */
+  raster3d_compute(r, &launch, cregs, &k_mem);
+  float out[2];
+  memcpy(out, g_gpu + (CS_TEX_OUT - GPU_BASE), sizeof(out));
+  CHECK(g_readbacks == 1u, "the first CPU run reads the target back (%u readbacks)", g_readbacks);
+  CHECK((uint32_t)(out[0] * UNORM8_MAX + 0.5f) == CS_TEX_X && (uint32_t)(out[1] * UNORM8_MAX + 0.5f) == 0x70u,
+        "and samples what the GPU drew (red %.4f, alpha %.4f)", (double)out[0], (double)out[1]);
   raster3d_set_gpu(r, NULL);
   (void)gpu_draw_once(r, FRONT_CW_REG); /* drawn again on the GPU */
   memset(g_gpu + (target - GPU_BASE), 0, RT_SIZE * RT_SIZE * 4u); /* the guest copy says nothing */
@@ -3262,7 +3268,6 @@ static void test_gpu_compute_reads_back(Raster3d *r) {
   const uint32_t readbacks_before = g_readbacks;
   raster3d_begin_submission(r);
   raster3d_compute(r, &launch, cregs, &k_mem);
-  float out[2];
   memcpy(out, g_gpu + (CS_TEX_OUT - GPU_BASE), sizeof(out));
   const uint32_t number = g_readbacks - 1u;
   CHECK(g_readbacks == readbacks_before + 1u, "the second CPU run reads the target back (%u readbacks)", g_readbacks - readbacks_before);

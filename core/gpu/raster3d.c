@@ -1939,6 +1939,23 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
   return t;
 }
 
+/* A compute program running on the CPU is about to sample the texture
+ * `tic`: render targets over it, drawn since they were last read back, are
+ * read back now. compute_read_back_targets covers those its last run
+ * sampled; this one covers its first run, and any target it did not sample
+ * before. (Breath of the Wild's particles collide with the terrain heights
+ * the GPU drew: their first dispatches saw stale bytes.) */
+static void compute_read_back_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t tic[8]) {
+  if (!r->gpu) return;
+  Tex_Header h;
+  tex_header_parse(tic, &h);
+  const uint64_t bytes = tex_read_bytes(&h);
+  if (!bytes) return;
+  const uint64_t before = r->gpu_stats.readbacks;
+  raster3d_gpu_read_back(r, mem, h.address, bytes);
+  if (r->gpu_stats.readbacks != before) textures_invalidate(r, h.address, bytes);
+}
+
 /* Finds `handle`'s texture and sampler; caches it in `res`. A full cache
  * still resolves (uncached). */
 static bool resolve_texture(Tex_Resolver *res, uint32_t handle, Raster3d_Texture **tex, Tex_Sampler *sampler) {
@@ -1962,8 +1979,10 @@ static bool resolve_texture(Tex_Resolver *res, uint32_t handle, Raster3d_Texture
   s.mag_filter = 1;
   /* The texture pool and guest reads are shared with the other bands. */
   workers_lock(&ctx->r->workers);
-  if (tic_pool && ctx->mem->read(ctx->mem->user, tic_pool + (uint64_t)tic_index * TEX_HEADER_BYTES, tic, sizeof(tic)))
+  if (tic_pool && ctx->mem->read(ctx->mem->user, tic_pool + (uint64_t)tic_index * TEX_HEADER_BYTES, tic, sizeof(tic))) {
+    if (g_cpu_compute_hash) compute_read_back_texture(ctx->r, ctx->mem, tic);
     t = texture_load(ctx->r, tic, ctx->mem, true);
+  }
   if (tsc_pool && ctx->mem->read(ctx->mem->user, tsc_pool + (uint64_t)tsc_index * TEX_SAMPLER_BYTES, tsc, sizeof(tsc)))
     tex_sampler_parse(tsc, &s);
   workers_unlock(&ctx->r->workers);
