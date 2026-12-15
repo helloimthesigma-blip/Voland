@@ -5,6 +5,8 @@
  * targets. Checks clears, coverage (top-left fill, scissor), alpha
  * blending, texture sampling and the write-back to guest memory.
  */
+#define _POSIX_C_SOURCE 200809L /* setenv under -std=c11 */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

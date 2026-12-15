@@ -5,6 +5,8 @@
  * Request layouts are libnx's (its services and display sources), restated.
  */
 #define CHECK_NAME "services_test"
+#define _POSIX_C_SOURCE 200809L /* nanosleep under -std=c11 */
+
 #include "check.h"
 
 #include "audio/audio_ring.h"

@@ -20,6 +20,13 @@ const GUARD = pathToFileURL(join(HERE, "run-guard.mjs")).href;
 const SENTINEL = join(HERE, "gpu-sentinel.sh");
 const TAG = `voland-runguard-selftest-${process.pid}`;
 
+/* The sentinel follows the macOS kernel log, and the guard asks for it on
+ * macOS only: elsewhere there is nothing to check. */
+if (process.platform !== "darwin") {
+  console.log("skipped: the GPU sentinel and run guard are for macOS");
+  process.exit(0);
+}
+
 /* This machine's own sentinel, once tripped by a real GPU fault, stops
  * every test browser until a person clears the trip - this test's too, at
  * a random point. Its checks mean nothing there, so it says so and skips. */
