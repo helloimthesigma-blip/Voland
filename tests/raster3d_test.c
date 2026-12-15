@@ -1145,6 +1145,7 @@ static void test_worker_count_invariance(Raster3d *r) {
 static const uint32_t g_strip_restart_ids[STRIP_RESTART_IDS] = {0, 1, 2, 3, RESTART_TEST_INDEX, 2, 3, 4, 5};
 static const uint32_t g_strip_restart_list[STRIP_RESTART_LIST] = {0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5};
 #define TOPOLOGY_POINTS_TEST 0u
+#define REG_BLEND_ENABLE_TEST 0x4d8u /* raster3d.c REG_BLEND_ENABLE, one word per target */
 #define REG_POINT_SIZE_TEST 0x546u /* raster3d.c REG_POINT_SIZE (f32) */
 
 static _Alignas(64) uint8_t g_stream_header[GPU_STREAM_HEADER_BYTES]; /* atomics: an unaligned header faults on ARM64 */
@@ -1330,6 +1331,7 @@ static Seen_Draw gpu_draw_once(Raster3d *r, uint32_t front_face_reg) {
 }
 static bool g_gpu_textured; /* gpu_draw_topology: the texturing pixel program */
 static bool g_unexported_rt0; /* gpu_draw_topology: RT0 bound but in no output of the pixel program (g_ps_override's) */
+static bool g_unexported_blend; /* ... with blending on for RT0 and RT1 (a G-buffer decal) */
 static bool g_bc1_texture;  /* ... sampling texture_state_bc1's texture */
 static uint32_t g_ps_override; /* gpu_draw_topology: this pixel program instead (0: none) */
 static bool g_draw_twice;      /* gpu_draw_topology: the same draw again */
@@ -1372,6 +1374,7 @@ static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_
     g_regs[0x487] = 2u | (0u << 4) | (1u << 7); /* CT_SELECT: RT0, RT1 */
     g_regs[0x681] = 0x1111;
     g_regs[0x3eb] = 1; /* CT_MRT_ENABLE */
+    if (g_unexported_blend) g_regs[REG_BLEND_ENABLE_TEST] = g_regs[REG_BLEND_ENABLE_TEST + 1u] = 1;
   }
   if (g_bc1_texture) texture_state_bc1();
   g_regs[REG_BASE_INSTANCE_TEST] = g_base_instance;
@@ -2013,6 +2016,15 @@ static void test_gpu_unexported_target(Raster3d *r) {
   CHECK(seen.count == 1 && seen.last.target_count == 2u, "unexported: drawn (%u targets)", seen.last.target_count);
   CHECK(seen.last.targets[0].id != 0u && seen.last.targets[0].write_mask == 0xfu && seen.last.targets[1].id != 0u,
         "unexported: RT0 still written (id %u, mask %x)", seen.last.targets[0].id, seen.last.targets[0].write_mask);
+  /* Breath of the Wild's tint on food in a lit cooking pot: a blended decal
+   * over albedo and material id that outputs only the albedo. The id stays. */
+  g_unexported_blend = true;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.count == 1 && seen.last.targets[0].id == 0u && seen.last.targets[0].write_mask == 0u,
+        "unexported + blended: RT0 kept (id %u, mask %x)", seen.last.targets[0].id, seen.last.targets[0].write_mask);
+  CHECK(seen.last.targets[1].id != 0u && seen.last.targets[1].write_mask != 0u && seen.last.targets[1].blend == 1u,
+        "unexported + blended: RT1 blended (blend %u)", seen.last.targets[1].blend);
+  g_unexported_blend = false;
   g_gpu_textured = true;
   g_tic_rt_bl_width = RT_SIZE; /* the draw samples RT0's target */
   g_ps_override = PS_RT1_TEX_OFFSET;

@@ -2790,7 +2790,11 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs) {
      * NaN on characters, the whole picture over-bright. */
     const uint32_t src = rs->mrt ? i : 0u;
     if (ctx->ps && !((ctx->ps->header.omap_target >> (4u * src)) & 0xfu)) {
-      t->unexported_mask = t->write_mask;
+      /* A blended overlay leaves it alone: Breath of the Wild tints food in
+       * a lit cooking pot with a decal over two G-buffer targets that only
+       * outputs the albedo. Writing the other, the material id, left the
+       * food out of every lighting pass: pitch black. */
+      t->unexported_mask = (regs[REG_BLEND_ENABLE + i] & 1u) ? 0u : t->write_mask;
       t->write_mask = 0;
     }
     if (!t->write_mask) continue;
