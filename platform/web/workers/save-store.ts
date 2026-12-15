@@ -114,10 +114,32 @@ export function writeTar(files: ReadonlyMap<string, Uint8Array>): Uint8Array {
   return out;
 }
 
-/** The regular files in a tar (name -> bytes); unreadable entries are skipped. Pure. */
+/** The "path" of a pax extended header ("<length> key=value\n" records), or null. Pure. */
+function paxPath(records: Uint8Array): string | null {
+  let path: string | null = null;
+  let at = 0;
+  while (at < records.byteLength) {
+    const space = records.indexOf(0x20, at);
+    if (space < 0) break;
+    const length = Number.parseInt(new TextDecoder().decode(records.subarray(at, space)), 10);
+    if (!(length > space - at) || at + length > records.byteLength) break;
+    const record = new TextDecoder().decode(records.subarray(space + 1, at + length - 1));
+    if (record.startsWith("path=")) path = record.slice("path=".length);
+    at += length;
+  }
+  return path;
+}
+
+/**
+ * The regular files in a tar (name -> bytes); unreadable entries are
+ * skipped. A save's path is longer than 100 bytes, so an export unpacked
+ * and packed again carries it in a record of its own before the file: GNU
+ * tar's type L, or a pax header (type x; bsdtar, Python). Pure.
+ */
 export function readTar(tar: Uint8Array): ReadonlyMap<string, Uint8Array> {
   const files = new Map<string, Uint8Array>();
   let at = 0;
+  let longName: string | null = null; /* the next file's, from a record before it */
   while (at + TAR_BLOCK <= tar.byteLength) {
     const header = tar.subarray(at, at + TAR_BLOCK);
     if (header.every((b) => b === 0)) break;
@@ -132,7 +154,15 @@ export function readTar(tar: Uint8Array): ReadonlyMap<string, Uint8Array> {
     const size = Number.parseInt(field(TAR_SIZE_OFFSET, TAR_SIZE_BYTES).trim() || "0", 8);
     const type = String.fromCharCode(header[TAR_TYPE_OFFSET] ?? 0);
     if (!Number.isFinite(size) || size < 0 || at + TAR_BLOCK + size > tar.byteLength) break;
-    if ((type === "0" || type === "\0") && name) files.set(name, tar.slice(at + TAR_BLOCK, at + TAR_BLOCK + size));
+    const data = tar.subarray(at + TAR_BLOCK, at + TAR_BLOCK + size);
+    if (type === "L") {
+      longName = new TextDecoder().decode(data).replace(/\0+$/, "");
+    } else if (type === "x") {
+      longName = paxPath(data) ?? longName;
+    } else {
+      if ((type === "0" || type === "\0") && (longName ?? name)) files.set(longName ?? name, data.slice());
+      longName = null;
+    }
     at += TAR_BLOCK + Math.ceil(size / TAR_BLOCK) * TAR_BLOCK;
   }
   return files;

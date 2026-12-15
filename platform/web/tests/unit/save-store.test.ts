@@ -36,3 +36,34 @@ test("tar round trip, with long names and odd sizes", () => {
   const cut = readTar(tar.slice(0, 700));
   assert.equal(cut.size, 0);
 });
+
+/** A tar of one record of `type` holding `record`, then a file whose own header carries only a short name. */
+function tarWithNameRecord(type: string, record: Uint8Array, data: Uint8Array): Uint8Array {
+  const TYPE_OFFSET = 156;
+  const END_OF_ARCHIVE = 1024;
+  const first = writeTar(new Map([["record", record]]));
+  first[TYPE_OFFSET] = type.charCodeAt(0);
+  const second = writeTar(new Map([["cut-short", data]]));
+  const head = first.subarray(0, first.byteLength - END_OF_ARCHIVE);
+  const out = new Uint8Array(head.byteLength + second.byteLength);
+  out.set(head);
+  out.set(second, head.byteLength);
+  return out;
+}
+
+test("an export packed again by another tar keeps its long names (GNU L, pax x)", () => {
+  const entry = tarNameOfSave(NAME);
+  const data = Uint8Array.of(1, 2, 3);
+  const text = new TextEncoder();
+  const path = ` path=${entry}\n`;
+  let length = path.length; /* a pax record counts its own digits */
+  while (String(length).length + path.length !== length) length = String(length).length + path.length;
+  const gnu = readTar(tarWithNameRecord("L", text.encode(`${entry}\0`), data));
+  const pax = readTar(tarWithNameRecord("x", text.encode(`20 atime=1234567890\n${length}${path}`), data));
+  for (const back of [gnu, pax]) {
+    assert.deepEqual([...back.keys()], [entry]);
+    assert.deepEqual([...(back.get(entry) ?? [])], [...data]);
+  }
+  /* A damaged pax record falls back to the header's name. */
+  assert.deepEqual([...readTar(tarWithNameRecord("x", text.encode("9999 path=x\n"), data)).keys()], ["cut-short"]);
+});

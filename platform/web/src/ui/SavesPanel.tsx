@@ -293,7 +293,9 @@ function SavesPanel(props: { readonly shown: () => boolean }) {
     event.currentTarget.value = "";
     if (!file) return;
     const result = await importSaves(file);
-    setNote(result.rejected
+    setNote(result.imported === 0 && !result.rejected
+      ? "No saves in this file. Pick a .tar downloaded here."
+      : result.rejected
       ? `Imported ${result.imported}; ${result.rejected} could not be used (damaged, or the running game has them open - load the game again).`
       : `Imported ${result.imported} save${result.imported === 1 ? "" : "s"}.`);
     await refresh();
