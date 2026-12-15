@@ -759,7 +759,7 @@ static void gpfifo_run(void *user, const void *payload, uint32_t bytes) {
                                                                              (size_t)call.count * 8u)
                                          : NULL);
   t_submit_promised = false;
-  if (call.last && s->renderer) raster3d_submission_end(s->renderer, &memory);
+  if (call.last && s->renderer) raster3d_fence(s->renderer, &memory);
   /* Whatever the commands did, the promise is kept. */
   if (call.promised && call.last) syncpoint_complete(&s->syncpoints, call.syncpoint, call.fence);
 }

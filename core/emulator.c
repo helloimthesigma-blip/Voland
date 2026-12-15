@@ -2505,6 +2505,7 @@ Error emulator_savestate_finish_restore(Emulator* emulator, bool applied) {
   memcpy(&emulator->gpu_stream, &before->gpu_stream, sizeof(Gpu_Stream));
   emulator->gpu_stream_ready = before->gpu_stream_ready;
   emulator->gpu_thread = before->gpu_thread; /* the running host thread, not the saving session's */
+  emulator->vi.last_frame_calls = gpu_thread_queued(&emulator->gpu_thread); /* its calls, for the same reason */
   /* Diagnostics count this session's stream and renderer. */
   emulator->stream_report_frames = emulator->vi.frames_presented + EMULATOR_STREAM_REPORT_FRAMES; /* vi is the state's */
   memcpy(emulator->stream_type_reported, before->stream_type_reported, sizeof(emulator->stream_type_reported));

@@ -452,16 +452,19 @@ reads the texel. With zeros there neither rune ever took hold of
 anything. Three things make it work:
 
 - every colour target whose texels take at most 1 KiB
-  (`SMALL_TARGET_BYTES`) is asked for at the end of the submission that
-  drew it, before its fence is reached, with `GPU_READBACK_LATER`: the
+  (`SMALL_TARGET_BYTES`) is asked for before the next fence the guest can
+  see (semaphore release, syncpoint increment, end of submission), with
+  `GPU_READBACK_LATER`: the
   consumer copies the texture where the record stands, carries on, and
   answers once the copy is mapped - the texels at `dest + 8`, the
   sequence at `dest + 4`, the status at `dest` last (the header's signal
   is not used; `dest` is notified). The producer writes what has arrived
-  into guest memory at each draw and at each submission's end, oldest
-  first, usually a frame after the drawing. An answer a frame old
-  (`SMALL_TARGET_LAG`, `VOLAND_SMALL_LAG`) is waited for, so a title that
-  reads a frame's texels once the next frame is done finds them there.
+  into guest memory, oldest first. For a pitch-linear target, which a
+  title lays out in plain rows for its CPU to read, it waits at that fence;
+  for a tiled one (the last levels of mip chains and blooms) only once the
+  answer is a frame old (`SMALL_TARGET_LAG`, `VOLAND_SMALL_LAG`). Waiting
+  for every one cost Super Mario Odyssey, whose small targets are nearly
+  all tiled, 15% of its frame rate.
   The guest bytes are hashed when the target is bound, and again when the
   texels are asked for and when they arrive: bytes that changed belong to
   someone else by then (reused memory) and are left alone.
@@ -471,7 +474,13 @@ anything. Three things make it work:
   and offsets of eight kinds of water) from a texture one texel a frame
   through one small target. Asking a frame late, and only once per target
   until its answer came, gave most of the table the texel before: the
-  Great Plateau's ponds were solid white;
+  Great Plateau's ponds were solid white. It checks no fence for these
+  texels but reads each two frames after drawing it, so for a title with
+  pitch-linear small targets QueueBuffer waits until the GPU thread
+  has finished the frame before (`wait_for_last_frame`, vi.c;
+  `VOLAND_SMALL_FRAMES=0` turns that off). Without it the async GPU could
+  trail by more, and 9 to 33 of the table's 56 entries were wrong, boot
+  after boot;
 - RGBA16_UNORM targets are `rgba16unorm` textures (`GPU_FMT_RGBA16_UNORM`,
   after the ASTC formats) on a device with WebGPU's
   `texture-formats-tier1`, reported as `GPU_DEVICE_NORM16`. As

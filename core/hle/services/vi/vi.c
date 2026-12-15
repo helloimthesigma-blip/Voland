@@ -12,6 +12,8 @@
 #include "hle/kernel/scheduler.h"
 #include "hle/services/service_util.h"
 
+#include <stdlib.h>
+
 /* IGraphicBufferProducer transaction codes. */
 enum {
   BQ_REQUEST_BUFFER = 1,
@@ -496,6 +498,19 @@ static void frame_end_run(void *user, const void *payload, uint32_t bytes) {
   raster3d_set_skip(call.renderer, call.skip_next);
 }
 
+/* A title that reads small render targets where they lie (raster3d.c,
+ * "small targets written back") counts on frame pacing, not on a fence, to
+ * know they are drawn: Breath of the Wild reads a texel two frames after
+ * drawing it. On the console a frame queued means the one before is done;
+ * the async GPU may trail further, so such a title waits here for that. */
+static void wait_for_last_frame(Vi_State *s, Gpu_Thread *gpu_thread) {
+  static int32_t off = -1;
+  if (off < 0) off = getenv("VOLAND_SMALL_FRAMES") && getenv("VOLAND_SMALL_FRAMES")[0] == '0';
+  const uint32_t queued = gpu_thread_queued(gpu_thread);
+  if (!off && raster3d_small_targets_read(s->nvdrv->renderer)) gpu_thread_wait_until(gpu_thread, s->last_frame_calls);
+  s->last_frame_calls = queued;
+}
+
 static void frame_skip_on_queue(Vi_State *s, HLE_Context *c, Vi_Slot *slot) {
   Raster3d *renderer = s->nvdrv ? s->nvdrv->renderer : NULL;
   uint64_t base = 0, nvmap_size = 0;
@@ -523,6 +538,7 @@ static void frame_skip_on_queue(Vi_State *s, HLE_Context *c, Vi_Slot *slot) {
   Gpu_Thread *gpu_thread = s->nvdrv->gpu_thread;
   if (gpu_thread_async(gpu_thread)) {
     gpu_thread_call(gpu_thread, frame_end_run, NULL, &call, sizeof(call));
+    wait_for_last_frame(s, gpu_thread);
     return;
   }
   scheduler_gpu_lock(c->scheduler);

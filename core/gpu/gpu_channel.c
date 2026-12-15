@@ -270,6 +270,12 @@ static void remap_line(const Gpu_Channel *ch, const uint8_t *in, uint8_t *out, u
   }
 }
 
+/* Before a fence the CPU can see is released: what the CPU may read once
+ * it is, the small render targets drawn so far, goes to guest memory. */
+static void fence_release(const Gpu_Memory *mem) {
+  if (mem->renderer) raster3d_fence(mem->renderer, mem);
+}
+
 /* A semaphore release that could not be written: the guest waiting on it
  * would spin forever, so it is worth a line (the first few). */
 #define SEMAPHORE_FAULTS_LOGGED 8u
@@ -289,6 +295,7 @@ static void dma_semaphore(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t launc
   uint8_t release[SEMAPHORE_FOUR_WORD_BYTES];
   memset(release, 0, sizeof(release)); /* payload, reserved, timestamp 0 */
   memcpy(release, &ch->dma[DMA_SEMAPHORE_PAYLOAD], 4);
+  fence_release(mem);
   if (!mem->write(mem->user, va, release, type == LAUNCH_SEMAPHORE_ONE_WORD ? 4u : sizeof(release)))
     semaphore_fault(ch, "DMA", va, ch->dma[DMA_SEMAPHORE_PAYLOAD]);
 }
@@ -664,12 +671,16 @@ static void host_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t subchan
       uint8_t release[SEMAPHORE_FOUR_WORD_BYTES];
       memset(release, 0, sizeof(release));
       memcpy(release, &ch->host[HOST_SEMAPHORE_PAYLOAD], 4);
+      fence_release(mem);
       if (!mem->write(mem->user, va, release, (data & SEMAPHORE_RELEASE_4BYTE) ? 4u : sizeof(release)))
         semaphore_fault(ch, "host", va, ch->host[HOST_SEMAPHORE_PAYLOAD]);
     }
     break; /* acquires are satisfied: work completes in order */
   case HOST_SYNCPOINT_OP:
-    if ((data & SYNCPOINT_OP_INCREMENT) && mem->syncpoint_increment) mem->syncpoint_increment(mem->user, SYNCPOINT_ID(data));
+    if ((data & SYNCPOINT_OP_INCREMENT) && mem->syncpoint_increment) {
+      fence_release(mem);
+      mem->syncpoint_increment(mem->user, SYNCPOINT_ID(data));
+    }
     break;
   default:
     break;
@@ -711,7 +722,10 @@ static void report_semaphore(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t op
   const uint64_t va = addr40(ch->engine3d[M3D_REPORT_SEMAPHORE_A], ch->engine3d[M3D_REPORT_SEMAPHORE_B]);
   uint8_t release[SEMAPHORE_FOUR_WORD_BYTES];
   memset(release, 0, sizeof(release));
-  if (op == M3D_REPORT_RELEASE) memcpy(release, &ch->engine3d[M3D_REPORT_SEMAPHORE_C], 4);
+  if (op == M3D_REPORT_RELEASE) {
+    memcpy(release, &ch->engine3d[M3D_REPORT_SEMAPHORE_C], 4);
+    fence_release(mem);
+  }
   if (op == M3D_REPORT_COUNTER) {
     const uint32_t type = M3D_REPORT_TYPE(operation);
     if (type == M3D_REPORT_ZPASS_PIXEL_CNT || type == M3D_REPORT_ZPASS_PIXEL_CNT64) {
@@ -1144,7 +1158,10 @@ static void engine3d_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t met
   ch->engine3d[method] = data;
   if (draw_method(ch, mem, method, data)) return;
   if (method == M3D_SYNCPT_ACTION) {
-    if ((data & M3D_SYNCPT_INCREMENT) && mem->syncpoint_increment) mem->syncpoint_increment(mem->user, M3D_SYNCPT_ID(data));
+    if ((data & M3D_SYNCPT_INCREMENT) && mem->syncpoint_increment) {
+      fence_release(mem);
+      mem->syncpoint_increment(mem->user, M3D_SYNCPT_ID(data));
+    }
   } else if (method == M3D_REPORT_SEMAPHORE_D) {
     report_semaphore(ch, mem, data);
   } else {

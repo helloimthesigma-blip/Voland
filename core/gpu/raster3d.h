@@ -245,6 +245,7 @@ typedef struct Raster3d_Small_Readback {
   int32_t sequence;
   uint32_t epoch;      /* texture_epoch when asked */
   uint64_t guest_hash; /* its guest bytes when asked: changed since, the answer is dropped */
+  bool linear;         /* a pitch-linear target: waited for at its fence */
 } Raster3d_Small_Readback;
 #define RASTER_SMALL_READBACKS 64u /* a power of two. Breath of the Wild asks for ~14 a frame; each takes a frame or two */
 
@@ -346,6 +347,8 @@ typedef struct Raster3d {
   uint8_t *small_texels;     /* RASTER_SMALL_READBACKS answers of GPU_READBACK_LATER */
   Raster3d_Small_Readback small[RASTER_SMALL_READBACKS];
   uint32_t small_head, small_tail; /* the asked ones: small[head..tail), wrapping */
+  uint32_t small_linear;           /* how many of them are pitch linear */
+  bool small_linear_read;          /* one ever was (raster3d_small_targets_read) */
   bool small_due;            /* a small target was bound since the last small_targets_send */
   Raster3d_Program *programs; /* RASTER_PROGRAMS */
   uint16_t program_index[RASTER_PROGRAM_INDEX];
@@ -552,10 +555,14 @@ bool raster3d_writeback(Raster3d *r, const struct Gpu_Memory *mem, uint32_t id, 
 void raster3d_gpu_read_back(Raster3d *r, const struct Gpu_Memory *mem, uint64_t address, uint64_t bytes);
 
 /* GPU mode, after a submission's commands and before its fence is
- * reached: asks for the texels of the small colour targets it drew and
- * writes the answers that are there into guest memory (raster3d.c, "small
- * targets written back"). */
-void raster3d_submission_end(Raster3d *r, const struct Gpu_Memory *mem);
+ * reached: asks for the texels of the small colour targets it drew, waits
+ * for those of pitch-linear ones and writes the answers that are there
+ * into guest memory (raster3d.c, "small targets written back"). */
+void raster3d_fence(Raster3d *r, const struct Gpu_Memory *mem);
+
+/* Whether this title has small targets its CPU reads where they lie:
+ * pitch-linear ones have been written back (any thread). */
+bool raster3d_small_targets_read(const Raster3d *r);
 
 /* Writes every dirty render target back to guest memory (GPU mode:
  * publishes the stream). */

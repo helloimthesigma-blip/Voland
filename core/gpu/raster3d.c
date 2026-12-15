@@ -3925,6 +3925,8 @@ static bool g_stale_reads;
 static void small_targets_reset(Raster3d *r) { /* the answers went to another stream */
   memset(r->small, 0, sizeof(r->small));
   r->small_head = r->small_tail = 0;
+  r->small_linear = 0;
+  __atomic_store_n(&r->small_linear_read, false, __ATOMIC_RELAXED);
   r->small_due = false;
 }
 
@@ -4682,19 +4684,25 @@ void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address
  * channels, shrinks that buffer to one texel, and its Magnesis and Stasis
  * take the object under the reticle from it - with zeros there neither
  * rune ever grabbed anything. So every colour target of at most
- * SMALL_TARGET_BYTES is copied into guest memory at the end of the
- * submission that drew it, and written when the answer is there.
+ * SMALL_TARGET_BYTES is copied into guest memory before the next fence
+ * the guest can see is released (raster3d_fence).
  *
  * The answers are a queue, oldest first, several per target: the same game
  * reads its water table (tint and depth scales of each kind of water) out
  * of a texture one texel a frame through one such target, and an answer
- * left out or late shifted the table - the plateau's ponds were white. An
- * answer older than SMALL_TARGET_LAG frames is waited for
- * (VOLAND_SMALL_LAG).
+ * left out or late shifted the table - the plateau's ponds were white.
+ * A target in plain rows (pitch linear) is laid out for the CPU to read:
+ * its answer is waited for at its own fence. The game checks no fence for
+ * the table's texels, it counts frames, so vi.c also keeps the GPU within
+ * a frame of a title with such targets (wait_for_last_frame). Tiled ones
+ * are mostly the last levels of a mip chain or of a bloom, which no CPU
+ * reads; waiting for Super Mario Odyssey's, about a hundred beside two in
+ * rows, cost it 15% of its frame rate, so they are waited for once
+ * SMALL_TARGET_LAG frames old (VOLAND_SMALL_LAG).
  *
  * Guest bytes that changed since the target was bound are someone else's
  * by then, and keep what they hold. VOLAND_SMALL_READBACK=0 turns it off. */
-#define SMALL_TARGET_LAG 1u
+#define SMALL_TARGET_LAG 1u /* frames, tiled targets */
 #define SMALL_TARGET_MAX_WAITS 64u /* of the consumer's signal, then the answer is given up */
 #define SMALL_TARGET_LOG_LIMIT 24u
 _Static_assert(SMALL_TARGET_STRIDE % 64u == 0u, "small target slots are cache-line aligned");
@@ -4772,8 +4780,9 @@ static void small_targets_send(Raster3d *r, const Gpu_Memory *mem) {
     memset(dest, 0, GPU_READBACK_PIXELS);
     gpu_stream_write(r->gpu, GPU_REC_READBACK, &rec, sizeof(rec));
     r->small[r->small_tail % RASTER_SMALL_READBACKS] =
-        (Raster3d_Small_Readback){i, s->id, s->written, rec.sequence, r->texture_epoch, hash};
+        (Raster3d_Small_Readback){i, s->id, s->written, rec.sequence, r->texture_epoch, hash, !s->block_linear};
     r->small_tail++;
+    if (!s->block_linear) r->small_linear++;
     r->gpu_stats.small_asked++;
     asked = true;
     if (logged < SMALL_TARGET_LOG_LIMIT) {
@@ -4810,8 +4819,9 @@ static bool small_target_land(Raster3d *r, const Gpu_Memory *mem, const Raster3d
   return true;
 }
 
-/* Writes the answers that are there into guest memory, oldest first; those
- * asked for SMALL_TARGET_LAG frames ago are waited for. */
+/* Writes the answers that are there into guest memory, oldest first. Waits
+ * for those asked for SMALL_TARGET_LAG frames ago, and for all up to the
+ * last of a pitch-linear target. */
 static void small_targets_land(Raster3d *r, const Gpu_Memory *mem) {
   while (r->small_head != r->small_tail) {
     const Raster3d_Small_Readback b = r->small[r->small_head % RASTER_SMALL_READBACKS];
@@ -4826,7 +4836,7 @@ static void small_targets_land(Raster3d *r, const Gpu_Memory *mem) {
         got = 0;
       }
       if (got) break;
-      if (r->texture_epoch - b.epoch < g_small_lag) return;
+      if (!r->small_linear && r->texture_epoch - b.epoch < g_small_lag) return;
       if (waits >= SMALL_TARGET_MAX_WAITS || !r->gpu->wait) break;
       if (!waits) {
         gpu_stream_publish(r->gpu);
@@ -4836,11 +4846,19 @@ static void small_targets_land(Raster3d *r, const Gpu_Memory *mem) {
     }
     if (got == (int32_t)GPU_READBACK_OK && small_target_land(r, mem, &b, answer)) r->gpu_stats.small_landed++;
     else r->gpu_stats.small_dropped++;
+    if (b.linear) {
+      r->small_linear--;
+      __atomic_store_n(&r->small_linear_read, true, __ATOMIC_RELAXED);
+    }
     r->small_head++;
   }
 }
 
-void raster3d_submission_end(Raster3d *r, const Gpu_Memory *mem) {
+bool raster3d_small_targets_read(const Raster3d *r) {
+  return r && __atomic_load_n(&r->small_linear_read, __ATOMIC_RELAXED);
+}
+
+void raster3d_fence(Raster3d *r, const Gpu_Memory *mem) {
   if (!r || !r->ready || !r->gpu) return;
   if (r->small_due) small_targets_send(r, mem);
   if (r->small_head != r->small_tail) small_targets_land(r, mem);

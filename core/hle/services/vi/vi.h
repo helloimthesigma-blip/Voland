@@ -105,6 +105,7 @@ typedef struct Vi_State {
   Vi_Layer layers[VI_MAX_LAYERS];
   Kernel_Event *vsync_event;
   Nvdrv_State *nvdrv;
+  uint32_t last_frame_calls; /* GPU thread calls queued by the last QueueBuffer (wait_for_last_frame) */
   uint8_t *scratch;          /* VI_SCRATCH_BYTES, caller-owned */
   uint64_t next_vsync_ticks;
   uint64_t next_stray_layer_id;

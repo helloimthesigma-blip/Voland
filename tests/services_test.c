@@ -17,6 +17,7 @@
 
 #include <math.h>
 #include <string.h>
+#include <time.h>
 
 static Emulator g_emu;
 static uint8_t g_reply[TEST_IPC_BUFFER_BYTES];
@@ -147,6 +148,18 @@ static int32_t status_of(const uint8_t *payload, uint32_t size) {
   int32_t v;
   memcpy(&v, payload + size - 4, 4);
   return v;
+}
+
+/* Work a GPU thread is still busy with at a frame's end. */
+#define SLOW_CALL_NS 50000000L
+static uint32_t g_slow_call_done;
+static void slow_call(void *user, const void *payload, uint32_t bytes) {
+  (void)user;
+  (void)payload;
+  (void)bytes;
+  const struct timespec pause = {0, SLOW_CALL_NS};
+  nanosleep(&pause, NULL);
+  __atomic_store_n(&g_slow_call_done, 1u, __ATOMIC_RELEASE);
 }
 
 static void test_vi(void) {
@@ -325,7 +338,21 @@ static void test_vi(void) {
   p_i32(&p, (int32_t)sizeof(input));
   p_i32(&p, 0);
   p_bytes(&p, input, sizeof(input));
+  /* A title with small render targets its CPU reads: QueueBuffer
+   * returns once the GPU thread is through the frame before. */
+  Raster3d *const was_renderer = g_emu.nvdrv.renderer;
+  const bool threaded = gpu_thread_start(&g_emu.gpu_thread);
+  g_emu.nvdrv.renderer = &g_emu.renderer;
+  g_emu.renderer.small_linear_read = true;
+  g_slow_call_done = 0;
+  gpu_thread_call(&g_emu.gpu_thread, slow_call, NULL, NULL, 0);
+  g_emu.vi.last_frame_calls = gpu_thread_queued(&g_emu.gpu_thread); /* the last frame ended here */
   out = transact(relay, binder, 7, &p, &n);
+  CHECK(__atomic_load_n(&g_slow_call_done, __ATOMIC_ACQUIRE) == 1u);
+  CHECK(!threaded || g_emu.vi.last_frame_calls == gpu_thread_queued(&g_emu.gpu_thread));
+  gpu_thread_stop(&g_emu.gpu_thread);
+  g_emu.renderer.small_linear_read = false;
+  g_emu.nvdrv.renderer = was_renderer;
   CHECK(status_of(out, n) == 0);
   vi_update(&g_emu.vi, &g_emu.hle, g_emu.vi.next_vsync_ticks);
   CHECK(framebuffer_published() == 2); /* frame 2 lands in slot 1 */
