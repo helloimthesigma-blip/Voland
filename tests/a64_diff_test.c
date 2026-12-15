@@ -857,6 +857,57 @@ static bool compare(const char *name, uint32_t insn, Outcome host_outcome, Outco
   return ok;
 }
 
+/* A64_DIFF_FILE=words.bin: every distinct SIMD/FP data-processing word in
+ * the file (little-endian u32s, e.g. a game's code) runs `iterations`
+ * random FP states against the host. */
+#define SIMD_FP_MASK 0x0E000000u
+#define SIMD_FP_BITS 0x0E000000u
+static int cmp_u32(const void *a, const void *b) {
+  const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+  return x < y ? -1 : x > y;
+}
+static int run_file(const char *path, uint32_t iterations) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return 2;
+  fseek(f, 0, SEEK_END);
+  const long bytes = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  uint32_t *w = calloc((size_t)bytes / 4u + 1u, 4u);
+  const size_t n = fread(w, 4, (size_t)bytes / 4u, f);
+  fclose(f);
+  size_t m = 0;
+  for (size_t i = 0; i < n; i++)
+    if ((w[i] & SIMD_FP_MASK) == SIMD_FP_BITS && (w[i] >> 24) != 0x0Eu && w[i] != 0u) w[m++] = w[i];
+  qsort(w, m, 4, cmp_u32);
+  size_t u = 0;
+  for (size_t i = 0; i < m; i++)
+    if (!u || w[u - 1] != w[i]) w[u++] = w[i];
+  printf("[a64_diff_test] %zu SIMD/FP words, %zu distinct\n", m, u);
+  uint32_t failing = 0, host_undefined = 0, guest_only_undefined = 0;
+  for (size_t k = 0; k < u; k++) {
+    bool bad = false;
+    for (uint32_t i = 0; i < iterations && !bad; i++) {
+      Case c;
+      memset(&c, 0, sizeof(c));
+      c.insn = w[k];
+      c.fp = true;
+      Oracle_State pre, host, guest;
+      random_state(&c, &pre);
+      host = pre;
+      const Outcome ho = run_host(c.insn, &host);
+      if (ho == OUTCOME_UNDEFINED) { host_undefined++; break; }
+      const Outcome go = run_guest(c.insn, &pre, &guest);
+      if (go == OUTCOME_UNDEFINED && ho == OUTCOME_OK) { guest_only_undefined++; printf("guest-undefined %08x\n", c.insn); break; }
+      if (!compare("file", c.insn, ho, go, &pre, &host, &guest)) bad = true;
+    }
+    failing += bad;
+  }
+  printf("[a64_diff_test] file: %u failing words, %u host-undefined, %u undefined only in the interpreter\n", failing,
+         host_undefined, guest_only_undefined);
+  free(w);
+  return failing ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
   const uint32_t iterations = argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 0) : 3000u;
   g_rng = argc > 2 ? strtoull(argv[2], NULL, 0) : 0x5EED5EED12345678ull;
@@ -867,6 +918,7 @@ int main(int argc, char **argv) {
   setup_guest();
 
   uint32_t failures = 0;
+  if (getenv("A64_DIFF_FILE")) return run_file(getenv("A64_DIFF_FILE"), iterations);
   for (size_t t = 0; t < sizeof(k_templates) / sizeof(k_templates[0]); t++) {
     uint32_t executed = 0, undefined = 0, faulted = 0, template_failures = 0;
     for (uint32_t i = 0; i < iterations; i++) {
