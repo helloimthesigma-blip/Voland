@@ -60,5 +60,9 @@ test("the stream version and draw flags match the C headers", async () => {
   const flags = { DRAW_VERTEX_PULL: "GPU_DRAW_VERTEX_PULL", DRAW_UNCLIPPED_DEPTH: "GPU_DRAW_UNCLIPPED_DEPTH",
     DRAW_POINTS: "GPU_DRAW_POINTS", DRAW_POOLED_INDICES: "GPU_DRAW_POOLED_INDICES", DRAW_INDEX16: "GPU_DRAW_INDEX16",
     DRAW_STRIP: "GPU_DRAW_STRIP" } as const;
+  const readbacks = { CONSUMER_READBACK: "GPU_CONSUMER_READBACK", CONSUMER_READBACK_LATER: "GPU_CONSUMER_READBACK_LATER",
+    READBACK_PIXELS: "GPU_READBACK_PIXELS", READBACK_LATER: "GPU_READBACK_LATER", READBACK_SEQUENCE: "GPU_READBACK_SEQUENCE",
+    DEVICE_NORM16: "GPU_DEVICE_NORM16" } as const;
+  for (const [ts, c] of Object.entries(readbacks)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
   for (const [ts, c] of Object.entries(flags)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
 });

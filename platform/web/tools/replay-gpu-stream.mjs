@@ -162,7 +162,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
   const a = await navigator.gpu.requestAdapter();
   /* As gpu.worker.ts: a stream recorded with VOLAND_GPU_COMPRESSION uploads BCn / ASTC as they are. */
   const features = ["rg11b10ufloat-renderable", "depth32float-stencil8", "float32-filterable", "float32-blendable",
-    "texture-compression-bc", "texture-compression-astc", "subgroups", "depth-clip-control",
+    "texture-compression-bc", "texture-compression-astc", "subgroups", "depth-clip-control", "texture-formats-tier1",
     ...(globalThis.PASS_TIMES ? ["timestamp-query"] : [])].filter((f) => a.features.has(f));
   const device = await a.requestDevice({
     requiredFeatures: features,
@@ -221,7 +221,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
     return (1 + m / (1 << mbits)) * 2 ** (e - 15);
   };
   const byte = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(255, Math.round(v * 255))) : v > 0 ? 255 : 0);
-  const TEXEL_BYTES = { "rgba8unorm": 4, "rgba8unorm-srgb": 4, "bgra8unorm": 4, "rgb10a2unorm": 4, "rgba16float": 8, "rg11b10ufloat": 4, "r16float": 2, "rgba32float": 16, "r32float": 4, "r8unorm": 1, "rg8unorm": 2 };
+  const TEXEL_BYTES = { "rgba8unorm": 4, "rgba8unorm-srgb": 4, "bgra8unorm": 4, "rgb10a2unorm": 4, "rgba16float": 8, "rgba16unorm": 8, "rg11b10ufloat": 4, "r16float": 2, "rgba32float": 16, "r32float": 4, "r8unorm": 1, "rg8unorm": 2 };
   /* Every RGBA8 and float render target, as it is now. */
   const dumpAll = (index) => {
     for (const [id, t] of ex.textures) {
@@ -253,6 +253,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
               const at = y * bytesPerRow + x * texel, o = (y * t.width + x) * 4;
               let c;
               if (t.format === "rgba16float") c = [0, 2, 4, 6].map((k) => half(dv.getUint16(at + k, true)));
+              else if (t.format === "rgba16unorm") c = [0, 2, 4, 6].map((k) => dv.getUint16(at + k, true) / 65535);
               else if (t.format === "r16float") { const v = half(dv.getUint16(at, true)); c = [v, v, v, 1]; }
               else if (t.format === "rgba32float") c = [0, 4, 8, 12].map((k) => dv.getFloat32(at + k, true));
               else if (t.format === "r32float") { const v = dv.getFloat32(at, true); c = [v, v, v, 1]; }
@@ -425,6 +426,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
                   let c;
                   if (t.format === "rg11b10ufloat") { const v = d.getUint32(at, true); c = [small(v & 2047, 6), small((v >> 11) & 2047, 6), small(v >>> 22, 5)]; }
                   else if (t.format === "rgba16float") c = [0, 2, 4, 6].map((k) => half(d.getUint16(at + k, true)));
+                  else if (t.format === "rgba16unorm") c = [0, 2, 4, 6].map((k) => d.getUint16(at + k, true) / 65535);
                   else if (t.format === "r32float") c = [d.getFloat32(at, true)];
                   else if (t.format === "r16float") c = [half(d.getUint16(at, true))];
                   else if (t.format === "rgba32float") c = [0, 4, 8, 12].map((k) => d.getFloat32(at + k, true));

@@ -1,4 +1,4 @@
-# GPU command stream (version 17)
+# GPU command stream (version 21)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -18,7 +18,8 @@ translated to WGSL (`core/gpu/wgsl.h`). The GPU rasterises, runs the pixel
 program, and does depth/stencil, blending and the colour write mask.
 
 Render targets exist only as GPU textures: their guest memory is not
-written. The guest's presents of them become PRESENT records, and 2D-engine
+written, except where the guest's CPU is known or likely to read it
+("Readbacks" below). The guest's presents of them become PRESENT records, and 2D-engine
 blits from them become COPY records. Textures are decoded on the CPU
 (block-linear, BCn, ASTC) and uploaded once, then again only when their
 guest bytes change.
@@ -42,7 +43,7 @@ the header is at its base and the ring starts at +64. In `voland-cli
 | +44 | i32 read signal (bumped + `Atomics.notify` by the consumer) |
 | +48 | u32 presents (PRESENT records written; the frame-rate meter reads it) |
 | +52 | i32 readback signal: the last READBACK sequence answered (stored + `Atomics.notify` by the consumer; version 20) |
-| +56 | u32 consumer features: 1 = it answers READBACK (set by the consumer when it attaches; version 20) |
+| +56 | u32 consumer features: 1 = it answers READBACK (version 20), 2 = also READBACK with the LATER flag (version 21); set by the consumer when it attaches |
 
 - **Records.** Each record is `u32 type, u32 size` (header included, a
   multiple of 8), then the payload. A record never straddles the ring's
@@ -80,7 +81,7 @@ means none.
 | 14 | POOL_WRITE | byte offset, bytes, flags (`GPU_POOL_WRAP`), reserved; then the bytes, appended to the pool (version 9) |
 | 15 | TEXTURE_REINTERPRET | source id, destination id: the destination takes the source's texels bit for bit (version 11) |
 | 16 | MARK | u32 kind: the consumer does nothing; MARK_RECORDING (1) = everything used after it is created again after it (version 17) |
-| 17 | READBACK | texture id, width, height, bytes per pixel, u64 dest, i32 sequence, reserved: the texels to linear memory, the producer waiting (version 20) |
+| 17 | READBACK | texture id, width, height, bytes per pixel, u64 dest, i32 sequence, u32 flags: the texels to linear memory, the producer waiting (version 20) unless flags has 1 = LATER (version 21) |
 
 ### DRAW
 
@@ -440,6 +441,35 @@ Kingdom's heightfield is a 720x720 array of four layers, each drawn as
 its own 736x720 Z16 target 0x114000 bytes apart, in memory it reuses for
 384x376, 512x512 and 1024x1024 Z16 targets elsewhere in the frame; in
 surface-slot order an older one could land last.
+
+### Small targets, read back without waiting (version 21)
+
+A guest CPU also reads render targets in place, with no copy to hook.
+Breath of the Wild finds the object under the Magnesis and Stasis
+reticle that way: it draws every actor's 64-bit pointer as four 16-bit
+channels into an RGBA16_UNORM buffer, shrinks that to one texel, and
+reads the texel. With zeros there neither rune ever took hold of
+anything. Two things make it work:
+
+- every colour target whose texels take at most 1 KiB
+  (`SMALL_TARGET_BYTES`) and that was drawn in a frame is asked for at the
+  first draw after the present, with `GPU_READBACK_LATER`: the consumer
+  copies the texture where the record stands, carries on, and answers
+  once the copy is mapped - the texels at `dest + 8`, the sequence at
+  `dest + 4`, the status at `dest` last (the header's signal is not
+  used). The producer looks at each draw and writes what has arrived into
+  guest memory, a frame or two after the drawing. Nobody waits. The guest
+  bytes are hashed when the target is bound, and again when the texels are
+  asked for and when they arrive: bytes that changed belong to someone
+  else by then (reused memory) and are left alone. One answer is
+  outstanding per target. `VOLAND_SMALL_READBACK=0` turns this off;
+- RGBA16_UNORM targets are `rgba16unorm` textures (`GPU_FMT_RGBA16_UNORM`,
+  after the ASTC formats) on a device with WebGPU's
+  `texture-formats-tier1`, reported as `GPU_DEVICE_NORM16`. As
+  `rgba16float`, which they remain elsewhere, 11 bits of each channel
+  survive, which is no pointer. The format does not filter in the sampler,
+  so a filtered sample of one takes the shader's filter. The other 16-bit
+  normalized formats stay half floats.
 
 ### Draws on GPU mirrors (version 14)
 

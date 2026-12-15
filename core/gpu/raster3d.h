@@ -232,8 +232,22 @@ typedef struct Raster3d_Gpu_Surface {
   uint32_t last_used;
   uint32_t written;     /* tick when last bound as a target or uploaded (gpu_gather copies again after) */
   uint32_t read_back;   /* `written` when its texels were last read back into guest memory */
+  uint32_t small_sent;  /* `written` when last asked for by small_targets_send */
+  uint64_t guest_hash;  /* a small target's guest bytes when last bound (small_targets_send) */
   uint32_t last_frame;  /* texture_epoch when last drawn or read (budget eviction: idle frames) */
 } Raster3d_Gpu_Surface;
+
+/* A small colour target's texels on their way back to guest memory
+ * (GPU_READBACK_LATER; raster3d.c small_targets_send). */
+typedef struct Raster3d_Small_Readback {
+  bool pending;
+  uint32_t surface;    /* gpu_surfaces slot */
+  uint32_t id, written; /* that surface's when asked */
+  int32_t sequence;
+  uint32_t epoch;      /* texture_epoch when asked */
+  uint64_t guest_hash; /* its guest bytes when asked: changed since, the answer is dropped */
+} Raster3d_Small_Readback;
+#define RASTER_SMALL_READBACKS 64u /* Breath of the Wild asks for ~14 a frame; each takes a frame or two */
 
 typedef struct Raster3d_Gpu_Shader {
   uint64_t key;         /* wgsl_desc_hash */
@@ -260,6 +274,7 @@ typedef struct Raster3d_Gpu_Stats {
   uint64_t cbuf_read_bytes, cbuf_texture_slot_bytes; /* constant buffers read per draw (env_setup); of those, the bindless texture slot */
   uint64_t cbuf_held_bytes; /* bytes a draw found already read this submission (not read again) */
   uint64_t readbacks, readback_bytes, readback_failures; /* raster3d_gpu_read_back */
+  uint64_t small_asked, small_landed, small_dropped;     /* small targets written back (small_targets_land) */
   uint64_t globals_held_bytes; /* storage-buffer bytes likewise (gpu_copy_globals) */
   /* Texture bindings by how they are filtered: the device's sampler, or the
    * shader's taps because the sample is integer, a cube, padded, the
@@ -328,6 +343,10 @@ typedef struct Raster3d {
   uint8_t *staging;         /* RASTER_MAX_SURFACE_BYTES, guest-layout copy */
   uint8_t *readback;        /* GPU_READBACK_PIXELS + RASTER_READBACK_BYTES: the consumer's answers */
   int32_t readback_sequence; /* the last GPU_REC_READBACK sent */
+  uint8_t *small_texels;     /* RASTER_SMALL_READBACKS answers of GPU_READBACK_LATER */
+  Raster3d_Small_Readback small[RASTER_SMALL_READBACKS];
+  uint32_t small_pending;    /* how many of them are */
+  bool small_due;            /* a frame was presented since the last small_targets_send */
   Raster3d_Program *programs; /* RASTER_PROGRAMS */
   uint16_t program_index[RASTER_PROGRAM_INDEX];
   uint8_t *program_bytes;   /* RASTER_PROGRAM_READ_BYTES */

@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 20;
+export const GPU_STREAM_VERSION = 21;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -22,6 +22,7 @@ export const OFF_PRESENTS = 48;
 export const OFF_READBACK_SIGNAL = 52;
 export const OFF_CONSUMER = 56;
 export const CONSUMER_READBACK = 1;
+export const CONSUMER_READBACK_LATER = 2; /* version 21 */
 /* Device support (gpu_records.h GPU_COMPRESSION_*, GPU_DEVICE_SUBGROUPS):
  * the mask the GPU worker reports and raster3d_set_gpu_compression takes. */
 export const COMPRESSION_BC = 1;
@@ -36,6 +37,8 @@ export const LARGE_BUFFER_BYTES = 384 * 1024 * 1024;
 /* gpu_records.h GPU_DEVICE_WIDE_VARYINGS: WIDE_VARYINGS_LIMIT inter-stage vectors
  * and vertex attributes, so draws pass up to 27 varyings instead of 14. */
 export const DEVICE_WIDE_VARYINGS = 32;
+/* gpu_records.h GPU_DEVICE_NORM16: "texture-formats-tier1" (rgba16unorm targets). */
+export const DEVICE_NORM16 = 64;
 export const WIDE_VARYINGS_LIMIT = 28;
 
 export const REC_PAD = 0;
@@ -76,6 +79,12 @@ export const REC_READBACK = 17;
 export const READBACK_PIXELS = 8;
 export const READBACK_OK = 1;
 export const READBACK_FAILED = 2;
+/* Version 21, the last word of the payload: the producer does not wait.
+ * The texels are copied where the record stands and land once mapped; the
+ * sequence goes to dest + READBACK_SEQUENCE, the status to dest last, and
+ * the header's signal stays as it is. */
+export const READBACK_LATER = 1;
+export const READBACK_SEQUENCE = 4;
 
 /* GPU_FMT_* by index. */
 export const FORMATS: readonly (GPUTextureFormat | null)[] = [
@@ -150,6 +159,7 @@ export const FORMATS: readonly (GPUTextureFormat | null)[] = [
   "astc-12x10-unorm-srgb",
   "astc-12x12-unorm",
   "astc-12x12-unorm-srgb",
+  "rgba16unorm", /* version 21; only with DEVICE_NORM16 */
 ];
 
 /** Block-compressed formats (uploaded by level, never rendered to). */

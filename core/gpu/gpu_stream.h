@@ -31,7 +31,7 @@
 #include <stdint.h>
 
 #define GPU_STREAM_MAGIC 0x55504756u /* "VGPU" */
-#define GPU_STREAM_VERSION 20u
+#define GPU_STREAM_VERSION 21u
 #define GPU_STREAM_HEADER_BYTES 64u
 #define GPU_STREAM_RECORD_HEADER_BYTES 8u
 #define GPU_STREAM_ALIGN 8u
@@ -52,6 +52,8 @@
 /* Consumer features. READBACK: it answers GPU_REC_READBACK (a native run
  * writing the stream to a file has no consumer, and must not wait for one). */
 #define GPU_CONSUMER_READBACK 1u
+/* ... and those with GPU_READBACK_LATER, without the producer waiting. */
+#define GPU_CONSUMER_READBACK_LATER 2u
 
 #define GPU_REC_PAD 0u /* skip to the ring's start */
 

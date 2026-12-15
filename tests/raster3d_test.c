@@ -1736,6 +1736,119 @@ static void test_gpu_read_back_aliases(Raster3d *r) {
   g_gpu_rt_offset = 0;
 }
 
+/* GPU mode, small colour targets (stream version 21): drawn in a frame,
+ * the next frame's first draw asks for their texels without waiting, and a
+ * later draw writes the answer into guest memory - unless the guest wrote
+ * those bytes meanwhile. The target is Breath of the Wild's reduced actor
+ * buffer: 16x4 RGBA16_UNORM, kept exact with GPU_DEVICE_NORM16. */
+#define SMALL_RT_OFFSET 0x60000u /* RT_BL + this */
+#define SMALL_RT_WIDTH 16u
+#define SMALL_RT_HEIGHT 4u
+#define SMALL_RT_FORMAT 0xC6u /* R16G16B16A16_UNORM */
+#define SMALL_RT_BPP 8u
+#define SMALL_RT_ROW (SMALL_RT_WIDTH * SMALL_RT_BPP)
+static uint32_t g_small_asks;
+/* Answers what `stream` holds; `status` 0: leaves the answers out. */
+static void small_consumer(Gpu_Stream *stream, uint32_t status, uint8_t fill) {
+  gpu_stream_publish(stream);
+  Gpu_Stream_Record rec;
+  while (gpu_stream_read(g_stream_header, &rec)) {
+    Gpu_Rec_Readback rb;
+    if (rec.type == GPU_REC_READBACK && rec.payload_bytes >= sizeof(rb)) {
+      memcpy(&rb, rec.payload, sizeof(rb));
+      g_small_asks++;
+      CHECK(rb.flags == GPU_READBACK_LATER && rb.width == SMALL_RT_WIDTH && rb.height == SMALL_RT_HEIGHT &&
+                rb.bytes_per_pixel == SMALL_RT_BPP,
+            "a small target is asked for as it is (%ux%u, %u bytes, flags %u)", rb.width, rb.height, rb.bytes_per_pixel, rb.flags);
+      uint8_t *dest = (uint8_t *)(uintptr_t)rb.dest;
+      if (status) {
+        memset(dest + GPU_READBACK_PIXELS, fill, SMALL_RT_ROW * SMALL_RT_HEIGHT);
+        memcpy(dest + GPU_READBACK_SEQUENCE, &rb.sequence, sizeof(rb.sequence));
+        __atomic_store_n((uint32_t *)(void *)dest, status, __ATOMIC_RELEASE);
+      }
+    }
+    gpu_stream_consume(g_stream_header, &rec);
+  }
+}
+
+static bool small_target_holds(uint8_t value) {
+  for (uint32_t y = 0; y < SMALL_RT_HEIGHT; y++)
+    for (uint32_t x = 0; x < SMALL_RT_ROW; x++)
+      if (g_gpu[RT_BL + SMALL_RT_OFFSET - GPU_BASE + block_linear_offset(x, y, SMALL_RT_ROW, 1)] != value) return false;
+  return true;
+}
+
+static void small_target_fill(uint8_t value) {
+  for (uint32_t y = 0; y < SMALL_RT_HEIGHT; y++)
+    for (uint32_t x = 0; x < SMALL_RT_ROW; x++)
+      g_gpu[RT_BL + SMALL_RT_OFFSET - GPU_BASE + block_linear_offset(x, y, SMALL_RT_ROW, 1)] = value;
+}
+
+static void small_frame(Raster3d *r) {
+  const int32_t crop[4] = {0, 0, 0, 0};
+  (void)raster3d_gpu_present(r, 0, 1, 1, crop, 0); /* nothing shown; the frame ends all the same */
+  draw_arrays(r, 4, 3);
+}
+
+static void test_gpu_small_targets(Raster3d *r) {
+  const uint32_t saved_mask = r->gpu_compression;
+  raster3d_set_gpu_compression(r, GPU_DEVICE_NORM16);
+  g_gpu_rt_bl = true;
+  g_gpu_rt_offset = SMALL_RT_OFFSET;
+  g_rt_format = SMALL_RT_FORMAT;
+  g_rt_width = SMALL_RT_WIDTH;
+  g_rt_height = SMALL_RT_HEIGHT;
+  small_target_fill(0);
+  const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.last_texture_format == GPU_FMT_RGBA16_UNORM, "RGBA16_UNORM is kept exact (GPU format %u)", seen.last_texture_format);
+  static Gpu_Stream stream;
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, NULL, NULL);
+  raster3d_set_gpu(r, &stream);
+  g_small_asks = 0;
+  draw_arrays(r, 4, 3);
+  small_frame(r);
+  small_consumer(&stream, GPU_READBACK_OK, 0x11);
+  CHECK(g_small_asks == 0, "nothing is asked of a consumer that does not offer it (%u)", g_small_asks);
+  const uint32_t features = GPU_CONSUMER_READBACK | GPU_CONSUMER_READBACK_LATER;
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  draw_arrays(r, 4, 3); /* bound with the consumer there */
+  small_frame(r);
+  small_consumer(&stream, GPU_READBACK_OK, 0x5a);
+  CHECK(g_small_asks == 1 && small_target_holds(0), "the next frame asks once, and waits for nothing (%u)", g_small_asks);
+  draw_arrays(r, 4, 3);
+  CHECK(small_target_holds(0x5a), "the answer is in guest memory");
+  small_frame(r);
+  small_consumer(&stream, 0, 0);
+  CHECK(g_small_asks == 2, "drawn again: asked for again (%u)", g_small_asks);
+  small_frame(r);
+  small_consumer(&stream, 0, 0);
+  CHECK(g_small_asks == 2 && small_target_holds(0x5a), "not while an answer is still to come (%u)", g_small_asks);
+  raster3d_set_gpu(r, &stream); /* forgets that one */
+  small_frame(r);
+  small_consumer(&stream, GPU_READBACK_OK, 0x6b);
+  small_target_fill(0x77); /* the guest reuses the memory */
+  draw_arrays(r, 4, 3);
+  CHECK(g_small_asks == 3 && small_target_holds(0x77), "bytes the guest wrote meanwhile stay (%u)", g_small_asks);
+  small_frame(r);
+  small_consumer(&stream, GPU_READBACK_FAILED, 0);
+  draw_arrays(r, 4, 3);
+  CHECK(g_small_asks == 4 && small_target_holds(0x77), "a failed answer writes nothing (%u)", g_small_asks);
+  small_frame(r);
+  small_target_fill(0x78); /* before the next bind, after the ask */
+  small_consumer(&stream, GPU_READBACK_OK, 0x21);
+  draw_arrays(r, 4, 3);
+  small_frame(r);
+  small_consumer(&stream, GPU_READBACK_OK, 0x33);
+  draw_arrays(r, 4, 3);
+  CHECK(small_target_holds(0x33), "the next drawing after the guest's write lands");
+  raster3d_set_gpu(r, NULL);
+  raster3d_set_gpu_compression(r, saved_mask);
+  g_rt_format = 0xD5;
+  g_rt_width = g_rt_height = RT_SIZE;
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+}
+
 /* GPU mode: a render target re-described over the same bytes in another
  * format with the same texel size starts from the old view's texels
  * (REINTERPRET, stream version 11), not from guest memory - GPU drawing
@@ -3108,6 +3221,7 @@ int main(void) {
   test_gpu_writeback_volume_slice(&r);
   test_gpu_read_back(&r);
   test_gpu_read_back_aliases(&r);
+  test_gpu_small_targets(&r);
   test_gpu_surface_budget(&r);
   test_gpu_surface_views_kept(&r);
   test_cbuf_past_mapping(&r);

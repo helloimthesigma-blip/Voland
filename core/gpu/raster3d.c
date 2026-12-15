@@ -206,7 +206,14 @@ static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); 
    GPU_GLOBAL_BYTES + 2u * 4u * WGSL_MAX_GLOBALS * 4u)
 #define GPU_POOL_OFFSET ((GPU_DATA_OFFSET + GPU_DATA_STORAGE + 63u) & ~(size_t)63u)
 #define READBACK_OFFSET ((GPU_POOL_OFFSET + GPU_POOL_BYTES + 63u) & ~(size_t)63u)
-#define STORAGE_BYTES (READBACK_OFFSET + GPU_READBACK_PIXELS + RASTER_READBACK_BYTES + 64u)
+/* Small targets written back (small_targets_send). */
+#define SMALL_TARGET_BYTES 1024u /* the texels as the GPU keeps them */
+#define SMALL_TARGET_MAX_HEIGHT 64u
+#define SMALL_TARGET_GUEST_BYTES (16u << 10) /* with its block padding */
+#define SMALL_TARGET_STRIDE (GPU_READBACK_PIXELS + SMALL_TARGET_BYTES + 56u) /* a multiple of 64 */
+#define SMALL_READBACK_OFFSET ((READBACK_OFFSET + GPU_READBACK_PIXELS + RASTER_READBACK_BYTES + 63u) & ~(size_t)63u)
+#define SMALL_READBACK_STORAGE ((size_t)RASTER_SMALL_READBACKS * SMALL_TARGET_STRIDE)
+#define STORAGE_BYTES (SMALL_READBACK_OFFSET + SMALL_READBACK_STORAGE + 64u)
 
 size_t raster3d_storage_bytes(void) { return STORAGE_BYTES; }
 
@@ -238,6 +245,7 @@ void raster3d_init(Raster3d *r, uint8_t *storage, size_t bytes) {
   r->gpu_data = (uint32_t *)(void *)(s + GPU_DATA_OFFSET);
   r->gpu_pool = (uint32_t *)(void *)(s + GPU_POOL_OFFSET);
   r->readback = s + READBACK_OFFSET;
+  r->small_texels = s + SMALL_READBACK_OFFSET;
   for (uint32_t i = 0; i < 256u; i++) g_unorm8[i] = (float)i / 255.0f;
   tex_init_tables(); /* before any worker samples */
   workers_start(&r->workers, workers_default_count());
@@ -3895,6 +3903,9 @@ static void assemble_end(Raster_State *rs, Vertex_Cache *cache, Assembler *as) {
 #define GPU_POOL_WORDS (GPU_POOL_BYTES / 4u)
 #define GPU_VERTEX_HEADER_BYTES (GPU_VERTEX_HEADER_WORDS * 4u)
 
+/* RGBA16_UNORM targets are kept exact (GPU_DEVICE_NORM16). */
+static bool g_norm16_targets;
+
 void raster3d_set_gpu_compression(Raster3d *r, uint32_t mask) {
   const uint32_t compression = mask & (GPU_COMPRESSION_BC | GPU_COMPRESSION_ASTC);
   if (r->gpu_compression != mask) {
@@ -3902,16 +3913,24 @@ void raster3d_set_gpu_compression(Raster3d *r, uint32_t mask) {
              (mask & GPU_COMPRESSION_ASTC) ? "ASTC" : compression ? "" : "none");
     if (mask & GPU_DEVICE_SUBGROUPS) log_info("[gpu] 32-lane subgroups: compute shuffles and votes run on the GPU");
     if (mask & GPU_DEVICE_FLOAT32_FILTERABLE) log_info("[gpu] 32-bit float textures filter in the sampler");
+    if (mask & GPU_DEVICE_NORM16) log_info("[gpu] 16-bit normalized colour targets are exact");
     if (mask & GPU_DEVICE_WIDE_VARYINGS) log_info("[gpu] up to %u varyings a draw", WGSL_MAX_VARYINGS);
   }
   r->gpu_compression = mask;
+  g_norm16_targets = (mask & GPU_DEVICE_NORM16) != 0;
 }
 
 static bool g_stale_reads;
 
+static void small_targets_reset(Raster3d *r) { /* the answers went to another stream */
+  memset(r->small, 0, sizeof(r->small));
+  r->small_pending = 0;
+}
+
 void raster3d_set_gpu(Raster3d *r, Gpu_Stream *stream) {
   if (!r->ready) return;
   r->gpu = stream;
+  small_targets_reset(r);
   gpu_mirror_reset(NULL); /* the old stream's buffers went with it */
   vpool_reset();
   cbuf_held_reset(); /* a restore replaced guest memory */
@@ -3931,6 +3950,7 @@ void raster3d_gpu_forget(Raster3d *r) {
     t->valid = false;
   }
   r->gpu_texture_bytes = 0;
+  small_targets_reset(r);
   memset(r->gpu_surfaces, 0, sizeof(r->gpu_surfaces));
   memset(r->gpu_surface_head, 0, sizeof(r->gpu_surface_head));
   memset(r->gpu_surface_next, 0, sizeof(r->gpu_surface_next));
@@ -4034,6 +4054,9 @@ static uint32_t gpu_color_format(uint32_t format, bool *direct) {
   case 0xC0: return GPU_FMT_RGBA32_FLOAT;
   case 0xC1: return GPU_FMT_RGBA32_SINT;
   case 0xC2: return GPU_FMT_RGBA32_UINT;
+  case 0xC6:
+    if (g_norm16_targets) return GPU_FMT_RGBA16_UNORM;
+    break;
   case 0xC8: return GPU_FMT_RGBA16_SINT;
   case 0xC9: return GPU_FMT_RGBA16_UINT;
   case 0xCA: return GPU_FMT_RGBA16_FLOAT;
@@ -4650,6 +4673,137 @@ void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address
   }
 }
 
+/* ---- small targets written back ----
+ *
+ * On the Switch the CPU reads a render target where it lies; here it
+ * exists only on the GPU. Titles reduce a frame to a few texels and read
+ * those: Breath of the Wild draws every actor's pointer as four 16-bit
+ * channels, shrinks that buffer to one texel, and its Magnesis and Stasis
+ * take the object under the reticle from it - with zeros there neither
+ * rune ever grabbed anything. So every colour target of at most
+ * SMALL_TARGET_BYTES drawn in a frame is copied into guest memory, without
+ * anyone waiting: asked for at the first draw after the present, written
+ * when the answer is there (a frame or two later). Guest bytes that
+ * changed since the target was bound are someone else's by then, and keep
+ * what they hold. VOLAND_SMALL_READBACK=0 turns it off. */
+#define SMALL_TARGET_FRAMES 240u /* an answer not there by then never comes */
+#define SMALL_TARGET_LOG_LIMIT 24u
+_Static_assert(SMALL_TARGET_STRIDE % 64u == 0u, "small target slots are cache-line aligned");
+
+static int32_t g_small_readback = -1; /* VOLAND_SMALL_READBACK */
+
+static bool small_targets_on(const Raster3d *r) {
+  if (g_small_readback < 0) {
+    const char *v = getenv("VOLAND_SMALL_READBACK");
+    g_small_readback = v && v[0] == '0' ? 0 : 1;
+  }
+  return g_small_readback && r->gpu && gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK_LATER);
+}
+
+/* The bytes per texel `s` is read back with, 0 when it is not a small
+ * target that can be; `*norm16`: they convert to this format after. */
+static uint32_t small_target_bpp(const Raster3d_Gpu_Surface *s, const Color_Format **norm16) {
+  *norm16 = NULL;
+  if (!s->in_use || s->depth || s->height > SMALL_TARGET_MAX_HEIGHT || s->guest_bytes > SMALL_TARGET_GUEST_BYTES ||
+      (uint64_t)s->width * s->height > SMALL_TARGET_BYTES)
+    return 0;
+  uint32_t bpp = 0;
+  if (gpu_surface_writes_back(s)) bpp = s->bytes_per_pixel;
+  else if ((*norm16 = writes_back_from_half(s)) != NULL) bpp = HALF_TEXEL_BYTES;
+  return (uint64_t)s->width * s->height * bpp <= SMALL_TARGET_BYTES ? bpp : 0u;
+}
+
+static bool small_target_hash(Raster3d *r, const Raster3d_Gpu_Surface *s, const Gpu_Memory *mem, uint64_t *hash) {
+  if (!mem->read(mem->user, s->address, r->staging, s->guest_bytes)) return false;
+  *hash = bytes_content_hash(r->staging, s->guest_bytes);
+  return true;
+}
+
+/* `s` is bound to be written. */
+static void small_target_bound(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_Memory *mem) {
+  const Color_Format *norm16;
+  if (!small_targets_on(r) || !small_target_bpp(s, &norm16)) return;
+  if (!small_target_hash(r, s, mem, &s->guest_hash)) s->small_sent = s->written; /* unreadable: never asked for */
+}
+
+/* Asks for every small target drawn since it was last asked for. */
+static void small_targets_send(Raster3d *r, const Gpu_Memory *mem) {
+  static uint32_t logged;
+  r->small_due = false;
+  if (!small_targets_on(r)) return;
+  uint32_t slot = 0;
+  for (uint32_t i = 0; i < r->gpu_surface_end; i++) {
+    Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
+    const Color_Format *norm16;
+    if (s->small_sent == s->written) continue;
+    const uint32_t bpp = small_target_bpp(s, &norm16);
+    if (!bpp) continue;
+    bool waiting = false; /* its last answer is still to come: ask next frame */
+    for (uint32_t k = 0; k < RASTER_SMALL_READBACKS && r->small_pending && !waiting; k++)
+      waiting = r->small[k].pending && r->small[k].id == s->id;
+    if (waiting) continue;
+    while (slot < RASTER_SMALL_READBACKS && r->small[slot].pending) slot++;
+    if (slot == RASTER_SMALL_READBACKS) return;
+    s->small_sent = s->written;
+    uint64_t hash = 0;
+    if (!small_target_hash(r, s, mem, &hash) || hash != s->guest_hash) {
+      r->gpu_stats.small_dropped++;
+      continue;
+    }
+    uint8_t *dest = r->small_texels + (size_t)slot * SMALL_TARGET_STRIDE;
+    const Gpu_Rec_Readback rec = {s->id, s->width, s->height, bpp, (uint64_t)(uintptr_t)dest, ++r->readback_sequence,
+                                  GPU_READBACK_LATER};
+    memset(dest, 0, GPU_READBACK_PIXELS);
+    gpu_stream_write(r->gpu, GPU_REC_READBACK, &rec, sizeof(rec));
+    r->small[slot] = (Raster3d_Small_Readback){true, i, s->id, s->written, rec.sequence, r->texture_epoch, hash};
+    r->small_pending++;
+    r->gpu_stats.small_asked++;
+    if (logged < SMALL_TARGET_LOG_LIMIT) {
+      logged++;
+      log_debug("[gpu] small target %ux%u format 0x%x at %llx: written back each frame it is drawn", s->width, s->height,
+                s->format, (unsigned long long)s->address);
+    }
+  }
+}
+
+/* Writes the answers that are there into guest memory. */
+static void small_targets_land(Raster3d *r, const Gpu_Memory *mem) {
+  for (uint32_t k = 0; k < RASTER_SMALL_READBACKS; k++) {
+    Raster3d_Small_Readback *b = &r->small[k];
+    if (!b->pending) continue;
+    const uint8_t *answer = r->small_texels + (size_t)k * SMALL_TARGET_STRIDE;
+    const uint32_t status = __atomic_load_n((const uint32_t *)(const void *)answer, __ATOMIC_ACQUIRE);
+    int32_t sequence = 0;
+    memcpy(&sequence, answer + GPU_READBACK_SEQUENCE, sizeof(sequence));
+    const bool answered = status && sequence == b->sequence; /* (else a late answer to the slot's last user) */
+    if (!answered && r->texture_epoch - b->epoch < SMALL_TARGET_FRAMES) continue;
+    b->pending = false;
+    r->small_pending--;
+    Raster3d_Gpu_Surface *s = &r->gpu_surfaces[b->surface];
+    const Color_Format *norm16;
+    const uint32_t bpp = s->id == b->id ? small_target_bpp(s, &norm16) : 0u;
+    uint64_t hash = 0;
+    if (!answered || status != GPU_READBACK_OK || !bpp || !small_target_hash(r, s, mem, &hash) || hash != b->guest_hash) {
+      r->gpu_stats.small_dropped++;
+      continue;
+    }
+    const uint64_t count = (uint64_t)s->width * s->height;
+    const uint8_t *texels = answer + GPU_READBACK_PIXELS;
+    if (norm16) {
+      half_texels_to_norm16(texels, count, norm16, r->readback + GPU_READBACK_PIXELS);
+      texels = r->readback + GPU_READBACK_PIXELS;
+    }
+    if (!write_surface_texels(r, mem, s, texels, count * s->bytes_per_pixel)) {
+      r->gpu_stats.small_dropped++;
+      continue;
+    }
+    s->read_back = b->written;
+    /* Bound again meanwhile over the same bytes: these are ours. */
+    if (s->guest_hash == b->guest_hash) (void)small_target_hash(r, s, mem, &s->guest_hash);
+    r->gpu_stats.small_landed++;
+  }
+}
+
 #define SURFACE_DROP_LOG_LIMIT 16u /* "table full" warnings (a title cycling targets drops old ones steadily) */
 
 /* The address index over gpu_surfaces (Raster3d.gpu_surface_head). */
@@ -4759,6 +4913,7 @@ static Raster3d_Gpu_Surface *gpu_surface_get(Raster3d *r, const Surface_Desc *d,
       s->last_frame = r->texture_epoch;
       if (s->stale && load) gpu_surface_upload_range(r, s, mem, s->stale_lo, s->stale_hi);
       s->stale = false;
+      small_target_bound(r, s, mem);
       return s;
     }
   }
@@ -4832,6 +4987,7 @@ static Raster3d_Gpu_Surface *gpu_surface_get(Raster3d *r, const Surface_Desc *d,
   } else if (load) {
     gpu_surface_upload(r, victim, mem);
   }
+  small_target_bound(r, victim, mem);
   return victim;
 }
 
@@ -7285,6 +7441,7 @@ bool raster3d_gpu_present(Raster3d *r, uint64_t cpu_address, uint32_t width, uin
                           uint32_t flags) {
   if (!r || !r->gpu) return false;
   g_readback_all_due = true;
+  r->small_due = true;
   Raster3d_Gpu_Surface *s = NULL;
   for (uint32_t i = 0; i < RASTER_GPU_SURFACES && !s; i++) {
     Raster3d_Gpu_Surface *c = &r->gpu_surfaces[i];
@@ -7476,6 +7633,8 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
     g_readback_all = v ? (int64_t)strtoull(v, NULL, 0) : 0;
   }
   if (g_readback_all && g_readback_all_due && r->gpu) readback_all(r, mem);
+  if (r->small_pending) small_targets_land(r, mem);
+  if (r->small_due) small_targets_send(r, mem);
   if (!(regs[REG_RASTER_ENABLE] & 1u) && regs[REG_RASTER_ENABLE] != 0) return;
   r->stats.draws++;
   r->surface_view_count = 0; /* no worker holds last draw's views */

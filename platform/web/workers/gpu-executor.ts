@@ -207,6 +207,21 @@ export interface DebugTarget {
 const NO_SHADOW_SERIES = -1;
 /* Save-state readback: surfaces per submit (bounds the staging buffers alive at once). */
 const READBACK_BATCH = 16;
+/* Small targets read back without the producer waiting (readbackLater)
+ * share staging buffers of this size, kept for reuse once read. */
+const LATER_BUFFER_BYTES = 64 * 1024;
+interface LaterReadback {
+  readonly offset: number;
+  readonly row: number;
+  readonly bytesPerRow: number;
+  readonly height: number;
+  readonly done: (pixels: Uint8Array | null) => void;
+}
+interface LaterBatch {
+  readonly buffer: GPUBuffer;
+  used: number;
+  readonly reads: LaterReadback[];
+}
 /* Debug readback skips small targets (probes, LUTs): later scenes have thousands. */
 const DEBUG_MIN_TEXELS = 256 * 256;
 const CUBE_FACES = 6;
@@ -236,7 +251,7 @@ function texelBytes(format: GPUTextureFormat): number {
 }
 const DEBUG_TEXEL_BYTES: Readonly<Record<string, number>> = {
   "rgba8unorm": 4, "rgba8unorm-srgb": 4, "bgra8unorm": 4, "rgb10a2unorm": 4, "rgba16float": 8, "rg11b10ufloat": 4, "r16float": 2,
-  "rgba32float": 16,
+  "rgba32float": 16, "rgba16unorm": 8,
 };
 function debugHalf(h: number): number {
   const e = (h >> 10) & 31, m = h & 1023, sign = h & 0x8000 ? -1 : 1;
@@ -469,7 +484,7 @@ function sampleTypeOf(f: GPUTextureFormat): GPUTextureSampleType {
 }
 function filterable(f: GPUTextureFormat): boolean {
   return !isDepthFormat(f) && !f.endsWith("int") && !f.startsWith("r32float") && !f.startsWith("rg32float") &&
-    !f.startsWith("rgba32float");
+    !f.startsWith("rgba32float") && f !== "rgba16unorm";
 }
 function shaderType(f: GPUTextureFormat): "f32" | "u32" | "i32" {
   if (f.endsWith("uint")) return "u32";
@@ -605,6 +620,9 @@ export class GpuExecutor {
   private readonly touchedBuffers = new Set<GPUBuffer>();
   private pendingBufferDestroy: GPUBuffer[] = [];
   private reinterpretBuffer: GPUBuffer | null = null; /* textureReinterpret's staging, grown as needed */
+  /* readbackLater: copies encoded but not submitted, and free buffers. */
+  private laterBatches: LaterBatch[] = [];
+  private readonly laterFree: GPUBuffer[] = [];
   private readonly computePipelines = new Map<string, { pipeline: GPUComputePipeline; layout: GPUBindGroupLayout }>();
   private readonly vertexStaging = new Uint8Array(VERTEX_BUFFER_BYTES);
   private readonly dataStaging = new Uint8Array(DATA_BUFFER_BYTES);
@@ -864,6 +882,7 @@ export class GpuExecutor {
         }
         let c: number[];
         if (format === "rgba16float") c = [0, 2, 4, 6].map((k) => debugHalf(dv.getUint16(at + k, true)));
+        else if (format === "rgba16unorm") c = [0, 2, 4, 6].map((k) => dv.getUint16(at + k, true) / 65535);
         else if (format === "rgba32float") c = [0, 4, 8, 12].map((k) => dv.getFloat32(at + k, true));
         else if (format === "r16float") { const v = debugHalf(dv.getUint16(at, true)); c = [v, v, v, 1]; }
         else { const w = dv.getUint32(at, true); c = [debugSmall(w & 2047, 6), debugSmall((w >> 11) & 2047, 6), debugSmall(w >>> 22, 5), 1]; }
@@ -880,6 +899,7 @@ export class GpuExecutor {
   /** Save states (gpu-readback): each surface's texels as rows of width *
    * bytesPerPixel, or null when no texture of that size holds them as is. */
   async readbackSurfaces(surfaces: readonly GpuReadbackSurface[]): Promise<(ArrayBuffer | null)[]> {
+    for (const s of surfaces) this.materialize(s.id); /* a clear still deferred is part of its texels */
     this.flush();
     const out: (ArrayBuffer | null)[] = surfaces.map(() => null);
     const skipped = { missing: 0, fallback: 0, noRender: 0, size: 0, failed: 0 };
@@ -924,6 +944,59 @@ export class GpuExecutor {
     return out;
   }
 
+  /** Copies a small texture's texels out where the stream stands, and calls
+   * `done` with them (rows of width * bytesPerPixel) once they are mapped,
+   * or with null when no texture of that size holds them as they are.
+   * Nothing waits and nothing is submitted early. */
+  readbackLater(s: GpuReadbackSurface, done: (pixels: Uint8Array | null) => void): void {
+    const t = this.textures.get(s.id);
+    const row = s.width * s.bytesPerPixel;
+    const bytesPerRow = Math.ceil(row / COPY_ROW_ALIGN) * COPY_ROW_ALIGN;
+    const bytes = bytesPerRow * s.height;
+    if (!t || t.fallback || !t.renderView || t.width !== s.width || t.height !== s.height ||
+        texelBytes(t.format) !== s.bytesPerPixel || bytes > LATER_BUFFER_BYTES) {
+      done(null);
+      return;
+    }
+    this.materialize(s.id);
+    this.endPass("readback");
+    let batch = this.laterBatches[this.laterBatches.length - 1];
+    if (!batch || batch.used + bytes > LATER_BUFFER_BYTES) {
+      const buffer = this.laterFree.pop() ??
+        this.device.createBuffer({ size: LATER_BUFFER_BYTES, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+      batch = { buffer, used: 0, reads: [] };
+      this.laterBatches.push(batch);
+    }
+    this.ensureEncoder().copyTextureToBuffer({ texture: t.texture }, { buffer: batch.buffer, offset: batch.used, bytesPerRow },
+      [s.width, s.height]);
+    this.touched.add(t.texture);
+    batch.reads.push({ offset: batch.used, row, bytesPerRow, height: s.height, done });
+    batch.used += bytes;
+  }
+
+  /** Once their copies are submitted: maps the batches and answers them. */
+  private landLater(): void {
+    const batches = this.laterBatches;
+    this.laterBatches = [];
+    for (const batch of batches) {
+      batch.buffer.mapAsync(GPUMapMode.READ, 0, batch.used).then(() => {
+        const mapped = new Uint8Array(batch.buffer.getMappedRange(0, batch.used));
+        for (const r of batch.reads) {
+          const rows = new Uint8Array(r.row * r.height);
+          for (let y = 0; y < r.height; y++) {
+            const at = r.offset + y * r.bytesPerRow;
+            rows.set(mapped.subarray(at, at + r.row), y * r.row);
+          }
+          r.done(rows);
+        }
+        batch.buffer.unmap();
+        this.laterFree.push(batch.buffer);
+      }).catch(() => { /* the device went: nobody waits, but each gets its answer */
+        for (const r of batch.reads) r.done(null);
+      });
+    }
+  }
+
   /** Times every pass from now on (diagnostics). */
   timePasses(timer: PassTimer): void {
     this.passTimer = timer;
@@ -954,6 +1027,7 @@ export class GpuExecutor {
     this.device.queue.submit([cb]);
     const t3 = performance.now();
     timed?.();
+    if (this.laterBatches.length) this.landLater();
     this.prof.write += t1 - t0; this.prof.finish += t2 - t1; this.prof.submit += t3 - t2;
     this.lastFlush = { endPass: t0 - began, write: t1 - t0, finish: t2 - t1, submit: t3 - t2, bytes };
     this.stats.submits++;
@@ -1059,6 +1133,7 @@ export class GpuExecutor {
   /** The format a texture asked for as `format` gets on this device. */
   private deviceFormat(format: GPUTextureFormat, usage: number): GPUTextureFormat {
     if (format === "rg11b10ufloat" && (usage & USAGE_RENDER) && !this.device.features.has("rg11b10ufloat-renderable")) return "rgba16float";
+    if (format === "rgba16unorm" && !this.device.features.has("texture-formats-tier1")) return "rgba16float";
     if (format === "depth32float-stencil8" && !this.device.features.has("depth32float-stencil8")) return "depth24plus-stencil8";
     return format;
   }

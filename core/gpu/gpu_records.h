@@ -59,12 +59,18 @@ typedef struct Gpu_Rec_Readback {
   uint32_t id, width, height, bytes_per_pixel;
   uint64_t dest;
   int32_t sequence;
-  uint32_t reserved;
+  uint32_t flags; /* GPU_READBACK_LATER (version 21) */
 } Gpu_Rec_Readback;
 _Static_assert(sizeof(Gpu_Rec_Readback) == 32u, "Gpu_Rec_Readback layout");
 #define GPU_READBACK_PIXELS 8u /* the texels' offset from dest */
 #define GPU_READBACK_OK 1u
 #define GPU_READBACK_FAILED 2u
+/* Flag: the producer does not wait. The consumer copies the texels where
+ * the record stands, goes on, and answers once they are mapped: the texels
+ * as above, the sequence at dest + GPU_READBACK_SEQUENCE, the status last.
+ * The header's readback signal is not touched. */
+#define GPU_READBACK_LATER 1u
+#define GPU_READBACK_SEQUENCE 4u
 
 /* GPU_REC_MARK kinds. RECORDING: what follows creates again everything it
  * uses, so the stream from here replays on its own (a browser recording
@@ -134,6 +140,7 @@ enum {
    * 8x8, 10x5, 10x6, 10x8, 10x10, 12x10, 12x12), each UNORM then sRGB. */
   GPU_FMT_ASTC_FIRST,
   GPU_FMT_ASTC_LAST = GPU_FMT_ASTC_FIRST + 27,
+  GPU_FMT_RGBA16_UNORM, /* version 21; only with GPU_DEVICE_NORM16 */
   GPU_FMT_COUNT,
 };
 #define GPU_ASTC_FOOTPRINTS 14u
@@ -154,6 +161,9 @@ enum {
  * WGSL_MAX_VARYINGS varyings (else WGSL_BASE_VARYINGS). */
 #define GPU_DEVICE_WIDE_VARYINGS 32u
 #define GPU_WIDE_VARYINGS_LIMIT 28u
+/* WebGPU "texture-formats-tier1": rgba16unorm render targets, exact where
+ * a half float keeps 11 of the 16 bits. */
+#define GPU_DEVICE_NORM16 64u
 #define GPU_LARGE_BUFFER_BYTES (384u << 20)
 
 #define GPU_USAGE_SAMPLED 1u

@@ -19,9 +19,11 @@ import {
   COMPRESSION_ASTC,
   COMPRESSION_BC,
   CONSUMER_READBACK,
+  CONSUMER_READBACK_LATER,
   DEVICE_SUBGROUPS,
   DEVICE_FLOAT32_FILTERABLE,
   DEVICE_LARGE_BUFFERS,
+  DEVICE_NORM16,
   DEVICE_WIDE_VARYINGS,
   GPU_STREAM_MAGIC,
   LARGE_BUFFER_BYTES,
@@ -37,8 +39,10 @@ import {
   OFF_WRITE_SIGNAL,
   MARK_RECORDING,
   READBACK_FAILED,
+  READBACK_LATER,
   READBACK_OK,
   READBACK_PIXELS,
+  READBACK_SEQUENCE,
   REC_MARK,
   REC_PAD,
   REC_PRESENT,
@@ -120,7 +124,7 @@ function yieldTask(): Promise<void> {
 }
 const OPTIONAL_FEATURES: readonly GPUFeatureName[] = [
   "rg11b10ufloat-renderable", "depth32float-stencil8", "float32-filterable", "float32-blendable",
-  "texture-compression-bc", "texture-compression-astc", "depth-clip-control",
+  "texture-compression-bc", "texture-compression-astc", "depth-clip-control", "texture-formats-tier1",
 ];
 /* Compute warp shuffles and votes need subgroups exactly a warp wide. */
 /** Records consumed between publishing the read position to the producer. */
@@ -490,9 +494,21 @@ async function answerReadback(executor: GpuExecutor, buffer: ArrayBufferLike, wo
                     bytesPerPixel: v.getUint32(12, true) };
   const dest = Number(v.getBigUint64(16, true));
   const sequence = v.getInt32(24, true);
+  if (v.getUint32(28, true) & READBACK_LATER) {
+    executor.readbackLater(surface, (pixels) => landReadback(buffer, dest, sequence, pixels));
+    return;
+  }
   const bytes = surface.width * surface.height * surface.bytesPerPixel;
   const [pixels] = await executor.readbackSurfaces([surface]);
   settleReadback(buffer, words, dest, sequence, bytes, pixels);
+}
+
+/** The answer to a READBACK nobody waits for (READBACK_LATER): the status last. */
+function landReadback(buffer: ArrayBufferLike, dest: number, sequence: number, pixels: Uint8Array | null): void {
+  if (pixels) new Uint8Array(buffer, dest + READBACK_PIXELS, pixels.byteLength).set(pixels);
+  const answer = new Int32Array(buffer, dest, READBACK_PIXELS / 4);
+  answer[READBACK_SEQUENCE / 4] = sequence;
+  Atomics.store(answer, 0, pixels ? READBACK_OK : READBACK_FAILED);
 }
 
 /** A READBACK record's answer: its pixels, or failed (null). */
@@ -582,7 +598,7 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
   });
   activeExecutor = executor;
   const watchdog = watchDevice(renderer.device);
-  Atomics.or(words, OFF_CONSUMER / 4, CONSUMER_READBACK); /* this consumer answers READBACK records */
+  Atomics.or(words, OFF_CONSUMER / 4, CONSUMER_READBACK | CONSUMER_READBACK_LATER); /* this consumer answers READBACK records */
   if (gpuTime && renderer.device.features.has("timestamp-query")) {
     executor.timePasses(new PassTimer(renderer.device));
     log("info", "GPU time per pass on (timestamp queries)");
@@ -609,7 +625,9 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
          * producer still gets its space and its readbacks (failed). */
         if (type === REC_READBACK) {
           const v = new DataView(buffer, at + 8, size - 8);
-          settleReadback(buffer, words, Number(v.getBigUint64(16, true)), v.getInt32(24, true), 0, null);
+          const dest = Number(v.getBigUint64(16, true)), sequence = v.getInt32(24, true);
+          if (v.getUint32(28, true) & READBACK_LATER) landReadback(buffer, dest, sequence, null);
+          else settleReadback(buffer, words, dest, sequence, 0, null);
         }
       } else if (type !== REC_PAD) {
         const payload = new Uint8Array(buffer, at + 8, size - 8);
@@ -865,6 +883,7 @@ async function init(canvas: OffscreenCanvas, memory: WebAssembly.Memory, layout:
       (device.features.has("texture-compression-astc") ? COMPRESSION_ASTC : 0) |
       (warpSubgroups && device.features.has("subgroups" as GPUFeatureName) ? DEVICE_SUBGROUPS : 0) |
       (device.features.has("float32-filterable") ? DEVICE_FLOAT32_FILTERABLE : 0) |
+      (device.features.has("texture-formats-tier1") ? DEVICE_NORM16 : 0) |
       (device.limits.maxStorageBufferBindingSize >= LARGE_BUFFER_BYTES && device.limits.maxBufferSize >= LARGE_BUFFER_BYTES
         ? DEVICE_LARGE_BUFFERS : 0) |
       (device.limits.maxInterStageShaderVariables >= WIDE_VARYINGS_LIMIT &&
