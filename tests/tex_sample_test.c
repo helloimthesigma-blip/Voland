@@ -14,6 +14,10 @@
  * Also: a depth compare against fixed-point depth (Z16, Z24) clamps its
  * reference to [0, 1]; against ZF32 it does not. TOTK's water past its
  * nearest shadow cascade compared 1.65 <= 1.0 (the border) and was black.
+ *
+ * Also: a gather at a texel's centre reads the same four texels whichever
+ * side of the centre rounding left the coordinate on (dark rows in Breath
+ * of the Wild's shadows).
  */
 #define CHECK_NAME "tex_sample_test"
 #include "check.h"
@@ -71,6 +75,27 @@ static bool finite_texel(const uint32_t texel[4]) {
   return true;
 }
 
+/* The red channel (u8) of the texel a gather at (u, v) returns fourth: (x0, y0). */
+static uint32_t gather_first(const Tex_Image *img, const Tex_Sampler *s, float u, float v) {
+  const float coords[3] = {u, v, 0.0f};
+  uint32_t out[4];
+  float red;
+  tex_gather(img, s, coords, 0.0f, 0u, 0.0f, false, NULL, out);
+  memcpy(&red, &out[3], sizeof(red));
+  return (uint32_t)(red * 255.0f + 0.5f);
+}
+
+static void check_gather(const Tex_Image *img, const Tex_Sampler *s) {
+  const float hair = 1.0f / 4096.0f; /* far less than the hardware's 1/256 texel */
+  const uint32_t centre = g_texels[(1u * SIDE + 1u) * 4u];
+  CHECK(gather_first(img, s, 1.5f, 1.5f) == centre);
+  CHECK(gather_first(img, s, 1.5f - hair, 1.5f + hair) == centre);
+  CHECK(gather_first(img, s, 1.5f + hair, 1.5f - hair) == centre);
+  /* A whole step short of the centre is the texel before. */
+  CHECK(gather_first(img, s, 1.5f - 1.0f / 256.0f, 1.5f) == g_texels[(1u * SIDE + 0u) * 4u]);
+  CHECK(gather_first(img, s, 2.0f, 2.0f) == centre);
+}
+
 int main(void) {
   tex_init_tables();
   for (uint32_t i = 0; i < sizeof(g_texels); i++) g_texels[i] = (uint8_t)(i * 7u);
@@ -111,6 +136,7 @@ int main(void) {
     tex_sample(&img, &s, coords, 0.0f, 0.0f, false, NULL, want);
     CHECK(memcmp(out, want, sizeof(out)) == 0);
   }
+  check_gather(&img, &s);
   /* An ordinary coordinate still reads the right texel. */
   s.mag_filter = 1u;
   const float centre[3] = {1.5f, 2.5f, 0.0f};

@@ -1203,6 +1203,17 @@ void tex_sample_batch(const Tex_Image *img, const Tex_Sampler *s, const float *u
   }
 }
 
+/* The first of the two texels a gather reads along one axis. The GPU holds
+ * a texel coordinate in fixed point with 8 fraction bits, so one aimed at
+ * a texel's centre picks the same texels on either side of it. Games count
+ * on that: The Legend of Zelda: Breath of the Wild reads a pixel's depth
+ * and its neighbours' with one coordinate, and whole rows of its shadow
+ * mask came out dark where interpolation had left it a hair short. */
+#define GATHER_STEPS 256.0f /* per texel */
+static int32_t gather_corner(float c) {
+  return texel_coord(floorf((floorf(c * GATHER_STEPS + 0.5f) - 0.5f * GATHER_STEPS) / GATHER_STEPS));
+}
+
 void tex_gather(const Tex_Image *img, const Tex_Sampler *s, const float coords[3], float layer, uint32_t component,
                 float dref, bool shadow, const int32_t offset[3], uint32_t out[4]) {
   if (!img || !img->valid) {
@@ -1212,8 +1223,8 @@ void tex_gather(const Tex_Image *img, const Tex_Sampler *s, const float coords[3
   float u, v;
   uint32_t lay;
   resolve_coords(img, coords, layer, &u, &v, &lay);
-  const int32_t x0 = texel_coord(floorf(u - 0.5f)) + (offset ? offset[0] : 0);
-  const int32_t y0 = texel_coord(floorf(v - 0.5f)) + (offset ? offset[1] : 0);
+  const int32_t x0 = gather_corner(u) + (offset ? offset[0] : 0);
+  const int32_t y0 = gather_corner(v) + (offset ? offset[1] : 0);
   /* GL order: (x0,y1), (x1,y1), (x1,y0), (x0,y0). */
   const int32_t xs[4] = {x0, x0 + 1, x0 + 1, x0};
   const int32_t ys[4] = {y0 + 1, y0 + 1, y0, y0};

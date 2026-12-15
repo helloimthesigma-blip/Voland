@@ -771,11 +771,13 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
             "}\n",
             i, pw + WGSL_TEXP_FLAGS, WGSL_TEXP_3D, i, i, pw + WGSL_TEXP_WRAP, WGSL_TEXP_SCALE, WGSL_TEXP_LINEAR, i, i, i);
   }
+  /* The four texels of a gather follow from the coordinate in 1/256 texel
+   * steps, as in texture.c's gather_corner. */
   out_add(o,
           "fn t%u_gather(c: vec3<f32>, layer: f32, comp: u32, dref: f32, shadow: bool, off: vec2<i32>) -> vec4<u32> {\n"
           "  let fl = D[%uu]; let sw = D[%uu]; let cf = D[%uu];\n"
           "  let q = t%u_coords(c, layer); let l = u32(q.z);\n"
-          "  let x0 = i32(floor(q.x - 0.5)) + off.x; let y0 = i32(floor(q.y - 0.5)) + off.y;\n"
+          "  let g = vec2<i32>(floor((floor(q.xy * 256.0 + 0.5) - 128.0) / 256.0)) + off; let x0 = g.x; let y0 = g.y;\n"
           "  let xs = vec4<i32>(x0, x0 + 1, x0 + 1, x0); let ys = vec4<i32>(y0 + 1, y0 + 1, y0, y0);\n"
           "  var o = vec4<u32>(0u);\n"
           "  for (var k = 0u; k < 4u; k = k + 1u) {\n"
