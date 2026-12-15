@@ -221,7 +221,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
     return (1 + m / (1 << mbits)) * 2 ** (e - 15);
   };
   const byte = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(255, Math.round(v * 255))) : v > 0 ? 255 : 0);
-  const TEXEL_BYTES = { "rgba8unorm": 4, "rgba8unorm-srgb": 4, "bgra8unorm": 4, "rgb10a2unorm": 4, "rgba16float": 8, "rgba16unorm": 8, "rg11b10ufloat": 4, "r16float": 2, "rgba32float": 16, "r32float": 4, "r8unorm": 1, "rg8unorm": 2 };
+  const TEXEL_BYTES = { "rgba8unorm": 4, "rgba8unorm-srgb": 4, "bgra8unorm": 4, "rgb10a2unorm": 4, "rgba16float": 8, "rgba16unorm": 8, "r16unorm": 2, "rg11b10ufloat": 4, "r16float": 2, "rgba32float": 16, "r32float": 4, "r8unorm": 1, "rg8unorm": 2 };
   /* Every RGBA8 and float render target, as it is now. */
   const dumpAll = (index) => {
     for (const [id, t] of ex.textures) {
@@ -255,6 +255,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
               if (t.format === "rgba16float") c = [0, 2, 4, 6].map((k) => half(dv.getUint16(at + k, true)));
               else if (t.format === "rgba16unorm") c = [0, 2, 4, 6].map((k) => dv.getUint16(at + k, true) / 65535);
               else if (t.format === "r16float") { const v = half(dv.getUint16(at, true)); c = [v, v, v, 1]; }
+              else if (t.format === "r16unorm") { const v = dv.getUint16(at, true) / 65535; c = [v, v, v, 1]; }
               else if (t.format === "rgba32float") c = [0, 4, 8, 12].map((k) => dv.getFloat32(at + k, true));
               else if (t.format === "r32float") { const v = dv.getFloat32(at, true); c = [v, v, v, 1]; }
               else { const w = dv.getUint32(at, true); c = [small(w & 2047, 6), small((w >> 11) & 2047, 6), small(w >>> 22, 5), 1]; }
@@ -429,6 +430,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
                   else if (t.format === "rgba16unorm") c = [0, 2, 4, 6].map((k) => d.getUint16(at + k, true) / 65535);
                   else if (t.format === "r32float") c = [d.getFloat32(at, true)];
                   else if (t.format === "r16float") c = [half(d.getUint16(at, true))];
+                  else if (t.format === "r16unorm") c = [d.getUint16(at, true) / 65535];
                   else if (t.format === "rgba32float") c = [0, 4, 8, 12].map((k) => d.getFloat32(at + k, true));
                   else c = Array.from({ length: texel }, (_, k) => d.getUint8(at + k) / 255);
                   c.forEach((v, k) => { if (Number.isNaN(v)) nan[k]++; else if (!Number.isFinite(v)) inf[k]++; else max[k] = Math.max(max[k], v); });
@@ -604,6 +606,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
                 }
                 else if (t.format === "rgba16float") c = [0, 2, 4].map((k) => half(dv2.getUint16(at + k, true)));
                 else if (t.format === "r16float") c = [half(dv2.getUint16(at, true)), 0, 0];
+                else if (t.format === "r16unorm") c = [dv2.getUint16(at, true) / 65535, 0, 0];
                 else if (t.format === "rg11b10ufloat") { const w = dv2.getUint32(at, true); c = [small(w & 2047, 6), small((w >> 11) & 2047, 6), small(w >>> 22, 5)]; }
                 else c = [0, 1, 2].map((k) => dv2.getUint8(at + k));
                 for (let k = 0; k < 3; k++) sum[k] += c[k];

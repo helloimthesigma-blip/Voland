@@ -1,4 +1,4 @@
-# GPU command stream (version 21)
+# GPU command stream (version 22)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -486,8 +486,12 @@ anything. Three things make it work:
   `texture-formats-tier1`, reported as `GPU_DEVICE_NORM16`. As
   `rgba16float`, which they remain elsewhere, 11 bits of each channel
   survive, which is no pointer. The format does not filter in the sampler,
-  so a filtered sample of one takes the shader's filter. The other 16-bit
-  normalized formats stay half floats.
+  so a filtered sample of one takes the shader's filter. R16_UNORM targets
+  are `r16unorm` in the same way since version 22 (`GPU_FMT_R16_UNORM`):
+  Breath of the Wild keeps its terrain heights in one, and half floats
+  made 10 cm steps of its slopes. The other 16-bit normalized formats stay
+  half floats; their guest bytes are converted when a target is filled
+  from guest memory, and back for a save state.
 
 ### Draws on GPU mirrors (version 14)
 

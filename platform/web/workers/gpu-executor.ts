@@ -251,7 +251,7 @@ function texelBytes(format: GPUTextureFormat): number {
 }
 const DEBUG_TEXEL_BYTES: Readonly<Record<string, number>> = {
   "rgba8unorm": 4, "rgba8unorm-srgb": 4, "bgra8unorm": 4, "rgb10a2unorm": 4, "rgba16float": 8, "rg11b10ufloat": 4, "r16float": 2,
-  "rgba32float": 16, "rgba16unorm": 8,
+  "rgba32float": 16, "rgba16unorm": 8, "r16unorm": 2,
 };
 function debugHalf(h: number): number {
   const e = (h >> 10) & 31, m = h & 1023, sign = h & 0x8000 ? -1 : 1;
@@ -484,7 +484,7 @@ function sampleTypeOf(f: GPUTextureFormat): GPUTextureSampleType {
 }
 function filterable(f: GPUTextureFormat): boolean {
   return !isDepthFormat(f) && !f.endsWith("int") && !f.startsWith("r32float") && !f.startsWith("rg32float") &&
-    !f.startsWith("rgba32float") && f !== "rgba16unorm";
+    !f.startsWith("rgba32float") && f !== "rgba16unorm" && f !== "r16unorm";
 }
 function shaderType(f: GPUTextureFormat): "f32" | "u32" | "i32" {
   if (f.endsWith("uint")) return "u32";
@@ -883,6 +883,7 @@ export class GpuExecutor {
         let c: number[];
         if (format === "rgba16float") c = [0, 2, 4, 6].map((k) => debugHalf(dv.getUint16(at + k, true)));
         else if (format === "rgba16unorm") c = [0, 2, 4, 6].map((k) => dv.getUint16(at + k, true) / 65535);
+        else if (format === "r16unorm") { const v = dv.getUint16(at, true) / 65535; c = [v, v, v, 1]; }
         else if (format === "rgba32float") c = [0, 4, 8, 12].map((k) => dv.getFloat32(at + k, true));
         else if (format === "r16float") { const v = debugHalf(dv.getUint16(at, true)); c = [v, v, v, 1]; }
         else { const w = dv.getUint32(at, true); c = [debugSmall(w & 2047, 6), debugSmall((w >> 11) & 2047, 6), debugSmall(w >>> 22, 5), 1]; }

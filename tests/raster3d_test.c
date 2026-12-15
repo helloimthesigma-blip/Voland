@@ -1507,6 +1507,8 @@ static void test_gpu_upload_keeps_bytes(Raster3d *r) {
  * RGBA16F) is listed with half-float texels and written back converted
  * to the guest's 16 bits (Breath of the Wild's terrain heightmaps). */
 #define WRITEBACK_R16_OFFSET 0x80000u /* RT_BL + this: bytes no earlier test drew */
+#define UPLOAD_R16_OFFSET 0xa0000u    /* likewise */
+#define EXACT_R16_OFFSET 0xb0000u     /* likewise */
 #define R16_UNORM_FORMAT 0xEEu
 #define HALF_TEXEL_BYTES_TEST 8u
 #define HALF_ONE 0x3c00u
@@ -1546,6 +1548,43 @@ static void test_gpu_writeback_r16(Raster3d *r) {
       same = v == (((y * RT_SIZE + x) & 1u) ? UNORM16_ONE : UNORM16_HALF);
     }
   CHECK(same, "guest memory holds the R16 texels converted from half floats");
+  /* And back: what a loaded state does with every target (the whole of it
+   * stale), then a target made anew over the same bytes elsewhere. */
+  static const uint16_t k_wanted[8] = {HALF_HALF, 0u, 0u, HALF_ONE, HALF_ONE, 0u, 0u, HALF_ONE};
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) {
+    Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
+    if (s->id != id) continue;
+    s->stale = true;
+    s->stale_lo = 0;
+    s->stale_hi = s->guest_bytes;
+    memcpy(g_gpu + (RT_BL + UPLOAD_R16_OFFSET - GPU_BASE), g_gpu + (at - GPU_BASE), s->guest_bytes);
+  }
+  for (uint32_t anew = 0; anew < 2u; anew++) {
+    g_rt_format = R16_UNORM_FORMAT;
+    g_gpu_rt_bl = true;
+    g_gpu_rt_offset = anew ? UPLOAD_R16_OFFSET : WRITEBACK_R16_OFFSET;
+    const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+    g_gpu_rt_bl = false;
+    g_gpu_rt_offset = 0;
+    g_rt_format = 0xD5;
+    CHECK(seen.texture_writes >= 1 && memcmp(seen.first_write_bytes, k_wanted, sizeof(k_wanted)) == 0,
+          "an R16_UNORM target is filled from its guest bytes (%s): %u write(s)", anew ? "made anew" : "stale", seen.texture_writes);
+  }
+  /* Where the device has the format, the texels go over as they are. */
+  const uint32_t saved_mask = r->gpu_compression;
+  raster3d_set_gpu_compression(r, GPU_DEVICE_NORM16);
+  memcpy(g_gpu + (RT_BL + EXACT_R16_OFFSET - GPU_BASE), g_gpu + (at - GPU_BASE), RT_SIZE * RT_SIZE * sizeof(uint16_t));
+  g_rt_format = R16_UNORM_FORMAT;
+  g_gpu_rt_bl = true;
+  g_gpu_rt_offset = EXACT_R16_OFFSET;
+  const Seen_Draw exact = gpu_draw_once(r, FRONT_CW_REG);
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+  g_rt_format = 0xD5;
+  raster3d_set_gpu_compression(r, saved_mask);
+  static const uint16_t k_exact[2] = {UNORM16_HALF, UNORM16_ONE};
+  CHECK(exact.last_texture_format == GPU_FMT_R16_UNORM && memcmp(exact.first_write_bytes, k_exact, sizeof(k_exact)) == 0,
+        "an R16_UNORM target is kept exact (GPU format %u)", exact.last_texture_format);
 }
 
 /* GPU mode, save states: a drawn target is listed for writeback, and its

@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 21;
+export const GPU_STREAM_VERSION = 22;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -37,7 +37,7 @@ export const LARGE_BUFFER_BYTES = 384 * 1024 * 1024;
 /* gpu_records.h GPU_DEVICE_WIDE_VARYINGS: WIDE_VARYINGS_LIMIT inter-stage vectors
  * and vertex attributes, so draws pass up to 27 varyings instead of 14. */
 export const DEVICE_WIDE_VARYINGS = 32;
-/* gpu_records.h GPU_DEVICE_NORM16: "texture-formats-tier1" (rgba16unorm targets). */
+/* gpu_records.h GPU_DEVICE_NORM16: "texture-formats-tier1" (rgba16unorm, r16unorm targets). */
 export const DEVICE_NORM16 = 64;
 export const WIDE_VARYINGS_LIMIT = 28;
 
@@ -160,6 +160,7 @@ export const FORMATS: readonly (GPUTextureFormat | null)[] = [
   "astc-12x12-unorm",
   "astc-12x12-unorm-srgb",
   "rgba16unorm", /* version 21; only with DEVICE_NORM16 */
+  "r16unorm", /* version 22; likewise */
 ];
 
 /** Block-compressed formats (uploaded by level, never rendered to). */

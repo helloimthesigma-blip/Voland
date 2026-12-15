@@ -3903,7 +3903,7 @@ static void assemble_end(Raster_State *rs, Vertex_Cache *cache, Assembler *as) {
 #define GPU_POOL_WORDS (GPU_POOL_BYTES / 4u)
 #define GPU_VERTEX_HEADER_BYTES (GPU_VERTEX_HEADER_WORDS * 4u)
 
-/* RGBA16_UNORM targets are kept exact (GPU_DEVICE_NORM16). */
+/* RGBA16_UNORM and R16_UNORM targets are kept exact (GPU_DEVICE_NORM16). */
 static bool g_norm16_targets;
 
 void raster3d_set_gpu_compression(Raster3d *r, uint32_t mask) {
@@ -4059,6 +4059,11 @@ static uint32_t gpu_color_format(uint32_t format, bool *direct) {
   case 0xC2: return GPU_FMT_RGBA32_UINT;
   case 0xC6:
     if (g_norm16_targets) return GPU_FMT_RGBA16_UNORM;
+    break;
+  /* Breath of the Wild's terrain heights: half floats made 10 cm steps of
+   * its slopes (striped grass), 40 cm ones in its mountains. */
+  case 0xEE:
+    if (g_norm16_targets) return GPU_FMT_R16_UNORM;
     break;
   case 0xC8: return GPU_FMT_RGBA16_SINT;
   case 0xC9: return GPU_FMT_RGBA16_UINT;
@@ -4395,17 +4400,84 @@ static bool gpu_texture_native(Raster3d *r, Raster3d_Texture *t, const Tex_Heade
   return true;
 }
 
-/* Uploads a surface's guest contents (formats whose bytes WebGPU reads as
- * they are). */
-static void gpu_surface_upload(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_Memory *mem) {
+#define HALF_TEXEL_BYTES 8u
+#define HALF_CHANNEL_BYTES 2u
+#define UNORM16_MAX 65535.0f
+#define SNORM16_MAX 32767.0f
+#define NORM16_BITS 16u
+/* The 16-bit normalized format of a colour target the GPU keeps as RGBA16F
+ * (R16_UNORM and kin, gpu_color_format), NULL for any other. */
+static const Color_Format *norm16_kept_as_half(const Raster3d_Gpu_Surface *s) {
+  if (s->depth || s->gpu_format != GPU_FMT_RGBA16_FLOAT) return NULL;
   bool direct = false;
+  (void)gpu_color_format(s->format, &direct);
+  const Color_Format *f = direct ? NULL : color_format(s->format);
+  if (!f || (f->kind != KIND_UNORM && f->kind != KIND_SNORM)) return NULL;
+  for (uint32_t c = 0; c < f->count; c++)
+    if (f->bits[c] != NORM16_BITS) return NULL;
+  return f;
+}
+
+/* The half float nearest to `v` in [-1, 1] (float_to_half cuts): a value
+ * half_texels_to_norm16 made from a half comes back as that half. */
+static uint16_t nearest_half(float v) {
+  const uint32_t h = float_to_half(v);
+  return (uint16_t)(fabsf(half_to_float(h + 1u) - v) < fabsf(half_to_float(h) - v) ? h + 1u : h);
+}
+
+/* `count` guest texels in `f` at the start of `pixels`, to RGBA16F in
+ * place (last texel first: they only grow). Channels the format lacks
+ * read 0, alpha 1. */
+static void norm16_texels_to_half(uint8_t *pixels, uint64_t count, const Color_Format *f) {
+  const uint16_t one = (uint16_t)float_to_half(1.0f);
+  for (uint64_t i = count; i-- > 0u;) {
+    uint16_t texel[4] = {0, 0, 0, one};
+    for (uint32_t c = 0; c < f->count; c++) {
+      if (f->channel[c] == CH_PAD) continue;
+      uint16_t q;
+      memcpy(&q, pixels + i * f->bytes + c * sizeof(q), sizeof(q));
+      const float v = f->kind == KIND_UNORM ? (float)q / UNORM16_MAX : fmaxf((float)(int16_t)q / SNORM16_MAX, -1.0f);
+      texel[f->channel[c]] = nearest_half(v);
+    }
+    memcpy(pixels + i * HALF_TEXEL_BYTES, texel, sizeof(texel));
+  }
+}
+
+/* Whether a colour surface's guest bytes can be given to its GPU texture:
+ * as they are, or (`*norm16` set) as half floats. Breath of the Wild's
+ * terrain height atlas is R16_UNORM and drawn a tile at a time: created
+ * over bytes a save state restored and not filled from them, every tile
+ * not drawn again lay at height 0, and a camp hung in the air. */
+static bool gpu_surface_uploads(const Raster3d_Gpu_Surface *s, const Color_Format **norm16) {
+  bool direct = false;
+  (void)gpu_color_format(s->format, &direct);
+  *norm16 = norm16_kept_as_half(s);
+  const uint32_t texel = *norm16 ? HALF_TEXEL_BYTES : s->bytes_per_pixel;
+  return (direct || *norm16) && (uint64_t)s->width * s->height * texel <= RASTER_MAX_SURFACE_BYTES;
+}
+
+/* `rows` rows of guest texels in `pixels` to the GPU texture, from row y0. */
+static void gpu_surface_write_texels(Raster3d *r, const Raster3d_Gpu_Surface *s, const Color_Format *norm16, uint8_t *pixels,
+                                     uint32_t y0, uint32_t rows) {
+  uint32_t row = s->width * s->bytes_per_pixel;
+  if (format_has_pad_byte(s->format)) /* the pad byte: alpha 1 */
+    for (uint64_t i = 3; i < (uint64_t)row * rows; i += 4u) pixels[i] = 0xffu;
+  if (norm16) {
+    norm16_texels_to_half(pixels, (uint64_t)s->width * rows, norm16);
+    row = s->width * HALF_TEXEL_BYTES;
+  }
+  gpu_write_rows_at(r, s->id, s->width, y0, rows, 0, row, pixels);
+  r->gpu_stats.surface_upload_bytes += (uint64_t)row * rows;
+}
+
+/* Uploads a surface's guest contents (formats gpu_surface_uploads takes). */
+static void gpu_surface_upload(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_Memory *mem) {
+  const Color_Format *norm16;
   if (s->depth) return;
   s->written = ++r->tick;
-  (void)gpu_color_format(s->format, &direct);
-  if (!direct) return;
+  if (!gpu_surface_uploads(s, &norm16)) return;
   const uint32_t row = s->width * s->bytes_per_pixel;
   uint8_t *pixels = r->surfaces[0].pixels; /* software surfaces are unused in GPU mode */
-  if ((uint64_t)row * s->height > RASTER_MAX_SURFACE_BYTES) return;
   if (s->block_linear) {
     if (!mem->read(mem->user, s->address, r->staging, s->guest_bytes)) return;
     block_linear_to_pitch_d(r->staging, pixels, row, row, s->height, s->block_height_log2, s->block_depth_log2);
@@ -4414,23 +4486,18 @@ static void gpu_surface_upload(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_M
       if (!mem->read(mem->user, s->address + (uint64_t)y * s->pitch, pixels + (uint64_t)y * row, row))
         memset(pixels + (uint64_t)y * row, 0, row);
   }
-  if (format_has_pad_byte(s->format)) /* the pad byte: alpha 1 */
-    for (uint64_t i = 3; i < (uint64_t)row * s->height; i += 4u) pixels[i] = 0xffu;
-  gpu_write_rows(r, s->id, s->width, s->height, 0, row, pixels);
-  r->gpu_stats.surface_upload_bytes += (uint64_t)row * s->height;
+  gpu_surface_write_texels(r, s, norm16, pixels, 0, s->height);
 }
 
 /* Re-uploads the rows of a surface that hold guest bytes [lo, hi) (from
  * its address): whole block rows for block-linear surfaces. */
 static void gpu_surface_upload_range(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_Memory *mem, uint64_t lo, uint64_t hi) {
-  bool direct = false;
+  const Color_Format *norm16;
   if (s->depth) return;
   s->written = ++r->tick;
-  (void)gpu_color_format(s->format, &direct);
-  if (!direct || hi <= lo) return;
+  if (hi <= lo || !gpu_surface_uploads(s, &norm16)) return;
   const uint32_t row = s->width * s->bytes_per_pixel;
   uint8_t *pixels = r->surfaces[0].pixels;
-  if ((uint64_t)row * s->height > RASTER_MAX_SURFACE_BYTES) return;
   uint32_t y0, y1;
   if (s->block_linear) {
     const uint32_t block_lines = BLOCK_LINEAR_GOB_HEIGHT << s->block_height_log2;
@@ -4457,10 +4524,7 @@ static void gpu_surface_upload_range(Raster3d *r, Raster3d_Gpu_Surface *s, const
       if (!mem->read(mem->user, s->address + (uint64_t)y * s->pitch, pixels + (uint64_t)(y - y0) * row, row))
         memset(pixels + (uint64_t)(y - y0) * row, 0, row);
   }
-  if (format_has_pad_byte(s->format))
-    for (uint64_t i = 3; i < (uint64_t)row * (y1 - y0); i += 4u) pixels[i] = 0xffu;
-  gpu_write_rows_at(r, s->id, s->width, y0, y1 - y0, 0, row, pixels);
-  r->gpu_stats.surface_upload_bytes += (uint64_t)row * (y1 - y0);
+  gpu_surface_write_texels(r, s, norm16, pixels, y0, y1 - y0);
 }
 
 /* Save states: a surface's texels exist only on the GPU while it is
@@ -4483,19 +4547,10 @@ static bool gpu_surface_writes_back(const Raster3d_Gpu_Surface *s) {
  * in; a state without them loaded to a white screen (the sun shafts found
  * no terrain above the Shrine of Resurrection). The GPU texels hold 11
  * bits of each 16-bit value, so a loaded state keeps that precision. */
-#define HALF_TEXEL_BYTES 8u
-#define HALF_CHANNEL_BYTES 2u
-#define UNORM16_MAX 65535.0f
-#define SNORM16_MAX 32767.0f
-#define NORM16_BITS 16u
 static const Color_Format *writes_back_from_half(const Raster3d_Gpu_Surface *s) {
-  if (s->depth || !s->in_use || s->stale || !s->cpu_address || s->gpu_format != GPU_FMT_RGBA16_FLOAT) return NULL;
-  bool direct = false;
-  (void)gpu_color_format(s->format, &direct);
-  const Color_Format *f = direct ? NULL : color_format(s->format);
-  if (!f || (f->kind != KIND_UNORM && f->kind != KIND_SNORM)) return NULL;
-  for (uint32_t c = 0; c < f->count; c++)
-    if (f->bits[c] != NORM16_BITS) return NULL;
+  if (!s->in_use || s->stale || !s->cpu_address) return NULL;
+  const Color_Format *f = norm16_kept_as_half(s);
+  if (!f) return NULL;
   /* The converted texels go through the readback buffer. */
   const uint64_t bytes = (uint64_t)s->width * s->height * f->bytes;
   return bytes <= RASTER_READBACK_BYTES && bytes <= RASTER_MAX_SURFACE_BYTES ? f : NULL;
