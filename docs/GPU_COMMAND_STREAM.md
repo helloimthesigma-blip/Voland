@@ -449,20 +449,29 @@ Breath of the Wild finds the object under the Magnesis and Stasis
 reticle that way: it draws every actor's 64-bit pointer as four 16-bit
 channels into an RGBA16_UNORM buffer, shrinks that to one texel, and
 reads the texel. With zeros there neither rune ever took hold of
-anything. Two things make it work:
+anything. Three things make it work:
 
 - every colour target whose texels take at most 1 KiB
-  (`SMALL_TARGET_BYTES`) and that was drawn in a frame is asked for at the
-  first draw after the present, with `GPU_READBACK_LATER`: the consumer
-  copies the texture where the record stands, carries on, and answers
-  once the copy is mapped - the texels at `dest + 8`, the sequence at
-  `dest + 4`, the status at `dest` last (the header's signal is not
-  used). The producer looks at each draw and writes what has arrived into
-  guest memory, a frame or two after the drawing. Nobody waits. The guest
-  bytes are hashed when the target is bound, and again when the texels are
-  asked for and when they arrive: bytes that changed belong to someone
-  else by then (reused memory) and are left alone. One answer is
-  outstanding per target. `VOLAND_SMALL_READBACK=0` turns this off;
+  (`SMALL_TARGET_BYTES`) is asked for at the end of the submission that
+  drew it, before its fence is reached, with `GPU_READBACK_LATER`: the
+  consumer copies the texture where the record stands, carries on, and
+  answers once the copy is mapped - the texels at `dest + 8`, the
+  sequence at `dest + 4`, the status at `dest` last (the header's signal
+  is not used; `dest` is notified). The producer writes what has arrived
+  into guest memory at each draw and at each submission's end, oldest
+  first, usually a frame after the drawing. An answer a frame old
+  (`SMALL_TARGET_LAG`, `VOLAND_SMALL_LAG`) is waited for, so a title that
+  reads a frame's texels once the next frame is done finds them there.
+  The guest bytes are hashed when the target is bound, and again when the
+  texels are asked for and when they arrive: bytes that changed belong to
+  someone else by then (reused memory) and are left alone.
+  `VOLAND_SMALL_READBACK=0` turns this off;
+- up to 64 answers are outstanding (`RASTER_SMALL_READBACKS`), several per
+  target. Breath of the Wild loads its water table (tint, depth scales
+  and offsets of eight kinds of water) from a texture one texel a frame
+  through one small target. Asking a frame late, and only once per target
+  until its answer came, gave most of the table the texel before: the
+  Great Plateau's ponds were solid white;
 - RGBA16_UNORM targets are `rgba16unorm` textures (`GPU_FMT_RGBA16_UNORM`,
   after the ASTC formats) on a device with WebGPU's
   `texture-formats-tier1`, reported as `GPU_DEVICE_NORM16`. As

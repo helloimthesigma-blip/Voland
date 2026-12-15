@@ -1737,9 +1737,9 @@ static void test_gpu_read_back_aliases(Raster3d *r) {
 }
 
 /* GPU mode, small colour targets (stream version 21): drawn in a frame,
- * the next frame's first draw asks for their texels without waiting, and a
- * later draw writes the answer into guest memory - unless the guest wrote
- * those bytes meanwhile. The target is Breath of the Wild's reduced actor
+ * the end of the submission that drew them asks for their texels, and the
+ * answers go into guest memory in order - unless the guest wrote those
+ * bytes meanwhile. The target is Breath of the Wild's reduced actor
  * buffer: 16x4 RGBA16_UNORM, kept exact with GPU_DEVICE_NORM16. */
 #define SMALL_RT_OFFSET 0x60000u /* RT_BL + this */
 #define SMALL_RT_WIDTH 16u
@@ -1748,6 +1748,7 @@ static void test_gpu_read_back_aliases(Raster3d *r) {
 #define SMALL_RT_BPP 8u
 #define SMALL_RT_ROW (SMALL_RT_WIDTH * SMALL_RT_BPP)
 static uint32_t g_small_asks;
+static bool g_small_hold; /* each answer one more than the last */
 /* Answers what `stream` holds; `status` 0: leaves the answers out. */
 static void small_consumer(Gpu_Stream *stream, uint32_t status, uint8_t fill) {
   gpu_stream_publish(stream);
@@ -1763,6 +1764,7 @@ static void small_consumer(Gpu_Stream *stream, uint32_t status, uint8_t fill) {
       uint8_t *dest = (uint8_t *)(uintptr_t)rb.dest;
       if (status) {
         memset(dest + GPU_READBACK_PIXELS, fill, SMALL_RT_ROW * SMALL_RT_HEIGHT);
+        if (g_small_hold) fill++;
         memcpy(dest + GPU_READBACK_SEQUENCE, &rb.sequence, sizeof(rb.sequence));
         __atomic_store_n((uint32_t *)(void *)dest, status, __ATOMIC_RELEASE);
       }
@@ -1784,10 +1786,19 @@ static void small_target_fill(uint8_t value) {
       g_gpu[RT_BL + SMALL_RT_OFFSET - GPU_BASE + block_linear_offset(x, y, SMALL_RT_ROW, 1)] = value;
 }
 
-static void small_frame(Raster3d *r) {
-  const int32_t crop[4] = {0, 0, 0, 0};
-  (void)raster3d_gpu_present(r, 0, 1, 1, crop, 0); /* nothing shown; the frame ends all the same */
+/* One submission drawing the target. */
+static void small_submission(Raster3d *r) {
   draw_arrays(r, 4, 3);
+  raster3d_submission_end(r, &k_mem);
+}
+
+/* The consumer answers while the producer waits for it. */
+static uint32_t g_small_waits;
+static void small_wait(void *user, volatile int32_t *word, int32_t expected) {
+  (void)word;
+  (void)expected;
+  g_small_waits++;
+  small_consumer((Gpu_Stream *)user, GPU_READBACK_OK, 0x44);
 }
 
 static void test_gpu_small_targets(Raster3d *r) {
@@ -1805,42 +1816,51 @@ static void test_gpu_small_targets(Raster3d *r) {
   gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, NULL, NULL);
   raster3d_set_gpu(r, &stream);
   g_small_asks = 0;
-  draw_arrays(r, 4, 3);
-  small_frame(r);
+  small_submission(r);
   small_consumer(&stream, GPU_READBACK_OK, 0x11);
   CHECK(g_small_asks == 0, "nothing is asked of a consumer that does not offer it (%u)", g_small_asks);
   const uint32_t features = GPU_CONSUMER_READBACK | GPU_CONSUMER_READBACK_LATER;
   memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
-  draw_arrays(r, 4, 3); /* bound with the consumer there */
-  small_frame(r);
+  small_submission(r);
   small_consumer(&stream, GPU_READBACK_OK, 0x5a);
-  CHECK(g_small_asks == 1 && small_target_holds(0), "the next frame asks once, and waits for nothing (%u)", g_small_asks);
-  draw_arrays(r, 4, 3);
-  CHECK(small_target_holds(0x5a), "the answer is in guest memory");
-  small_frame(r);
+  CHECK(g_small_asks == 1 && small_target_holds(0), "the submission's end asks once, and waits for nothing (%u)", g_small_asks);
+  raster3d_submission_end(r, &k_mem);
   small_consumer(&stream, 0, 0);
-  CHECK(g_small_asks == 2, "drawn again: asked for again (%u)", g_small_asks);
-  small_frame(r);
-  small_consumer(&stream, 0, 0);
-  CHECK(g_small_asks == 2 && small_target_holds(0x5a), "not while an answer is still to come (%u)", g_small_asks);
+  CHECK(g_small_asks == 1 && small_target_holds(0x5a), "the answer is in guest memory, nothing drawn is not asked for (%u)", g_small_asks);
+  /* Two answers on their way: both land, in order (a title reading one
+   * texel a frame through one target gets every one). */
+  small_submission(r);
+  small_consumer(&stream, GPU_READBACK_OK, 0x61);
+  g_small_hold = true;
+  small_submission(r); /* lands 0x61 */
+  small_submission(r);
+  CHECK(small_target_holds(0x61), "the first answer lands while later ones are asked for");
+  small_consumer(&stream, GPU_READBACK_OK, 0x62);
+  g_small_hold = false;
+  CHECK(g_small_asks == 4, "each drawing is asked for, answers on their way or not (%u)", g_small_asks);
+  raster3d_submission_end(r, &k_mem);
+  CHECK(small_target_holds(0x63), "both landed, the later one last");
+  small_submission(r);
   raster3d_set_gpu(r, &stream); /* forgets that one */
-  small_frame(r);
+  small_consumer(&stream, 0, 0);
+  small_submission(r);
   small_consumer(&stream, GPU_READBACK_OK, 0x6b);
   small_target_fill(0x77); /* the guest reuses the memory */
-  draw_arrays(r, 4, 3);
-  CHECK(g_small_asks == 3 && small_target_holds(0x77), "bytes the guest wrote meanwhile stay (%u)", g_small_asks);
-  small_frame(r);
+  raster3d_submission_end(r, &k_mem);
+  CHECK(small_target_holds(0x77), "bytes the guest wrote meanwhile stay");
+  small_submission(r);
   small_consumer(&stream, GPU_READBACK_FAILED, 0);
-  draw_arrays(r, 4, 3);
-  CHECK(g_small_asks == 4 && small_target_holds(0x77), "a failed answer writes nothing (%u)", g_small_asks);
-  small_frame(r);
-  small_target_fill(0x78); /* before the next bind, after the ask */
-  small_consumer(&stream, GPU_READBACK_OK, 0x21);
-  draw_arrays(r, 4, 3);
-  small_frame(r);
-  small_consumer(&stream, GPU_READBACK_OK, 0x33);
-  draw_arrays(r, 4, 3);
-  CHECK(small_target_holds(0x33), "the next drawing after the guest's write lands");
+  raster3d_submission_end(r, &k_mem);
+  CHECK(small_target_holds(0x77), "a failed answer writes nothing");
+  /* An answer a frame old is waited for. */
+  stream.wait = small_wait;
+  stream.wait_user = &stream;
+  g_small_waits = 0;
+  small_submission(r);
+  CHECK(g_small_waits == 0 && small_target_holds(0x77), "not waited for in its own frame (%u)", g_small_waits);
+  raster3d_end_frame(r);
+  raster3d_submission_end(r, &k_mem);
+  CHECK(g_small_waits == 1 && small_target_holds(0x44), "waited for in the next (%u)", g_small_waits);
   raster3d_set_gpu(r, NULL);
   raster3d_set_gpu_compression(r, saved_mask);
   g_rt_format = 0xD5;

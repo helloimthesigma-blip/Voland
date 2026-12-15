@@ -503,12 +503,13 @@ async function answerReadback(executor: GpuExecutor, buffer: ArrayBufferLike, wo
   settleReadback(buffer, words, dest, sequence, bytes, pixels);
 }
 
-/** The answer to a READBACK nobody waits for (READBACK_LATER): the status last. */
+/** The answer to a READBACK_LATER: the status last, which the producer waits on once the answer is overdue. */
 function landReadback(buffer: ArrayBufferLike, dest: number, sequence: number, pixels: Uint8Array | null): void {
   if (pixels) new Uint8Array(buffer, dest + READBACK_PIXELS, pixels.byteLength).set(pixels);
   const answer = new Int32Array(buffer, dest, READBACK_PIXELS / 4);
   answer[READBACK_SEQUENCE / 4] = sequence;
   Atomics.store(answer, 0, pixels ? READBACK_OK : READBACK_FAILED);
+  Atomics.notify(answer, 0);
 }
 
 /** A READBACK record's answer: its pixels, or failed (null). */

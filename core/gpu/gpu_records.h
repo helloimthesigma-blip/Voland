@@ -65,10 +65,11 @@ _Static_assert(sizeof(Gpu_Rec_Readback) == 32u, "Gpu_Rec_Readback layout");
 #define GPU_READBACK_PIXELS 8u /* the texels' offset from dest */
 #define GPU_READBACK_OK 1u
 #define GPU_READBACK_FAILED 2u
-/* Flag: the producer does not wait. The consumer copies the texels where
+/* Flag: the producer does not wait yet. The consumer copies the texels where
  * the record stands, goes on, and answers once they are mapped: the texels
  * as above, the sequence at dest + GPU_READBACK_SEQUENCE, the status last.
- * The header's readback signal is not touched. */
+ * The header's readback signal is not touched; the status word is notified,
+ * for a producer that waits for an overdue answer. */
 #define GPU_READBACK_LATER 1u
 #define GPU_READBACK_SEQUENCE 4u
 

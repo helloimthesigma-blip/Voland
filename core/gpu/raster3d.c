@@ -3924,7 +3924,8 @@ static bool g_stale_reads;
 
 static void small_targets_reset(Raster3d *r) { /* the answers went to another stream */
   memset(r->small, 0, sizeof(r->small));
-  r->small_pending = 0;
+  r->small_head = r->small_tail = 0;
+  r->small_due = false;
 }
 
 void raster3d_set_gpu(Raster3d *r, Gpu_Stream *stream) {
@@ -4681,20 +4682,32 @@ void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address
  * channels, shrinks that buffer to one texel, and its Magnesis and Stasis
  * take the object under the reticle from it - with zeros there neither
  * rune ever grabbed anything. So every colour target of at most
- * SMALL_TARGET_BYTES drawn in a frame is copied into guest memory, without
- * anyone waiting: asked for at the first draw after the present, written
- * when the answer is there (a frame or two later). Guest bytes that
- * changed since the target was bound are someone else's by then, and keep
- * what they hold. VOLAND_SMALL_READBACK=0 turns it off. */
-#define SMALL_TARGET_FRAMES 240u /* an answer not there by then never comes */
+ * SMALL_TARGET_BYTES is copied into guest memory at the end of the
+ * submission that drew it, and written when the answer is there.
+ *
+ * The answers are a queue, oldest first, several per target: the same game
+ * reads its water table (tint and depth scales of each kind of water) out
+ * of a texture one texel a frame through one such target, and an answer
+ * left out or late shifted the table - the plateau's ponds were white. An
+ * answer older than SMALL_TARGET_LAG frames is waited for
+ * (VOLAND_SMALL_LAG).
+ *
+ * Guest bytes that changed since the target was bound are someone else's
+ * by then, and keep what they hold. VOLAND_SMALL_READBACK=0 turns it off. */
+#define SMALL_TARGET_LAG 1u
+#define SMALL_TARGET_MAX_WAITS 64u /* of the consumer's signal, then the answer is given up */
 #define SMALL_TARGET_LOG_LIMIT 24u
 _Static_assert(SMALL_TARGET_STRIDE % 64u == 0u, "small target slots are cache-line aligned");
+_Static_assert((RASTER_SMALL_READBACKS & (RASTER_SMALL_READBACKS - 1u)) == 0u, "the answers' ring wraps by its mask");
 
 static int32_t g_small_readback = -1; /* VOLAND_SMALL_READBACK */
+static uint32_t g_small_lag;          /* VOLAND_SMALL_LAG */
 
 static bool small_targets_on(const Raster3d *r) {
   if (g_small_readback < 0) {
     const char *v = getenv("VOLAND_SMALL_READBACK");
+    const char *lag = getenv("VOLAND_SMALL_LAG");
+    g_small_lag = lag ? (uint32_t)strtoul(lag, NULL, 0) : SMALL_TARGET_LAG;
     g_small_readback = v && v[0] == '0' ? 0 : 1;
   }
   return g_small_readback && r->gpu && gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK_LATER);
@@ -4724,6 +4737,11 @@ static void small_target_bound(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_M
   const Color_Format *norm16;
   if (!small_targets_on(r) || !small_target_bpp(s, &norm16)) return;
   if (!small_target_hash(r, s, mem, &s->guest_hash)) s->small_sent = s->written; /* unreadable: never asked for */
+  r->small_due = true;
+}
+
+static uint8_t *small_answer(const Raster3d *r, uint32_t n) {
+  return r->small_texels + (size_t)(n % RASTER_SMALL_READBACKS) * SMALL_TARGET_STRIDE;
 }
 
 /* Asks for every small target drawn since it was last asked for. */
@@ -4731,77 +4749,101 @@ static void small_targets_send(Raster3d *r, const Gpu_Memory *mem) {
   static uint32_t logged;
   r->small_due = false;
   if (!small_targets_on(r)) return;
-  uint32_t slot = 0;
+  bool asked = false;
   for (uint32_t i = 0; i < r->gpu_surface_end; i++) {
     Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
     const Color_Format *norm16;
     if (s->small_sent == s->written) continue;
     const uint32_t bpp = small_target_bpp(s, &norm16);
     if (!bpp) continue;
-    bool waiting = false; /* its last answer is still to come: ask next frame */
-    for (uint32_t k = 0; k < RASTER_SMALL_READBACKS && r->small_pending && !waiting; k++)
-      waiting = r->small[k].pending && r->small[k].id == s->id;
-    if (waiting) continue;
-    while (slot < RASTER_SMALL_READBACKS && r->small[slot].pending) slot++;
-    if (slot == RASTER_SMALL_READBACKS) return;
+    if (r->small_tail - r->small_head == RASTER_SMALL_READBACKS) { /* the rest next time */
+      r->small_due = true;
+      break;
+    }
     s->small_sent = s->written;
     uint64_t hash = 0;
     if (!small_target_hash(r, s, mem, &hash) || hash != s->guest_hash) {
       r->gpu_stats.small_dropped++;
       continue;
     }
-    uint8_t *dest = r->small_texels + (size_t)slot * SMALL_TARGET_STRIDE;
+    uint8_t *dest = small_answer(r, r->small_tail);
     const Gpu_Rec_Readback rec = {s->id, s->width, s->height, bpp, (uint64_t)(uintptr_t)dest, ++r->readback_sequence,
                                   GPU_READBACK_LATER};
     memset(dest, 0, GPU_READBACK_PIXELS);
     gpu_stream_write(r->gpu, GPU_REC_READBACK, &rec, sizeof(rec));
-    r->small[slot] = (Raster3d_Small_Readback){true, i, s->id, s->written, rec.sequence, r->texture_epoch, hash};
-    r->small_pending++;
+    r->small[r->small_tail % RASTER_SMALL_READBACKS] =
+        (Raster3d_Small_Readback){i, s->id, s->written, rec.sequence, r->texture_epoch, hash};
+    r->small_tail++;
     r->gpu_stats.small_asked++;
+    asked = true;
     if (logged < SMALL_TARGET_LOG_LIMIT) {
       logged++;
-      log_debug("[gpu] small target %ux%u format 0x%x at %llx: written back each frame it is drawn", s->width, s->height,
+      log_debug("[gpu] small target %ux%u format 0x%x at %llx: written back each time it is drawn", s->width, s->height,
                 s->format, (unsigned long long)s->address);
     }
   }
+  if (asked) gpu_stream_publish(r->gpu);
 }
 
-/* Writes the answers that are there into guest memory. */
-static void small_targets_land(Raster3d *r, const Gpu_Memory *mem) {
-  for (uint32_t k = 0; k < RASTER_SMALL_READBACKS; k++) {
-    Raster3d_Small_Readback *b = &r->small[k];
-    if (!b->pending) continue;
-    const uint8_t *answer = r->small_texels + (size_t)k * SMALL_TARGET_STRIDE;
-    const uint32_t status = __atomic_load_n((const uint32_t *)(const void *)answer, __ATOMIC_ACQUIRE);
-    int32_t sequence = 0;
-    memcpy(&sequence, answer + GPU_READBACK_SEQUENCE, sizeof(sequence));
-    const bool answered = status && sequence == b->sequence; /* (else a late answer to the slot's last user) */
-    if (!answered && r->texture_epoch - b->epoch < SMALL_TARGET_FRAMES) continue;
-    b->pending = false;
-    r->small_pending--;
-    Raster3d_Gpu_Surface *s = &r->gpu_surfaces[b->surface];
-    const Color_Format *norm16;
-    const uint32_t bpp = s->id == b->id ? small_target_bpp(s, &norm16) : 0u;
-    uint64_t hash = 0;
-    if (!answered || status != GPU_READBACK_OK || !bpp || !small_target_hash(r, s, mem, &hash) || hash != b->guest_hash) {
-      r->gpu_stats.small_dropped++;
-      continue;
-    }
-    const uint64_t count = (uint64_t)s->width * s->height;
-    const uint8_t *texels = answer + GPU_READBACK_PIXELS;
-    if (norm16) {
-      half_texels_to_norm16(texels, count, norm16, r->readback + GPU_READBACK_PIXELS);
-      texels = r->readback + GPU_READBACK_PIXELS;
-    }
-    if (!write_surface_texels(r, mem, s, texels, count * s->bytes_per_pixel)) {
-      r->gpu_stats.small_dropped++;
-      continue;
-    }
-    s->read_back = b->written;
-    /* Bound again meanwhile over the same bytes: these are ours. */
-    if (s->guest_hash == b->guest_hash) (void)small_target_hash(r, s, mem, &s->guest_hash);
-    r->gpu_stats.small_landed++;
+/* An answer arrived (or was given up): its texels go to guest memory. */
+static bool small_target_land(Raster3d *r, const Gpu_Memory *mem, const Raster3d_Small_Readback *b, const uint8_t *answer) {
+  Raster3d_Gpu_Surface *s = &r->gpu_surfaces[b->surface];
+  const Color_Format *norm16;
+  const uint32_t bpp = s->id == b->id ? small_target_bpp(s, &norm16) : 0u;
+  uint64_t hash = 0;
+  if (!bpp || !small_target_hash(r, s, mem, &hash) || hash != b->guest_hash) return false;
+  const uint64_t count = (uint64_t)s->width * s->height;
+  const uint8_t *texels = answer + GPU_READBACK_PIXELS;
+  if (norm16) {
+    half_texels_to_norm16(texels, count, norm16, r->readback + GPU_READBACK_PIXELS);
+    texels = r->readback + GPU_READBACK_PIXELS;
   }
+  if (!write_surface_texels(r, mem, s, texels, count * s->bytes_per_pixel)) return false;
+  s->read_back = b->written;
+  /* Bound or asked for again meanwhile over the same bytes: these are ours. */
+  if (!small_target_hash(r, s, mem, &hash)) return true;
+  if (s->guest_hash == b->guest_hash) s->guest_hash = hash;
+  for (uint32_t n = r->small_head + 1u; n != r->small_tail; n++) {
+    Raster3d_Small_Readback *later = &r->small[n % RASTER_SMALL_READBACKS];
+    if (later->id == b->id && later->guest_hash == b->guest_hash) later->guest_hash = hash;
+  }
+  return true;
+}
+
+/* Writes the answers that are there into guest memory, oldest first; those
+ * asked for SMALL_TARGET_LAG frames ago are waited for. */
+static void small_targets_land(Raster3d *r, const Gpu_Memory *mem) {
+  while (r->small_head != r->small_tail) {
+    const Raster3d_Small_Readback b = r->small[r->small_head % RASTER_SMALL_READBACKS];
+    const uint8_t *answer = small_answer(r, r->small_head);
+    volatile int32_t *status = (volatile int32_t *)(uintptr_t)answer;
+    int32_t sequence = 0, got = 0;
+    for (uint32_t waits = 0;; waits++) {
+      got = __atomic_load_n(status, __ATOMIC_ACQUIRE);
+      memcpy(&sequence, answer + GPU_READBACK_SEQUENCE, sizeof(sequence));
+      if (got && sequence != b.sequence) { /* a late answer to the slot's last user */
+        __atomic_store_n(status, 0, __ATOMIC_RELEASE);
+        got = 0;
+      }
+      if (got) break;
+      if (r->texture_epoch - b.epoch < g_small_lag) return;
+      if (waits >= SMALL_TARGET_MAX_WAITS || !r->gpu->wait) break;
+      if (!waits) {
+        gpu_stream_publish(r->gpu);
+        r->gpu_stats.small_waited++;
+      }
+      r->gpu->wait(r->gpu->wait_user, status, 0);
+    }
+    if (got == (int32_t)GPU_READBACK_OK && small_target_land(r, mem, &b, answer)) r->gpu_stats.small_landed++;
+    else r->gpu_stats.small_dropped++;
+    r->small_head++;
+  }
+}
+
+void raster3d_submission_end(Raster3d *r, const Gpu_Memory *mem) {
+  if (!r || !r->ready || !r->gpu) return;
+  if (r->small_due) small_targets_send(r, mem);
+  if (r->small_head != r->small_tail) small_targets_land(r, mem);
 }
 
 #define SURFACE_DROP_LOG_LIMIT 16u /* "table full" warnings (a title cycling targets drops old ones steadily) */
@@ -7441,7 +7483,6 @@ bool raster3d_gpu_present(Raster3d *r, uint64_t cpu_address, uint32_t width, uin
                           uint32_t flags) {
   if (!r || !r->gpu) return false;
   g_readback_all_due = true;
-  r->small_due = true;
   Raster3d_Gpu_Surface *s = NULL;
   for (uint32_t i = 0; i < RASTER_GPU_SURFACES && !s; i++) {
     Raster3d_Gpu_Surface *c = &r->gpu_surfaces[i];
@@ -7633,8 +7674,7 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
     g_readback_all = v ? (int64_t)strtoull(v, NULL, 0) : 0;
   }
   if (g_readback_all && g_readback_all_due && r->gpu) readback_all(r, mem);
-  if (r->small_pending) small_targets_land(r, mem);
-  if (r->small_due) small_targets_send(r, mem);
+  if (r->small_head != r->small_tail) small_targets_land(r, mem);
   if (!(regs[REG_RASTER_ENABLE] & 1u) && regs[REG_RASTER_ENABLE] != 0) return;
   r->stats.draws++;
   r->surface_view_count = 0; /* no worker holds last draw's views */

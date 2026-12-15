@@ -240,14 +240,13 @@ typedef struct Raster3d_Gpu_Surface {
 /* A small colour target's texels on their way back to guest memory
  * (GPU_READBACK_LATER; raster3d.c small_targets_send). */
 typedef struct Raster3d_Small_Readback {
-  bool pending;
   uint32_t surface;    /* gpu_surfaces slot */
   uint32_t id, written; /* that surface's when asked */
   int32_t sequence;
   uint32_t epoch;      /* texture_epoch when asked */
   uint64_t guest_hash; /* its guest bytes when asked: changed since, the answer is dropped */
 } Raster3d_Small_Readback;
-#define RASTER_SMALL_READBACKS 64u /* Breath of the Wild asks for ~14 a frame; each takes a frame or two */
+#define RASTER_SMALL_READBACKS 64u /* a power of two. Breath of the Wild asks for ~14 a frame; each takes a frame or two */
 
 typedef struct Raster3d_Gpu_Shader {
   uint64_t key;         /* wgsl_desc_hash */
@@ -275,6 +274,7 @@ typedef struct Raster3d_Gpu_Stats {
   uint64_t cbuf_held_bytes; /* bytes a draw found already read this submission (not read again) */
   uint64_t readbacks, readback_bytes, readback_failures; /* raster3d_gpu_read_back */
   uint64_t small_asked, small_landed, small_dropped;     /* small targets written back (small_targets_land) */
+  uint64_t small_waited;                                 /* answers the GPU thread waited for */
   uint64_t globals_held_bytes; /* storage-buffer bytes likewise (gpu_copy_globals) */
   /* Texture bindings by how they are filtered: the device's sampler, or the
    * shader's taps because the sample is integer, a cube, padded, the
@@ -345,8 +345,8 @@ typedef struct Raster3d {
   int32_t readback_sequence; /* the last GPU_REC_READBACK sent */
   uint8_t *small_texels;     /* RASTER_SMALL_READBACKS answers of GPU_READBACK_LATER */
   Raster3d_Small_Readback small[RASTER_SMALL_READBACKS];
-  uint32_t small_pending;    /* how many of them are */
-  bool small_due;            /* a frame was presented since the last small_targets_send */
+  uint32_t small_head, small_tail; /* the asked ones: small[head..tail), wrapping */
+  bool small_due;            /* a small target was bound since the last small_targets_send */
   Raster3d_Program *programs; /* RASTER_PROGRAMS */
   uint16_t program_index[RASTER_PROGRAM_INDEX];
   uint8_t *program_bytes;   /* RASTER_PROGRAM_READ_BYTES */
@@ -550,6 +550,12 @@ bool raster3d_writeback(Raster3d *r, const struct Gpu_Memory *mem, uint32_t id, 
  * written into guest memory, so the reader sees what the GPU drew. Nothing
  * without a consumer that offers GPU_CONSUMER_READBACK. */
 void raster3d_gpu_read_back(Raster3d *r, const struct Gpu_Memory *mem, uint64_t address, uint64_t bytes);
+
+/* GPU mode, after a submission's commands and before its fence is
+ * reached: asks for the texels of the small colour targets it drew and
+ * writes the answers that are there into guest memory (raster3d.c, "small
+ * targets written back"). */
+void raster3d_submission_end(Raster3d *r, const struct Gpu_Memory *mem);
 
 /* Writes every dirty render target back to guest memory (GPU mode:
  * publishes the stream). */
