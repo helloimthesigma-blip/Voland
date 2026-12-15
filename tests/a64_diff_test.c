@@ -857,15 +857,101 @@ static bool compare(const char *name, uint32_t insn, Outcome host_outcome, Outco
   return ok;
 }
 
-/* A64_DIFF_FILE=words.bin: every distinct SIMD/FP data-processing word in
- * the file (little-endian u32s, e.g. a game's code) runs `iterations`
- * random FP states against the host. */
-#define SIMD_FP_MASK 0x0E000000u
-#define SIMD_FP_BITS 0x0E000000u
+/* A64_DIFF_FILE=words.bin: every distinct instruction word in the file
+ * (little-endian u32s, e.g. a game's code) runs `iterations` random states
+ * against the host: integer and SIMD/FP data processing, loads and stores.
+ * Not run: branches, system instructions, PC-relative literals, and words
+ * naming X18 (the host's platform register). SP operands become a free
+ * general register, which computes the same thing and leaves the host's
+ * stack alone. A64_DIFF_FAILURES=N: print at most N failing words. */
 static int cmp_u32(const void *a, const void *b) {
   const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
   return x < y ? -1 : x > y;
 }
+
+#define FIELD(w, at) (((w) >> (at)) & 31u)
+#define SP_FIELD 31u
+
+/* A general register none of the word's register-sized fields name. */
+static uint32_t free_register(uint32_t w) {
+  static const uint32_t candidates[] = {16, 17, 15, 14, 13};
+  for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+    const uint32_t r = candidates[i];
+    if (FIELD(w, 0) != r && FIELD(w, 5) != r && FIELD(w, 10) != r && FIELD(w, 16) != r) return r;
+  }
+  return candidates[0]; /* four fields cannot name all five */
+}
+
+typedef enum File_Class { FILE_SKIP, FILE_INTEGER, FILE_MEMORY, FILE_SIMD, FILE_CLASSES } File_Class;
+
+static uint32_t with_field(uint32_t w, uint32_t at, uint32_t value) { return (w & ~(31u << at)) | (value << at); }
+
+/* Sorts a word into its class and makes it safe to run on the host. */
+static File_Class prepare_word(uint32_t *word) {
+  uint32_t w = *word;
+  const uint32_t op0 = (w >> 25) & 15u;
+  if ((op0 & 7u) == 7u) return FILE_SIMD; /* FMOV/FCVT general operands: X18 is checked below */
+  if ((op0 & 14u) == 8u) {                /* data processing - immediate */
+    const uint32_t kind = (w >> 23) & 7u;
+    if (kind <= 1u) return FILE_SKIP; /* ADR, ADRP */
+    if (kind == 2u || kind == 3u) {   /* add/subtract: Rn, and Rd unless flags are set, may be SP */
+      if (FIELD(w, 5) == SP_FIELD) w = with_field(w, 5, free_register(w));
+      if (!((w >> 29) & 1u) && FIELD(w, 0) == SP_FIELD) w = with_field(w, 0, free_register(w));
+    } else if (kind == 4u && ((w >> 29) & 3u) != 3u && FIELD(w, 0) == SP_FIELD) {
+      w = with_field(w, 0, free_register(w)); /* AND/ORR/EOR immediate */
+    }
+    *word = w;
+    return FILE_INTEGER;
+  }
+  if ((op0 & 7u) == 5u) { /* data processing - register */
+    if ((w & 0x1F200000u) == 0x0B200000u) { /* extended register: SP as above */
+      if (FIELD(w, 5) == SP_FIELD) w = with_field(w, 5, free_register(w));
+      if (!((w >> 29) & 1u) && FIELD(w, 0) == SP_FIELD) w = with_field(w, 0, free_register(w));
+    }
+    *word = w;
+    return FILE_INTEGER;
+  }
+  if ((op0 & 5u) == 4u) { /* loads and stores */
+    if ((w & 0x3B000000u) == 0x18000000u) return FILE_SKIP; /* literal */
+    if (FIELD(w, 5) == SP_FIELD) w = with_field(w, 5, free_register(w));
+    const bool writeback = ((w & 0x3A000000u) == 0x28000000u && ((w >> 23) & 1u)) ||
+                           ((w & 0x3B200400u) == 0x38000400u);
+    const bool vector = (w >> 26) & 1u;
+    if (writeback && !vector) { /* base also a transfer register: unpredictable */
+      const bool pair = (w & 0x3A000000u) == 0x28000000u;
+      if (FIELD(w, 0) == FIELD(w, 5) || (pair && FIELD(w, 10) == FIELD(w, 5))) return FILE_SKIP;
+    }
+    /* Base also the index: the address leaves scratch, and the host would
+     * touch memory that is not the test's. */
+    if ((w & 0x3B200C00u) == 0x38200800u && FIELD(w, 16) == FIELD(w, 5)) return FILE_SKIP;
+    *word = w;
+    return FILE_MEMORY;
+  }
+  return FILE_SKIP;
+}
+
+static bool names_x18(uint32_t w) {
+  return FIELD(w, 0) == 18u || FIELD(w, 5) == 18u || FIELD(w, 10) == 18u || FIELD(w, 16) == 18u;
+}
+
+/* The state setup of a memory word: base into scratch, a small index. */
+static void memory_case(uint32_t w, Case *c) {
+  c->base_regs = REG_BIT(FIELD(w, 5));
+  const bool register_offset = (w & 0x3B200C00u) == 0x38200800u;
+  const bool structure_post = (w & 0xBE800000u) == 0x0C800000u;
+  if ((register_offset || structure_post) && FIELD(w, 16) != 31u && FIELD(w, 16) != FIELD(w, 5)) {
+    c->index_regs = REG_BIT(FIELD(w, 16));
+  }
+  c->fp = (w >> 26) & 1u;
+}
+
+/* The unsigned scaled offset (LDR/STR unsigned immediate), 0 otherwise. */
+static uint64_t scaled_offset(uint32_t w) {
+  if ((w & 0x3B000000u) != 0x39000000u) return 0;
+  const bool quad = ((w >> 26) & 1u) && ((w >> 23) & 1u);
+  return (uint64_t)((w >> 10) & 0xFFFu) << (quad ? 4u : (w >> 30));
+}
+
 static int run_file(const char *path, uint32_t iterations) {
   FILE *f = fopen(path, "rb");
   if (!f) return 2;
@@ -876,36 +962,58 @@ static int run_file(const char *path, uint32_t iterations) {
   const size_t n = fread(w, 4, (size_t)bytes / 4u, f);
   fclose(f);
   size_t m = 0;
-  for (size_t i = 0; i < n; i++)
-    if ((w[i] & SIMD_FP_MASK) == SIMD_FP_BITS && (w[i] >> 24) != 0x0Eu && w[i] != 0u) w[m++] = w[i];
+  for (size_t i = 0; i < n; i++) {
+    uint32_t word = w[i];
+    const File_Class kind = prepare_word(&word);
+    if (kind != FILE_SKIP && (kind == FILE_SIMD || !names_x18(word))) w[m++] = word;
+  }
   qsort(w, m, 4, cmp_u32);
   size_t u = 0;
   for (size_t i = 0; i < m; i++)
     if (!u || w[u - 1] != w[i]) w[u++] = w[i];
-  printf("[a64_diff_test] %zu SIMD/FP words, %zu distinct\n", m, u);
-  uint32_t failing = 0, host_undefined = 0, guest_only_undefined = 0;
+  printf("[a64_diff_test] %zu words, %zu distinct\n", m, u);
+  for (uint32_t b = 0; b < SCRATCH_BYTES; b++) g_scratch_initial[b] = (uint8_t)rnd();
+  const uint32_t print_limit = getenv("A64_DIFF_FAILURES") ? (uint32_t)strtoul(getenv("A64_DIFF_FAILURES"), NULL, 0) : 50u;
+  uint32_t ran[FILE_CLASSES] = {0}, failing[FILE_CLASSES] = {0}, undefined[FILE_CLASSES] = {0}, guest_only[FILE_CLASSES] = {0};
+  uint32_t printed = 0;
   for (size_t k = 0; k < u; k++) {
-    bool bad = false;
-    for (uint32_t i = 0; i < iterations && !bad; i++) {
+    uint32_t word = w[k];
+    const File_Class kind = prepare_word(&word);
+    ran[kind]++;
+    for (uint32_t i = 0; i < iterations; i++) {
       Case c;
       memset(&c, 0, sizeof(c));
-      c.insn = w[k];
-      c.fp = true;
+      c.insn = word;
+      c.fp = kind == FILE_SIMD;
+      if (kind == FILE_MEMORY) memory_case(word, &c);
       Oracle_State pre, host, guest;
       random_state(&c, &pre);
+      if (kind == FILE_MEMORY) pre.x[FIELD(word, 5)] -= scaled_offset(word);
       host = pre;
       const Outcome ho = run_host(c.insn, &host);
-      if (ho == OUTCOME_UNDEFINED) { host_undefined++; break; }
+      if (ho == OUTCOME_UNDEFINED) { undefined[kind]++; break; }
       const Outcome go = run_guest(c.insn, &pre, &guest);
-      if (go == OUTCOME_UNDEFINED && ho == OUTCOME_OK) { guest_only_undefined++; printf("guest-undefined %08x\n", c.insn); break; }
-      if (!compare("file", c.insn, ho, go, &pre, &host, &guest)) bad = true;
+      if (go == OUTCOME_UNDEFINED && ho == OUTCOME_OK) {
+        guest_only[kind]++;
+        if (printed++ < print_limit) printf("guest-undefined %08x\n", c.insn);
+        break;
+      }
+      if (!compare("file", c.insn, ho, go, &pre, &host, &guest)) {
+        failing[kind]++;
+        if (printed++ < print_limit) printf("failing %08x\n", c.insn);
+        break;
+      }
     }
-    failing += bad;
   }
-  printf("[a64_diff_test] file: %u failing words, %u host-undefined, %u undefined only in the interpreter\n", failing,
-         host_undefined, guest_only_undefined);
+  static const char *const names[FILE_CLASSES] = {"skipped", "integer", "memory", "simd/fp"};
+  uint32_t total = 0;
+  for (uint32_t k = FILE_INTEGER; k < FILE_CLASSES; k++) {
+    printf("[a64_diff_test] file %-8s %7u words: %u failing, %u host-undefined, %u undefined only in the interpreter\n",
+           names[k], ran[k], failing[k], undefined[k], guest_only[k]);
+    total += failing[k];
+  }
   free(w);
-  return failing ? 1 : 0;
+  return total ? 1 : 0;
 }
 
 int main(int argc, char **argv) {
