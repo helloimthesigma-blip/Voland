@@ -248,6 +248,7 @@ typedef struct Raster3d_Small_Readback {
   bool linear;         /* a pitch-linear target: waited for at its fence */
 } Raster3d_Small_Readback;
 #define RASTER_SMALL_READBACKS 64u /* a power of two. Breath of the Wild asks for ~14 a frame; each takes a frame or two */
+#define RASTER_ROWS_READBACKS 8u /* larger targets in plain rows, a power of two: Super Mario Odyssey draws 2-3 a frame */
 
 typedef struct Raster3d_Gpu_Shader {
   uint64_t key;         /* wgsl_desc_hash */
@@ -274,6 +275,7 @@ typedef struct Raster3d_Gpu_Stats {
   uint64_t cbuf_read_bytes, cbuf_texture_slot_bytes; /* constant buffers read per draw (env_setup); of those, the bindless texture slot */
   uint64_t cbuf_held_bytes; /* bytes a draw found already read this submission (not read again) */
   uint64_t readbacks, readback_bytes, readback_failures; /* raster3d_gpu_read_back */
+  uint64_t rows_read, rows_waited, rows_dropped; /* larger targets in plain rows (rows_targets_send) */
   uint64_t small_asked, small_landed, small_dropped;     /* small targets written back (small_targets_land) */
   uint64_t small_waited;                                 /* answers the GPU thread waited for */
   uint64_t globals_held_bytes; /* storage-buffer bytes likewise (gpu_copy_globals) */
@@ -350,6 +352,10 @@ typedef struct Raster3d {
   uint32_t small_linear;           /* how many of them are pitch linear */
   bool small_linear_read;          /* one ever was (raster3d_small_targets_read) */
   bool small_due;            /* a small target was bound since the last small_targets_send */
+  bool rows_due;             /* a pitch-linear one was bound since the last rows_targets_send */
+  uint8_t *rows_texels;      /* RASTER_ROWS_READBACKS answers: larger targets in plain rows */
+  Raster3d_Small_Readback rows[RASTER_ROWS_READBACKS];
+  uint32_t rows_head, rows_tail; /* the asked ones, as small_head and small_tail */
   Raster3d_Program *programs; /* RASTER_PROGRAMS */
   uint16_t program_index[RASTER_PROGRAM_INDEX];
   uint8_t *program_bytes;   /* RASTER_PROGRAM_READ_BYTES */
@@ -557,7 +563,9 @@ void raster3d_gpu_read_back(Raster3d *r, const struct Gpu_Memory *mem, uint64_t 
 /* GPU mode, after a submission's commands and before its fence is
  * reached: asks for the texels of the small colour targets it drew, waits
  * for those of pitch-linear ones and writes the answers that are there
- * into guest memory (raster3d.c, "small targets written back"). */
+ * into guest memory (raster3d.c, "small targets written back"). Larger
+ * pitch-linear ones are asked for there too, and waited for a frame later
+ * ("larger targets in plain rows"). */
 void raster3d_fence(Raster3d *r, const struct Gpu_Memory *mem);
 
 /* Whether this title has small targets its CPU reads where they lie:

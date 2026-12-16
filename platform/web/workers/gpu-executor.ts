@@ -208,8 +208,11 @@ const NO_SHADOW_SERIES = -1;
 /* Save-state readback: surfaces per submit (bounds the staging buffers alive at once). */
 const READBACK_BATCH = 16;
 /* Small targets read back without the producer waiting (readbackLater)
- * share staging buffers of this size, kept for reuse once read. */
+ * share staging buffers of this size, kept for reuse once read; a larger
+ * target in plain rows gets a buffer of its own, up to the maximum (256 KiB
+ * of texels with rows padded for the copy). */
 const LATER_BUFFER_BYTES = 64 * 1024;
+const LATER_MAX_BYTES = 1024 * 1024;
 interface LaterReadback {
   readonly offset: number;
   readonly row: number;
@@ -955,16 +958,18 @@ export class GpuExecutor {
     const bytesPerRow = Math.ceil(row / COPY_ROW_ALIGN) * COPY_ROW_ALIGN;
     const bytes = bytesPerRow * s.height;
     if (!t || t.fallback || !t.renderView || t.width !== s.width || t.height !== s.height ||
-        texelBytes(t.format) !== s.bytesPerPixel || bytes > LATER_BUFFER_BYTES) {
+        texelBytes(t.format) !== s.bytesPerPixel || bytes > LATER_MAX_BYTES) {
       done(null);
       return;
     }
     this.materialize(s.id);
     this.endPass("readback");
     let batch = this.laterBatches[this.laterBatches.length - 1];
-    if (!batch || batch.used + bytes > LATER_BUFFER_BYTES) {
-      const buffer = this.laterFree.pop() ??
-        this.device.createBuffer({ size: LATER_BUFFER_BYTES, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    if (!batch || batch.used + bytes > batch.buffer.size) {
+      const size = Math.max(LATER_BUFFER_BYTES, bytes);
+      const free = this.laterFree.findIndex((b) => b.size === size);
+      const buffer = free >= 0 ? this.laterFree.splice(free, 1)[0]! :
+        this.device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
       batch = { buffer, used: 0, reads: [] };
       this.laterBatches.push(batch);
     }

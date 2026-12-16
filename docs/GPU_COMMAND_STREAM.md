@@ -493,6 +493,25 @@ anything. Three things make it work:
   half floats; their guest bytes are converted when a target is filled
   from guest memory, and back for a save state.
 
+#### Larger targets in plain rows
+
+A title draws into tiled targets unless its CPU is to read the result, so
+a pitch-linear one over the small targets' size, up to 256 KiB
+(`ROWS_TARGET_BYTES`), is written back too: asked for with
+`GPU_READBACK_LATER` at the fence of the submission that drew it, once per
+drawing, up to 8 at a time (`RASTER_ROWS_READBACKS`). The answer lands at
+the first draw or fence after it arrives and is waited for only once it is
+a frame old (`ROWS_TARGET_LAG`, `VOLAND_ROWS_LAG`). Waiting at the fence
+itself, 60 times a second in Super Mario Odyssey, kept its GPU thread
+93-94% busy in an A/B where it was 69-81% without; asked for this way
+there is no difference. Guest bytes that changed after the texels were
+asked for are left alone. Breath of the Wild keeps maps around Link this
+way, and without their texels its CPU planted no grass: whole fields were
+bare after a normal start, and green only once a save state had written
+the GPU's targets into guest memory. Tiled targets over the small size are
+still not read back. `VOLAND_ROWS_READBACK=0` turns this off; the "stream
+detail" log line counts them ("targets in rows").
+
 ### Draws on GPU mirrors (version 14)
 
 A draw's global memory (the storage buffers `wgsl_find_globals` traces)

@@ -904,7 +904,9 @@ Diagnostics (environment, `?env=` in the browser; ';' joins several):
 - `VOLAND_ZPASS_STEP=N`: samples each ZPASS report adds (default 0x10000;
   0 = every query hidden). `VOLAND_LOG_ZPASS=N` logs the first N reports.
 - `VOLAND_READBACK_ALL=BYTES`: once a frame, every GPU target of at most
-  BYTES drawn since is read back into guest memory. Slow.
+  BYTES drawn since is read back into guest memory. Slow. Logs each kind once
+  (size, format, tiled or in rows). `VOLAND_READBACK_ONLY=WxH:FORMAT` (hex
+  format, 0 for any) narrows it to one kind, to find the one the CPU reads.
 - `VOLAND_FIND_REPEAT_CB=SLOT`: logs (once per address, with its guest
   CPU address) each constant buffer in SLOT holding six vec4s that share
   one non-zero xyz.

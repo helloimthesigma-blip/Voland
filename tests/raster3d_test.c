@@ -1910,6 +1910,129 @@ static void small_targets_in_rows(Raster3d *r, Gpu_Stream *stream) {
   g_rt_pitch = 0;
 }
 
+/* GPU mode, targets over the small ones' size: one in plain rows is the
+ * CPU's to read (Breath of the Wild's grass map). Its texels are asked for
+ * at the fence of the submission that drew it, once per drawing, and
+ * waited for only in the next frame; a tiled one is not asked for. */
+#define ROWS_RT_BYTES (RT_SIZE * RT_SIZE * 4u)
+static uint32_t g_rows_asks, g_rows_waits;
+static uint8_t g_rows_answer; /* 0: what is asked for gets no answer */
+static void rows_consumer(Gpu_Stream *stream) {
+  gpu_stream_publish(stream);
+  Gpu_Stream_Record rec;
+  while (gpu_stream_read(g_stream_header, &rec)) {
+    Gpu_Rec_Readback rb;
+    if (rec.type == GPU_REC_READBACK && rec.payload_bytes >= sizeof(rb)) {
+      memcpy(&rb, rec.payload, sizeof(rb));
+      g_rows_asks++;
+      CHECK(rb.flags == GPU_READBACK_LATER, "a target in rows is asked for without waiting (flags %u)", rb.flags);
+      uint8_t *dest = (uint8_t *)(uintptr_t)rb.dest;
+      if (g_rows_answer) {
+        memset(dest + GPU_READBACK_PIXELS, g_rows_answer, (size_t)rb.width * rb.height * rb.bytes_per_pixel);
+        memcpy(dest + GPU_READBACK_SEQUENCE, &rb.sequence, sizeof(rb.sequence));
+        __atomic_store_n((uint32_t *)(void *)dest, GPU_READBACK_OK, __ATOMIC_RELEASE);
+      }
+    }
+    gpu_stream_consume(g_stream_header, &rec);
+  }
+}
+
+static void rows_wait(void *user, volatile int32_t *word, int32_t expected) {
+  (void)word;
+  (void)expected;
+  g_rows_waits++;
+  rows_consumer((Gpu_Stream *)user);
+}
+
+static bool rows_target_holds(uint8_t value) {
+  const uint8_t *at = &g_gpu[RT - GPU_BASE];
+  for (uint32_t i = 0; i < ROWS_RT_BYTES; i++)
+    if (at[i] != value) return false;
+  return true;
+}
+
+static void test_gpu_rows_targets(Raster3d *r) {
+  static Gpu_Stream stream;
+  g_gpu_rt_bl = false;
+  (void)gpu_draw_once(r, FRONT_CW_REG);
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, NULL, NULL);
+  const uint32_t features = GPU_CONSUMER_READBACK | GPU_CONSUMER_READBACK_LATER;
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, &stream);
+  stream.wait = rows_wait;
+  stream.wait_user = &stream;
+  g_rows_answer = 0x11;
+  for (uint32_t k = 0; k < 4u; k++) { /* and whatever earlier tests left in rows */
+    small_submission(r);
+    rows_consumer(&stream);
+    raster3d_fence(r, &k_mem);
+  }
+  CHECK(rows_target_holds(0x11), "a target in rows is written to guest memory");
+
+  g_rows_asks = g_rows_waits = 0;
+  g_rows_answer = 0x22;
+  small_submission(r);
+  CHECK(g_rows_waits == 0 && rows_target_holds(0x11), "its own fence waits for nothing (%u)", g_rows_waits);
+  rows_consumer(&stream);
+  CHECK(g_rows_asks == 1, "one drawing is asked for once (%u)", g_rows_asks);
+  raster3d_fence(r, &k_mem);
+  CHECK(g_rows_waits == 0 && rows_target_holds(0x22), "an answer that is there lands at the next fence (%u waits)", g_rows_waits);
+  raster3d_fence(r, &k_mem);
+  rows_consumer(&stream);
+  CHECK(g_rows_asks == 1, "nothing drawn since: nothing asked (%u)", g_rows_asks);
+
+  g_rows_answer = 0x33;
+  small_submission(r);
+  raster3d_end_frame(r);
+  raster3d_fence(r, &k_mem);
+  CHECK(g_rows_waits == 1 && rows_target_holds(0x33), "a frame later it is waited for (%u waits)", g_rows_waits);
+
+  /* Two drawings on their way: both land, the later one last. */
+  g_rows_answer = 0x44;
+  small_submission(r);
+  rows_consumer(&stream);
+  draw_arrays(r, 4, 3); /* lands the first */
+  CHECK(rows_target_holds(0x44), "an answer lands at a draw too");
+  raster3d_fence(r, &k_mem);
+  small_submission(r);
+  g_rows_answer = 0x55;
+  rows_consumer(&stream);
+  raster3d_fence(r, &k_mem);
+  CHECK(rows_target_holds(0x55), "two on their way both land");
+
+  small_submission(r);
+  rows_consumer(&stream);
+  memset(&g_gpu[RT - GPU_BASE], 0x77, ROWS_RT_BYTES); /* the guest reuses the memory */
+  raster3d_fence(r, &k_mem);
+  CHECK(rows_target_holds(0x77), "bytes the guest wrote meanwhile stay");
+
+  g_rows_answer = 0; /* none comes: given up, and the next one lands */
+  small_submission(r);
+  raster3d_end_frame(r);
+  raster3d_fence(r, &k_mem);
+  CHECK(rows_target_holds(0x77), "a missing answer writes nothing");
+  g_rows_answer = 0x66;
+  small_submission(r);
+  rows_consumer(&stream);
+  raster3d_fence(r, &k_mem);
+  CHECK(rows_target_holds(0x66), "the next one lands");
+
+  raster3d_set_gpu(r, NULL);
+  g_gpu_rt_bl = true;
+  g_gpu_rt_offset = READBACK_RT_OFFSET;
+  (void)gpu_draw_once(r, FRONT_CW_REG);
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, NULL, NULL);
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, &stream);
+  g_rows_asks = 0;
+  small_submission(r);
+  rows_consumer(&stream);
+  CHECK(g_rows_asks == 0, "a tiled target stays on the GPU (%u asks)", g_rows_asks);
+  raster3d_set_gpu(r, NULL);
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+}
+
 static void test_gpu_small_targets(Raster3d *r) {
   const uint32_t saved_mask = r->gpu_compression;
   raster3d_set_gpu_compression(r, GPU_DEVICE_NORM16);
@@ -3399,6 +3522,7 @@ int main(void) {
   test_gpu_writeback_volume_slice(&r);
   test_gpu_read_back(&r);
   test_gpu_read_back_aliases(&r);
+  test_gpu_rows_targets(&r); /* first: it reads back what earlier tests drew in rows */
   test_gpu_small_targets(&r);
   test_gpu_surface_budget(&r);
   test_gpu_surface_views_kept(&r);
