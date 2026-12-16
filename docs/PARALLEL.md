@@ -480,6 +480,36 @@ Measured after the fix (browser, three cores): Tears of the Kingdom 0 of
 8 free-running runs crashed (150 s each; about 1 in 4 before) and 0 of 3
 in scheduler slices (9.9-11.7 fps); Animal Crossing 0 of 12 to name entry.
 
+## Fast host cores in the browser (2026-12-16)
+
+An M1 has four fast cores and four slow ones, and macOS decides by a
+thread's priority which it gets. At a Breath of the Wild stable the three
+guest cores and the GPU thread spent 17-36% of their running time on slow
+cores, at a bit over a third of the fast ones' instruction rate.
+
+Chromium runs a worker's thread at priority 37, but at 47 (that of the
+user interface) from the moment the worker asks for an animation frame,
+for as long as it lives, also if it never returns to its event loop. Only
+a worker the page itself started may ask: in a worker's worker
+`requestAnimationFrame` throws `NotSupportedError`, and the core's threads
+were the CPU worker's workers. So:
+
+- While the CPU worker loads the core, `Worker` is a stand-in
+  (`workers/page-worker.ts`) that has the page start the worker
+  (`src/page-workers.ts`) and links the two with a `MessagePort`. Only
+  Emscripten's thread start and exit messages pass there (§6).
+- `workers_raise_priority` (`common/workers.h`) asks for one frame, whose
+  callback does nothing. The guest cores and the GPU thread call it as
+  they start; the pixel workers do not. `VOLAND_THREAD_BOOST=0` turns it
+  off (A/B runs). Where the browser has no such rule nothing changes.
+
+Measured on an M1 at that stable, six fresh boots of one build,
+alternating: 15.42 fps on (14.87, 14.83, 16.55) against 13.64 off (13.05,
+13.53, 14.33), +13%, ahead in all three pairs (+10 to +16%) though other
+programs used more of the machine during the first two boosted runs. In
+the quietest pair the slow-core share of those four threads fell from 20%
+to 11%.
+
 ## Pinned cores (opt-in)
 
 `emulator_set_pin_ideal_cores` (web `?pincores=1`, CLI
@@ -853,7 +883,8 @@ installed them (every wasm thread has its own table). So:
     calls `emscripten_current_thread_process_queued_calls()` between
     them.
   - Without this, a core's first log line deadlocks the slice.
-- **Threads come from the prepopulated pool** (`PTHREAD_POOL_SIZE=8`, §24).
+- **Threads come from the prepopulated pool** (`PTHREAD_POOL_SIZE=8`, §24),
+  whose workers the page starts ("Fast host cores in the browser").
   `emulator_set_host_cores` shrinks the software renderer's pixel workers
   by as many threads as the cores take, so the total never exceeds the
   pool. A `pthread_create` past the pool would need the CPU worker to

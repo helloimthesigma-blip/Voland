@@ -5,6 +5,7 @@
 #include "hle/kernel/parallel.h"
 
 #include "common/log.h"
+#include "common/workers.h"
 
 #if (defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)) || defined(_WIN32)
 #define PARALLEL_THREADS 0
@@ -533,6 +534,7 @@ static void *core_main(void *arg) {
   Core *core = (Core *)arg;
   Parallel *p = core->parallel;
   t_core = core;
+  workers_raise_priority();
   uint64_t seen = 0, seen_free = 0;
   pthread_mutex_lock(&p->kernel);
   for (;;) {

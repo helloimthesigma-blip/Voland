@@ -17,6 +17,7 @@
  */
 import type { LoadFailure, RunState, SystemFileOutcome } from "./load";
 import type { MemoryLayout } from "./layout";
+import type { SpawnWorkerRequest } from "../workers/page-worker";
 
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
 
@@ -172,6 +173,8 @@ export type CPUToMainMessage =
   | { readonly type: "ready"; readonly backendName: string; readonly backendVersion: string }
   | { readonly type: "log"; readonly level: LogLevel; readonly message: string }
   | { readonly type: "halted" }
+  /* The page starts the core's threads (workers/page-worker.ts). */
+  | SpawnWorkerRequest
   | { readonly type: "error"; readonly message: string }
   /* `title`/`icon`: from the game's control NCA when one came with it
    * (icon: JPEG bytes, transferred); null otherwise. */

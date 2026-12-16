@@ -51,6 +51,13 @@ uint32_t workers_take(Workers *w, uint32_t *counter);
 void workers_lock(Workers *w);
 void workers_unlock(Workers *w);
 
+/* The calling thread runs the game: asks the host for the fast cores. In
+ * the browser a worker that asks for an animation frame runs at a higher
+ * priority from then on (platform/web/workers/page-worker.ts); the frame
+ * itself is never waited for. Natively, where the page did not start the
+ * worker, or with VOLAND_THREAD_BOOST=0, nothing changes. */
+void workers_raise_priority(void);
+
 /* Joins the helpers; the pool becomes serial. Safe on a serial pool. */
 void workers_stop(Workers *w);
 

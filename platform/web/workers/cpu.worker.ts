@@ -29,6 +29,7 @@ import {
   parsePlan, planMismatch,
   readState, readStoredPlan, stateInfo, writeState, writeStateInfo,
 } from "./savestate";
+import { pageWorkerClass } from "./page-worker";
 import { parseTextInputRequest } from "./text-input";
 import { JIT_HOT_MAX_OFFSETS, hotListName, readHotList, writeHotList } from "./jit-hot-store";
 
@@ -630,6 +631,9 @@ async function loadCoreModule(memory: WebAssembly.Memory): Promise<SwitchCoreExp
    * equivalent in a production build. */
   const coreUrl = new URL(CORE_MODULE_URL, self.location.origin).href;
   const factory = (await import(/* @vite-ignore */ coreUrl)).default as CoreModuleFactory;
+  /* The core's threads, now and later (page-worker.ts). */
+  const threads = pageWorkerClass((message, transfer) => self.postMessage(message satisfies CPUToMainMessage, transfer));
+  Object.defineProperty(self, "Worker", { value: threads, configurable: true, writable: true });
   return factory({ wasmMemory: memory, volandReadGameFile: readGameFile, volandReadModFile: readModFile, volandGuestOutput: guestOutput });
 }
 

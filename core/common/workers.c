@@ -3,6 +3,12 @@
  */
 #include "common/workers.h"
 
+#include <stdlib.h>
+#include <string.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten/em_js.h>
+#endif
+
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
 #define WORKERS_SERIAL 1
 #elif defined(_WIN32)
@@ -14,6 +20,23 @@
 static uint32_t clamp_count(uint32_t count) {
   if (count < 1u) return 1u;
   return count > WORKERS_MAX ? WORKERS_MAX : count;
+}
+
+#ifdef __EMSCRIPTEN__
+/* Throws in a worker a worker started, and is absent in Node. */
+EM_JS(void, workers_js_ask_frame, (void), {
+  try {
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => {});
+  } catch (e) {}
+})
+#endif
+
+void workers_raise_priority(void) {
+  const char *v = getenv("VOLAND_THREAD_BOOST");
+  if (v && strcmp(v, "0") == 0) return;
+#ifdef __EMSCRIPTEN__
+  workers_js_ask_frame();
+#endif
 }
 
 #if WORKERS_SERIAL
@@ -49,7 +72,6 @@ void workers_stop(Workers *w) {
 #else
 
 #include <pthread.h>
-#include <stdlib.h>
 #include <unistd.h>
 #ifdef __EMSCRIPTEN__
 #include <emscripten/threading.h>

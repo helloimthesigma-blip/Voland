@@ -51,6 +51,7 @@ uint64_t gpu_thread_run_ns(const Gpu_Thread *t) { (void)t; return 0; }
 #include <time.h>
 
 #include "common/log.h"
+#include "common/workers.h"
 
 /* Several frames of submissions (a fight frame queues ~60 KB of GPFIFO
  * entries and display calls). */
@@ -98,6 +99,7 @@ static uint32_t record_size(uint32_t bytes) {
 
 static void *thread_main(void *arg) {
   Gpu_Thread_Impl *p = (Gpu_Thread_Impl *)arg;
+  workers_raise_priority(); /* guest threads wait for it at their fences */
   pthread_mutex_lock(&p->mutex);
   for (;;) {
     while (p->head == p->tail && !p->quit) pthread_cond_wait(&p->work, &p->mutex);

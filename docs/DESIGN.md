@@ -1968,6 +1968,8 @@ type CompilerToCPUMessage =
   | { readonly requestId: number; readonly error: string };
 ```
 
+**Deviation (2026-12-16): the page starts the core's threads.** Emscripten would start its pthreads from the CPU worker that loads the core. Chromium gives a worker's thread its higher priority (and macOS then the fast cores) only if the page started the worker, so the CPU worker sends `spawn-worker` (URL, name, `MessagePort`) and the page starts it and passes Emscripten's start and exit messages through the port. Nothing per-frame goes there. See docs/PARALLEL.md, "Fast host cores in the browser".
+
 **Deviation (v3.28), game loading:** `load-game` carries a `File`, not `titleId + FileSystemFileHandle`. A `File` is what both the FSA path (`handle.getFile()` on the main thread) and the non-Chromium `<input type="file">` fallback (§15) produce, so the worker has one read path (`FileReaderSync` over `File.slice()`, backing the core's `Byte_Source`); and the title id is an output of parsing main.npdm, not something the main thread knows beforehand. Failures come back as `load-failed` with a user-actionable `reason` - not as `error`, which signals a dead worker - and `reason: "encrypted-input"` is §1.6's dumping-guide path. `game-loaded` reports `entryPoint` instead of a display `title`: the name lives in the Control NCA's NACP, which the loader does not read yet.
 
 ### Service Worker

@@ -24,6 +24,7 @@ import { memoryFailureMessage } from "./device-support";
 import { handleModsMessage, registerModsWorker } from "./mods";
 import { handleReportMessage, registerReportWorker } from "./compat-report";
 import { detectCapabilities, type PlatformCapabilities } from "./capabilities";
+import { startPageWorker } from "./page-workers";
 import { publishBootMilestone } from "./e2e-hooks";
 import { PUBLISH_INDEX } from "@bindings/framebuffer";
 import {
@@ -311,6 +312,8 @@ async function boot(): Promise<BootResult | null> {
         cpuSlot = "ready";
         updateStatus();
         resolve();
+      } else if (msg.type === "spawn-worker") {
+        startPageWorker(msg);
       } else if (msg.type === "halted") {
         appendLogLine("warn", "cpu halted");
       } else if (msg.type === "game-loaded") {
