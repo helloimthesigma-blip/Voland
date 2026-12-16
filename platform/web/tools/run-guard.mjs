@@ -33,6 +33,8 @@ const SENTINEL_NOT_RUNNING = 1;
 const EXIT_GPU_FAULT = 3;
 const EXIT_REFUSED = 4;
 const TERM_GRACE_MS = 2000;
+const CLOSE_GRACE_MS = 5000;
+const CRASH_HELPER = "/chrome_crashpad_handler";
 const REAPER_POLL_S = 1;
 
 /** Page log lines that mean the GPU stopped: stop the browser now. */
@@ -73,6 +75,19 @@ const isTestBrowser = (exe) => exe.startsWith("/") && exe.includes(TEST_BROWSER_
 /** The test browsers this process started (main processes, not helpers). */
 export function testBrowserPids() {
   return processTable().filter((p) => p.ppid === process.pid && isTestBrowser(p.exe)).map((p) => p.pid);
+}
+
+/** The test browsers' crash reporters: Chrome starts them detached. */
+function crashHelperPids() {
+  return processTable().filter((p) => p.ppid === 1 && isTestBrowser(p.exe) && p.exe.endsWith(CRASH_HELPER)).map((p) => p.pid);
+}
+
+function stopCrashHelpers(pids) {
+  const live = new Set(crashHelperPids());
+  for (const pid of pids) {
+    if (!live.has(pid)) continue;
+    try { process.kill(pid, "SIGTERM"); } catch { /* gone */ }
+  }
 }
 
 const guarded = new Set();
@@ -132,9 +147,21 @@ export function guardBrowsers(pids) {
 export async function launchGuarded(tool, launch) {
   requireSentinel(tool);
   const before = new Set(testBrowserPids());
+  const helpersBefore = new Set(crashHelperPids());
   const browser = await launch();
   const fresh = testBrowserPids().filter((pid) => !before.has(pid));
   guardBrowsers(fresh);
+  /* Chrome's crash reporters leave the browser's process group and can
+   * outlive it, holding its pipes: Playwright's close() then never returns
+   * (2026-12-16: every run ended two minutes late). Ours go with it. */
+  const helpers = crashHelperPids().filter((pid) => !helpersBefore.has(pid));
+  const close = browser.close.bind(browser);
+  browser.close = async (...args) => {
+    const closing = close(...args);
+    const late = new Promise((resolve) => { setTimeout(resolve, CLOSE_GRACE_MS, true).unref(); });
+    if (await Promise.race([closing.then(() => false), late])) stopCrashHelpers(helpers);
+    return closing;
+  };
   return { browser, pids: fresh };
 }
 
