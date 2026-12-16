@@ -218,7 +218,13 @@ static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); 
 #define ROWS_TARGET_STRIDE (GPU_READBACK_PIXELS + ROWS_TARGET_BYTES + 56u) /* a multiple of 64 */
 #define ROWS_READBACK_OFFSET (SMALL_READBACK_OFFSET + SMALL_READBACK_STORAGE)
 #define ROWS_READBACK_STORAGE ((size_t)RASTER_ROWS_READBACKS * ROWS_TARGET_STRIDE)
-#define STORAGE_BYTES (ROWS_READBACK_OFFSET + ROWS_READBACK_STORAGE + 64u)
+/* Targets a compute program running on the CPU samples (compute_read_back). */
+#define COMPUTE_TARGET_BYTES (((size_t)1 << 20) + ((size_t)64 << 10)) /* 736x720 Z16: Tears of the Kingdom's ground */
+#define COMPUTE_TARGET_LAG 1u /* frames its texels may be old */
+#define COMPUTE_TARGET_STRIDE (GPU_READBACK_PIXELS + COMPUTE_TARGET_BYTES + 56u) /* a multiple of 64 */
+#define COMPUTE_READBACK_OFFSET (ROWS_READBACK_OFFSET + ROWS_READBACK_STORAGE)
+#define COMPUTE_READBACK_STORAGE ((size_t)RASTER_COMPUTE_READBACKS * COMPUTE_TARGET_STRIDE)
+#define STORAGE_BYTES (COMPUTE_READBACK_OFFSET + COMPUTE_READBACK_STORAGE + 64u)
 
 size_t raster3d_storage_bytes(void) { return STORAGE_BYTES; }
 
@@ -252,6 +258,7 @@ void raster3d_init(Raster3d *r, uint8_t *storage, size_t bytes) {
   r->readback = s + READBACK_OFFSET;
   r->small_texels = s + SMALL_READBACK_OFFSET;
   r->rows_texels = s + ROWS_READBACK_OFFSET;
+  r->compute_texels = s + COMPUTE_READBACK_OFFSET;
   for (uint32_t i = 0; i < 256u; i++) g_unorm8[i] = (float)i / 255.0f;
   tex_init_tables(); /* before any worker samples */
   workers_start(&r->workers, workers_default_count());
@@ -1951,15 +1958,13 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
  * sampled; this one covers its first run, and any target it did not sample
  * before. (Breath of the Wild's particles collide with the terrain heights
  * the GPU drew: their first dispatches saw stale bytes.) */
+static void compute_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes);
 static void compute_read_back_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t tic[8]) {
   if (!r->gpu) return;
   Tex_Header h;
   tex_header_parse(tic, &h);
   const uint64_t bytes = tex_read_bytes(&h);
-  if (!bytes) return;
-  const uint64_t before = r->gpu_stats.readbacks;
-  raster3d_gpu_read_back(r, mem, h.address, bytes);
-  if (r->gpu_stats.readbacks != before) textures_invalidate(r, h.address, bytes);
+  if (bytes) compute_read_back(r, mem, h.address, bytes);
 }
 
 /* Finds `handle`'s texture and sampler; caches it in `res`. A full cache
@@ -3960,6 +3965,8 @@ static void small_targets_reset(Raster3d *r) { /* the answers went to another st
   memset(r->rows, 0, sizeof(r->rows));
   r->rows_head = r->rows_tail = 0;
   r->rows_due = false;
+  memset(r->compute, 0, sizeof(r->compute));
+  r->compute_head = r->compute_tail = 0;
 }
 
 void raster3d_set_gpu(Raster3d *r, Gpu_Stream *stream) {
@@ -4734,9 +4741,9 @@ static void log_readback_skip(const Raster3d_Gpu_Surface *s, uint64_t address, u
            s->format, (unsigned long long)s->address, why);
 }
 
-void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes) {
-  if (!r || !r->gpu || !bytes || !gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK)) return;
-  uint32_t order[READBACK_MAX_SURFACES];
+/* The targets over [address, address + bytes) drawn since guest memory last
+ * had their texels, oldest drawn first; returns how many. */
+static uint32_t read_back_list(const Raster3d *r, uint64_t address, uint64_t bytes, uint32_t order[READBACK_MAX_SURFACES]) {
   uint32_t count = 0;
   for (uint32_t i = 0; i < r->gpu_surface_end && count < READBACK_MAX_SURFACES; i++) {
     if (r->gpu_surface_span[i][0] >= address + bytes || address >= r->gpu_surface_span[i][1]) continue;
@@ -4750,6 +4757,13 @@ void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address
     for (; k > 0u && (int32_t)(r->gpu_surfaces[order[k - 1u]].written - s->written) > 0; k--) order[k] = order[k - 1u]; /* ticks wrap */
     order[k] = i;
   }
+  return count;
+}
+
+void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes) {
+  if (!r || !r->gpu || !bytes || !gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK)) return;
+  uint32_t order[READBACK_MAX_SURFACES];
+  const uint32_t count = read_back_list(r, address, bytes, order);
   for (uint32_t n = 0; n < count; n++) {
     Raster3d_Gpu_Surface *s = &r->gpu_surfaces[order[n]];
     const uint64_t texel_bytes = (uint64_t)s->width * s->height * s->bytes_per_pixel;
@@ -4771,6 +4785,7 @@ void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address
       continue;
     }
     s->read_back = s->written;
+    s->guest_epoch = r->texture_epoch + 1u;
     r->gpu_stats.readbacks++;
     r->gpu_stats.readback_bytes += texel_bytes;
   }
@@ -4807,6 +4822,8 @@ void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address
 #define SMALL_TARGET_LOG_LIMIT 24u
 _Static_assert(SMALL_TARGET_STRIDE % 64u == 0u, "small target slots are cache-line aligned");
 _Static_assert(ROWS_TARGET_STRIDE % 64u == 0u, "and those of larger targets in rows");
+_Static_assert(COMPUTE_TARGET_STRIDE % 64u == 0u, "and those of targets CPU compute samples");
+_Static_assert((RASTER_COMPUTE_READBACKS & (RASTER_COMPUTE_READBACKS - 1u)) == 0u, "theirs too");
 _Static_assert((RASTER_ROWS_READBACKS & (RASTER_ROWS_READBACKS - 1u)) == 0u, "their ring wraps by its mask");
 _Static_assert((RASTER_SMALL_READBACKS & (RASTER_SMALL_READBACKS - 1u)) == 0u, "the answers' ring wraps by its mask");
 
@@ -5053,6 +5070,148 @@ static void rows_targets_land(Raster3d *r, const Gpu_Memory *mem) {
     else r->gpu_stats.rows_dropped++;
     r->rows_head++;
   }
+}
+
+/* ---- targets CPU compute samples ----
+ *
+ * A compute program that runs on the CPU samples guest memory, so a target
+ * it reads is read back first. Reading it back where the stream stands
+ * waits for the GPU to finish everything before it: Breath of the Wild's
+ * particles collide with the ground's heights (three 384x360 R16 layers,
+ * drawn every frame), and that wait was ~17 ms of each ~76 ms frame on an
+ * M1. Such a program reads the target every frame, so its texels are asked
+ * for without waiting, and the program samples those of the frame before
+ * (COMPUTE_TARGET_LAG) meanwhile. A target guest memory never had, or
+ * holds an older frame of, is waited for as before.
+ * VOLAND_COMPUTE_LAG=0 always waits. */
+static int32_t g_compute_lag = -1; /* VOLAND_COMPUTE_LAG */
+
+static bool compute_lag_on(const Raster3d *r) {
+  if (g_compute_lag < 0) {
+    const char *v = getenv("VOLAND_COMPUTE_LAG");
+    g_compute_lag = v ? (int32_t)(strtoul(v, NULL, 0) & INT32_MAX) : (int32_t)COMPUTE_TARGET_LAG;
+  }
+  return g_compute_lag > 0 && gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK_LATER);
+}
+
+static uint8_t *compute_answer(const Raster3d *r, uint32_t n) {
+  return r->compute_texels + (size_t)(n % RASTER_COMPUTE_READBACKS) * COMPUTE_TARGET_STRIDE;
+}
+
+/* Whether guest memory is still as it was: samples of a large target, all
+ * of a small one. */
+static bool compute_target_hash(const Raster3d_Gpu_Surface *s, const Gpu_Memory *mem, uint64_t *hash) {
+  return guest_sample_hash(mem, s->address, s->guest_bytes, hash) || guest_hash(mem, s->address, s->guest_bytes, hash);
+}
+
+/* An answer arrived: its texels go to guest memory, unless the guest wrote
+ * there since they were asked for or newer ones are there. */
+static bool compute_target_land(Raster3d *r, const Gpu_Memory *mem, const Raster3d_Small_Readback *b, const uint8_t *answer) {
+  Raster3d_Gpu_Surface *s = &r->gpu_surfaces[b->surface];
+  uint64_t hash = 0;
+  if (!b->id || s->id != b->id || !s->in_use || (s->guest_epoch && (int32_t)(b->written - s->read_back) <= 0) ||
+      !compute_target_hash(s, mem, &hash) || hash != b->guest_hash)
+    return false;
+  /* The later ones over these bytes still find them as they were asked for. */
+  bool ours[RASTER_COMPUTE_READBACKS] = {false};
+  for (uint32_t n = r->compute_head + 1u; n != r->compute_tail; n++) {
+    const Raster3d_Small_Readback *later = &r->compute[n % RASTER_COMPUTE_READBACKS];
+    const Raster3d_Gpu_Surface *o = &r->gpu_surfaces[later->surface];
+    ours[n % RASTER_COMPUTE_READBACKS] = later->id && o->id == later->id && o->address < s->address + s->guest_bytes &&
+                                         s->address < o->address + o->guest_bytes && compute_target_hash(o, mem, &hash) &&
+                                         hash == later->guest_hash;
+  }
+  if (!write_surface_texels(r, mem, s, answer + GPU_READBACK_PIXELS, rows_target_texel_bytes(s))) return false;
+  s->read_back = b->written;
+  s->guest_epoch = b->epoch + 1u;
+  textures_invalidate(r, s->address, s->guest_bytes);
+  for (uint32_t n = r->compute_head + 1u; n != r->compute_tail; n++) {
+    Raster3d_Small_Readback *later = &r->compute[n % RASTER_COMPUTE_READBACKS];
+    if (ours[n % RASTER_COMPUTE_READBACKS] && compute_target_hash(&r->gpu_surfaces[later->surface], mem, &hash))
+      later->guest_hash = hash;
+  }
+  return true;
+}
+
+/* Whether every target asked for in the oldest one's frame has its answer. */
+static bool compute_frame_answered(Raster3d *r) {
+  const uint32_t epoch = r->compute[r->compute_head % RASTER_COMPUTE_READBACKS].epoch;
+  for (uint32_t n = r->compute_head; n != r->compute_tail; n++) {
+    const Raster3d_Small_Readback *b = &r->compute[n % RASTER_COMPUTE_READBACKS];
+    if (b->epoch != epoch) break;
+    if (!later_answer(r, compute_answer(r, n), b->sequence, false, &r->gpu_stats.compute_waited)) return false;
+  }
+  return true;
+}
+
+/* The answers that are there, oldest first; those asked for
+ * VOLAND_COMPUTE_LAG frames ago are waited for. A frame's land together:
+ * they may be layers of one texture, or share memory the title reuses
+ * within a frame (Tears of the Kingdom), where the last one drawn counts. */
+static void compute_targets_land(Raster3d *r, const Gpu_Memory *mem) {
+  bool together = false;
+  uint32_t epoch = 0;
+  while (r->compute_head != r->compute_tail) {
+    const Raster3d_Small_Readback b = r->compute[r->compute_head % RASTER_COMPUTE_READBACKS];
+    uint8_t *answer = compute_answer(r, r->compute_head);
+    const bool overdue = r->texture_epoch - b.epoch >= (uint32_t)g_compute_lag;
+    if (!overdue && !(together && b.epoch == epoch)) {
+      if (!compute_frame_answered(r)) return;
+      together = true;
+      epoch = b.epoch;
+    }
+    const int32_t got = later_answer(r, answer, b.sequence, overdue, &r->gpu_stats.compute_waited);
+    if (got == (int32_t)GPU_READBACK_OK && compute_target_land(r, mem, &b, answer)) r->gpu_stats.compute_read++;
+    else r->gpu_stats.compute_dropped++;
+    r->compute_head++;
+  }
+}
+
+/* Asks for `s` as it is drawn now; nothing waits. */
+static void compute_target_send(Raster3d *r, const Gpu_Memory *mem, uint32_t surface) {
+  Raster3d_Gpu_Surface *s = &r->gpu_surfaces[surface];
+  uint64_t hash = 0;
+  if (r->compute_tail - r->compute_head == RASTER_COMPUTE_READBACKS || !compute_target_hash(s, mem, &hash)) return;
+  s->compute_sent = s->written;
+  uint8_t *dest = compute_answer(r, r->compute_tail);
+  const Gpu_Rec_Readback rec = {s->id, s->width, s->height, s->bytes_per_pixel, (uint64_t)(uintptr_t)dest,
+                                ++r->readback_sequence, GPU_READBACK_LATER};
+  memset(dest, 0, GPU_READBACK_PIXELS);
+  gpu_stream_write(r->gpu, GPU_REC_READBACK, &rec, sizeof(rec));
+  r->compute[r->compute_tail % RASTER_COMPUTE_READBACKS] =
+      (Raster3d_Small_Readback){surface, s->id, s->written, rec.sequence, r->texture_epoch, hash, false};
+  r->compute_tail++;
+}
+
+/* A compute program is about to sample guest memory [address, address +
+ * bytes) on the CPU: the targets there reach it first. */
+static void compute_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes) {
+  const bool lag = compute_lag_on(r);
+  if (lag && r->compute_head != r->compute_tail) compute_targets_land(r, mem);
+  uint32_t order[READBACK_MAX_SURFACES];
+  const uint32_t count = read_back_list(r, address, bytes, order);
+  if (!count) return;
+  bool recent = lag;
+  for (uint32_t n = 0; n < count && recent; n++) {
+    const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[order[n]];
+    recent = s->guest_epoch && r->texture_epoch + 1u - s->guest_epoch <= (uint32_t)g_compute_lag &&
+             rows_target_texel_bytes(s) <= COMPUTE_TARGET_BYTES;
+  }
+  if (recent) {
+    const uint32_t tail = r->compute_tail;
+    for (uint32_t n = 0; n < count; n++)
+      if (r->gpu_surfaces[order[n]].compute_sent != r->gpu_surfaces[order[n]].written) compute_target_send(r, mem, order[n]);
+    if (r->compute_tail != tail) gpu_stream_publish(r->gpu);
+    return;
+  }
+  /* What was asked for here is older than what is read now. */
+  for (uint32_t n = r->compute_head; n != r->compute_tail; n++) {
+    Raster3d_Small_Readback *b = &r->compute[n % RASTER_COMPUTE_READBACKS];
+    if (r->gpu_surface_span[b->surface][0] < address + bytes && address < r->gpu_surface_span[b->surface][1]) b->id = 0;
+  }
+  const uint64_t before = r->gpu_stats.readbacks;
+  raster3d_gpu_read_back(r, mem, address, bytes);
+  if (r->gpu_stats.readbacks != before) textures_invalidate(r, address, bytes);
 }
 
 bool raster3d_small_targets_read(const Raster3d *r) {
@@ -8808,11 +8967,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
  * them re-checked. Tears of the Kingdom's splash particles run on the CPU
  * and collide with a Z16 heightfield drawn on the GPU every frame. */
 static void compute_read_back_targets(Raster3d *r, const Gpu_Memory *mem, const Compute_Profile *prof) {
-  for (uint32_t i = 0; i < prof->target_count; i++) {
-    const uint64_t before = r->gpu_stats.readbacks;
-    raster3d_gpu_read_back(r, mem, prof->target[i], prof->target_bytes[i]);
-    if (r->gpu_stats.readbacks != before) textures_invalidate(r, prof->target[i], prof->target_bytes[i]);
-  }
+  for (uint32_t i = 0; i < prof->target_count; i++) compute_read_back(r, mem, prof->target[i], prof->target_bytes[i]);
 }
 
 /* After a CPU run: which of the textures it sampled are GPU render targets. */

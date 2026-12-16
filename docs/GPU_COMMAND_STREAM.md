@@ -433,6 +433,20 @@ which read memory outside their storage buffers and so always run on the
 CPU, collide with a Z16 heightfield of the ground drawn on the GPU every
 frame; without the readback they saw a heightfield of zeros.
 
+Such a readback waits for the GPU to finish all it was given before, and
+a program that collides with the ground does so every frame. So the
+producer (`compute_read_back`) asks for these targets with
+`GPU_READBACK_LATER` (version 21, below) when it can, and the program
+samples the texels of the frame before while this frame's are on their
+way: the ground is then one frame old for its particles. It waits, as
+above, for a target guest memory never had, for one it holds an older
+frame of (`COMPUTE_TARGET_LAG`), and for one over `COMPUTE_TARGET_BYTES`.
+What is asked for in one frame lands together, oldest drawn first: those
+targets may be the layers of one texture, or share memory. An answer is
+dropped when the guest wrote there meanwhile (by the texture cache's
+sampled hash) or newer texels are there. `VOLAND_COMPUTE_LAG=0` always
+waits; the "stream detail" log line counts them ("for CPU compute").
+
 Where targets alias the same bytes (a title reusing transient memory
 within a frame), one readback call takes them oldest drawn first (the
 surfaces' `written` ticks), so the guest bytes end as the last one drawn

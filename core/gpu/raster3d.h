@@ -233,6 +233,8 @@ typedef struct Raster3d_Gpu_Surface {
   uint32_t written;     /* tick when last bound as a target or uploaded (gpu_gather copies again after) */
   uint32_t read_back;   /* `written` when its texels were last read back into guest memory */
   uint32_t small_sent;  /* `written` when last asked for by small_targets_send */
+  uint32_t compute_sent; /* `written` when last asked for by compute_read_back */
+  uint32_t guest_epoch; /* 1 + the frame (texture_epoch) whose texels guest memory was last given; 0: never */
   uint64_t guest_hash;  /* a small target's guest bytes when last bound (small_targets_send) */
   uint32_t last_frame;  /* texture_epoch when last drawn or read (budget eviction: idle frames) */
 } Raster3d_Gpu_Surface;
@@ -248,6 +250,7 @@ typedef struct Raster3d_Small_Readback {
   bool linear;         /* a pitch-linear target: waited for at its fence */
 } Raster3d_Small_Readback;
 #define RASTER_SMALL_READBACKS 64u /* a power of two. Breath of the Wild asks for ~14 a frame; each takes a frame or two */
+#define RASTER_COMPUTE_READBACKS 8u /* targets CPU compute samples, a power of two: Breath of the Wild has 3 a frame, Tears of the Kingdom 5 */
 #define RASTER_ROWS_READBACKS 8u /* larger targets in plain rows, a power of two: Super Mario Odyssey draws 2-3 a frame */
 
 typedef struct Raster3d_Gpu_Shader {
@@ -276,6 +279,7 @@ typedef struct Raster3d_Gpu_Stats {
   uint64_t cbuf_held_bytes; /* bytes a draw found already read this submission (not read again) */
   uint64_t readbacks, readback_bytes, readback_failures; /* raster3d_gpu_read_back */
   uint64_t rows_read, rows_waited, rows_dropped; /* larger targets in plain rows (rows_targets_send) */
+  uint64_t compute_read, compute_waited, compute_dropped; /* targets CPU compute samples, a frame late (compute_read_back) */
   uint64_t small_asked, small_landed, small_dropped;     /* small targets written back (small_targets_land) */
   uint64_t small_waited;                                 /* answers the GPU thread waited for */
   uint64_t globals_held_bytes; /* storage-buffer bytes likewise (gpu_copy_globals) */
@@ -356,6 +360,9 @@ typedef struct Raster3d {
   uint8_t *rows_texels;      /* RASTER_ROWS_READBACKS answers: larger targets in plain rows */
   Raster3d_Small_Readback rows[RASTER_ROWS_READBACKS];
   uint32_t rows_head, rows_tail; /* the asked ones, as small_head and small_tail */
+  uint8_t *compute_texels;   /* RASTER_COMPUTE_READBACKS answers: targets CPU compute samples */
+  Raster3d_Small_Readback compute[RASTER_COMPUTE_READBACKS];
+  uint32_t compute_head, compute_tail; /* the asked ones, as small_head and small_tail */
   Raster3d_Program *programs; /* RASTER_PROGRAMS */
   uint16_t program_index[RASTER_PROGRAM_INDEX];
   uint8_t *program_bytes;   /* RASTER_PROGRAM_READ_BYTES */

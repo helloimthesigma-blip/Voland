@@ -3364,7 +3364,7 @@ static uint32_t float_word(float f) {
   memcpy(&u, &f, sizeof(u));
   return u;
 }
-static void test_gpu_compute_reads_back(Raster3d *r) {
+static uint64_t compute_over_target(Raster3d *r, Compute_Launch *launch, uint32_t *cregs) {
   g_gpu_rt_bl = true;
   g_gpu_rt_offset = READBACK_RT_OFFSET;
   (void)gpu_draw_once(r, FRONT_CW_REG); /* the target: RT_BL + READBACK_RT_OFFSET */
@@ -3392,9 +3392,7 @@ static void test_gpu_compute_reads_back(Raster3d *r) {
   qmd_set(qmd, 640 + 0, 1, 1); /* constant buffer 0: the texture handle */
   qmd_set(qmd, 928, 32, (uint32_t)CBUF);
   qmd_set(qmd, 975, 17, 0x200u);
-  Compute_Launch launch;
-  CHECK(compute_qmd_parse(qmd, &launch), "QMD parses");
-  static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+  CHECK(compute_qmd_parse(qmd, launch), "QMD parses");
   cregs[COMPUTE_METHOD_PROGRAM_REGION] = (uint32_t)(PROGRAM_REGION >> 32);
   cregs[COMPUTE_METHOD_PROGRAM_REGION + 1u] = (uint32_t)PROGRAM_REGION;
   cregs[COMPUTE_METHOD_TEX_HEADER_POOL] = (uint32_t)(TIC_POOL >> 32);
@@ -3402,6 +3400,13 @@ static void test_gpu_compute_reads_back(Raster3d *r) {
   cregs[COMPUTE_METHOD_TEX_SAMPLER_POOL] = (uint32_t)(TSC_POOL >> 32);
   cregs[COMPUTE_METHOD_TEX_SAMPLER_POOL + 1u] = (uint32_t)TSC_POOL;
   cregs[COMPUTE_METHOD_BINDLESS_TEXTURE] = 0; /* handles in c[0] */
+  return target;
+}
+
+static void test_gpu_compute_reads_back(Raster3d *r) {
+  Compute_Launch launch;
+  static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+  const uint64_t target = compute_over_target(r, &launch, cregs);
   static Gpu_Stream stream;
   const uint32_t features = GPU_CONSUMER_READBACK;
   gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, readback_consumer, NULL);
@@ -3431,6 +3436,152 @@ static void test_gpu_compute_reads_back(Raster3d *r) {
   CHECK((uint32_t)(out[0] * UNORM8_MAX + 0.5f) == CS_TEX_X && (uint32_t)(out[1] * UNORM8_MAX + 0.5f) == 0x70u + number,
         "and samples what the GPU drew (red %.4f, alpha %.4f)", (double)out[0], (double)out[1]);
   raster3d_set_gpu(r, NULL);
+  put32(CBUF, 0x00000000u);
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+}
+
+/* The same with a consumer that answers without being waited for
+ * (GPU_CONSUMER_READBACK_LATER): the first run waits for the target, later
+ * ones sample the texels of the frame before while this frame's are on
+ * their way. Alpha says which drawing a run sampled. */
+static uint32_t g_lag_asks, g_lag_syncs, g_lag_waits;
+static uint8_t g_lag_alpha; /* the next answer's texels */
+static bool g_lag_hold;     /* of two asked for, only the first is answered; the other once this is off */
+static Gpu_Rec_Readback g_lag_held;
+static void lag_answer(const Gpu_Rec_Readback *rb) {
+  uint8_t *dest = (uint8_t *)(uintptr_t)rb->dest;
+  memset(dest + GPU_READBACK_PIXELS, g_lag_alpha, (size_t)rb->width * rb->height * rb->bytes_per_pixel);
+  if (rb->flags & GPU_READBACK_LATER) memcpy(dest + GPU_READBACK_SEQUENCE, &rb->sequence, sizeof(rb->sequence));
+  __atomic_store_n((uint32_t *)(void *)dest, GPU_READBACK_OK, __ATOMIC_RELEASE);
+}
+static void lag_consumer(Gpu_Stream *stream) {
+  gpu_stream_publish(stream);
+  Gpu_Stream_Record rec;
+  while (gpu_stream_read(g_stream_header, &rec)) {
+    Gpu_Rec_Readback rb;
+    if (rec.type == GPU_REC_READBACK && rec.payload_bytes >= sizeof(rb)) {
+      memcpy(&rb, rec.payload, sizeof(rb));
+      const bool later = (rb.flags & GPU_READBACK_LATER) != 0;
+      if (later) g_lag_asks++;
+      else g_lag_syncs++;
+      if (g_lag_hold && later && g_lag_asks == 2u) g_lag_held = rb;
+      else lag_answer(&rb);
+      if (!later)
+        __atomic_store_n((int32_t *)(void *)(g_stream_header + GPU_STREAM_OFF_READBACK_SIGNAL), rb.sequence, __ATOMIC_RELEASE);
+    }
+    gpu_stream_consume(g_stream_header, &rec);
+  }
+}
+
+static void lag_wait(void *user, volatile int32_t *word, int32_t expected) {
+  (void)word;
+  (void)expected;
+  g_lag_waits++;
+  lag_consumer((Gpu_Stream *)user);
+}
+
+/* Draws the target again (`draw`), runs the program: the alpha it sampled. */
+static uint32_t lag_run(Raster3d *r, const Compute_Launch *launch, const uint32_t *cregs, bool draw) {
+  if (draw) draw_arrays(r, 4, 3);
+  raster3d_begin_submission(r);
+  raster3d_compute(r, launch, cregs, &k_mem);
+  float out[2];
+  memcpy(out, g_gpu + (CS_TEX_OUT - GPU_BASE), sizeof(out));
+  return (uint32_t)(out[1] * UNORM8_MAX + 0.5f);
+}
+
+static void test_gpu_compute_lag(Raster3d *r) {
+  Compute_Launch launch;
+  static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+  const uint64_t target = compute_over_target(r, &launch, cregs);
+  const bool gpu_compute_was_off = r->no_gpu_compute;
+  r->no_gpu_compute = true; /* as a program that cannot run there */
+  static Gpu_Stream stream;
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, lag_wait, &stream);
+  const uint32_t features = GPU_CONSUMER_READBACK | GPU_CONSUMER_READBACK_LATER;
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, &stream);
+  for (uint32_t k = 0; k < 4u; k++) raster3d_end_frame(r); /* whatever guest memory holds is old */
+  g_lag_asks = g_lag_syncs = g_lag_waits = 0;
+
+  g_lag_alpha = 0x21;
+  uint32_t seen = lag_run(r, &launch, cregs, true);
+  CHECK(seen == 0x21u && g_lag_syncs == 1u && g_lag_asks == 0u, "the first run waits for the target (0x%x, %u waited for, %u asked)",
+        seen, g_lag_syncs, g_lag_asks);
+
+  raster3d_end_frame(r);
+  g_lag_waits = 0;
+  g_lag_alpha = 0x22;
+  seen = lag_run(r, &launch, cregs, true);
+  CHECK(seen == 0x21u && g_lag_syncs == 1u && g_lag_waits == 0u,
+        "the next frame's samples the frame before, waiting for nothing (0x%x, %u, %u)", seen, g_lag_syncs, g_lag_waits);
+  (void)lag_run(r, &launch, cregs, false);
+  lag_consumer(&stream);
+  CHECK(g_lag_asks == 1u, "one drawing is asked for once (%u)", g_lag_asks);
+  seen = lag_run(r, &launch, cregs, false);
+  CHECK(seen == 0x22u && g_lag_waits == 0u, "an answer that is there is used at once (0x%x, %u waits)", seen, g_lag_waits);
+
+  raster3d_end_frame(r);
+  g_lag_alpha = 0x23;
+  seen = lag_run(r, &launch, cregs, true); /* asked for, not answered yet */
+  CHECK(seen == 0x22u && g_lag_waits == 0u, "and so on, frame by frame (0x%x, %u waits)", seen, g_lag_waits);
+  raster3d_end_frame(r);
+  seen = lag_run(r, &launch, cregs, false);
+  CHECK(seen == 0x23u && g_lag_waits > 0u && g_lag_syncs == 1u, "a frame later its answer is waited for (0x%x, %u waits, %u)",
+        seen, g_lag_waits, g_lag_syncs);
+
+  for (uint32_t k = 0; k < 3u; k++) raster3d_end_frame(r); /* no run for a while */
+  g_lag_alpha = 0x24;
+  seen = lag_run(r, &launch, cregs, true);
+  CHECK(seen == 0x24u && g_lag_syncs == 2u, "texels older than a frame are not used (0x%x, %u)", seen, g_lag_syncs);
+
+  raster3d_end_frame(r);
+  g_lag_alpha = 0x25;
+  (void)lag_run(r, &launch, cregs, true);
+  lag_consumer(&stream);
+  const uint64_t dropped = r->gpu_stats.compute_dropped;
+  memset(g_gpu + (target - GPU_BASE), 0x77, RT_SIZE * RT_SIZE * 4u); /* the guest reuses the memory */
+  (void)lag_run(r, &launch, cregs, false);
+  CHECK(r->gpu_stats.compute_dropped == dropped + 1u && g_gpu[target - GPU_BASE] == 0x77,
+        "bytes the guest wrote meanwhile stay (0x%x)", g_gpu[target - GPU_BASE]);
+
+  raster3d_end_frame(r);
+  raster3d_end_frame(r);
+  g_lag_alpha = 0x26;
+  seen = lag_run(r, &launch, cregs, true);
+  CHECK(seen == 0x26u && g_lag_syncs == 3u, "and a later frame waits again (0x%x, %u)", seen, g_lag_syncs);
+
+  /* An answer overtaken by a read that waited is not put over it. */
+  raster3d_end_frame(r);
+  g_lag_alpha = 0x27;
+  (void)lag_run(r, &launch, cregs, true);
+  lag_consumer(&stream);
+  g_lag_alpha = 0x28;
+  draw_arrays(r, 4, 3);
+  raster3d_gpu_read_back(r, &k_mem, target, RT_SIZE * RT_SIZE * 4u);
+  (void)lag_run(r, &launch, cregs, false);
+  CHECK(g_gpu[target - GPU_BASE] == 0x28, "newer texels stay (0x%x)", g_gpu[target - GPU_BASE]);
+
+  /* Two asked for in one frame land together, the later drawing last. */
+  raster3d_end_frame(r);
+  g_lag_asks = 0;
+  g_lag_hold = true;
+  g_lag_alpha = 0x29;
+  (void)lag_run(r, &launch, cregs, true);
+  (void)lag_run(r, &launch, cregs, true);
+  lag_consumer(&stream); /* the first is answered */
+  CHECK(g_lag_asks == 2u, "each drawing is asked for (%u)", g_lag_asks);
+  (void)lag_run(r, &launch, cregs, false);
+  CHECK(g_gpu[target - GPU_BASE] == 0x28, "one of them alone does not land (0x%x)", g_gpu[target - GPU_BASE]);
+  g_lag_hold = false;
+  g_lag_alpha = 0x2a;
+  lag_answer(&g_lag_held);
+  seen = lag_run(r, &launch, cregs, false);
+  CHECK(seen == 0x2au, "both land once both are there (0x%x)", seen);
+
+  raster3d_set_gpu(r, NULL);
+  r->no_gpu_compute = gpu_compute_was_off;
   put32(CBUF, 0x00000000u);
   g_gpu_rt_bl = false;
   g_gpu_rt_offset = 0;
@@ -3530,6 +3681,7 @@ int main(void) {
   test_compute(&r);
   test_gpu_compute(&r);
   test_gpu_compute_reads_back(&r);
+  test_gpu_compute_lag(&r);
   test_gpu_record_destroys(&r);
   test_gpu_mirror_cold_pages();
   test_gpu_mirror_neighbours();
