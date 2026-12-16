@@ -3369,9 +3369,10 @@ static void emit_fp_arith(Ctx *c, bool dbl, uint32_t opcode, bool two, uint32_t 
 #define F64_HALF 0x3FE0000000000000ull
 /* The addend is S[a], or (FRECPS, FRSQRTS) the f64 constant `addend_bits`
  * when that is non-zero; `halve` halves the sum (FRSQRTS), exactly in f64
- * - the f32 rounding is then of the same bits, as the result is not tiny. */
-static void emit_fp_fused_single_as(Ctx *c, bool o1, bool o0, uint32_t n, uint32_t m, uint32_t a, uint64_t addend_bits,
-                                    bool halve, uint32_t d) {
+ * - the f32 rounding is then of the same bits, as the result is not tiny.
+ * `m_lane`: the element of V[m] (by-element forms). */
+static void emit_fp_fused_single_as(Ctx *c, bool o1, bool o0, uint32_t n, uint32_t m, uint32_t m_lane, uint32_t a,
+                                    uint64_t addend_bits, bool halve, uint32_t d) {
   if (addend_bits) {
     f64c(c, addend_bits);
   } else {
@@ -3385,7 +3386,12 @@ static void emit_fp_fused_single_as(Ctx *c, bool o1, bool o0, uint32_t n, uint32
   op(c, WASM_OP_F64_PROMOTE_F32);
   ltee(c, L_FD3);
   if (o0 != o1) op(c, WASM_OP_F64_NEG);
-  load_fp(c, m, false);
+  if (m_lane == 0) {
+    load_fp(c, m, false);
+  } else {
+    lget(c, L_STATE);
+    mem(c, WASM_OP_F32_LOAD, ALIGN_4, OFF_V(m) + m_lane * sizeof(uint32_t));
+  }
   op(c, WASM_OP_F64_PROMOTE_F32);
   ltee(c, L_FD4);
   op(c, WASM_OP_F64_MUL);
@@ -3432,7 +3438,7 @@ static void emit_fp_fused_single_as(Ctx *c, bool o1, bool o0, uint32_t n, uint32
   fp_else_exact_scalar(c, d, false);
 }
 static void emit_fp_fused_single(Ctx *c, bool o1, bool o0, uint32_t n, uint32_t m, uint32_t a, uint32_t d) {
-  emit_fp_fused_single_as(c, o1, o0, n, m, a, 0, false, d);
+  emit_fp_fused_single_as(c, o1, o0, n, m, 0, a, 0, false, d);
 }
 
 /* FRECPS / FRSQRTS (scalar, single): 2 - n*m and (3 - n*m) / 2, fused.
@@ -3442,7 +3448,7 @@ static void emit_fp_fused_single(Ctx *c, bool o1, bool o0, uint32_t n, uint32_t 
 static bool c_simd_scalar_step(Ctx *c, uint32_t insn) {
   if ((insn & 0xFF60FC00u) != 0x5E20FC00u) return false; /* single only */
   const bool rsqrt = bit(insn, 23);
-  emit_fp_fused_single_as(c, false, true, bits(insn, 9, 5), bits(insn, 20, 16), 0,
+  emit_fp_fused_single_as(c, false, true, bits(insn, 9, 5), bits(insn, 20, 16), 0, 0,
                           rsqrt ? F64_THREE_BITS : F64_TWO_BITS, rsqrt, bits(insn, 4, 0));
   return true;
 }
@@ -4180,10 +4186,22 @@ static void emit_fused_pair(Ctx *c, bool high) {
   simd(c, WASM_SIMD_F64X2_ADD);
 }
 
-/* VFP_ABD: FABD, |n - m| (FPAbs of FSUB's result, its NaNs included). */
+/* VFP_ABD: FABD, |n - m| (FPAbs of FSUB's result, its NaNs included).
+ * VFP_RECPS, VFP_RSQRTS: FRECPS, 2 - n*m, and FRSQRTS, (3 - n*m) / 2: FMLS
+ * on a constant, FRSQRTS halving the f64 sums (c_simd_scalar_step). */
 typedef enum Vector_Fp_Op {
-  VFP_ADD, VFP_SUB, VFP_MUL, VFP_DIV, VFP_MLA, VFP_MLS, VFP_MAX, VFP_MIN, VFP_ABD
+  VFP_ADD, VFP_SUB, VFP_MUL, VFP_DIV, VFP_MLA, VFP_MLS, VFP_MAX, VFP_MIN, VFP_ABD, VFP_RECPS, VFP_RSQRTS
 } Vector_Fp_Op;
+#define F32_TWO_BITS 0x40000000u
+#define F32_THREE_BITS 0x40400000u
+
+/* The f64x2 in `local`, halved. */
+static void emit_halve_pair(Ctx *c, uint32_t local) {
+  lget(c, local);
+  v128_const(c, F64_HALF, F64_HALF);
+  simd(c, WASM_SIMD_F64X2_MUL);
+  lset(c, local);
+}
 
 /* V[d] = max or min of L_VA and L_VB lane by lane: exact without NaNs
  * (FMAX and FMAXNM agree then) and with FPCR as fz_safe arms assume;
@@ -4265,19 +4283,30 @@ static void emit_vector_fp_as(Ctx *c, Vector_Fp_Op vop, bool dbl, bool q, uint32
     emit_flush_lanes(c, L_VA, dbl);
     emit_flush_lanes(c, L_VB, dbl);
   }
-  if (vop == VFP_MLA || vop == VFP_MLS) { /* single precision only */
-    if (vop == VFP_MLS) {
+  const bool step = vop == VFP_RECPS || vop == VFP_RSQRTS;
+  if (vop == VFP_MLA || vop == VFP_MLS || step) { /* single precision only */
+    if (vop != VFP_MLA) {
       lget(c, L_VA);
       simd(c, WASM_SIMD_F32X4_NEG);
       lset(c, L_VA);
     }
-    load_v(c, d);
+    if (step) {
+      const uint32_t lane = vop == VFP_RSQRTS ? F32_THREE_BITS : F32_TWO_BITS;
+      const uint64_t pair = lane | ((uint64_t)lane << 32);
+      v128_const(c, pair, pair);
+    } else {
+      load_v(c, d);
+    }
     lset(c, L_VD);
     if (flushed) emit_flush_lanes(c, L_VD, false);
     emit_fused_pair(c, false);
     lset(c, L_VR);
     emit_fused_pair(c, true);
     lset(c, L_VR2);
+    if (vop == VFP_RSQRTS) {
+      emit_halve_pair(c, L_VR);
+      emit_halve_pair(c, L_VR2);
+    }
     emit_off_midpoints(c, L_VR);
     emit_no_tiny_singles(c, L_VR);
     op(c, WASM_OP_I32_AND);
@@ -4440,8 +4469,12 @@ static void emit_vector_nan_lanes(Ctx *c, bool dbl) {
   simd(c, WASM_SIMD_V128_BITSELECT);
   lset(c, L_VR);
 }
-/* i32: FPCR 0, FPSR.IOC, UFC and IXC set, and no lane of L_VR infinite
- * (an overflow or a division by zero would raise OFC or DZC). */
+static void emit_lane_subnormal(Ctx *c, uint32_t local, bool dbl);
+/* i32: FPCR 0 - or, in a region compiled FZ-capable, FZ alone and no
+ * subnormal lane in the inputs or the result, the only ones it changes
+ * (not DN: every NaN lane would be the default one) - FPSR.IOC, UFC and
+ * IXC set, and no lane of L_VR infinite (an overflow or a division by
+ * zero would raise OFC or DZC). */
 static void emit_nan_lanes_ok(Ctx *c, bool dbl, bool q) {
   lget(c, L_VR);
   simd(c, dbl ? WASM_SIMD_F64X2_ABS : WASM_SIMD_F32X4_ABS);
@@ -4452,6 +4485,21 @@ static void emit_nan_lanes_ok(Ctx *c, bool dbl, bool q) {
   simd(c, WASM_SIMD_V128_NOT);
   emit_all_lanes(c, q);
   emit_fpcr_default(c);
+  if (c->fz) {
+    emit_lane_subnormal(c, L_VA, dbl);
+    emit_lane_subnormal(c, L_VB, dbl);
+    simd(c, WASM_SIMD_V128_OR);
+    emit_lane_subnormal(c, L_VR, dbl);
+    simd(c, WASM_SIMD_V128_OR);
+    simd(c, WASM_SIMD_V128_NOT);
+    emit_all_lanes(c, q);
+    lget(c, L_STATE);
+    mem(c, WASM_OP_I32_LOAD, ALIGN_4, OFF_FPCR);
+    i32c(c, (int32_t)FPCR_FZ_ONLY);
+    op(c, WASM_OP_I32_EQ);
+    op(c, WASM_OP_I32_AND);
+    op(c, WASM_OP_I32_OR);
+  }
   op(c, WASM_OP_I32_AND);
   lget(c, L_STATE);
   mem(c, WASM_OP_I32_LOAD, ALIGN_4, OFF_FPSR);
@@ -4794,6 +4842,12 @@ static bool c_vector_fp_fast(Ctx *c, uint32_t insn) {
     emit_fp_arith_lane(c, dbl, 0, true, bits(insn, 9, 5), rm, index, bits(insn, 4, 0));
     return true;
   }
+  if ((insn & 0xFFC0B400u) == 0x5F801000u) { /* FMLA, FMLS (by element, scalar, single): FMADD, FMSUB with Sd as the addend */
+    const uint32_t d = bits(insn, 4, 0);
+    emit_fp_fused_single_as(c, false, bit(insn, 14), bits(insn, 9, 5), bits(insn, 20, 16), (bit(insn, 11) << 1) | bit(insn, 21),
+                            d, 0, false, d);
+    return true;
+  }
   const bool q = bit(insn, 30), u = bit(insn, 29);
   const uint32_t rn = bits(insn, 9, 5), rd = bits(insn, 4, 0);
   if (bits(insn, 28, 24) == 0x0E && bit(insn, 21) && bit(insn, 10) && (bits(insn, 15, 11) >> 3) == 3u) {
@@ -4824,11 +4878,15 @@ static bool c_vector_fp_fast(Ctx *c, uint32_t insn) {
     case 0x17: vop = VFP_DIV; break;
     case 0x01: vop = VFP_MLA; break;
     case 0x09: vop = VFP_MLS; break;
+    case 0x07: vop = VFP_RECPS; break;
+    case 0x0F: vop = VFP_RSQRTS; break;
     case 0x06: case 0x00: vop = VFP_MAX; break; /* FMAX, FMAXNM */
     case 0x0E: case 0x08: vop = VFP_MIN; break; /* FMIN, FMINNM */
     default: return false;
     }
-    if (dbl && (vop == VFP_MLA || vop == VFP_MLS)) return false; /* needs a true fused multiply-add */
+    if (dbl && (vop == VFP_MLA || vop == VFP_MLS || vop == VFP_RECPS || vop == VFP_RSQRTS)) {
+      return false; /* needs a true fused multiply-add */
+    }
     load_v(c, bits(insn, 20, 16));
     lset(c, L_VB);
     emit_vector_fp(c, vop, dbl, q, rn, rd);

@@ -601,6 +601,41 @@ static void run_case(uint32_t iteration) {
       i--;
       continue;
     }
+    if (i + 20u < length && pick(48) == 0) { /* the same under FZ: NaN lanes beside numbers, or beside a subnormal (flushed) */
+      const uint32_t fz_nans[20] = {
+          0xD2A02009u, 0xD51B4409u,                                            /* FPCR = FZ */
+          pick(2) ? 0xD280132Bu : 0xD280032Bu, 0xD51B442Bu,                    /* FPSR = IOC | UFC | IXC, and IDC or not */
+          0x4F03F61Cu,                                                         /* fmov v28.4s, #1.0 */
+          0x52800029u, 0x72A00009u | ((pick(2) ? 0x7FA0u : 0xFFC0u) << 5), 0x4E0C1D3Cu, /* v28.s[1] = a NaN, signalling or quiet */
+          0x5280006Au, 0x72A0000Au | ((pick(3) == 0 ? 0x8000u : 0x3F80u) << 5), 0x4E141D5Cu, /* v28.s[2] = -subnormal or 1 + ulps */
+          0x52AFE00Cu, 0x4E040D9Du,                                            /* v29 = 4 x 1.7e38: a subnormal not flushed gives a normal product */
+          pick(2) ? 0x52A3900Cu : 0x52A7F00Cu, 0x4E1C1D9Cu,                    /* v28.s[3] = 2^-70, whose square is subnormal, or 1 */
+          0x6E3DDF9Eu, 0x4E3CD7BFu, 0x4EBCD7BBu,                               /* fmul v30 = v28 * v29; fadd v31, fsub v27 = v29, v28 */
+          0x6E3CDF9Au,                                                         /* fmul v26 = v28 * v28 */
+          0xD53B442Bu,                                                         /* mrs x11, fpsr */
+      };
+      for (uint32_t k = 0; k < 20u; k++) code[i++] = fz_nans[k];
+      i--;
+      continue;
+    }
+    if (i + 15u < length && pick(48) == 0) { /* FMLA/FMLS (scalar, by element) and FRECPS/FRSQRTS (vector): four different lanes */
+      const bool inf = pick(8) == 0;
+      const uint32_t element = (pick(2) << 21) | (pick(2) << 11), fused = pick(2) << 14;
+      const uint32_t step[15] = {
+          0xD2A00009u | ((pick(2) ? 0x100u : 0u) << 5), 0xD51B4409u,           /* FPCR = FZ or 0 */
+          0xD280020Bu, 0xD51B442Bu,                                            /* FPSR = IXC */
+          0x52800009u | (inf ? 0 : pick(0x10000u) << 5), 0x72A00009u | ((inf ? 0x7F80u : 0x3F00u + pick(0x200u)) << 5),
+          0x5280000Au | (pick(0x10000u) << 5), 0x72A0000Au | ((inf ? 0 : 0x3F00u + pick(0x200u)) << 5),
+          0x4E040D3Cu, 0x4E0C1D5Cu,                                            /* v28 = 4 x w9, then v28.s[1] = w10 */
+          0x4E141D5Du,                                                         /* v29.s[2] = w10: the other lanes are whatever was there */
+          0x4E3CFF9Eu, 0x4EBCFF9Fu,                                            /* frecps v30.4s, frsqrts v31.4s = v28, v28 */
+          0x5F9C139Bu | element | fused,                                       /* fmla|fmls s27, s28, v28.s[index] */
+          0x5F9D139Au | element | fused,                                       /* fmla|fmls s26, s28, v29.s[index] */
+      };
+      for (uint32_t k = 0; k < 15u; k++) code[i++] = step[k];
+      code[i] = 0xD53B442Bu; /* mrs x11, fpsr */
+      continue;
+    }
     if (i + 7u < length && pick(48) == 0) { /* FCMGT on quiet NaNs with IOC clear: it raises IOC */
       static const uint32_t cmp[7] = {
           0xD280020Bu, 0xD51B442Bu,              /* FPSR = IXC */

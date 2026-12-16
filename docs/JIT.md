@@ -1308,6 +1308,22 @@ shows it next to the backend name.
   TOTK Rito 16.12/16.07/15.85 vs 16.05/15.97/16.11 fps, Gerudo
   13.62/13.77/13.63 vs 13.72/13.67/13.88 (no change either way), cores
   parked ~1% in both; no crash in 12 runs.
+- **0.6.8** (2026-12-16) - Breath of the Wild's FP fallbacks (it runs
+  under FPCR = FZ). At a stable, of ~14-15 M helper calls per fallback
+  report, ~3.5 M were scalar single FMLA/FMLS by element and ~3.2 M
+  vector single FRECPS/FRSQRTS, neither with a fast path, and ~2.6 M
+  vector FMUL. The first are FMADD/FMSUB's fused f64 arm with Sd as the
+  addend and an element of Vm; the steps are FMLS's on a constant (2.0 or
+  3.0), FRSQRTS halving the f64 sums as the scalar form does. NaN lanes
+  of vector FADD/FSUB/FMUL/FDIV/FABD were fixed up natively only with
+  FPCR 0: FZ alone is accepted too when no input or result lane is
+  subnormal (not DN, which changes the NaN). Three alternating pairs of
+  fresh boots on an M1: 13.46 -> 14.05 fps (every pair faster), direct
+  SIMD&FP calls 8.7-10.8 M -> 2.1-4.4 M per 10 s. jit_diff_test: a
+  sequence of each, with NaN lanes beside subnormal inputs and beside
+  normal ones whose product is subnormal. Eight mutations (FMLS's sign,
+  the element's bits, FRSQRTS unhalved in either half, the constants
+  swapped, either subnormal check dropped, DN accepted) were each caught.
 
 ## What a region costs on V8
 
