@@ -47,6 +47,7 @@
 #define VI_MAX_SLOTS 16u
 #define VI_DEFAULT_DISPLAY_ID 1u
 #define VI_TICKS_PER_VSYNC 320000u /* 19.2MHz / 60Hz */
+#define VI_MAX_SWAP_INTERVAL 8u    /* vsyncs; a larger request is not a frame rate (7.5 fps) */
 #define VI_GBFR_MAX_BYTES 0x200u
 #define VI_PARCEL_MAX_BYTES 0x1000u
 #define VI_SCRATCH_BYTES ((uint64_t)9 * 1024 * 1024) /* a 1920x1080 RGBA8 block-linear surface */
@@ -78,6 +79,7 @@ typedef struct Vi_Slot {
    * whole buffer) and the NATIVE_WINDOW_TRANSFORM_* flips. */
   int32_t crop_left, crop_top, crop_right, crop_bottom;
   uint32_t transform;
+  uint32_t swap_interval; /* vsyncs it stays on screen at least (1 = 60 fps, 2 = 30) */
   bool skipped;        /* frame skip: queued without being rasterised (not shown) */
 } Vi_Slot;
 
@@ -91,6 +93,7 @@ typedef struct Vi_Layer {
    * NVN preallocates more buffers than it activates and maps a dequeued
    * slot back to one of its active textures. */
   uint32_t buffer_count;
+  uint32_t vsyncs_held; /* how many more vsyncs the buffer on screen stays (its swap interval) */
   Vi_Slot slots[VI_MAX_SLOTS];
 } Vi_Layer;
 

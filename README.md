@@ -4,14 +4,16 @@ A Nintendo Switch emulator that runs in your browser. A C11 core compiled to
 WebAssembly, its own ARM64 → WebAssembly JIT, and a WebGPU renderer. Nothing
 to install, no keys, and most games need no firmware.
 
-> **Status:** Phase 4 (First Boot). All nine games we test play well at full or near-full speed on an M4 Mac mini: Hollow Knight, Silksong, Celeste, Nine Sols, Mario Odyssey, Mario Kart 8 Deluxe, Smash Bros. Ultimate, Animal Crossing and Tears of the Kingdom, which runs at full game speed across Hyrule, the sky islands and the Depths (12-21 fps by region); Mario Kart 8 Deluxe and Smash Bros. Ultimate also play locally between two browser tabs. New: Breath of the Wild boots into a new game, its Shrine of Resurrection and the Great Plateau outside render as on the console (about 14 fps on an M1), save states load, its ponds show water, and its Magnesis and Stasis runes take hold of objects. Still open: Tears of the Kingdom's Ultrahand finds nothing to grab, and a scene pauses the first time its shaders are seen. The full task list is in [DESIGN.md §25](docs/DESIGN.md#25-development-phases), per-game details in [NEW_GAMES.md](docs/NEW_GAMES.md).
+> **Status:** Phase 4 (First Boot). All nine games we test play well at full or near-full speed on an M4 Mac mini: Hollow Knight, Silksong, Celeste, Nine Sols, Mario Odyssey, Mario Kart 8 Deluxe, Smash Bros. Ultimate, Animal Crossing and Tears of the Kingdom, which runs across Hyrule, the sky islands and the Depths at 12-21 fps by region; Mario Kart 8 Deluxe and Smash Bros. Ultimate also play locally between two browser tabs. New: Breath of the Wild boots into a new game, its Shrine of Resurrection and the Great Plateau outside render as on the console (about 14 fps on an M1, where it plays in slow motion), save states load, its ponds show water, and its Magnesis and Stasis runes take hold of objects. Still open: Tears of the Kingdom's Ultrahand finds nothing to grab, and a scene pauses the first time its shaders are seen. The full task list is in [DESIGN.md §25](docs/DESIGN.md#25-development-phases), per-game details in [NEW_GAMES.md](docs/NEW_GAMES.md).
 
 ### Where each game stands
 
 Measured in Chrome on an M4 Mac mini with default settings, **during play**
 (in a level, a race or a fight, not on title screens). "Speed" is how fast
-the game world runs against real time: 100% is full speed, below that the
-game is in slow motion. fps is the frames shown per second; a game's own
+the console's clock runs against real time: below 100% the game is in slow
+motion. At 100% most games keep real time at any fps, but Breath of the Wild
+moves its world by at most 1/20 s per frame, so below 20 fps it is in slow
+motion too (about half speed at 10 fps). fps is the frames shown per second; a game's own
 cap is 60 unless noted.
 
 | Game | Where it was measured | Speed | fps | Known problems |
@@ -24,9 +26,9 @@ cap is 60 unless noted.
 | Mario Kart 8 Deluxe (32-bit) | Grand Prix races, all eight cups | 100% | 51-61 in races | the first visit to a course pauses while its shaders are built (about 15-20 s before the first race) |
 | Super Smash Bros. Ultimate | fights on 12 stages, all 71 base fighters unlocked | 100% | 56-62 | none known |
 | Animal Crossing: New Horizons | arrival on the island | 100% | 29 (the game's cap is 30) | generating the island takes a few minutes |
-| Tears of the Kingdom | Great Sky Island, Lookout Landing, sky islands, the Depths (also visited: Kakariko, Hateno, Hyrule Castle, Gerudo Town, Rito Village, Zora's Domain, Goron City, Faron, Hebra) | 100% | 12-21 by region (the game's cap is 30) | a new area's first visit can pause for seconds while its shaders compile |
+| Tears of the Kingdom | Great Sky Island, Lookout Landing, sky islands, the Depths (also visited: Kakariko, Hateno, Hyrule Castle, Gerudo Town, Rito Village, Zora's Domain, Goron City, Faron, Hebra) | 100% (the clock) | 12-21 by region (the game's cap is 30) | below 20 fps its world may move slower than real time, as Breath of the Wild's does (not measured yet); a new area's first visit can pause for seconds while its shaders compile |
 
-On an M1 Mac, Silksong gameplay runs at about 33 fps, Super Smash Bros. Ultimate fights at full speed and about 31 fps, and Animal Crossing's island at full speed but about 18 fps (the M1's slower CPU cores are the limit, not its GPU).
+On an M1 Mac, Silksong gameplay runs at about 33 fps, Super Smash Bros. Ultimate fights at about 31 fps, and Animal Crossing's island at about 18 fps, all with the console's clock at full speed (the M1's slower CPU cores are the limit, not its GPU).
 Only macOS has been tested. Phones: Chrome on Android (64-bit, with WebGPU) should run it - the page fits a phone and plays with a paired controller (there are no touch controls) - but it has only been checked in Chrome's phone emulation, and a phone must grant the fixed 5.25 GB of memory. iPhones and iPads cannot run it yet, in Safari or Chrome: every iOS browser, Chrome included, uses Safari's engine, which lacks the 64-bit WebAssembly memory Voland needs, and iOS allows a tab far less than 5.25 GB. The numbers come from `platform/web/tools/perf.mjs`,
 which loads a game in Chrome, plays a scripted input sequence and reports fps,
 so you can rerun them with your own game files.

@@ -402,6 +402,42 @@ static void test_vi(void) {
     vi_update(&g_emu.vi, &g_emu.hle, due + 3u * VI_TICKS_PER_VSYNC + 1u);
     CHECK(g_emu.vi.next_vsync_ticks == due + 4u * VI_TICKS_PER_VSYNC);
   }
+
+  /* The swap interval: a frame queued with 2 stays for two vsyncs, the next
+   * one waits. A late update counts every vsync that passed. */
+  {
+    enum { SWAP_INTERVAL_OFFSET = 44 };
+    Vi_Layer *layer = &g_emu.vi.layers[0];
+    const int32_t interval = 2;
+    memcpy(input + SWAP_INTERVAL_OFFSET, &interval, sizeof(interval));
+    for (uint32_t late = 0; late < 2u; late++) {
+      for (uint32_t frame = 0; frame < 2u; frame++) {
+        /* Frame 0 is shown at the next vsync, frame 1 waits for the interval. */
+        framebuffer_reset(); /* nothing here takes the frames shown */
+        layer->slots[0].state = VI_SLOT_DEQUEUED;
+        memset(&p, 0, sizeof(p));
+        p_token(&p);
+        p_i32(&p, 0);
+        p_i32(&p, (int32_t)sizeof(input));
+        p_i32(&p, 0);
+        p_bytes(&p, input, sizeof(input));
+        out = transact(relay, binder, 7 /* QUEUE */, &p, &n);
+        CHECK(status_of(out, n) == 0 && layer->slots[0].swap_interval == 2u);
+        const uint64_t shown = g_emu.vi.frames_presented;
+        if (frame == 0) {
+          layer->vsyncs_held = 0;
+          vi_update(&g_emu.vi, &g_emu.hle, g_emu.vi.next_vsync_ticks);
+        } else if (late) {
+          vi_update(&g_emu.vi, &g_emu.hle, g_emu.vi.next_vsync_ticks + VI_TICKS_PER_VSYNC);
+        } else {
+          vi_update(&g_emu.vi, &g_emu.hle, g_emu.vi.next_vsync_ticks);
+          CHECK(g_emu.vi.frames_presented == shown && layer->slots[0].state == VI_SLOT_QUEUED);
+          vi_update(&g_emu.vi, &g_emu.hle, g_emu.vi.next_vsync_ticks);
+        }
+        CHECK(g_emu.vi.frames_presented == shown + 1u && layer->slots[0].state == VI_SLOT_PRESENTED);
+      }
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */

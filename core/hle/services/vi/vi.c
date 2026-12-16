@@ -267,6 +267,7 @@ static void convert_row(uint8_t *row, uint32_t width, uint32_t format) {
  * Rect crop {l, t, r, b}, s32 scaling mode, u32 transform, ...}. */
 #define QBI_CROP 12u
 #define QBI_TRANSFORM 32u
+#define QBI_SWAP_INTERVAL 44u
 #define VI_TRANSFORM_FLIP_H 1u /* NATIVE_WINDOW_TRANSFORM_FLIP_H */
 #define VI_TRANSFORM_FLIP_V 2u
 
@@ -413,7 +414,15 @@ static void composite_locked(Vi_State *s, HLE_Context *c, const Vi_Slot *slot) {
   s->frames_presented++;
 }
 
-static void present_layer(Vi_State *s, HLE_Context *c, Vi_Layer *layer) {
+/* `vsyncs`: how many passed since the last call (more than one when a busy
+ * host got here late). */
+static void present_layer(Vi_State *s, HLE_Context *c, Vi_Layer *layer, uint64_t vsyncs) {
+  /* A buffer stays on screen for its swap interval: a 30 fps game asks for
+   * 2, and steps its world by 1/30 s a frame whatever the clock says. Shown
+   * for one vsync each, its frames come at 60 a second and Breath of the
+   * Wild plays at double speed on a host fast enough. */
+  layer->vsyncs_held = vsyncs < layer->vsyncs_held ? layer->vsyncs_held - (uint32_t)vsyncs : 0u;
+  if (layer->vsyncs_held) return;
   const int32_t next = oldest_slot(layer, VI_SLOT_QUEUED);
   if (next < 0) return;
   composite(s, c, &layer->slots[next]);
@@ -421,6 +430,7 @@ static void present_layer(Vi_State *s, HLE_Context *c, Vi_Layer *layer) {
     if (layer->slots[i].state == VI_SLOT_PRESENTED) layer->slots[i].state = VI_SLOT_FREE;
   }
   layer->slots[next].state = VI_SLOT_PRESENTED;
+  layer->vsyncs_held = layer->slots[next].swap_interval;
   update_release_event(c, layer);
 }
 
@@ -433,9 +443,10 @@ void vi_update(Vi_State *s, HLE_Context *c, uint64_t now_ticks) {
    * 58.6 fps against 57.2, three of three browser pairs). Vsyncs missed
    * whole are skipped, as on a display. */
   const uint64_t late = now_ticks - s->next_vsync_ticks;
-  s->next_vsync_ticks += (late / VI_TICKS_PER_VSYNC + 1u) * VI_TICKS_PER_VSYNC;
+  const uint64_t vsyncs = late / VI_TICKS_PER_VSYNC + 1u;
+  s->next_vsync_ticks += vsyncs * VI_TICKS_PER_VSYNC;
   for (uint32_t i = 0; i < VI_MAX_LAYERS; i++) {
-    if (s->layers[i].used) present_layer(s, c, &s->layers[i]);
+    if (s->layers[i].used) present_layer(s, c, &s->layers[i], vsyncs);
   }
   if (s->vsync_event) hle_signal_event(c, s->vsync_event);
 }
@@ -621,6 +632,14 @@ static int32_t transact(Vi_State *s, HLE_Context *c, Vi_Layer *layer, uint32_t c
     const uint8_t *input = parcel_flattened(r, &input_size);
     slot->crop_left = slot->crop_top = slot->crop_right = slot->crop_bottom = 0;
     slot->transform = 0;
+    const uint32_t last_interval = slot->swap_interval;
+    slot->swap_interval = 1;
+    if (input && input_size >= QBI_SWAP_INTERVAL + 4u) {
+      /* 0 (no wait for vsync) and anything odd: the next vsync, as for 1. */
+      const int32_t interval = (int32_t)rd32(input + QBI_SWAP_INTERVAL);
+      if (interval > 1 && interval <= (int32_t)VI_MAX_SWAP_INTERVAL) slot->swap_interval = (uint32_t)interval;
+    }
+    if (slot->swap_interval != last_interval) log_debug("[vi] slot %d: swap interval %u", index, slot->swap_interval);
     if (input && input_size >= QBI_TRANSFORM + 4u) {
       slot->crop_left = (int32_t)rd32(input + QBI_CROP);
       slot->crop_top = (int32_t)rd32(input + QBI_CROP + 4u);
