@@ -35,10 +35,11 @@
  *   --press 3000000:z:3000 --press 3100000:z:3000 --press 3200000:z:3000
  *   with --warmup-slices 4800000. Presses land within ~250 ms of their
  *   slice, so a browser run is close to, not identical with, the CLI's.
- * - The page runs in scheduler slices (?free=0) unless --url-params sets
- *   free= itself, since free-running cores (the page's default) count a
- *   whole burst as one slice. free=title (not a number: the page ignores
- *   it) measures the title's own default.
+ * - With --clock slices (the default) the page runs in scheduler slices
+ *   (?free=0) unless --url-params sets free= itself, since free-running
+ *   cores (the page's default) count a whole burst as one slice. With the
+ *   other clocks it runs as it does for players. free=title (not a number:
+ *   the page ignores it) asks for the title's own default with any clock.
  * - --clock slices|ticks|presents picks the unit of --warmup-slices and
  *   --press points (default slices). With wall-clock pacing on (the web
  *   default), slices and virtual ticks follow the wall clock rather than
@@ -587,9 +588,11 @@ async function main() {
       if (/^\[WARN \] \[threads\]/.test(m.text())) console.log(`  ${m.text()}`);
       if (opts.logMatch && new RegExp(opts.logMatch).test(m.text())) console.log(`  log: ${m.text()}`);
     });
-    /* Slices are the recipes' clock, and free-running cores (the page's
-     * default) count a burst as one: slices unless --url-params says free=. */
-    const sliced = /(^|&)free=/.test(opts.urlParams) ? opts.urlParams : [opts.urlParams, "free=0"].filter(Boolean).join("&");
+    /* Free-running cores (the page's default) count a burst as one slice, so
+     * a recipe whose clock is slices runs in slices unless --url-params says
+     * free=. With another clock the page keeps the players' default. */
+    const freeParam = opts.clock === "slices" ? "free=0" : "free=title";
+    const sliced = /(^|&)free=/.test(opts.urlParams) ? opts.urlParams : [opts.urlParams, freeParam].filter(Boolean).join("&");
     /* No automatic save states: they freeze the game for a moment and
      * write hundreds of MB (src/autostate.ts). */
     const params = /(^|&)autostate=/.test(sliced) ? sliced : `${sliced}&autostate=0`;

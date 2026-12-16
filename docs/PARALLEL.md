@@ -257,8 +257,13 @@ Kingdom was one (10.1 fps sliced vs 8.7 free, 2026-10-30) until its
 skinned meshes moved to the GPU: since then it runs 14.3-14.7 fps free vs
 11.1-11.4 sliced, at full speed, its cores having waited at slice barriers
 half the time (2026-11-16). The slice mode stays the default for the CLI, the tests,
-the goldens and `tools/perf.mjs` recipes, which count slices (it is
-deterministic).
+the goldens and `tools/perf.mjs` recipes whose clock is slices (it is
+deterministic). With `--clock presents` or `ticks`, perf.mjs measures the
+players' free-running mode (since 2026-12-16; until then it forced slices
+for every clock unless the recipe passed `free=title`, so older fps figures
+without that parameter are sliced ones, lower than players see). Breath of
+the Wild at a stable on an M1, two alternating pairs: 13.1 fps free against
+10.4 sliced, the cores parked 1% against 22-28%.
 
 ### Shape
 
