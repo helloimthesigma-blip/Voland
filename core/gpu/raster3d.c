@@ -4479,9 +4479,9 @@ static bool gpu_surface_uploads(const Raster3d_Gpu_Surface *s, const Color_Forma
   return (direct || *norm16) && (uint64_t)s->width * s->height * texel <= RASTER_MAX_SURFACE_BYTES;
 }
 
-/* `rows` rows of guest texels in `pixels` to the GPU texture, from row y0. */
+/* `rows` rows of guest texels in `pixels` to a layer of the GPU texture, from row y0. */
 static void gpu_surface_write_texels(Raster3d *r, const Raster3d_Gpu_Surface *s, const Color_Format *norm16, uint8_t *pixels,
-                                     uint32_t y0, uint32_t rows) {
+                                     uint32_t y0, uint32_t rows, uint32_t layer) {
   uint32_t row = s->width * s->bytes_per_pixel;
   if (format_has_pad_byte(s->format)) /* the pad byte: alpha 1 */
     for (uint64_t i = 3; i < (uint64_t)row * rows; i += 4u) pixels[i] = 0xffu;
@@ -4489,16 +4489,15 @@ static void gpu_surface_write_texels(Raster3d *r, const Raster3d_Gpu_Surface *s,
     norm16_texels_to_half(pixels, (uint64_t)s->width * rows, norm16);
     row = s->width * HALF_TEXEL_BYTES;
   }
-  gpu_write_rows_at(r, s->id, s->width, y0, rows, 0, row, pixels);
+  gpu_write_rows_at(r, s->id, s->width, y0, rows, layer, row, pixels);
   r->gpu_stats.surface_upload_bytes += (uint64_t)row * rows;
 }
 
-/* Uploads a surface's guest contents (formats gpu_surface_uploads takes). */
-static void gpu_surface_upload(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_Memory *mem) {
+/* Uploads the guest contents of `s` (formats gpu_surface_uploads takes)
+ * into a layer of its GPU texture. */
+static void gpu_surface_upload_layer(Raster3d *r, const Raster3d_Gpu_Surface *s, const Gpu_Memory *mem, uint32_t layer) {
   const Color_Format *norm16;
-  if (s->depth) return;
-  s->written = ++r->tick;
-  if (!gpu_surface_uploads(s, &norm16)) return;
+  if (s->depth || !gpu_surface_uploads(s, &norm16)) return;
   const uint32_t row = s->width * s->bytes_per_pixel;
   uint8_t *pixels = r->surfaces[0].pixels; /* software surfaces are unused in GPU mode */
   if (s->block_linear) {
@@ -4509,7 +4508,13 @@ static void gpu_surface_upload(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_M
       if (!mem->read(mem->user, s->address + (uint64_t)y * s->pitch, pixels + (uint64_t)y * row, row))
         memset(pixels + (uint64_t)y * row, 0, row);
   }
-  gpu_surface_write_texels(r, s, norm16, pixels, 0, s->height);
+  gpu_surface_write_texels(r, s, norm16, pixels, 0, s->height, layer);
+}
+
+static void gpu_surface_upload(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_Memory *mem) {
+  if (s->depth) return;
+  s->written = ++r->tick;
+  gpu_surface_upload_layer(r, s, mem, 0);
 }
 
 /* Re-uploads the rows of a surface that hold guest bytes [lo, hi) (from
@@ -4547,7 +4552,15 @@ static void gpu_surface_upload_range(Raster3d *r, Raster3d_Gpu_Surface *s, const
       if (!mem->read(mem->user, s->address + (uint64_t)y * s->pitch, pixels + (uint64_t)(y - y0) * row, row))
         memset(pixels + (uint64_t)(y - y0) * row, 0, row);
   }
-  gpu_surface_write_texels(r, s, norm16, pixels, y0, y1 - y0);
+  gpu_surface_write_texels(r, s, norm16, pixels, y0, y1 - y0, 0);
+}
+
+/* Before the GPU reads a target's texels: the guest bytes written over
+ * them since (a CPU or copy-engine write, a loaded save state) first. */
+static void gpu_surface_refresh(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_Memory *mem) {
+  if (!s->stale) return;
+  gpu_surface_upload_range(r, s, mem, s->stale_lo, s->stale_hi);
+  s->stale = false;
 }
 
 /* Save states: a surface's texels exist only on the GPU while it is
@@ -5198,11 +5211,17 @@ static uint32_t gpu_new_id(Raster3d *r);
  * layers (and levels) of one GPU texture, which the draw samples (3D
  * textures are layered, WGSL_TEXP_3D blends slices; cube faces are layers
  * too). The copies run again only when a source was written or re-created
- * since. 0: not such a texture (the first surface alone serves it). */
+ * since. Each source is refreshed first where guest memory was written
+ * over it, and a layer that is no target is filled from guest memory:
+ * Breath of the Wild keeps its terrain heights as layers drawn once, and
+ * with only the first refreshed, a save state loaded far from where the
+ * session was drew the old place's ground.
+ * 0: not such a texture (the first surface alone serves it). */
 #define GOB_BYTES 512u
 #define CUBE_FACES 6u
 #define GATHER_MAX_LEVELS 16u
-static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_Surface *first) {
+#define FNV64_PRIME 1099511628211ull
+static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_Surface *first, const Gpu_Memory *mem) {
   if (h->layout != TEX_LAYOUT_BLOCK_LINEAR) return 0;
   uint32_t layers = 0, levels = 1;
   uint64_t layer_stride = 0, slab = 0;
@@ -5251,10 +5270,11 @@ static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_
     for (uint32_t v = 0; v < levels; v++) {
       if (!level_ok[v]) continue;
       const Tex_Level_Layout l = level_at[v];
-      const Raster3d_Gpu_Surface *s = gpu_surface_at(r, h->address + GATHER_LAYER_AT(k) + (v ? l.offset : 0u), v ? l.width : h->width);
+      Raster3d_Gpu_Surface *s = gpu_surface_at(r, h->address + GATHER_LAYER_AT(k) + (v ? l.offset : 0u), v ? l.width : h->width);
       if (!s) continue;
+      sources = sources * FNV64_PRIME + s->id; /* an order-dependent mix */
+      gpu_surface_refresh(r, s, mem);
       if (!written || (int32_t)(s->written - written) > 0) written = s->written; /* ticks wrap */
-      sources = sources * 1099511628211ull + s->id; /* FNV prime: an order-dependent mix */
     }
   uint32_t slot = RASTER_GPU_GATHERS;
   for (uint32_t i = 0; i < RASTER_GPU_GATHERS && slot == RASTER_GPU_GATHERS; i++)
@@ -5272,16 +5292,27 @@ static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_
     g->levels = levels;
     g->gpu_format = first->gpu_format;
     g->gathered = 0;
+    g->sources = 0;
     gpu_create(r, g->id, g->gpu_format, g->width, g->height, g->layers, GPU_USAGE_SAMPLED | GPU_USAGE_RENDER, levels);
   } else if ((int32_t)(g->gathered - written) >= 0 && g->sources == sources) {
     return g->id;
   }
+  /* A new texture, or a save state was loaded: the layers that are no
+   * target hold guest bytes. Not later - a layer whose target was evicted
+   * since has its texels only here. */
+  const bool fill = g->sources == 0;
   for (uint32_t k = 0; k < layers; k++)
     for (uint32_t v = 0; v < levels; v++) {
       if (!level_ok[v]) continue;
       const Tex_Level_Layout l = level_at[v];
       const Raster3d_Gpu_Surface *s = gpu_surface_at(r, h->address + GATHER_LAYER_AT(k) + (v ? l.offset : 0u), v ? l.width : h->width);
       const uint32_t w = g->width >> v ? g->width >> v : 1u, hh = g->height >> v ? g->height >> v : 1u;
+      if (!s && !v && fill) {
+        Raster3d_Gpu_Surface layer = *first;
+        layer.id = g->id;
+        layer.address = h->address + GATHER_LAYER_AT(k);
+        gpu_surface_upload_layer(r, &layer, mem, k);
+      }
       if (!s || s->gpu_format != g->gpu_format || (v ? s->width < w || s->height < hh : s->width != w || s->height != hh))
         continue;
       Gpu_Rec_Copy c;
@@ -6566,14 +6597,11 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
   bool padded = false; /* the image fills only part of its GPU texture (TEXP_SIZE) */
   Raster3d_Gpu_Surface *surf = gpu_surface_at(r, h.address, h.width);
   if (!surf) surf = gpu_surface_corner(r, &h);
-  if (surf && surf->stale) {
-    /* Sampled after a CPU / copy-engine write (SSBU copies each movie
-     * frame into textures it once cleared as targets): the written
-     * rows first, or the draw samples the old GPU contents. */
-    gpu_surface_upload_range(r, surf, mem, surf->stale_lo, surf->stale_hi);
-    surf->stale = false;
-  }
-  const uint32_t gathered = surf ? gpu_gather(r, &h, surf) : 0u;
+  /* Sampled after a CPU / copy-engine write (SSBU copies each movie
+   * frame into textures it once cleared as targets): the written
+   * rows first, or the draw samples the old GPU contents. */
+  if (surf) gpu_surface_refresh(r, surf, mem);
+  const uint32_t gathered = surf ? gpu_gather(r, &h, surf, mem) : 0u;
   if (gathered) {
     id = gathered;
     gpu_format = surf->gpu_format;
@@ -7640,6 +7668,7 @@ bool raster3d_gpu_copy(Raster3d *r, const Gpu_Memory *mem, const Raster3d_Surfac
   if (!from || from->depth) return false;
   const Color_Format *f = color_format(dst->format);
   if (!f) return false;
+  gpu_surface_refresh(r, from, mem);
   Surface_Desc d;
   memset(&d, 0, sizeof(d));
   d.address = dst->address;

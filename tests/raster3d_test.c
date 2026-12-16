@@ -1177,6 +1177,7 @@ typedef struct Seen_Draw {
   /* Stream version 11: render targets re-described over the same bytes. */
   uint32_t reinterprets, reinterpret_src, reinterpret_dst;
   uint32_t texture_writes, last_texture_id, destroyed_id;
+  uint32_t write_layers;         /* bit per TEXTURE_WRITE destination layer */
   uint8_t first_write_bytes[16]; /* the first TEXTURE_WRITE's first texels */
   uint32_t samplers; /* the last draw's hardware samplers (GPU_BIND_SAMPLER) */
   /* Stream version 12: copies into layers and levels (gathered cube maps). */
@@ -1211,6 +1212,9 @@ static void stream_drain(Seen_Draw *seen) {
       if (!seen->texture_writes && rec.payload_bytes >= sizeof(Gpu_Rec_Texture_Write) + 16u)
         memcpy(seen->first_write_bytes, rec.payload + sizeof(Gpu_Rec_Texture_Write), 16u);
       seen->texture_writes++;
+      Gpu_Rec_Texture_Write w;
+      memcpy(&w, rec.payload, sizeof(w));
+      seen->write_layers |= 1u << (w.layer & 31u);
     }
     if (rec.type == GPU_REC_TEXTURE_DESTROY) memcpy(&seen->destroyed_id, rec.payload, sizeof(uint32_t));
     if (rec.type == GPU_REC_TEXTURE_REINTERPRET) {
@@ -2198,6 +2202,36 @@ static void test_gpu_gathered_cube(Raster3d *r) {
   g_gpu_textured = true;
   seen = gpu_draw_once(r, FRONT_CW_REG);
   CHECK(seen.copies == 12u, "gathered cube after a face was drawn: copied again (%u)", seen.copies);
+  /* A save state loaded: each target holds the last session's texels.
+   * All are filled from guest memory, not the first face alone. */
+  uint32_t stale = 0;
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) {
+    Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
+    if (!s->in_use || s->depth || s->address < RT_BL || s->address >= RT_BL + 6u * CUBE_LAYER_STRIDE || s->width != 16u) continue;
+    s->stale = true;
+    s->stale_lo = 0;
+    s->stale_hi = s->guest_bytes;
+    stale++;
+  }
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(stale >= 12u && seen.texture_writes == 12u && seen.copies == 12u,
+        "gathered cube, %u stale targets: %u filled, %u copied", stale, seen.texture_writes, seen.copies);
+  /* Two faces drawn in a fresh page: the other four come from guest memory. */
+  raster3d_gpu_forget(r);
+  g_gpu_textured = false;
+  g_gpu_rt_bl = true;
+  g_rt_width = g_rt_height = 16u;
+  for (uint32_t k = 0; k < 2u; k++) {
+    g_gpu_rt_offset = k * CUBE_LAYER_STRIDE;
+    (void)gpu_draw_once(r, FRONT_CW_REG);
+  }
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+  g_rt_width = g_rt_height = RT_SIZE;
+  g_gpu_textured = true;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.copy_layers == 3u && (seen.write_layers & 0x3cu) == 0x3cu,
+        "gathered cube, two faces drawn: layers %x copied, %x from guest memory", seen.copy_layers, seen.write_layers);
   /* No targets left (a state loaded in a fresh page): the cube loads from
    * guest memory with its own levels, not level 0 alone - Super Mario
    * Odyssey's probes keep the light it prefilters into their small levels. */

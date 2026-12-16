@@ -2458,6 +2458,9 @@ static void savestate_revalidate_renderer(Raster3d *r, const Nvdrv_State *nvdrv)
     uint64_t contiguous = 0;
     if (!nvdrv_gpu_translate(nvdrv, s->address, &s->cpu_address, &contiguous)) s->cpu_address = 0;
   }
+  /* Layers gathered from targets: those that are no target are filled from
+   * guest memory again (raster3d.c gpu_gather). */
+  for (uint32_t i = 0; i < RASTER_GPU_GATHERS; i++) r->gpu_gathers[i].sources = 0;
 }
 
 static bool savestate_was_live(const CPU_State *state) {
