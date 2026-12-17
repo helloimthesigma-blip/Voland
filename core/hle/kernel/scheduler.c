@@ -200,6 +200,82 @@ static void defer_preemption(Scheduler *sched, const Sched_Thread *t) {
   sched->preemptions_deferred++;
 }
 
+/* ---- priority inheritance ---- */
+
+static bool lock_inherit(void) {
+  static int parsed;
+  static bool on;
+  if (!parsed) {
+    parsed = 1;
+    on = switch_on("VOLAND_LOCK_INHERIT");
+  }
+  return on;
+}
+
+uint32_t scheduler_priority(const Sched_Thread *thread) {
+  const uint32_t own = thread->thread.priority;
+  return thread->inherited && thread->inherited - 1u < own && lock_inherit() ? thread->inherited - 1u : own;
+}
+
+static void preempt_for(Scheduler *sched, const Sched_Thread *woken);
+
+/* What `thread`'s waiters lend it changed, or its own priority did: passed
+ * on along the chain of owners, as far as it changes anything. */
+static void update_priority(Scheduler *sched, Sched_Thread *thread, bool changed) {
+  for (uint32_t depth = 0; depth < SCHEDULER_MAX_THREADS; depth++) { /* bounded: a deadlock's chain is a ring */
+    const uint32_t index = (uint32_t)(thread - sched->threads) + 1u, before = scheduler_priority(thread);
+    uint32_t lent = 0;
+    for (uint32_t i = 0; i < SCHEDULER_MAX_THREADS && thread->lock_waiters; i++) {
+      const Sched_Thread *w = &sched->threads[i];
+      if (w->lock_owner == index && (!lent || scheduler_priority(w) + 1u < lent)) lent = scheduler_priority(w) + 1u;
+    }
+    thread->inherited = lent;
+    const uint32_t now = scheduler_priority(thread);
+    if (now == before && !changed) return;
+    if (now < before && thread->state == THREAD_STATE_RUNNABLE && !thread->on_core) preempt_for(sched, thread);
+    if (!thread->lock_owner) return;
+    thread = &sched->threads[thread->lock_owner - 1u];
+    changed = false;
+  }
+}
+
+void scheduler_priority_changed(Scheduler *sched, Sched_Thread *thread) { update_priority(sched, thread, true); }
+
+static void lend_to(Sched_Thread *waiter, Sched_Thread *owner, const Scheduler *sched) {
+  waiter->lock_owner = owner ? (uint32_t)(owner - sched->threads) + 1u : 0u;
+  if (owner) owner->lock_waiters++;
+}
+
+/* `waiter` lends to nobody any more; the owner it lent to, or NULL. */
+static Sched_Thread *take_back(Scheduler *sched, Sched_Thread *waiter) {
+  if (!waiter->lock_owner) return NULL;
+  Sched_Thread *owner = &sched->threads[waiter->lock_owner - 1u];
+  waiter->lock_owner = 0;
+  owner->lock_waiters--;
+  return owner;
+}
+
+void scheduler_lock_wait(Scheduler *sched, Sched_Thread *waiter, Sched_Thread *owner) {
+  if (owner == waiter || (owner && owner->state == THREAD_STATE_DEAD)) owner = NULL;
+  Sched_Thread *before = take_back(sched, waiter);
+  lend_to(waiter, owner, sched);
+  if (before && before != owner) update_priority(sched, before, false);
+  if (owner) update_priority(sched, owner, false);
+}
+
+void scheduler_lock_handed(Scheduler *sched, Sched_Thread *next, uint64_t address) {
+  Sched_Thread *before = take_back(sched, next);
+  for (uint32_t i = 0; i < SCHEDULER_MAX_THREADS; i++) {
+    Sched_Thread *t = &sched->threads[i];
+    if (t == next || t->state != THREAD_STATE_WAITING || t->wait != WAIT_ARBITER_LOCK || t->wait_address != address) continue;
+    Sched_Thread *owner = take_back(sched, t);
+    if (!before) before = owner;
+    lend_to(t, next, sched);
+  }
+  if (before) update_priority(sched, before, false);
+  update_priority(sched, next, false);
+}
+
 static bool preempt_on_wake(const Scheduler *sched) {
   static int parsed;
   static bool on;
@@ -221,7 +297,7 @@ static void preempt_for(Scheduler *sched, const Sched_Thread *woken) {
   const uint32_t core = scheduler_guest_core(sched, woken);
   for (uint32_t i = 0; i < SCHEDULER_MAX_THREADS; i++) {
     Sched_Thread *r = &sched->threads[i];
-    if (!r->on_core || r == woken || r->thread.priority <= woken->thread.priority) continue;
+    if (!r->on_core || r == woken || scheduler_priority(r) <= scheduler_priority(woken)) continue;
     if (scheduler_guest_core(sched, r) != core) continue;
     if (preemption_disabled(sched, r)) {
       defer_preemption(sched, r);
@@ -287,6 +363,8 @@ void scheduler_rewait(Scheduler *sched, Sched_Thread *thread, Wait_Kind kind) {
 void scheduler_wake(Scheduler *sched, Sched_Thread *thread, uint32_t result) {
   note_wait(sched, thread);
   forget_coalescing(sched, thread);
+  Sched_Thread *lent_to = take_back(sched, thread);
+  if (lent_to) update_priority(sched, lent_to, false);
   thread->state = THREAD_STATE_RUNNABLE;
   thread->wait = WAIT_NONE;
   thread->wake_at = SCHEDULER_WAIT_FOREVER;
@@ -300,6 +378,9 @@ void scheduler_wake(Scheduler *sched, Sched_Thread *thread, uint32_t result) {
 void scheduler_exit_thread(Scheduler *sched, Sched_Thread *thread, const CPU_Backend *backend) {
   thread->state = THREAD_STATE_DEAD;
   thread->wait = WAIT_NONE;
+  for (uint32_t i = 0; i < SCHEDULER_MAX_THREADS && thread->lock_waiters; i++) /* it left holding mutexes */
+    if (sched->threads[i].lock_owner == (uint32_t)(thread - sched->threads) + 1u) (void)take_back(sched, &sched->threads[i]);
+  thread->inherited = 0;
   /* Wake every thread waiting on this one (a dead thread is signaled). */
   for (uint32_t i = 0; i < SCHEDULER_MAX_THREADS; i++) {
     Sched_Thread *t = &sched->threads[i];
@@ -413,7 +494,7 @@ static bool better(const Sched_Thread *t, const Sched_Thread *b, bool affine, ui
    * when nothing that does work can: on the Switch it would spin on a core
    * of its own instead of taking turns with the threads that feed it. */
   if (t->spinning != b->spinning) return !t->spinning;
-  if (t->thread.priority != b->thread.priority) return t->thread.priority < b->thread.priority;
+  if (scheduler_priority(t) != scheduler_priority(b)) return scheduler_priority(t) < scheduler_priority(b);
   if (affine) {
     const bool t_home = t->last_core == core, b_home = b->last_core == core;
     if (t_home != b_home) return t_home;
@@ -521,7 +602,7 @@ static bool solo(const Sched_Thread *t) {
  * Animal Crossing run the same (docs/PARALLEL.md). */
 static bool leads_core(const Sched_Thread *t, const Sched_Thread *b, bool affine, uint32_t core) {
   if (t->no_preempt != b->no_preempt) return t->no_preempt;
-  if (t->thread.priority != b->thread.priority) return t->thread.priority < b->thread.priority;
+  if (scheduler_priority(t) != scheduler_priority(b)) return scheduler_priority(t) < scheduler_priority(b);
   if (t->held != b->held) return t->held;
   if (t->spinning != b->spinning) return !t->spinning;
   if (affine) {
@@ -535,7 +616,7 @@ static bool leads_core(const Sched_Thread *t, const Sched_Thread *b, bool affine
 static bool better_leader(const Sched_Thread *t, const Sched_Thread *b, bool affine, uint32_t core) {
   if (t->no_preempt != b->no_preempt) return t->no_preempt;
   if (t->spinning != b->spinning) return !t->spinning;
-  if (t->thread.priority != b->thread.priority) return t->thread.priority < b->thread.priority;
+  if (scheduler_priority(t) != scheduler_priority(b)) return scheduler_priority(t) < scheduler_priority(b);
   if (affine) {
     const bool t_home = t->last_core == core, b_home = b->last_core == core;
     if (t_home != b_home) return t_home;
@@ -580,7 +661,7 @@ static void pinned_occupants(const Scheduler *sched, uint32_t occupant[THREAD_CO
     const uint64_t mask = guest_cores_of(t);
     if (mask & (mask - 1u)) continue; /* not pinned */
     for (uint32_t g = 0; g < THREAD_CORE_COUNT; g++)
-      if (((mask >> g) & 1u) && t->thread.priority < occupant[g]) occupant[g] = t->thread.priority;
+      if (((mask >> g) & 1u) && scheduler_priority(t) < occupant[g]) occupant[g] = scheduler_priority(t);
   }
 }
 
@@ -623,7 +704,7 @@ static int32_t pick_leaders(Scheduler *sched, bool affine, uint32_t core, bool b
     const uint64_t mask = guest_cores_of(t);
     for (uint32_t g = 0; g < THREAD_CORE_COUNT; g++) {
       if (!((mask >> g) & 1u)) continue;
-      if (pinned && occupant[g] < t->thread.priority) {
+      if (pinned && occupant[g] < scheduler_priority(t)) {
         if (!t->held_back_at) t->held_back_at = sched->ticks + 1u;
         if (sched->ticks + 1u - t->held_back_at < max_wait) continue;
       }
@@ -659,7 +740,7 @@ static bool stop_worse_pinned(Scheduler *sched, const Sched_Thread *pick, uint32
   bool running = false;
   for (uint32_t i = 0; i < SCHEDULER_MAX_THREADS; i++) {
     Sched_Thread *r = &sched->threads[i];
-    if (!r->on_core || r->thread.priority <= pick->thread.priority || guest_cores_of(r) != ((uint64_t)1 << g)) continue;
+    if (!r->on_core || scheduler_priority(r) <= scheduler_priority(pick) || guest_cores_of(r) != ((uint64_t)1 << g)) continue;
     running = true;
     if (preemption_disabled(sched, r)) {
       defer_preemption(sched, r);

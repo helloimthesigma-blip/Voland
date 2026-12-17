@@ -992,6 +992,26 @@ fit fps against the change and the measured load.
   second. A title that measures its own CPU time against the tick counter
   sees two cores' worth.
 
+## Priority inheritance (2026-12-17)
+
+A thread waiting for a mutex (ArbitrateLock, or a condition variable's
+waiter moved on to its contended mutex) lends its priority to the owner
+named in the mutex word, as Horizon does: the owner is scheduled at the
+best priority among its waiters, along chains of owners, and gets its own
+back when it releases the mutex, exits, or the waiter stops waiting
+(`scheduler_lock_wait`, `scheduler_lock_handed`, `scheduler_priority`;
+GetThreadPriority still answers the thread's own; waiters are handed the
+mutex by their lent priority). Before, the deviation was documented
+(DESIGN.md's Phase 2 changelog): Breath of the Wild's main thread
+(priority 44) waited ~1-2.4 ms a frame on a lock held by a priority-48
+thread and ~4 ms on one held by a priority-45 thread, each ready but
+behind priority-44 workers on its core. With inheritance the first wait is
+gone; the second stays, because the lent 44 ties with the worker running
+there and equal priorities on a core do not preempt each other (all of
+Breath of the Wild's threads are pinned to one core). +0.45 +- 0.24 fps at
+its stable on an M1 (+3%; 28 live measurements each way, other load fitted
+out). `VOLAND_LOCK_INHERIT=0` turns it off. tests/lock_inherit_test.c.
+
 ## Pollers and priority (tried, reverted 2026-10-25)
 
 The pick puts a thread marked polling (`Sched_Thread.spinning`: short runs

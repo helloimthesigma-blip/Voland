@@ -140,6 +140,7 @@ void hle_svc_set_thread_priority(HLE_Context *c, CPU_State *s) {
   if (!t) { r->x[0] = HLE_RESULT_INVALID_HANDLE; return; }
   if (priority > THREAD_PRIORITY_LOWEST) { r->x[0] = HLE_RESULT_INVALID_PRIORITY; return; }
   t->thread.priority = priority;
+  scheduler_priority_changed(c->scheduler, t);
   r->x[0] = HLE_RESULT_SUCCESS;
 }
 
@@ -342,8 +343,8 @@ static Sched_Thread *best_waiter(Scheduler *sched, Wait_Kind kind, uint64_t addr
     Sched_Thread *t = &sched->threads[i];
     if (t->state != THREAD_STATE_WAITING || t->wait != kind || t->wait_address != address) continue;
     n++;
-    if (!best || t->thread.priority < best->thread.priority ||
-        (t->thread.priority == best->thread.priority && t->wait_sequence < best->wait_sequence)) {
+    if (!best || scheduler_priority(t) < scheduler_priority(best) ||
+        (scheduler_priority(t) == scheduler_priority(best) && t->wait_sequence < best->wait_sequence)) {
       best = t;
     }
   }
@@ -398,6 +399,7 @@ static uint32_t release_mutex(HLE_Context *c, Sched_Thread *self, uint64_t addre
   if (self) scheduler_note_sync(c->scheduler, self, event, address, value);
   if (next) {
     scheduler_note_sync(c->scheduler, next, SYNC_HANDED, address, value);
+    scheduler_lock_handed(c->scheduler, next, address);
     scheduler_wake(c->scheduler, next, HLE_RESULT_SUCCESS);
   }
   return HLE_RESULT_SUCCESS;
@@ -419,12 +421,14 @@ void hle_svc_arbitrate_lock(HLE_Context *c, CPU_State *s) {
     if (self) scheduler_note_sync(c->scheduler, self, SYNC_LOCK_SKIP, address, value);
     return;
   }
-  if (!thread_from_handle(c, s, owner)) { r->x[0] = HLE_RESULT_INVALID_HANDLE; return; }
+  Sched_Thread *holder = thread_from_handle(c, s, owner);
+  if (!holder) { r->x[0] = HLE_RESULT_INVALID_HANDLE; return; }
   if (!self) return;
   scheduler_note_sync(c->scheduler, self, SYNC_LOCK_WAIT, address, value);
   self->wait_address = address;
   self->wait_tag = tag;
   scheduler_block(c->scheduler, self, WAIT_ARBITER_LOCK, SCHEDULER_WAIT_FOREVER);
+  scheduler_lock_wait(c->scheduler, self, holder);
 }
 
 void hle_svc_arbitrate_unlock(HLE_Context *c, CPU_State *s) {
@@ -491,6 +495,7 @@ void hle_svc_signal_process_wide_key(HLE_Context *c, CPU_State *s) {
     scheduler_rewait(c->scheduler, t, WAIT_ARBITER_LOCK); /* now waiting for the mutex, forever */
     t->wait_address = t->mutex_address;
     t->wake_at = SCHEDULER_WAIT_FOREVER;
+    scheduler_lock_wait(c->scheduler, t, thread_from_handle(c, s, value & ~HLE_MUTEX_HAS_WAITERS));
   }
   if (!best_waiter(c->scheduler, WAIT_CONDITION, key, NULL)) (void)store_word(c, key, 0u);
   Sched_Thread *self = current(c, s);

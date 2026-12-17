@@ -41,7 +41,11 @@
  * CreateEvent) arrive with the services that hand them out (Phase 4);
  * WaitSynchronization therefore waits on thread handles only. Core
  * affinity is recorded but does not restrict scheduling (one worker,
- * §7). Priority is not inherited through mutexes.
+ * §7).
+ *
+ * A mutex's owner runs at the best priority among the threads waiting for
+ * it, along chains of owners, until it releases it (scheduler.h
+ * scheduler_lock_wait). GetThreadPriority answers the thread's own.
  */
 #ifndef SWITCH_HLE_KERNEL_SVC_THREAD_H
 #define SWITCH_HLE_KERNEL_SVC_THREAD_H

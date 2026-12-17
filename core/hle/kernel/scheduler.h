@@ -78,6 +78,12 @@ typedef struct Sched_Thread {
   uint32_t wait_handle_count;
   bool cancel_pending;      /* CancelSynchronization before the wait */
   uint64_t wait_sequence;   /* FIFO order among waiters of equal priority */
+  /* Priority inheritance, as on Horizon: a thread that holds mutexes runs
+   * at the best priority among the threads waiting for them, when better
+   * than its own (thread.priority) - scheduler_priority(). Zero = none. */
+  uint32_t lock_owner;      /* waiting for a mutex: 1 + the index of the thread that owns it */
+  uint32_t lock_waiters;    /* threads whose lock_owner this one is */
+  uint32_t inherited;       /* 1 + the best priority among them */
   uint64_t core_mask;       /* affinity mask (guest cores; honoured with parallel cores) */
   bool paused;              /* svcSetThreadActivity(Paused): never picked until resumed */
   bool on_core;             /* inside backend->run on some host thread (parallel mode, docs/PARALLEL.md) */
@@ -227,6 +233,18 @@ void scheduler_wake(Scheduler *sched, Sched_Thread *thread, uint32_t result);
  * waiter moved to its mutex): the wait accounting closes the old wait and
  * starts the new one now. Its wake_at is left to the caller. */
 void scheduler_rewait(Scheduler *sched, Sched_Thread *thread, Wait_Kind kind);
+
+/* The priority `thread` is scheduled at: its own, or a better one lent by
+ * a thread waiting for a mutex it holds (VOLAND_LOCK_INHERIT=0: its own). */
+uint32_t scheduler_priority(const Sched_Thread *thread);
+/* `waiter` now waits for a mutex that `owner` holds (NULL: unknown); it
+ * lends its priority until it is woken. */
+void scheduler_lock_wait(Scheduler *sched, Sched_Thread *waiter, Sched_Thread *owner);
+/* The mutex at `address` goes to `next`, one of its waiters: the others
+ * now wait for, and lend to, `next`. Before waking it. */
+void scheduler_lock_handed(Scheduler *sched, Sched_Thread *next, uint64_t address);
+/* `thread`'s own priority changed (svcSetThreadPriority). */
+void scheduler_priority_changed(Scheduler *sched, Sched_Thread *thread);
 
 /* Diagnostics for freezes: each thread's latest kernel mutex and condvar
  * events (svc_thread.c), printed by the thread dump for threads stuck on

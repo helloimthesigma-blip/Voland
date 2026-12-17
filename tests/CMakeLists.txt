@@ -223,6 +223,11 @@ add_executable(scheduler_test scheduler_test.c)
 target_link_libraries(scheduler_test PRIVATE switch_core guest_fixture loader_fixtures)
 add_test(NAME scheduler_test COMMAND scheduler_test)
 
+# Priority inheritance through mutexes, on the SVC path.
+add_executable(lock_inherit_test lock_inherit_test.c)
+target_link_libraries(lock_inherit_test PRIVATE switch_core guest_fixture loader_fixtures)
+add_test(NAME lock_inherit_test COMMAND lock_inherit_test)
+
 # Parallel guest threads (docs/PARALLEL.md): one core == serial, and
 # exclusives on two and three real host threads.
 add_executable(parallel_test parallel_test.c)
