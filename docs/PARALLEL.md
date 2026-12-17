@@ -876,6 +876,11 @@ installed them (every wasm thread has its own table). So:
     3 cores 50.3 / 51.3, 4 cores 49.8 / 50.6; Nine Sols gameplay 46.3 /
     45.5, 44.9 / 44.9, 44.8 / 44.3; Silksong ~59.9 on all three; no
     crashes. Three stays the default (Nine Sols' 2-core edge is ~2%).
+  - Re-checked 2026-12-17 on Breath of the Wild (the stable, M1, two
+    pairs of boots of 3 x 15 s, other load fitted out): 4 cores −0.49 ±
+    0.45 fps against 3 (16.2 vs 17.3 at equal load). The fourth game
+    thread competes with the GPU thread and the WebGPU worker for the
+    M1's four fast cores. Three stays.
 - **The CPU worker is Emscripten's main runtime thread.** A core's
   syscalls (stderr, anything else not marked `__proxy: none`) are proxied
   to it synchronously, and its proxy queue only runs when asked.
