@@ -115,6 +115,19 @@ int main(int argc, char **argv) {
   bench(vmm, "two pages, two bases", two_bases, sizeof(two_bases) / 4, n);
   bench(vmm, "two pages, one base", one_base, sizeof(one_base) / 4, n);
 
+  /* 2b'. A 16-byte copy loop at an address 8 bytes off: one load and one
+   *      store in 256 cross a page, which compiled code does not do itself. */
+  const uint32_t unaligned[] = {
+      0x8B010202u, /* add x2, x16, x1 */
+      0x3CC08040u, /* ldur q0, [x2, #8] */
+      0x3C808040u, /* stur q0, [x2, #8] */
+      0x91004021u, /* add x1, x1, #16 */
+      0x927C1C21u, /* and x1, x1, #0xff0 */
+      0xF1000400u, /* subs x0, x0, #1 */
+      0x54FFFF41u, /* b.ne -6 */
+      0xD4000001u};
+  bench(vmm, "unaligned 16-byte copy", unaligned, sizeof(unaligned) / 4, n);
+
   /* 2c. Scalar single-precision arithmetic (Super Mario Odyssey's curve
    *     length: fmul, fadd, fsqrt per sample), 9 FP instructions a loop. */
   const uint32_t fp[] = {

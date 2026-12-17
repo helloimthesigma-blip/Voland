@@ -936,6 +936,7 @@ static bool a32_vfp_load_store(Ctx *c, uint32_t insn) {
   mem(c, dbl ? WASM_OP_I64_STORE : WASM_OP_I64_STORE32, ALIGN_1, 0);
   br(c, done);
   end_(c);
+  if (emit_slow_leave(c)) return true;
   lget(c, L_STATE);
   lget(c, L_ADDR);
   i32c(c, size);

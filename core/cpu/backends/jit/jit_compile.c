@@ -2036,6 +2036,27 @@ static bool no_tlb(void) {
 }
 static void emit_walk_full(Ctx *c, uint32_t size, uint32_t perm, uint32_t slow);
 
+/* What an access the inline walk refuses does (it crosses a page, or
+ * faults): leave the region and let the interpreter run the instruction
+ * whole, nothing of it having happened yet. A helper call that came back
+ * here instead (JIT_SLOW_CALLS=1) kept every local alive across it, and V8
+ * spills those where the cold code starts - the top of the arm that
+ * refills the translation cache: ~21 stores on each miss, and a miss is
+ * every few instructions, a crossing next to never. */
+static bool slow_access_leaves(void) {
+  static int calls = -1;
+  if (calls < 0) calls = getenv("JIT_SLOW_CALLS") != NULL;
+  return calls == 0;
+}
+/* After the $slow block of an access: true when that was all. */
+static void leave_via_interpreter(Ctx *c);
+static bool emit_slow_leave(Ctx *c) {
+  if (!slow_access_leaves()) return false;
+  leave_via_interpreter(c);
+  end_(c); /* $done, or $go */
+  return true;
+}
+
 /* JIT_TLB_VERIFY=1 (diagnostics): every hit also walks the tables and
  * counts the hits whose translation is no longer current (Jit_State
  * tlb_stale; jit.c reports them). */
@@ -2235,9 +2256,9 @@ static void emit_walk_full(Ctx *c, uint32_t size, uint32_t perm, uint32_t slow) 
   lset(c, L_HOST);
 }
 
-/* L_HOST = where the `size` bytes at L_ADDR can be loaded from: guest
- * memory, or (page-crossing) the state's scratch after jit_helper_read
- * copied them there. A fault leaves through the interpreter. */
+/* L_HOST = where the `size` bytes at L_ADDR can be loaded from. A refused
+ * access leaves through the interpreter (JIT_SLOW_CALLS: a page-crossing
+ * one is copied to the state's scratch by jit_helper_read instead). */
 static void emit_load_address(Ctx *c, uint32_t size) {
   open_block(c); /* $go */
   const uint32_t go = c->depth;
@@ -2245,6 +2266,7 @@ static void emit_load_address(Ctx *c, uint32_t size) {
   emit_walk(c, size, VMM_PERM_R, c->depth);
   br(c, go);
   end_(c);
+  if (emit_slow_leave(c)) return;
   lget(c, L_STATE);
   lget(c, L_ADDR);
   i32c(c, size);
@@ -2311,6 +2333,7 @@ static void emit_store(Ctx *c, uint32_t size, uint32_t t, bool pair, uint32_t t2
   }
   br(c, done);
   end_(c);
+  if (emit_slow_leave(c)) return;
   lget(c, L_STATE);
   lget(c, L_ADDR);
   i32c(c, size | (pair ? STORE_SHAPE_PAIR : 0u));
@@ -5987,6 +6010,7 @@ static void emit_vector_store(Ctx *c, uint32_t bytes, uint32_t t, bool pair, uin
   if (pair) emit_vector_store_to(c, L_HOST, bytes, bytes, t2);
   br(c, done);
   end_(c);
+  if (emit_slow_leave(c)) return;
   lget(c, L_STATE);
   i64c(c, OFF_SCRATCH);
   op(c, WASM_OP_I64_ADD);
@@ -6055,6 +6079,7 @@ static void emit_vector_store_regs(Ctx *c, uint32_t bytes, uint32_t t, uint32_t 
   for (uint32_t i = 0; i < count; i++) emit_vector_store_to(c, L_HOST, bytes, (uint64_t)i * bytes, (t + i) % 32u);
   br(c, done);
   end_(c);
+  if (emit_slow_leave(c)) return;
   lget(c, L_STATE);
   i64c(c, OFF_SCRATCH);
   op(c, WASM_OP_I64_ADD);
@@ -6087,6 +6112,7 @@ static void emit_lane_store(Ctx *c, uint32_t lsize, uint32_t t, uint32_t index) 
   mem(c, k_element_store[lsize], ALIGN_1, 0);
   br(c, done);
   end_(c);
+  if (emit_slow_leave(c)) return;
   lget(c, L_STATE);
   lget(c, L_STATE);
   mem(c, k_element_load_u[lsize], ALIGN_1, lane);
@@ -6178,6 +6204,7 @@ static void emit_struct2(Ctx *c, bool load, bool q, uint32_t esize, uint32_t t) 
   for (uint32_t k = 0; k < chunks; k++) emit_v128_store_to(c, L_HOST, (uint64_t)k * SIMD_LANE_BYTES, image[k]);
   br(c, done);
   end_(c);
+  if (emit_slow_leave(c)) return;
   lget(c, L_STATE);
   i64c(c, OFF_SCRATCH);
   op(c, WASM_OP_I64_ADD);

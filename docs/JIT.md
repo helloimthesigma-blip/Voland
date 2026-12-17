@@ -286,13 +286,14 @@ entry's read-and-write walk is the same code.
   - `tests/jit_tlb_fence_test.c` remaps a page from another host thread
     while an A64 region spins on a flag, by LDAR and by a plain load; each
     fails without its recheck.
-- Page-crossing accesses go to `jit_helper_read`, `jit_helper_store` or
-  `jit_helper_write`, which are all-or-nothing, exactly like the
-  interpreter's `interp_read`/`interp_write`.
-- When the walk or a helper refuses (unmapped, no permission), the
-  instruction is handed to the interpreter, which raises the fault with
-  the state exactly as it would have been. Compiled code never reports a
-  fault itself.
+- When the walk refuses (the access crosses a page, is unmapped, or lacks
+  permission), nothing of it has happened yet: the region hands the
+  instruction to the interpreter and returns. The interpreter's accesses
+  are all-or-nothing and raise the fault with the state exactly as it
+  would have been. Compiled code never reports a fault itself.
+- No call comes back into the region from there. Until 0.6.9 a crossing
+  went to `jit_helper_read`, `jit_helper_store` or `jit_helper_write` and
+  continued (`JIT_SLOW_CALLS=1` restores it); see 0.6.9 for its cost.
 
 **Exclusives and ordering.** LDXR/STXR/LDAXR/STLXR/LDAR/STLR are
 compiled inline. Code compiled while guest threads run on several host
@@ -1324,6 +1325,25 @@ shows it next to the backend name.
   normal ones whose product is subnormal. Eight mutations (FMLS's sign,
   the element's bits, FRSQRTS unhalved in either half, the constants
   swapped, either subnormal check dropped, DN accepted) were each caught.
+- **0.6.9** (2026-12-16) - a translation-cache miss no longer saves the
+  registers. The refill arm held, on a path almost never taken, a helper
+  call that returned into the region; V8 spills the values live across a
+  call where the cold code begins, so every refill paid for it. Breath of
+  the Wild's main thread refills about once per 8.6 guest instructions
+  (`VOLAND_JIT_ENTRIES`). A refused access now leaves the region
+  (`emit_slow_leave`). Over its 200 hottest regions, V8's arm64 code for a
+  refill went from 39.8 to 24.1 instructions (stack stores 15.6 -> 0.1).
+  In the browser at a BOTW stable on an M1 (five fresh boots each way,
+  same build), the three guest workers ran 8.4% fewer host instructions
+  per frame; every run with it was below every run without (629-651 M
+  against 662-719 M). Fps averaged 15.25 against 14.63, but single boots
+  vary by more than that. Mario Kart 8 (36.3 against 35.7) and Super Mario
+  Odyssey (28.3 against 28.5, GPU-bound) did not move beyond their noise.
+  `jit_bench` under Node: load/store loop 0.70 -> 0.35 ns per
+  instruction, two pages 0.57 -> 0.34, and a 16-byte copy that crosses a
+  page every 256th access 0.61 -> 0.53 although each crossing leaves.
+  jit_diff_test: 12,000 streams on each of four seeds; skipping the access,
+  a wrong PC and unsaved registers were each caught on all four.
 
 ## What a region costs on V8
 
