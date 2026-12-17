@@ -184,6 +184,11 @@ add_executable(jit_tlb_test jit_tlb_test.c)
 target_link_libraries(jit_tlb_test PRIVATE switch_core)
 add_test(NAME jit_tlb_test COMMAND jit_tlb_test)
 
+# Regions removed while others still jump to them (jit.c trim_live).
+add_executable(jit_evict_test jit_evict_test.c)
+target_link_libraries(jit_evict_test PRIVATE switch_core)
+add_test(NAME jit_evict_test COMMAND jit_evict_test)
+
 # The cross-session hot list (jit.h jit_hot_*; the JIT backend only).
 if(CPU_BACKEND STREQUAL "jit")
   add_executable(jit_hot_test jit_hot_test.c)

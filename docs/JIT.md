@@ -400,7 +400,8 @@ retires it.
     Silksong's direct SIMD&FP calls: ~10M -> ~1M per 10 s. FCCMP, SSHL/USHL
     (32-bit lanes), (S|U)ADDL/(S|U)SUBL and SQXTN have fast paths too.
     The parallel jit report counts direct SIMD&FP calls and the last FPCR,
-    and `VOLAND_JIT_FALLBACKS=N` lists what still goes through them (and
+    and `VOLAND_JIT_FALLBACKS=N` lists what still goes through them every N
+    interpreted block starts (300000 or more: a small N floods the log; and
     classifies the vector single FMLA and FCMEQ/GE/GT calls by the guard
     their lanes miss: NaN, infinity, subnormal, tiny result, midpoint).
   - Under FZ a subnormal input lane is flushed to a signed zero (and
@@ -667,6 +668,19 @@ transition costs about 14 ns in both, so in the browser transitions
 weigh even more against straight-line code, and work that only saves
 state loads and stores barely shows. Measure JIT changes in the browser
 (perf.mjs), or run `tests/jit_bench.c` in a Chromium worker.
+
+**A smaller lookup table did not help Breath of the Wild** (2026-12-17,
+M1). In an instruction profile at a stable, 7.9% of the compiled code's
+samples waited for the next region's `Jit_Entry` (120 bytes a way, 15.7 MB
+a host thread), 13.5% sat on a region's first instruction and 3.0% behind
+its `br_table`. Two changes went at that: 16-byte slots for the probe
+(2 MB, the `referenced` mark stored only when clear), and a test that
+reaches block 0 without the table's jump. `jit_bench`'s call loop went from
+0.44 to 0.38 ns per instruction, the rest stayed. In the game, eight
+alternating fresh boots gave 16.20 fps with both against 16.95 without,
+and the same host instructions per frame (628 M against 625 M). Not kept.
+A stall that a profile shows on one load is not time won by removing the
+load.
 
 **What a transition is made of** (2026-11-10, Chromium 149 on an M1, a
 two-module ping-pong through a shared table, one memory counter per hop):
@@ -1329,7 +1343,7 @@ shows it next to the backend name.
   registers. The refill arm held, on a path almost never taken, a helper
   call that returned into the region; V8 spills the values live across a
   call where the cold code begins, so every refill paid for it. Breath of
-  the Wild's main thread refills about once per 8.6 guest instructions
+  the Wild's main thread refills about once per 8.9 guest instructions
   (`VOLAND_JIT_ENTRIES`). A refused access now leaves the region
   (`emit_slow_leave`). Over its 200 hottest regions, V8's arm64 code for a
   refill went from 39.8 to 24.1 instructions (stack stores 15.6 -> 0.1).
