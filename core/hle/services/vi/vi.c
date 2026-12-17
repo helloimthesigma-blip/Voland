@@ -5,6 +5,7 @@
 #include "hle/services/vi/vi.h"
 
 #include "common/log.h"
+#include "common/timeline.h"
 #include "gpu/block_linear.h"
 #include "gpu/framebuffer.h"
 #include "gpu/gpu_records.h"
@@ -518,7 +519,10 @@ static void wait_for_last_frame(Vi_State *s, Gpu_Thread *gpu_thread) {
   static int32_t off = -1;
   if (off < 0) off = getenv("VOLAND_SMALL_FRAMES") && getenv("VOLAND_SMALL_FRAMES")[0] == '0';
   const uint32_t queued = gpu_thread_queued(gpu_thread);
+  const uint32_t self = s->nvdrv->hle ? (uint32_t)s->nvdrv->hle->scheduler->current : 0u;
+  timeline_note(TIMELINE_FRAME, 1, self);
   if (!off && raster3d_small_targets_read(s->nvdrv->renderer)) gpu_thread_wait_until(gpu_thread, s->last_frame_calls);
+  timeline_note(TIMELINE_FRAME, 0, self);
   s->last_frame_calls = queued;
 }
 

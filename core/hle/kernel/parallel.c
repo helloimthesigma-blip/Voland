@@ -5,6 +5,7 @@
 #include "hle/kernel/parallel.h"
 
 #include "common/log.h"
+#include "common/timeline.h"
 #include "common/workers.h"
 
 #if (defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)) || defined(_WIN32)
@@ -136,6 +137,7 @@ typedef struct Core {
   uint64_t stall_rng;       /* VOLAND_CORE_STALL's draws */
   uint64_t nudged;          /* Scheduler.run_counter + 1 at its last "runnable elsewhere" broadcast */
   const char *where;        /* what it is doing (core_at; diagnostics: parallel_log_cores) */
+  int32_t timeline_last;    /* the thread its last TIMELINE_RUN named, -1 = idle (TIMELINE_IDLE) */
   bool quit;                /* leave core_main (parallel_destroy, one core at a time) */
 } Core;
 
@@ -430,6 +432,10 @@ static void run_free_on_core(Parallel *p, Core *core) {
     scheduler_expire_timeouts(sched);
     const int32_t index = scheduler_pick_for_core(sched, core->index);
     if (index < 0) {
+      if (core->timeline_last != -1) {
+        core->timeline_last = -1;
+        timeline_note(TIMELINE_IDLE, core->index, 0);
+      }
       if (scheduler_pick(sched) >= 0) {
         /* Runnable, but only on another core (affinity): make sure that
          * one is looking, then wait. Once per run that ended (each end
@@ -495,6 +501,10 @@ static void run_free_on_core(Parallel *p, Core *core) {
     leave_pacing(p, core);
     Sched_Thread *thread = &sched->threads[index];
     note_ready_wait(thread);
+    if (core->timeline_last != index) {
+      core->timeline_last = index;
+      timeline_note(TIMELINE_RUN, core->index, (uint32_t)index);
+    }
     thread->on_core = true;
     thread->last_core = core->index;
     thread->work_epoch_seen = sched->work_epoch;

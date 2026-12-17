@@ -3,6 +3,8 @@
  */
 #include "gpu/gpu_stream.h"
 
+#include "common/timeline.h"
+
 #include <string.h>
 
 static uint64_t load64(const uint8_t *header, uint32_t off) {
@@ -57,7 +59,9 @@ static void reserve(Gpu_Stream *s, uint64_t bytes) {
     const int32_t seen = __atomic_load_n(signal_word(s->header, GPU_STREAM_OFF_READ_SIGNAL), __ATOMIC_ACQUIRE);
     if (load64(s->header, GPU_STREAM_OFF_READ) != read) continue;
     s->stalls++;
+    timeline_note(TIMELINE_LAND, 1, 2);
     if (s->wait) s->wait(s->wait_user, signal_word(s->header, GPU_STREAM_OFF_READ_SIGNAL), seen);
+    timeline_note(TIMELINE_LAND, 0, 2);
   }
 }
 
@@ -123,7 +127,9 @@ bool gpu_stream_wait_readback(Gpu_Stream *s, int32_t sequence, uint32_t max_wait
     const int32_t seen = __atomic_load_n(word, __ATOMIC_ACQUIRE);
     if (seen == sequence) return true;
     if (i >= max_waits || !s->wait) return false;
+    timeline_note(TIMELINE_LAND, 1, 1);
     s->wait(s->wait_user, word, seen);
+    timeline_note(TIMELINE_LAND, 0, 1);
   }
 }
 

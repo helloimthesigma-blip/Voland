@@ -16,6 +16,7 @@
 #include "hle/loader/nca_parse.h"
 #include "hle/loader/npdm.h"
 #include "hle/loader/nro.h"
+#include "common/timeline.h"
 #include "common/workers.h"
 #include "gpu/vs_capture.h"
 #include "hle/kernel/handle_table.h"
@@ -1993,6 +1994,15 @@ static const char *module_of(const Emulator *emulator, uint64_t pc, uint64_t *of
 
 void emulator_dump_threads(Emulator *emulator, bool backtrace) {
   if (!emulator || !emulator->program_loaded) return;
+  if (timeline_on()) {
+    for (uint32_t i = 0; i < SCHEDULER_MAX_THREADS; i++) {
+      const Sched_Thread *th = &emulator->scheduler.threads[i];
+      if (th->state != THREAD_STATE_FREE && th->state != THREAD_STATE_DEAD)
+        timeline_note(TIMELINE_PRIORITY, i, (uint64_t)th->thread.priority << 8 | scheduler_guest_core(&emulator->scheduler, th));
+    }
+    timeline_dump();
+    return;
+  }
   static const char *const k_state[] = {"free", "created", "runnable", "waiting", "dead"};
   log_warn("[threads] at tick %llu:", (unsigned long long)emulator->scheduler.ticks);
   log_warn("[threads] polling yields %llu (slept to the next event %llu)",

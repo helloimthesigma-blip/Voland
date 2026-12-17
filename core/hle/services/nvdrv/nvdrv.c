@@ -5,6 +5,7 @@
 #include "hle/services/nvdrv/nvdrv.h"
 
 #include "common/log.h"
+#include "common/timeline.h"
 #include "hle/hle.h"
 #include "hle/kernel/scheduler.h"
 #include "video/host1x.h"
@@ -689,6 +690,7 @@ static void gpu_syncpoint_increment(void *user, uint32_t id) {
   Nvdrv_State *s = (Nvdrv_State *)user;
   if (id == 0 || id >= SYNCPOINT_COUNT) return;
   /* Waiters on it wake at the next device update: ask for one now. */
+  timeline_note(TIMELINE_SYNCPOINT, id, 1);
   if (s->hle && s->hle->scheduler) __atomic_store_n(&s->hle->scheduler->device_poke, 1u, __ATOMIC_RELEASE);
   if (t_submit_promised && id == t_submit_syncpoint &&
       (int32_t)(t_submit_fence - syncpoint_min(&s->syncpoints, id)) > 0) {
@@ -761,13 +763,17 @@ static void gpfifo_run(void *user, const void *payload, uint32_t bytes) {
   t_submit_promised = false;
   if (call.last && s->renderer) raster3d_fence(s->renderer, &memory);
   /* Whatever the commands did, the promise is kept. */
-  if (call.promised && call.last) syncpoint_complete(&s->syncpoints, call.syncpoint, call.fence);
+  if (call.promised && call.last) {
+    timeline_note(TIMELINE_SYNCPOINT, call.syncpoint, 2);
+    syncpoint_complete(&s->syncpoints, call.syncpoint, call.fence);
+  }
 }
 
 /* Async GPU: this submission's virtual time and the GPU thread's call
  * count after it, for nvdrv_bound_gpu_latency (a full ring waits for its
  * oldest first). */
 static void note_submission(Nvdrv_State *s, uint32_t calls) {
+  timeline_note(TIMELINE_SUBMIT, s->hle && s->hle->scheduler ? (uint32_t)s->hle->scheduler->current : 0u, calls);
   if (s->submit_tail - s->submit_head >= NVDRV_GPU_LATENCY_RING) {
     gpu_thread_wait_until(s->gpu_thread, s->submit_calls[s->submit_head % NVDRV_GPU_LATENCY_RING]);
     s->submit_head++;

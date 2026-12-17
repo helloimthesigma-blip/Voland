@@ -3,6 +3,8 @@
  */
 #include "hle/kernel/scheduler.h"
 
+#include "common/timeline.h"
+
 #include "common/log.h"
 #include "hle/hle.h"
 #include "hle/kernel/parallel.h"
@@ -168,6 +170,9 @@ void scheduler_block(Scheduler *sched, Sched_Thread *thread, Wait_Kind kind, uin
   thread->state = THREAD_STATE_WAITING;
   thread->wait = kind;
   thread->wait_sequence = ++sched->wait_counter;
+  if (timeline_on())
+    timeline_note(TIMELINE_BLOCK, (uint32_t)(thread - sched->threads),
+                  (uint64_t)kind << 32 | (uint32_t)(kind == WAIT_SYNCHRONIZATION ? thread->wait_handles[0] : kind == WAIT_SLEEP ? timeout_ns / 1000u : thread->wait_address));
   thread->wake_at = timeout_ns == SCHEDULER_WAIT_FOREVER ? SCHEDULER_WAIT_FOREVER
                                                          : sched->ticks + scheduler_ns_to_ticks(timeout_ns);
 }
@@ -287,6 +292,7 @@ void scheduler_wake(Scheduler *sched, Sched_Thread *thread, uint32_t result) {
   thread->wake_at = SCHEDULER_WAIT_FOREVER;
   thread->wait_handle_count = 0;
   thread->ready_since_ns = parallel_ready_stats_ns();
+  if (timeline_on()) timeline_note(TIMELINE_WAKE, (uint32_t)(thread - sched->threads), (uint32_t)sched->current);
   regs_of(thread, sched->backend)->x[0] = result;
   preempt_for(sched, thread);
 }

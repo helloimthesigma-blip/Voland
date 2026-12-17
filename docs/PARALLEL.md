@@ -955,6 +955,33 @@ printf 'max_slices 4850000\ncores 2\nlog /tmp/two.log\n' > DIR/job
 In the browser, `?cores=N` selects the mode, and the homebrew e2e spec
 passes `VOLAND_PAGE_QUERY` through to the page.
 
+What a frame waits for: `?env=VOLAND_TIMELINE=1` records every guest
+thread's runs, waits and wake-ups, the GPU thread's records and its waits
+for read-backs, syncpoint moves, queued submissions and presents, each with
+the host time, in a ring of 65536 events (`core/common/timeline.{h,c}`;
+a few seconds of Breath of the Wild). The drive command `threads` logs the
+ring as `[tl]` lines instead of the usual dump, then starts it again.
+`platform/web/tools/timeline.py RUN.log` walks back from each present
+through what held it up - the thread that ran, the one that woke it, the
+GPU record that moved the fence, the thread that queued it - and prints
+the milliseconds per frame on that path by thread and reason. Off, each
+event point is one test of a cached flag.
+
+It is a guide, not a verdict: a thread on the path that would otherwise
+wait elsewhere shows up as the cause. At a Breath of the Wild stable on an
+M1 (2026-12-17) the path showed ~9 ms a frame of the GPU thread waiting
+for small render targets (raster3d.c), yet neither holding the fence
+signals until the texels landed nor sending them at once gained anything
+(-0.3 and -0.5 fps, +-0.25, 16 live measurements each): the main thread
+fills the frame by itself - ~50 ms of 62 running, the rest waiting for
+locks and condition variables.
+
+A/B runs while other programs load the machine: boots differ by more than
+most changes gain (other CPU load cost ~1-1.4 fps per 100% at that
+stable). Switch the change inside one running game instead - a global
+the page writes through `__volandMemory` every 10-15 s, alternating - and
+fit fps against the change and the measured load.
+
 ## Not done / limits
 
 - The JIT backend stays serial until its code cache is per-thread or safe

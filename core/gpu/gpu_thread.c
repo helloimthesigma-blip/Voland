@@ -51,6 +51,7 @@ uint64_t gpu_thread_run_ns(const Gpu_Thread *t) { (void)t; return 0; }
 #include <time.h>
 
 #include "common/log.h"
+#include "common/timeline.h"
 #include "common/workers.h"
 
 /* Several frames of submissions (a fight frame queues ~60 KB of GPFIFO
@@ -118,7 +119,9 @@ static void *thread_main(void *arg) {
     pthread_mutex_lock(&p->state);
     struct timespec from, to;
     clock_gettime(CLOCK_MONOTONIC, &from);
+    timeline_note(TIMELINE_GPU, 1, p->finished);
     r.fn(r.user, payload, r.bytes);
+    timeline_note(TIMELINE_GPU, 0, p->finished);
     clock_gettime(CLOCK_MONOTONIC, &to);
     const uint64_t ran = elapsed_ns(&from, &to);
     __atomic_store_n(&p->run_ns, p->run_ns + ran, __ATOMIC_RELAXED);

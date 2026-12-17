@@ -8,6 +8,7 @@ set(SWITCH_CORE_SOURCES
   common/vmm.c
   common/input_region.c
   common/workers.c
+  common/timeline.c
   cpu/cpu.c
   cpu/backends/noop/noop.c
   cpu/backends/interpreter/interpreter.c

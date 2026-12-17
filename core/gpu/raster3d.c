@@ -14,6 +14,7 @@
 #include <time.h>
 
 #include "common/log.h"
+#include "common/timeline.h"
 #include "gpu/bc_encode.h"
 #include "gpu/block_linear.h"
 #include "gpu/gpu_channel.h"
@@ -4955,7 +4956,9 @@ static int32_t later_answer(Raster3d *r, uint8_t *answer, int32_t sequence, bool
       gpu_stream_publish(r->gpu);
       (*waited)++;
     }
+    timeline_note(TIMELINE_LAND, 1, 0);
     r->gpu->wait(r->gpu->wait_user, status, 0);
+    timeline_note(TIMELINE_LAND, 0, 0);
   }
 }
 
