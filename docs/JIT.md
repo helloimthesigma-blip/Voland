@@ -240,8 +240,8 @@ entry's read-and-write walk is the same code.
     it works on no longer evict each other: on Celeste's loading, 3.0 G
     SP-based accesses missed 0.2 M times.
   - The two busiest other base registers of a region get slots of their
-    own, which start each call from the shared entry and refill it on a
-    miss: a loop reading two buffers keeps both pages.
+    own (A32 too since 0.6.11, with r13 as SP), which start each call
+    from the shared entry and refill it on a miss: a loop reading two buffers keeps both pages.
     `JIT_TLB_SLOTS_MAX=N` in the environment sets 0 to `JIT_TLB_SLOTS`
     (4) for A/B runs. Four was the default until 2026-11-25. With 64-block
     regions, two made Super Mario Odyssey's New Donk City faster in six of
@@ -1371,6 +1371,18 @@ shows it next to the backend name.
   Q store, a select that keeps a quotient by zero, SMMUL's rounding
   constant, swapped halfword halves and a logical shift in SMLAW were
   each caught.
+- **0.6.11** (2026-12-18) - AArch32 loads and stores pick their
+  translation cache entry by base register, as A64's do: r13 takes the
+  SP entry and the region's busiest other base registers get slots
+  (`a32_mem_base`). Until now every A32 access shared the one read and
+  one write entry, so a function's stack frame and the heap data it
+  worked on evicted each other. In a Mario Kart 8 Deluxe race
+  (`VOLAND_JIT_ENTRIES`) the main thread missed once per 6.8 guest
+  instructions before and once per 9.6 after (the two busiest workers
+  5.7 -> 7.9 and 6.0 -> 8.1). Five pairs of fresh boots on an M1: 41.9
+  fps against 41.1 on average, about +2%, inside the boot-to-boot noise
+  (40.4-44.8). `a32_jit_diff_test` catches an SP entry refilled with a
+  stale host offset in its first stream.
 
 ## What a region costs on V8
 

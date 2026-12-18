@@ -152,7 +152,7 @@ enum {
 #define MASK_NZCV ((uint64_t)1 << 32)
 #define REG_ZR 31u
 #define REG_SP_BASE 31u   /* Rn = 31 in a load/store: SP */
-#define MEM_BASE_NONE 32u /* no base register (A32, literal loads) */
+#define MEM_BASE_NONE 32u /* no base register (literal loads) */
 #define A64_LDST_MASK 0x0A000000u /* op0 = x1x0: loads and stores */
 #define A64_LDST_VALUE 0x08000000u
 #define A64_LDR_LITERAL_MASK 0x3B000000u /* LDR (literal), general or SIMD&FP */
@@ -6948,6 +6948,17 @@ static uint32_t a64_mem_base(uint32_t insn) {
   return bits(insn, 9, 5);
 }
 
+/* The base register of an A32 load/store, likewise: every A32 load and
+ * store (LDR/STR, the halfword and doubleword forms, LDM/STM, the
+ * exclusives, VLDR/VSTR/VLDM/VSTM, VLD1/VST1) names it in bits 19:16;
+ * r13 is the stack pointer and takes the SP entry, r15 (a literal) none.
+ * The field is meaningless for other instructions, which do not walk. */
+static uint32_t a32_mem_base(uint32_t insn) {
+  const uint32_t rn = bits(insn, 19, 16);
+  if (rn == A32_REG_PC) return MEM_BASE_NONE;
+  return rn == A32_REG_SP ? REG_SP_BASE : rn;
+}
+
 static Outcome compile_instruction(Ctx *c, uint32_t insn) {
   if (c->a32) return a32_compile_instruction(c, insn);
   if (interp_pc_logged(c->pc)) return OUTCOME_END_HELPER; /* VOLAND_PC_LOG: jit_helper_interpret logs it (branches too) */
@@ -7068,7 +7079,7 @@ static uint32_t compile_block_code(Ctx *c, uint32_t b) {
   for (uint32_t i = 0; i < count; i++, c->pc += INSN_BYTES) {
     c->insn = code[i];
     c->index = i;
-    c->mem_base = c->a32 ? MEM_BASE_NONE : a64_mem_base(c->insn);
+    c->mem_base = c->a32 ? a32_mem_base(c->insn) : a64_mem_base(c->insn);
     const uint32_t mark = c->b->length;
     const uint64_t used = c->used, written = c->written;
     const uint32_t depth = c->depth, blocks = c->block_count;
