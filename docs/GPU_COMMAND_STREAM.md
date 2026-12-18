@@ -474,9 +474,16 @@ anything. Three things make it work:
   sequence at `dest + 4`, the status at `dest` last (the header's signal
   is not used; `dest` is notified). The producer writes what has arrived
   into guest memory, oldest first, and waits for an answer only once it
-  is a frame old (`SMALL_TARGET_LAG`, `VOLAND_SMALL_LAG`). Waiting
+  is three frames old (`SMALL_TARGET_LAG`, `VOLAND_SMALL_LAG`), or a
+  frame old while a pitch-linear one is among those asked for
+  (`SMALL_LINEAR_LAG`: they land in order). Waiting
   for every one cost Super Mario Odyssey, whose small targets are nearly
-  all tiled, 15% of its frame rate. A pitch-linear target, which a title
+  all tiled, 15% of its frame rate. A frame was too short: the consumer
+  sends the copies with the rest of its stream, so an answer comes about
+  a frame and the GPU's time later. Mario Kart 8 Deluxe draws about a
+  hundred 16x16 probe faces a frame and its GPU thread spent 70% of its
+  time waiting for them (95% busy, 36 fps on an M1); three frames take
+  it to 41 fps with the GPU thread 34% busy. A pitch-linear target, which a title
   lays out in plain rows for its CPU to read, was waited for at its own
   fence until Hateno village showed that wait on the critical path of
   every frame (6.5 ms, twice in three frames; GPU thread 95% busy): the

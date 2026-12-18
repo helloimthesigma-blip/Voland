@@ -1796,6 +1796,7 @@ static void test_gpu_read_back_aliases(Raster3d *r) {
 #define SMALL_RT_FORMAT 0xC6u /* R16G16B16A16_UNORM */
 #define SMALL_RT_BPP 8u
 #define SMALL_RT_ROW (SMALL_RT_WIDTH * SMALL_RT_BPP)
+#define SMALL_LAG_FRAMES 3u /* raster3d.c SMALL_TARGET_LAG: tiled answers are waited for this old */
 static uint32_t g_small_asks;
 static bool g_small_hold; /* each answer one more than the last */
 /* Answers what `stream` holds; `status` 0: leaves the answers out. */
@@ -2142,7 +2143,8 @@ static void test_gpu_small_targets(Raster3d *r) {
   small_consumer(&stream, GPU_READBACK_FAILED, 0);
   raster3d_fence(r, &k_mem);
   CHECK(small_target_holds(0x77), "a failed answer writes nothing");
-  /* An answer a frame old is waited for. */
+  /* An answer SMALL_LAG_FRAMES old is waited for (the GPU worker sends
+   * the copies with the rest of its stream: a frame was too soon). */
   stream.wait = small_wait;
   stream.wait_user = &stream;
   g_small_waits = 0;
@@ -2150,9 +2152,14 @@ static void test_gpu_small_targets(Raster3d *r) {
   g_small_answer = 0x44;
   small_submission(r);
   CHECK(g_small_waits == 0 && small_target_holds(0x77), "not waited for in its own frame (%u)", g_small_waits);
-  raster3d_end_frame(r);
+  for (uint32_t f = 1; f < SMALL_LAG_FRAMES; f++) {
+    (void)raster3d_end_frame(r);
+    raster3d_fence(r, &k_mem);
+    CHECK(g_small_waits == 0 && small_target_holds(0x77), "nor %u frame(s) later (%u)", f, g_small_waits);
+  }
+  (void)raster3d_end_frame(r);
   raster3d_fence(r, &k_mem);
-  CHECK(g_small_waits == 1 && small_target_holds(0x44), "waited for in the next (%u)", g_small_waits);
+  CHECK(g_small_waits == 1 && small_target_holds(0x44), "waited for %u frames later (%u)", SMALL_LAG_FRAMES, g_small_waits);
   CHECK(!raster3d_small_targets_read(r), "no CPU reads a tiled one where it lies");
   stream.wait = NULL;
   small_targets_in_rows(r, &stream);

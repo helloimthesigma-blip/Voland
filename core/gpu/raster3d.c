@@ -4823,11 +4823,19 @@ void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address
  * are mostly the last levels of a mip chain or of a bloom, which no CPU
  * reads; waiting for Super Mario Odyssey's, about a hundred beside two in
  * rows, cost it 15% of its frame rate, so they are waited for once
- * SMALL_TARGET_LAG frames old (VOLAND_SMALL_LAG).
+ * SMALL_TARGET_LAG frames old (VOLAND_SMALL_LAG). A frame was too little:
+ * the GPU worker sends the copies with the rest of its stream, so an
+ * answer comes about a frame and the GPU's time later, and Mario Kart 8
+ * Deluxe, which draws about a hundred 16x16 probe faces a frame, kept its
+ * GPU thread 70% waiting for them (34.5 fps; 41 at three frames). The
+ * answers land oldest first, so while one in plain rows waits behind
+ * them, each is waited for a frame old (SMALL_LINEAR_LAG), as vi.c counts
+ * on for those.
  *
  * Guest bytes that changed since the target was bound are someone else's
  * by then, and keep what they hold. VOLAND_SMALL_READBACK=0 turns it off. */
-#define SMALL_TARGET_LAG 1u /* frames, tiled targets */
+#define SMALL_TARGET_LAG 3u /* frames, tiled targets */
+#define SMALL_LINEAR_LAG 1u /* frames, every one while a pitch-linear one is asked for */
 #define SMALL_TARGET_MAX_WAITS 64u /* of the consumer's signal, then the answer is given up */
 #define SMALL_TARGET_LOG_LIMIT 24u
 _Static_assert(SMALL_TARGET_STRIDE % 64u == 0u, "small target slots are cache-line aligned");
@@ -4977,13 +4985,14 @@ static int32_t later_answer(Raster3d *r, uint8_t *answer, int32_t sequence, bool
 }
 
 /* Writes the answers that are there into guest memory, oldest first. Waits
- * for those asked for SMALL_TARGET_LAG frames ago, and for all up to the
- * last of a pitch-linear target. */
+ * for those asked for SMALL_TARGET_LAG frames ago, SMALL_LINEAR_LAG while
+ * a pitch-linear one is among them. */
 static void small_targets_land(Raster3d *r, const Gpu_Memory *mem) {
   while (r->small_head != r->small_tail) {
     const Raster3d_Small_Readback b = r->small[r->small_head % RASTER_SMALL_READBACKS];
     uint8_t *answer = small_answer(r, r->small_head);
-    const bool overdue = (r->small_linear && g_linear_at_fence) || r->texture_epoch - b.epoch >= g_small_lag;
+    const uint32_t lag = r->small_linear ? SMALL_LINEAR_LAG : g_small_lag;
+    const bool overdue = (r->small_linear && g_linear_at_fence) || r->texture_epoch - b.epoch >= lag;
     const int32_t got = later_answer(r, answer, b.sequence, overdue, &r->gpu_stats.small_waited);
     if (!got && !overdue) return;
     if (got == (int32_t)GPU_READBACK_OK && small_target_land(r, mem, &b, answer)) r->gpu_stats.small_landed++;
