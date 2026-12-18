@@ -13,7 +13,8 @@ Measured in Chrome on an M4 Mac mini with default settings, **during play**
 the console's clock runs against real time: below 100% the game is in slow
 motion. At 100% most games keep real time at any fps, but Breath of the Wild
 moves its world by at most 1/20 s per frame, so below 20 fps it is in slow
-motion too (about half speed at 10 fps). fps is the frames shown per second; a game's own
+motion too (about half speed at 10 fps), and Mario Kart 8 Deluxe moves a fixed 1/60 s
+per frame, so its races run at fps/60 of real speed (about 85% at 51 fps). fps is the frames shown per second; a game's own
 cap is 60 unless noted.
 
 | Game | Where it was measured | Speed | fps | Known problems |
@@ -28,7 +29,7 @@ cap is 60 unless noted.
 | Animal Crossing: New Horizons | arrival on the island | 100% | 29 (the game's cap is 30) | generating the island takes a few minutes |
 | Tears of the Kingdom | Great Sky Island, Lookout Landing, sky islands, the Depths (also visited: Kakariko, Hateno, Hyrule Castle, Gerudo Town, Rito Village, Zora's Domain, Goron City, Faron, Hebra) | 100% (the clock) | 12-21 by region (the game's cap is 30) | below 20 fps its world may move slower than real time, as Breath of the Wild's does (not measured yet); a new area's first visit can pause for seconds while its shaders compile |
 
-On an M1 Mac, Silksong gameplay runs at about 33 fps, Super Smash Bros. Ultimate fights at about 31 fps, and Animal Crossing's island at about 18 fps, all with the console's clock at full speed (the M1's slower CPU cores are the limit, not its GPU).
+On an M1 Mac, Silksong gameplay runs at about 33 fps, Super Smash Bros. Ultimate fights at about 31 fps, and Animal Crossing's island at about 18 fps, all with the console's clock at full speed; Mario Kart 8 Deluxe races run at about 41 fps there, which is about 68% of real speed (the M1's slower CPU cores are the limit, not its GPU).
 Only macOS has been tested. Phones: Chrome on Android (64-bit, with WebGPU) should run it - the page fits a phone and plays with a paired controller (there are no touch controls) - but it has only been checked in Chrome's phone emulation, and a phone must grant the fixed 5.25 GB of memory. iPhones and iPads cannot run it yet, in Safari or Chrome: every iOS browser, Chrome included, uses Safari's engine, which lacks the 64-bit WebAssembly memory Voland needs, and iOS allows a tab far less than 5.25 GB. The numbers come from `platform/web/tools/perf.mjs`,
 which loads a game in Chrome, plays a scripted input sequence and reports fps,
 so you can rerun them with your own game files.
