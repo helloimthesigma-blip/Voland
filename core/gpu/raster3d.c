@@ -211,7 +211,10 @@ static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); 
 #define SMALL_TARGET_BYTES 1024u /* the texels as the GPU keeps them */
 #define SMALL_TARGET_MAX_HEIGHT 64u
 #define SMALL_TARGET_GUEST_BYTES (16u << 10) /* with its block padding */
-#define ROWS_TARGET_BYTES (256u << 10) /* a larger target in plain rows (rows_targets_send) */
+/* A larger target in plain rows (rows_targets_send). Breath of the Wild's
+ * CPU reads a 512x512 RGBA8 one (1 MiB): the grass colours under Link,
+ * which tint the blades a sword cuts; unread, they flew up black. */
+#define ROWS_TARGET_BYTES (1u << 20)
 #define ROWS_TARGET_LAG 1u /* frames its answer may take */
 #define SMALL_TARGET_STRIDE (GPU_READBACK_PIXELS + SMALL_TARGET_BYTES + 56u) /* a multiple of 64 */
 #define SMALL_READBACK_OFFSET ((READBACK_OFFSET + GPU_READBACK_PIXELS + RASTER_READBACK_BYTES + 63u) & ~(size_t)63u)
@@ -7977,7 +7980,7 @@ static Draw_Context g_draw_context; /* large (vertex windows); one draw at a tim
  * most BYTES drawn since back into guest memory once a frame (the first
  * draw after a present), for a guest CPU that reads a render target
  * directly. Slow. Logs the first READBACK_ALL_LOG_LIMIT surfaces read. */
-#define READBACK_ALL_LOG_LIMIT 64u
+#define READBACK_ALL_LOG_LIMIT 256u
 #define READBACK_ALL_PASS_LOG_LIMIT 5u
 #define READBACK_ALL_PASS_LOG_EVERY 500u
 /* VOLAND_READBACK_ONLY=WxH:FORMAT[,WxH:FORMAT...] (format in hex; 0 for any

@@ -510,7 +510,7 @@ anything. Three things make it work:
 #### Larger targets in plain rows
 
 A title draws into tiled targets unless its CPU is to read the result, so
-a pitch-linear one over the small targets' size, up to 256 KiB
+a pitch-linear one over the small targets' size, up to 1 MiB
 (`ROWS_TARGET_BYTES`), is written back too: asked for with
 `GPU_READBACK_LATER` at the fence of the submission that drew it, once per
 drawing, up to 8 at a time (`RASTER_ROWS_READBACKS`). The answer lands at
@@ -522,7 +522,10 @@ there is no difference. Guest bytes that changed after the texels were
 asked for are left alone. Breath of the Wild keeps maps around Link this
 way, and without their texels its CPU planted no grass: whole fields were
 bare after a normal start, and green only once a save state had written
-the GPU's targets into guest memory. Tiled targets over the small size are
+the GPU's targets into guest memory. One of those maps is 512x512 RGBA8
+(1 MiB): the grass colours, which tint the blades a sword cuts. Under
+the first limit of 256 KiB it was never read back, and the blades flew
+up black. Tiled targets over the small size are
 still not read back. `VOLAND_ROWS_READBACK=0` turns this off; the "stream
 detail" log line counts them ("targets in rows").
 

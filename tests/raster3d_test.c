@@ -1951,6 +1951,38 @@ static bool rows_target_holds(uint8_t value) {
   return true;
 }
 
+/* A 512x512 A8B8G8R8 target in plain rows (1 MiB) is written back too:
+ * Breath of the Wild's CPU reads its grass colours from one, which tint the
+ * blades a sword cuts (black while only 256 KiB were covered). It spans
+ * other fixtures' memory, which is put back after. */
+#define ROWS_LARGE_SIZE 512u
+#define ROWS_LARGE_BYTES (ROWS_LARGE_SIZE * ROWS_LARGE_SIZE * 4u)
+#define ROWS_LARGE_ANSWER 0x5cu
+static uint8_t g_rows_large_saved[ROWS_LARGE_BYTES];
+static void test_gpu_rows_target_large(Raster3d *r, Gpu_Stream *stream, uint32_t features) {
+  uint8_t *at = &g_gpu[RT - GPU_BASE];
+  memcpy(g_rows_large_saved, at, ROWS_LARGE_BYTES);
+  g_rt_width = g_rt_height = ROWS_LARGE_SIZE;
+  (void)gpu_draw_once(r, FRONT_CW_REG);
+  gpu_stream_init(stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, NULL, NULL);
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, stream);
+  stream->wait = rows_wait;
+  stream->wait_user = stream;
+  g_rows_asks = 0;
+  g_rows_answer = ROWS_LARGE_ANSWER;
+  small_submission(r);
+  rows_consumer(stream);
+  raster3d_fence(r, &k_mem);
+  CHECK(g_rows_asks == 1, "a 1 MiB target in rows is asked for (%u asks)", g_rows_asks);
+  bool holds = true;
+  for (uint32_t i = 0; i < ROWS_LARGE_BYTES && holds; i++) holds = at[i] == ROWS_LARGE_ANSWER;
+  CHECK(holds, "and its texels reach guest memory");
+  raster3d_set_gpu(r, NULL);
+  g_rt_width = g_rt_height = RT_SIZE;
+  memcpy(at, g_rows_large_saved, ROWS_LARGE_BYTES);
+}
+
 static void test_gpu_rows_targets(Raster3d *r) {
   static Gpu_Stream stream;
   g_gpu_rt_bl = false;
@@ -2031,6 +2063,7 @@ static void test_gpu_rows_targets(Raster3d *r) {
   raster3d_set_gpu(r, NULL);
   g_gpu_rt_bl = false;
   g_gpu_rt_offset = 0;
+  test_gpu_rows_target_large(r, &stream, features);
 }
 
 static void test_gpu_small_targets(Raster3d *r) {
