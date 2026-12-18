@@ -1114,7 +1114,7 @@ TurboFan compiles cost more than the time spent in Liftoff code.
 - A conditional instruction is wrapped in `if (cond)`. When its body reads or writes the flags, they are made live before the `if`, so both arms agree.
 - Inlined:
   - data processing in all three operand forms, including ALU writes to the PC (jump tables, `MOV pc, lr`);
-  - MOVW/MOVT, MUL/MLA/MLS and the long multiplies;
+  - MOVW/MOVT, MUL/MLA/MLS and the long multiplies; SMLA<x><y>, SMLAW<y>, SMULW<y>, SMUL<x><y> (setting Q as the interpreter does), SMMLA/SMMLS/SMMUL, SDIV/UDIV (a zero divisor gives zero);
   - LDR/STR/LDRB/STRB, LDRH/LDRSB/LDRSH/STRH and LDRD/STRD;
   - LDM/STM in all four modes, using one softmmu walk for the whole run, with POP-PC returns;
   - B/BL, BX/BLX (register);
@@ -1358,6 +1358,19 @@ shows it next to the backend name.
   page every 256th access 0.61 -> 0.53 although each crossing leaves.
   jit_diff_test: 12,000 streams on each of four seeds; skipping the access,
   a wrong PC and unsaved registers were each caught on all four.
+- **0.6.10** (2026-12-18) - AArch32 SMLA<x><y>, SMLAW<y>, SMULW<y>,
+  SMUL<x><y> (with the sticky Q flag), SMMLA/SMMLS/SMMUL and SDIV/UDIV
+  are compiled; they went to the interpreter one at a time. In a Mario
+  Kart 8 Deluxe race (`VOLAND_JIT_FALLBACKS`) they were about 1.3 M of
+  3.1 M fallbacks over ~25 s, ~3,000 a frame on all threads: under 1% of
+  the time. Three alternating pairs of fresh boots on an M1: 40.4 fps
+  against 40.2, within the noise; the change is kept for the helper
+  calls it removes. `a32_jit_diff_test` now compares the CPSR (Q, GE)
+  and generates these forms with 0, -1, INT_MIN and 0x7F000000 in the
+  registers they read; 12,000 streams on each of three seeds. A dropped
+  Q store, a select that keeps a quotient by zero, SMMUL's rounding
+  constant, swapped halfword halves and a logical shift in SMLAW were
+  each caught.
 
 ## What a region costs on V8
 

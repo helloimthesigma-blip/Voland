@@ -513,6 +513,124 @@ static bool a32_multiply(Ctx *c, uint32_t insn) {
   return true;
 }
 
+#define A32_OFF_Q ((uint64_t)offsetof(A32_State, q))
+
+/* The low or high halfword of rn, sign-extended. */
+static void a32_get_half(Ctx *c, uint32_t r, bool high) {
+  get_x(c, r);
+  if (high) {
+    i64c(c, 16);
+    op(c, WASM_OP_I64_SHR_U);
+  }
+  op(c, WASM_OP_I64_EXTEND16_S);
+}
+
+/* rd = L_T2 (a signed sum); sets the sticky Q flag when it does not fit
+ * in 32 bits, as the interpreter's `r != (int32_t)r`. */
+static void a32_set_saturating_sum(Ctx *c, uint32_t rd) {
+  lget(c, L_T2);
+  lget(c, L_T2);
+  op(c, WASM_OP_I64_EXTEND32_S);
+  op(c, WASM_OP_I64_NE);
+  open_if(c, WASM_BLOCK_VOID);
+  lget(c, L_STATE);
+  i32c(c, 1u);
+  mem(c, WASM_OP_I32_STORE, ALIGN_4, A32_OFF_Q);
+  end_(c);
+  lget(c, L_T2);
+  mask32(c);
+  set_x(c, rd);
+}
+
+/* SMLA<x><y>, SMLAW<y>, SMULW<y>, SMUL<x><y> (bits 24:23 = 10, 20 = 0,
+ * 7 = 1, 4 = 0); SMLAL<x><y> stays with the interpreter. */
+static bool a32_halfword_multiply(Ctx *c, uint32_t insn) {
+  const uint32_t op1 = bits(insn, 22, 21), rd = bits(insn, 19, 16), ra = bits(insn, 15, 12), rm = bits(insn, 11, 8),
+                 rn = bits(insn, 3, 0);
+  const bool m_high = bit(insn, 6), n_high = bit(insn, 5);
+  if (op1 == 2u || rd == A32_REG_PC || rm == A32_REG_PC || rn == A32_REG_PC) return false;
+  const bool accumulate = op1 == 0u || (op1 == 1u && !n_high);
+  if (accumulate && ra == A32_REG_PC) return false;
+  if (op1 == 1u) { /* (Rn * Rm.half) >> 16, Rn whole */
+    get_x(c, rn);
+    op(c, WASM_OP_I64_EXTEND32_S);
+    a32_get_half(c, rm, m_high);
+    op(c, WASM_OP_I64_MUL);
+    i64c(c, 16);
+    op(c, WASM_OP_I64_SHR_S);
+  } else {
+    a32_get_half(c, rn, n_high);
+    a32_get_half(c, rm, m_high);
+    op(c, WASM_OP_I64_MUL);
+  }
+  if (!accumulate) {
+    mask32(c);
+    set_x(c, rd);
+    return true;
+  }
+  get_x(c, ra);
+  op(c, WASM_OP_I64_EXTEND32_S);
+  op(c, WASM_OP_I64_ADD);
+  lset(c, L_T2);
+  a32_set_saturating_sum(c, rd);
+  return true;
+}
+
+/* SMMLA, SMMLS, SMMUL (bits 24:20 = 10101, 7:5 = 00R or 11R): the high
+ * word of (Ra << 32) +/- Rn * Rm, rounded when R. */
+static bool a32_most_significant_multiply(Ctx *c, uint32_t insn) {
+  const uint32_t rd = bits(insn, 19, 16), ra = bits(insn, 15, 12), rm = bits(insn, 11, 8), rn = bits(insn, 3, 0);
+  const bool subtract = bits(insn, 7, 6) == 3u, round = bit(insn, 5);
+  if (rd == A32_REG_PC || rm == A32_REG_PC || rn == A32_REG_PC || (subtract && ra == A32_REG_PC)) return false;
+  if (ra != A32_REG_PC) {
+    get_x(c, ra);
+    i64c(c, 32);
+    op(c, WASM_OP_I64_SHL);
+  } else {
+    i64c(c, 0);
+  }
+  get_x(c, rn);
+  op(c, WASM_OP_I64_EXTEND32_S);
+  get_x(c, rm);
+  op(c, WASM_OP_I64_EXTEND32_S);
+  op(c, WASM_OP_I64_MUL);
+  op(c, subtract ? WASM_OP_I64_SUB : WASM_OP_I64_ADD);
+  if (round) {
+    i64c(c, 0x80000000u);
+    op(c, WASM_OP_I64_ADD);
+  }
+  i64c(c, 32);
+  op(c, WASM_OP_I64_SHR_U);
+  set_x(c, rd);
+  return true;
+}
+
+/* SDIV / UDIV (bits 24:20 = 10001 / 10011, 7:5 = 000): division by zero
+ * gives zero; INT_MIN / -1 is INT_MIN once the 64-bit quotient is cut to
+ * 32 bits. The divisor is made nonzero (wasm traps) and the result
+ * selected away. */
+static bool a32_divide(Ctx *c, uint32_t insn) {
+  const uint32_t rd = bits(insn, 19, 16), rm = bits(insn, 11, 8), rn = bits(insn, 3, 0);
+  const bool is_signed = bits(insn, 24, 20) == 0x11u;
+  if (rd == A32_REG_PC || rm == A32_REG_PC || rn == A32_REG_PC) return false;
+  get_x(c, rn);
+  if (is_signed) op(c, WASM_OP_I64_EXTEND32_S);
+  get_x(c, rm);
+  if (is_signed) op(c, WASM_OP_I64_EXTEND32_S);
+  get_x(c, rm);
+  op(c, WASM_OP_I64_EQZ);
+  op(c, WASM_OP_I64_EXTEND_I32_U);
+  op(c, WASM_OP_I64_OR);
+  op(c, is_signed ? WASM_OP_I64_DIV_S : WASM_OP_I64_DIV_U);
+  i64c(c, 0);
+  get_x(c, rm);
+  op(c, WASM_OP_I32_WRAP_I64);
+  op(c, WASM_OP_SELECT);
+  mask32(c);
+  set_x(c, rd);
+  return true;
+}
+
 /* ---- loads and stores ---------------------------------------------------- */
 
 /* L_ADDR = the access address (32-bit); L_BASE = the written-back base
@@ -890,6 +1008,8 @@ static Outcome a32_media(Ctx *c, uint32_t insn) {
     return a32_reverse(c, insn, false) ? OUTCOME_NEXT : OUTCOME_HELPER;
   if (((op1 & 0x1Eu) == 0x1Cu && (op2 & 3u) == 0u) || ((op1 & 0x1Au) == 0x1Au && (op2 & 3u) == 2u))
     return a32_bitfield(c, insn) ? OUTCOME_NEXT : OUTCOME_HELPER;
+  if (op1 == 0x15u && (op2 <= 1u || op2 >= 6u)) return a32_most_significant_multiply(c, insn) ? OUTCOME_NEXT : OUTCOME_HELPER;
+  if ((op1 == 0x11u || op1 == 0x13u) && op2 == 0u) return a32_divide(c, insn) ? OUTCOME_NEXT : OUTCOME_HELPER;
   return OUTCOME_HELPER;
 }
 
@@ -2457,6 +2577,7 @@ static Outcome a32_body(Ctx *c, uint32_t insn) {
         return OUTCOME_END;
       }
       if ((insn & 0x0FFF0FF0u) == 0x016F0F10u) return a32_reverse(c, insn, true) ? OUTCOME_NEXT : OUTCOME_HELPER; /* CLZ */
+      if (bit(insn, 7) && !bit(insn, 4)) return a32_halfword_multiply(c, insn) ? OUTCOME_NEXT : OUTCOME_HELPER;
       return bit(insn, 7) ? OUTCOME_HELPER : OUTCOME_END_HELPER;
     }
     return a32_dp_outcome(insn, a32_data_processing(c, insn));

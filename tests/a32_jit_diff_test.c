@@ -90,6 +90,30 @@ static uint32_t gen_multiply(void) {
   if (o >= 4 && hi == lo) lo = (lo + 1u) % 8u;
   return (cond() << 28) | (o << 21) | (s << 20) | (hi << 16) | (lo << 12) | (pick(8) << 8) | 0x90u | pick(8);
 }
+/* SMLA<x><y>, SMLAW<y>/SMULW<y>, SMLAL<x><y>, SMUL<x><y>; SMMLA/SMMLS/SMMUL;
+ * SDIV/UDIV; and the values that make their edge cases (0, -1, INT_MIN,
+ * 0x7F000000 for a sum past INT32_MAX) in registers they read. */
+static uint32_t gen_multiply_dsp(void) {
+  const uint32_t rd = dst(), rm = pick(8), rn = pick(8);
+  switch (pick(8)) {
+  case 0: case 1: {
+    const uint32_t op1 = pick(4);
+    uint32_t ra = pick(8) == 0 ? 15u : pick(8);
+    if (op1 == 2u && (ra == rd || ra == 15u)) ra = (rd + 1u) % 8u; /* SMLAL: RdLo != RdHi, not the PC */
+    return (cond() << 28) | 0x01000080u | (op1 << 21) | (rd << 16) | (ra << 12) | (rm << 8) | (pick(4) << 5) | rn;
+  }
+  case 2: {
+    static const uint32_t op2[4] = {0, 1, 6, 7};
+    return (cond() << 28) | 0x07500010u | (rd << 16) | ((pick(4) == 0 ? 15u : pick(8)) << 12) | (rm << 8) |
+           (op2[pick(4)] << 5) | rn;
+  }
+  case 3: return (cond() << 28) | (pick(2) ? 0x0710F010u : 0x0730F010u) | (rd << 16) | (rm << 8) | rn;
+  case 4: return (cond() << 28) | 0x03A00000u | (pick(8) << 12);           /* MOV rX, #0 */
+  case 5: return (cond() << 28) | 0x03E00000u | (pick(8) << 12);           /* MVN rX, #0 (-1) */
+  case 6: return (cond() << 28) | 0x03A0047Fu | (pick(8) << 12);           /* MOV rX, #0x7F000000: sums overflow (Q) */
+  default: return (cond() << 28) | 0x03A00102u | (pick(8) << 12);          /* MOV rX, #0x80000000 */
+  }
+}
 static uint32_t gen_load_store(void) {
   const uint32_t p = pick(4) ? 1u : 0u, w = p ? pick(3) == 0 : 0u, rn = base();
   uint32_t rt = pick(12) == 0 ? 14u : pick(8);
@@ -322,7 +346,8 @@ static uint32_t gen_neon(void) {
 static uint32_t gen(int32_t here, uint32_t length) {
   static int only = -2; /* debugging: A32_GEN=k keeps one generator */
   if (only == -2) only = getenv("A32_GEN") ? atoi(getenv("A32_GEN")) : -1;
-  switch (only >= 0 ? (uint32_t)only : pick(21)) {
+  switch (only >= 0 ? (uint32_t)only : pick(22)) {
+  case 21: return gen_multiply_dsp();
   case 20: return gen_neon();
   case 19: return gen_sync();
   case 16: return gen_media();
@@ -349,6 +374,7 @@ typedef struct Snapshot {
   uint64_t cycles;
   CPU_Vector_Register v[16];
   uint64_t fpsr, fpcr;
+  uint32_t cpsr; /* Q and GE besides NZCV */
 } Snapshot;
 
 /* Small functions after the stream, each returning one way the JIT
@@ -433,6 +459,7 @@ static Snapshot snapshot(const CPU_Backend *cpu, CPU_State *s, CPU_ExitReason ex
   for (uint8_t i = 0; i < 16u; i++) snap.v[i] = cpu->get_vector_reg(s, i);
   snap.fpsr = cpu->get_sys_reg(s, CPU_SYSREG_FPSR);
   snap.fpcr = cpu->get_sys_reg(s, CPU_SYSREG_FPCR);
+  snap.cpsr = a32_cpsr(s);
   return snap;
 }
 
@@ -503,7 +530,7 @@ static void run_case(uint32_t iteration) {
   const bool same = memcmp(ref.r, jit.r, sizeof(ref.r)) == 0 && ref.pc == jit.pc && ref.pstate == jit.pstate &&
                     ref.exit == jit.exit && ref.fault == jit.fault && ref.cycles == jit.cycles &&
                     memcmp(ref.v, jit.v, sizeof(ref.v)) == 0 && ref.fpsr == jit.fpsr && ref.fpcr == jit.fpcr &&
-                    memcmp(g_data_ref, data_jit, DATA_BYTES) == 0;
+                    ref.cpsr == jit.cpsr && memcmp(g_data_ref, data_jit, DATA_BYTES) == 0;
   if (!same) {
     fprintf(stderr, "[a32_jit_diff_test] MISMATCH at iteration %u (%u instructions):\n", iteration, length);
     for (uint32_t i = 0; i <= length; i++) fprintf(stderr, "  %3u: %08x\n", i, code[i]);
@@ -524,6 +551,7 @@ static void run_case(uint32_t iteration) {
     if (ref.fpsr != jit.fpsr || ref.fpcr != jit.fpcr)
       fprintf(stderr, "  fpsr %08llx / %08llx, fpcr %08llx / %08llx\n", (unsigned long long)ref.fpsr,
               (unsigned long long)jit.fpsr, (unsigned long long)ref.fpcr, (unsigned long long)jit.fpcr);
+    if (ref.cpsr != jit.cpsr) fprintf(stderr, "  cpsr %08x / %08x\n", ref.cpsr, jit.cpsr);
     if (memcmp(g_data_ref, data_jit, DATA_BYTES) != 0) fprintf(stderr, "  data differs\n");
     exit(1);
   }
