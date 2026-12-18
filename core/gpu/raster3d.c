@@ -7980,22 +7980,35 @@ static Draw_Context g_draw_context; /* large (vertex windows); one draw at a tim
 #define READBACK_ALL_LOG_LIMIT 64u
 #define READBACK_ALL_PASS_LOG_LIMIT 5u
 #define READBACK_ALL_PASS_LOG_EVERY 500u
-/* VOLAND_READBACK_ONLY=WxH:FORMAT (format in hex; 0 for any of the three)
- * narrows the pass to one kind, to find the one a title's CPU reads. */
+/* VOLAND_READBACK_ONLY=WxH:FORMAT[,WxH:FORMAT...] (format in hex; 0 for any
+ * of the three) narrows the pass to those kinds, to find the one a title
+ * reads back (a list halves the candidates per run). */
+#define READBACK_ONLY_MAX_KINDS 16u
 static bool readback_only_allows(const Raster3d_Gpu_Surface *s) {
-  static int parsed = -1;
-  static unsigned width, height, format;
-  if (parsed < 0) {
+  static int kinds = -1;
+  static unsigned width[READBACK_ONLY_MAX_KINDS], height[READBACK_ONLY_MAX_KINDS], format[READBACK_ONLY_MAX_KINDS];
+  if (kinds < 0) {
+    kinds = 0;
     const char *v = getenv("VOLAND_READBACK_ONLY");
-    parsed = v ? sscanf(v, "%ux%u:%x", &width, &height, &format) : 0;
-    if (v && parsed != 3) log_warn("[gpu] VOLAND_READBACK_ONLY=%s: want WxH:FORMAT, reading every kind", v);
+    for (const char *at = v; at && *at && kinds < (int)READBACK_ONLY_MAX_KINDS;) {
+      if (sscanf(at, "%ux%u:%x", &width[kinds], &height[kinds], &format[kinds]) != 3) {
+        log_warn("[gpu] VOLAND_READBACK_ONLY=%s: want WxH:FORMAT[,...], reading every kind", v);
+        kinds = 0;
+        break;
+      }
+      kinds++;
+      at = strchr(at, ',');
+      if (at) at++;
+    }
   }
-  if (parsed != 3) return true;
-  return (!width || s->width == width) && (!height || s->height == height) && (!format || s->format == format);
+  if (!kinds) return true;
+  for (int k = 0; k < kinds; k++)
+    if ((!width[k] || s->width == width[k]) && (!height[k] || s->height == height[k]) && (!format[k] || s->format == format[k])) return true;
+  return false;
 }
 
 static void readback_all(Raster3d *r, const Gpu_Memory *mem) {
-  static uint32_t logged, passes;
+  static uint32_t logged[2], passes;
   uint32_t used = 0, fresh = 0, small = 0, read = 0;
   g_readback_all_due = false;
   for (uint32_t i = 0; i < r->gpu_surface_end; i++) {
@@ -8024,13 +8037,15 @@ static void readback_all(Raster3d *r, const Gpu_Memory *mem) {
     }
     small++;
     const bool chosen = readback_only_allows(s);
-    /* One line per kind and layout: a title draws some every frame. */
-    static uint64_t seen[READBACK_ALL_LOG_LIMIT];
+    /* One line per kind and layout: a title draws some every frame. Those
+     * read and those left out count apart, so a long list of the second
+     * cannot hide a target read late (one drawn as an area loads). */
+    static uint64_t seen[2][READBACK_ALL_LOG_LIMIT];
     const uint64_t kind = ((uint64_t)s->format << 41) | ((uint64_t)s->block_linear << 40) | ((uint64_t)s->width << 20) | s->height;
     bool known = false;
-    for (uint32_t k = 0; k < logged; k++) known = known || seen[k] == kind;
-    if (!known && logged < READBACK_ALL_LOG_LIMIT) {
-      seen[logged++] = kind;
+    for (uint32_t k = 0; k < logged[chosen]; k++) known = known || seen[chosen][k] == kind;
+    if (!known && logged[chosen] < READBACK_ALL_LOG_LIMIT) {
+      seen[chosen][logged[chosen]++] = kind;
       log_info("[gpu] readback-all: %s %s %ux%u %s format 0x%x at gpu %llx (cpu %llx)", chosen ? "reads" : "leaves out",
                s->depth ? "depth" : "colour", s->width, s->height, s->block_linear ? "tiled" : "in rows", s->format,
                (unsigned long long)s->address, (unsigned long long)s->cpu_address);
