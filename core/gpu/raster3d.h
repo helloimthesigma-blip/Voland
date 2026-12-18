@@ -354,6 +354,8 @@ typedef struct Raster3d {
   Raster3d_Small_Readback small[RASTER_SMALL_READBACKS];
   uint32_t small_head, small_tail; /* the asked ones: small[head..tail), wrapping */
   uint32_t small_linear;           /* how many of them are pitch linear */
+  uint32_t linear_asked;           /* pitch-linear ones asked for, ever (atomic: raster3d_linear_landed) */
+  uint32_t linear_landed;          /* and landed or given up, ever (atomic) */
   bool small_linear_read;          /* one ever was (raster3d_small_targets_read) */
   bool small_due;            /* a small target was bound since the last small_targets_send */
   bool rows_due;             /* a pitch-linear one was bound since the last rows_targets_send */
@@ -531,7 +533,7 @@ void raster3d_sync_range(Raster3d *r, const struct Gpu_Memory *mem, uint64_t add
  * hash their guest bytes) at their first use after it - catching what the
  * CPU wrote. GPU-side writes (render targets, copy engines via
  * raster3d_sync_range) invalidate exactly what they touch at once. */
-void raster3d_end_frame(Raster3d *r);
+uint32_t raster3d_end_frame(Raster3d *r);
 
 /* Frame skip: whether the next frame's draws and clears are skipped. A
  * skipped frame still runs those into targets the last drawn frame did
@@ -578,6 +580,10 @@ void raster3d_fence(Raster3d *r, const struct Gpu_Memory *mem);
 /* Whether this title has small targets its CPU reads where they lie:
  * pitch-linear ones have been written back (any thread). */
 bool raster3d_small_targets_read(const Raster3d *r);
+/* Whether every pitch-linear small target asked for by the time
+ * raster3d_end_frame returned `asked` has landed in guest memory (or was
+ * given up). Any thread; vi waits on it (wait_for_last_frame). */
+bool raster3d_linear_landed(const Raster3d *r, uint32_t asked);
 
 /* Writes every dirty render target back to guest memory (GPU mode:
  * publishes the stream). */

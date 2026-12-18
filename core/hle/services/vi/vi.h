@@ -45,6 +45,7 @@
 
 #define VI_MAX_LAYERS 4u
 #define VI_MAX_SLOTS 16u
+#define VI_FRAME_ENDS 2u /* frames whose pitch-linear answer counts are kept (wait_for_last_frame) */
 #define VI_DEFAULT_DISPLAY_ID 1u
 #define VI_TICKS_PER_VSYNC 320000u /* 19.2MHz / 60Hz */
 #define VI_MAX_SWAP_INTERVAL 8u    /* vsyncs; a larger request is not a frame rate (7.5 fps) */
@@ -109,6 +110,8 @@ typedef struct Vi_State {
   Kernel_Event *vsync_event;
   Nvdrv_State *nvdrv;
   uint32_t last_frame_calls; /* GPU thread calls queued by the last QueueBuffer (wait_for_last_frame) */
+  uint32_t frame_ends;       /* frame ends queued to the GPU thread */
+  uint32_t linear_at_end[VI_FRAME_ENDS]; /* raster3d_end_frame's count at each, by frame_ends (atomic) */
   uint8_t *scratch;          /* VI_SCRATCH_BYTES, caller-owned */
   uint64_t next_vsync_ticks;
   uint64_t next_stray_layer_id;

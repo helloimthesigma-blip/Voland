@@ -37,6 +37,11 @@ void gpu_thread_wait_until(Gpu_Thread *t, uint32_t calls) {
   (void)t;
   (void)calls;
 }
+void gpu_thread_wait_while(Gpu_Thread *t, bool (*pending)(const void *user), const void *user) {
+  (void)t;
+  (void)pending;
+  (void)user;
+}
 void gpu_thread_lock(Gpu_Thread *t) { (void)t; }
 void gpu_thread_unlock(Gpu_Thread *t) { (void)t; }
 uint64_t gpu_thread_lock_wait_ns(const Gpu_Thread *t) { (void)t; return 0; }
@@ -247,6 +252,14 @@ void gpu_thread_wait_until(Gpu_Thread *t, uint32_t calls) {
   if (!p) return;
   pthread_mutex_lock(&p->mutex);
   while ((int32_t)(p->finished - calls) < 0) pthread_cond_wait(&p->progress, &p->mutex);
+  pthread_mutex_unlock(&p->mutex);
+}
+
+void gpu_thread_wait_while(Gpu_Thread *t, bool (*pending)(const void *user), const void *user) {
+  Gpu_Thread_Impl *p = t ? t->impl : NULL;
+  if (!p) return;
+  pthread_mutex_lock(&p->mutex);
+  while (pending(user) && (p->head != p->tail || p->running)) pthread_cond_wait(&p->progress, &p->mutex);
   pthread_mutex_unlock(&p->mutex);
 }
 

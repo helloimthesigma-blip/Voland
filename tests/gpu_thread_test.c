@@ -5,7 +5,8 @@
  * losing calls; drain returns only when everything has run; the state
  * lock keeps the thread between calls; payloads over the limit run in
  * order on the caller; a NULL or stopped thread runs calls at once; stop
- * drains first; queued/wait_until count and wait for calls by number.
+ * drains first; queued/wait_until count and wait for calls by number;
+ * wait_while waits for what a call does, and not on an idle thread.
  */
 #define CHECK_NAME "gpu_thread_test"
 #include "check.h"
@@ -43,6 +44,20 @@ static void call(void *user, const void *payload, uint32_t bytes) {
   if (!ok) seen->bad++;
   seen->next = seq + 1u;
   __atomic_store_n(&seen->in_call, 0u, __ATOMIC_SEQ_CST);
+}
+
+static void land(void *user, const void *payload, uint32_t bytes) {
+  (void)payload;
+  (void)bytes;
+  for (volatile uint32_t spin = 0; spin < 2000000u; spin++) {
+  }
+  __atomic_store_n((uint32_t *)user, 1u, __ATOMIC_RELEASE);
+}
+
+static bool not_landed(const void *user) { return !__atomic_load_n((const uint32_t *)user, __ATOMIC_ACQUIRE); }
+static bool always(const void *user) {
+  (void)user;
+  return true;
 }
 
 static uint32_t size_of(uint32_t i) {
@@ -100,8 +115,20 @@ int main(void) {
   gpu_thread_drain(&t);
   CHECK(seen.next == 110u + CALLS && seen.bad == 0u);
 
+  /* wait_while: returns once a call made it true, and when nothing is left to run. */
+  uint32_t landed = 0;
+  gpu_thread_lock(&t);
+  run_calls(&t, &seen, 110u + CALLS, 3);
+  gpu_thread_call(&t, land, &landed, g_payload, 0);
+  gpu_thread_unlock(&t);
+  gpu_thread_wait_while(&t, not_landed, &landed);
+  CHECK(__atomic_load_n(&landed, __ATOMIC_ACQUIRE) == 1u);
+  gpu_thread_drain(&t);
+  gpu_thread_wait_while(&t, always, NULL); /* idle: no call can change it */
+  CHECK(seen.next == 113u + CALLS && seen.bad == 0u);
+
   /* Over the payload limit: drained, then run on the caller - in order. */
-  run_calls(&t, &seen, 110u + CALLS, 5);
+  run_calls(&t, &seen, 113u + CALLS, 2);
   fill(g_payload, GPU_THREAD_MAX_PAYLOAD + 16u, 115u + CALLS);
   gpu_thread_call(&t, call, &seen, g_payload, GPU_THREAD_MAX_PAYLOAD + 16u);
   CHECK(seen.next == 116u + CALLS && seen.bad == 0u);

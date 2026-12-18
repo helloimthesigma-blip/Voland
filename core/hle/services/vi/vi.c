@@ -498,6 +498,7 @@ static void parse_graphic_buffer(Vi_Slot *slot, const uint8_t *gbfr, uint32_t si
  * decide whether the next frame is rasterised. */
 typedef struct Frame_End_Call {
   Raster3d *renderer;
+  uint32_t *linear_at_end; /* where the frame's pitch-linear count goes, or NULL */
   bool skip_next;
 } Frame_End_Call;
 
@@ -506,22 +507,44 @@ static void frame_end_run(void *user, const void *payload, uint32_t bytes) {
   (void)bytes;
   Frame_End_Call call;
   memcpy(&call, payload, sizeof(call));
-  raster3d_end_frame(call.renderer);
+  const uint32_t asked = raster3d_end_frame(call.renderer);
+  if (call.linear_at_end) __atomic_store_n(call.linear_at_end, asked, __ATOMIC_RELEASE);
   raster3d_set_skip(call.renderer, call.skip_next);
+}
+
+typedef struct Linear_Wait {
+  const Raster3d *renderer;
+  uint32_t asked;
+} Linear_Wait;
+
+static bool linear_pending(const void *user) {
+  const Linear_Wait *w = (const Linear_Wait *)user;
+  return !raster3d_linear_landed(w->renderer, w->asked);
 }
 
 /* A title that reads small render targets where they lie (raster3d.c,
  * "small targets written back") counts on frame pacing, not on a fence, to
  * know they are drawn: Breath of the Wild reads a texel two frames after
  * drawing it. On the console a frame queued means the one before is done;
- * the async GPU may trail further, so such a title waits here for that. */
+ * the async GPU may trail further, so such a title waits here for that:
+ * for the GPU thread to have run the last frame, and for that frame's
+ * targets in plain rows to have landed. The GPU thread lands those a frame
+ * late instead of waiting for them at their fence, so this wait is
+ * usually over before it starts (Hateno village +6.6% frame rate). */
 static void wait_for_last_frame(Vi_State *s, Gpu_Thread *gpu_thread) {
   static int32_t off = -1;
   if (off < 0) off = getenv("VOLAND_SMALL_FRAMES") && getenv("VOLAND_SMALL_FRAMES")[0] == '0';
   const uint32_t queued = gpu_thread_queued(gpu_thread);
   const uint32_t self = s->nvdrv->hle ? (uint32_t)s->nvdrv->hle->scheduler->current : 0u;
   timeline_note(TIMELINE_FRAME, 1, self);
-  if (!off && raster3d_small_targets_read(s->nvdrv->renderer)) gpu_thread_wait_until(gpu_thread, s->last_frame_calls);
+  if (!off && raster3d_small_targets_read(s->nvdrv->renderer)) {
+    gpu_thread_wait_until(gpu_thread, s->last_frame_calls);
+    if (s->frame_ends >= VI_FRAME_ENDS) { /* the frame before the one just queued */
+      const uint32_t *at_end = &s->linear_at_end[(s->frame_ends - VI_FRAME_ENDS) % VI_FRAME_ENDS];
+      const Linear_Wait w = {s->nvdrv->renderer, __atomic_load_n(at_end, __ATOMIC_ACQUIRE)};
+      gpu_thread_wait_while(gpu_thread, linear_pending, &w);
+    }
+  }
   timeline_note(TIMELINE_FRAME, 0, self);
   s->last_frame_calls = queued;
 }
@@ -549,13 +572,14 @@ static void frame_skip_on_queue(Vi_State *s, HLE_Context *c, Vi_Slot *slot) {
    * order with the submissions (frame_end_run). */
   s->skipping = s->frame_skip && (s->frames_queued % (s->frame_skip + 1u)) != 0u;
   if (!renderer) return;
-  const Frame_End_Call call = {renderer, s->skipping};
   Gpu_Thread *gpu_thread = s->nvdrv->gpu_thread;
   if (gpu_thread_async(gpu_thread)) {
+    const Frame_End_Call call = {renderer, &s->linear_at_end[s->frame_ends++ % VI_FRAME_ENDS], s->skipping};
     gpu_thread_call(gpu_thread, frame_end_run, NULL, &call, sizeof(call));
     wait_for_last_frame(s, gpu_thread);
     return;
   }
+  const Frame_End_Call call = {renderer, NULL, s->skipping};
   scheduler_gpu_lock(c->scheduler);
   frame_end_run(NULL, &call, sizeof(call));
   scheduler_gpu_unlock(c->scheduler);

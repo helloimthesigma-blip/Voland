@@ -323,9 +323,10 @@ void raster3d_set_skip(Raster3d *r, bool skip) {
   r->skip_draws = skip;
 }
 
-void raster3d_end_frame(Raster3d *r) {
+uint32_t raster3d_end_frame(Raster3d *r) {
   if (r && r->ready && r->on_frame_end) r->on_frame_end(r->on_frame_end_user, r);
   if (r && r->ready) r->texture_epoch++;
+  return r ? r->linear_asked : 0u;
 }
 
 /* ---- colour formats ----------------------------------------------- */
@@ -3964,6 +3965,7 @@ static void small_targets_reset(Raster3d *r) { /* the answers went to another st
   memset(r->small, 0, sizeof(r->small));
   r->small_head = r->small_tail = 0;
   r->small_linear = 0;
+  __atomic_store_n(&r->linear_landed, r->linear_asked, __ATOMIC_RELEASE); /* none will */
   __atomic_store_n(&r->small_linear_read, false, __ATOMIC_RELAXED);
   r->small_due = false;
   memset(r->rows, 0, sizeof(r->rows));
@@ -4810,10 +4812,14 @@ void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address
  * reads its water table (tint and depth scales of each kind of water) out
  * of a texture one texel a frame through one such target, and an answer
  * left out or late shifted the table - the plateau's ponds were white.
- * A target in plain rows (pitch linear) is laid out for the CPU to read:
- * its answer is waited for at its own fence. The game checks no fence for
- * the table's texels, it counts frames, so vi.c also keeps the GPU within
- * a frame of a title with such targets (wait_for_last_frame). Tiled ones
+ * A target in plain rows (pitch linear) is laid out for the CPU to read.
+ * The game checks no fence for the table's texels, it counts frames, so
+ * vi.c keeps the GPU within a frame of a title with such targets and
+ * waits for the frame's answers to have landed (wait_for_last_frame,
+ * raster3d_linear_landed). The GPU thread itself lands them a frame late
+ * like the tiled ones: waiting at their own fence put 6.5 ms on the
+ * critical path of Hateno village's frames (VOLAND_LINEAR_AT_FENCE=1
+ * brings it back). Tiled ones
  * are mostly the last levels of a mip chain or of a bloom, which no CPU
  * reads; waiting for Super Mario Odyssey's, about a hundred beside two in
  * rows, cost it 15% of its frame rate, so they are waited for once
@@ -4833,12 +4839,14 @@ _Static_assert((RASTER_SMALL_READBACKS & (RASTER_SMALL_READBACKS - 1u)) == 0u, "
 
 static int32_t g_small_readback = -1; /* VOLAND_SMALL_READBACK */
 static uint32_t g_small_lag;          /* VOLAND_SMALL_LAG */
+static bool g_linear_at_fence;        /* VOLAND_LINEAR_AT_FENCE */
 
 static bool small_targets_on(const Raster3d *r) {
   if (g_small_readback < 0) {
     const char *v = getenv("VOLAND_SMALL_READBACK");
     const char *lag = getenv("VOLAND_SMALL_LAG");
     g_small_lag = lag ? (uint32_t)strtoul(lag, NULL, 0) : SMALL_TARGET_LAG;
+    g_linear_at_fence = getenv("VOLAND_LINEAR_AT_FENCE") && getenv("VOLAND_LINEAR_AT_FENCE")[0] == '1';
     g_small_readback = v && v[0] == '0' ? 0 : 1;
   }
   return g_small_readback && r->gpu && gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK_LATER);
@@ -4906,7 +4914,10 @@ static void small_targets_send(Raster3d *r, const Gpu_Memory *mem) {
     r->small[r->small_tail % RASTER_SMALL_READBACKS] =
         (Raster3d_Small_Readback){i, s->id, s->written, rec.sequence, r->texture_epoch, hash, !s->block_linear};
     r->small_tail++;
-    if (!s->block_linear) r->small_linear++;
+    if (!s->block_linear) {
+      r->small_linear++;
+      __atomic_store_n(&r->linear_asked, r->linear_asked + 1u, __ATOMIC_RELAXED);
+    }
     r->gpu_stats.small_asked++;
     asked = true;
     if (logged < SMALL_TARGET_LOG_LIMIT) {
@@ -4972,13 +4983,14 @@ static void small_targets_land(Raster3d *r, const Gpu_Memory *mem) {
   while (r->small_head != r->small_tail) {
     const Raster3d_Small_Readback b = r->small[r->small_head % RASTER_SMALL_READBACKS];
     uint8_t *answer = small_answer(r, r->small_head);
-    const bool overdue = r->small_linear || r->texture_epoch - b.epoch >= g_small_lag;
+    const bool overdue = (r->small_linear && g_linear_at_fence) || r->texture_epoch - b.epoch >= g_small_lag;
     const int32_t got = later_answer(r, answer, b.sequence, overdue, &r->gpu_stats.small_waited);
     if (!got && !overdue) return;
     if (got == (int32_t)GPU_READBACK_OK && small_target_land(r, mem, &b, answer)) r->gpu_stats.small_landed++;
     else r->gpu_stats.small_dropped++;
     if (b.linear) {
       r->small_linear--;
+      __atomic_store_n(&r->linear_landed, r->linear_landed + 1u, __ATOMIC_RELEASE);
       __atomic_store_n(&r->small_linear_read, true, __ATOMIC_RELAXED);
     }
     r->small_head++;
@@ -5222,6 +5234,14 @@ static void compute_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t addre
 
 bool raster3d_small_targets_read(const Raster3d *r) {
   return r && __atomic_load_n(&r->small_linear_read, __ATOMIC_RELAXED);
+}
+
+bool raster3d_linear_landed(const Raster3d *r, uint32_t asked) {
+  if (!r) return true;
+  const uint32_t landed = __atomic_load_n(&r->linear_landed, __ATOMIC_ACQUIRE);
+  /* A count from before a reset or a state load is past: never wait for it. */
+  const uint32_t now = __atomic_load_n(&r->linear_asked, __ATOMIC_RELAXED);
+  return (int32_t)(landed - asked) >= 0 || (int32_t)(asked - now) > 0;
 }
 
 void raster3d_fence(Raster3d *r, const Gpu_Memory *mem) {

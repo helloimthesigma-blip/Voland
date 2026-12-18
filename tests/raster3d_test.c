@@ -1859,7 +1859,17 @@ static void small_wait(void *user, volatile int32_t *word, int32_t expected) {
   if (g_small_status) small_consumer((Gpu_Stream *)user, g_small_status, g_small_answer);
 }
 
-/* Plain rows: the CPU reads these, so the texels are there at the fence. */
+/* One frame of the title: draws the target, ends the frame, and the next
+ * frame's first fence. */
+static void small_frame(Raster3d *r) {
+  small_submission(r);
+  (void)raster3d_end_frame(r);
+  raster3d_fence(r, &k_mem);
+}
+
+/* Plain rows: the CPU reads these. The answer is not waited for at its own
+ * fence but lands a frame later; vi waits for the count raster3d_end_frame
+ * gave (raster3d_linear_landed) before the title's next frame. */
 static void small_targets_in_rows(Raster3d *r, Gpu_Stream *stream) {
   g_gpu_rt_bl = false;
   g_rt_pitch = SMALL_RT_ROW;
@@ -1876,35 +1886,50 @@ static void small_targets_in_rows(Raster3d *r, Gpu_Stream *stream) {
   g_small_status = GPU_READBACK_OK;
   g_small_answer = 0x5a;
   small_submission(r);
-  CHECK(g_small_asks == 1 && g_small_waits == 1 && small_target_holds(0x5a), "the texels are in guest memory at the fence (%u asks, %u waits)",
-        g_small_asks, g_small_waits);
+  CHECK(g_small_waits == 0 && small_target_holds(0), "not waited for at its own fence (%u waits)", g_small_waits);
+  const uint32_t asked = raster3d_end_frame(r);
+  CHECK(!raster3d_linear_landed(r, asked), "the frame's count is not landed yet");
+  raster3d_fence(r, &k_mem);
+  CHECK(g_small_asks == 1 && g_small_waits == 1 && small_target_holds(0x5a),
+        "it lands at the next frame's first fence (%u asks, %u waits)", g_small_asks, g_small_waits);
+  CHECK(raster3d_linear_landed(r, asked), "and the frame's count is landed");
+  CHECK(raster3d_linear_landed(r, asked + 1u), "a count not yet asked for is never waited for");
   raster3d_fence(r, &k_mem);
   CHECK(g_small_asks == 1 && g_small_waits == 1, "nothing drawn: nothing asked, nothing waited for (%u, %u)", g_small_asks, g_small_waits);
+  /* An answer already there lands at the next fence, with no wait. */
+  small_submission(r);
+  small_consumer(stream, GPU_READBACK_OK, 0x5b);
+  raster3d_fence(r, &k_mem);
+  CHECK(g_small_waits == 1 && small_target_holds(0x5b), "an answer already there lands without a wait (%u waits)", g_small_waits);
   /* A title reading one texel a frame through one target gets every one. */
+  g_small_asks = 0;
   for (uint8_t v = 0x61; v < 0x64; v++) {
     g_small_answer = v;
-    small_submission(r);
-    CHECK(small_target_holds(v), "each drawing lands at its own fence (%02x)", v);
+    small_frame(r);
+    CHECK(small_target_holds(v), "each drawing lands, a frame later (%02x)", v);
   }
-  CHECK(g_small_asks == 4, "and is asked for once (%u)", g_small_asks);
+  CHECK(g_small_asks == 3, "and is asked for once (%u)", g_small_asks);
   g_small_guest = 0x77; /* the guest reuses the memory */
-  small_submission(r);
+  small_frame(r);
   CHECK(small_target_holds(0x77), "bytes the guest wrote meanwhile stay");
   g_small_guest = 0;
   g_small_status = GPU_READBACK_FAILED;
-  small_submission(r);
+  small_frame(r);
   CHECK(small_target_holds(0x77), "a failed answer writes nothing");
   /* No answer: the wait ends, and the answer is not taken for a later one. */
   g_small_status = 0;
   g_small_waits = 0;
   small_submission(r);
+  const uint32_t missing = raster3d_end_frame(r);
+  raster3d_fence(r, &k_mem);
   CHECK(g_small_waits > 1 && small_target_holds(0x77), "a missing answer is given up (%u waits)", g_small_waits);
+  CHECK(raster3d_linear_landed(r, missing), "and counts as landed: vi does not wait for it");
   small_consumer(stream, GPU_READBACK_OK, 0x13);
   raster3d_fence(r, &k_mem);
   CHECK(small_target_holds(0x77), "and does not land late");
   g_small_status = GPU_READBACK_OK;
   g_small_answer = 0x44;
-  small_submission(r);
+  small_frame(r);
   CHECK(small_target_holds(0x44), "the next one lands");
   CHECK(raster3d_small_targets_read(r), "the title has targets its CPU reads");
   g_rt_pitch = 0;

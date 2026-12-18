@@ -473,12 +473,15 @@ anything. Three things make it work:
   answers once the copy is mapped - the texels at `dest + 8`, the
   sequence at `dest + 4`, the status at `dest` last (the header's signal
   is not used; `dest` is notified). The producer writes what has arrived
-  into guest memory, oldest first. For a pitch-linear target, which a
-  title lays out in plain rows for its CPU to read, it waits at that fence;
-  for a tiled one (the last levels of mip chains and blooms) only once the
-  answer is a frame old (`SMALL_TARGET_LAG`, `VOLAND_SMALL_LAG`). Waiting
+  into guest memory, oldest first, and waits for an answer only once it
+  is a frame old (`SMALL_TARGET_LAG`, `VOLAND_SMALL_LAG`). Waiting
   for every one cost Super Mario Odyssey, whose small targets are nearly
-  all tiled, 15% of its frame rate.
+  all tiled, 15% of its frame rate. A pitch-linear target, which a title
+  lays out in plain rows for its CPU to read, was waited for at its own
+  fence until Hateno village showed that wait on the critical path of
+  every frame (6.5 ms, twice in three frames; GPU thread 95% busy): the
+  guest's QueueBuffer waits for those answers instead (below), +6.6% frame
+  rate there. `VOLAND_LINEAR_AT_FENCE=1` brings the fence wait back.
   The guest bytes are hashed when the target is bound, and again when the
   texels are asked for and when they arrive: bytes that changed belong to
   someone else by then (reused memory) and are left alone.
@@ -491,10 +494,13 @@ anything. Three things make it work:
   Great Plateau's ponds were solid white. It checks no fence for these
   texels but reads each two frames after drawing it, so for a title with
   pitch-linear small targets QueueBuffer waits until the GPU thread
-  has finished the frame before (`wait_for_last_frame`, vi.c;
+  has finished the frame before and that frame's pitch-linear answers
+  have landed (`wait_for_last_frame`, vi.c: `raster3d_end_frame` returns
+  how many were asked for by then, `raster3d_linear_landed` compares;
   `VOLAND_SMALL_FRAMES=0` turns that off). Without it the async GPU could
   trail by more, and 9 to 33 of the table's 56 entries were wrong, boot
-  after boot;
+  after boot; landing them a frame late with no such wait left 16 to 24
+  wrong;
 - RGBA16_UNORM targets are `rgba16unorm` textures (`GPU_FMT_RGBA16_UNORM`,
   after the ASTC formats) on a device with WebGPU's
   `texture-formats-tier1`, reported as `GPU_DEVICE_NORM16`. As

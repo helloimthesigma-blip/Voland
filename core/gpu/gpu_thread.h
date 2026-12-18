@@ -61,6 +61,10 @@ void gpu_thread_wait(Gpu_Thread *t, uint32_t seen, uint64_t timeout_ns);
  * gpu_thread_wait_until returns once `calls` of them have finished. */
 uint32_t gpu_thread_queued(const Gpu_Thread *t);
 void gpu_thread_wait_until(Gpu_Thread *t, uint32_t calls);
+/* Waits while `pending(user)` holds and the GPU thread has calls left to
+ * run: what it waits for happens in one of them, so an idle thread ends
+ * the wait. Checked again each time a call finishes. */
+void gpu_thread_wait_while(Gpu_Thread *t, bool (*pending)(const void *user), const void *user);
 
 /* Guards state the GPU thread reads while the guest's threads change it
  * (the GPU page table). The GPU thread holds it while a call runs. No-ops
