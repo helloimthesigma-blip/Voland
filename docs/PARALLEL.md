@@ -1017,6 +1017,13 @@ Breath of the Wild's threads are pinned to one core). +0.45 +- 0.24 fps at
 its stable on an M1 (+3%; 28 live measurements each way, other load fitted
 out). `VOLAND_LOCK_INHERIT=0` turns it off. tests/lock_inherit_test.c.
 
+Tried after it and reverted (2026-12-17): with three host cores, guest
+core 3 folds onto host core 0, where Breath of the Wild's main thread runs.
+Its two priority-44 workers pinned to core 3 take ~2.4 ms a frame there.
+Moving guest core 3 to host core 1 instead lost 0.34 +- 0.29 fps (16
+live measurements at the stable, flipped in one boot). Host core 1 then
+carries the busy threads of guest cores 1 and 3, so the wait only moves.
+
 ## Pollers and priority (tried, reverted 2026-10-25)
 
 The pick puts a thread marked polling (`Sched_Thread.spinning`: short runs
