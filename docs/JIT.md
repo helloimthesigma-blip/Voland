@@ -784,7 +784,14 @@ modules' whole size. Tears of the Kingdom's boot (Node, 6000 regions,
 46% of the bytes at ~200 B each (the one-entry translation cache's check
 and refill, and the inlined walk behind it), branches and exits 27% at
 ~180 B, data processing 23-29 B, the rest (prologue, block heads, shared
-code) 15%. Memory accesses are where code size goes.
+code) 15%. Memory accesses are where code size goes. A32 is split the
+same way (`A32 dp`, `A32 load/store`, ... and the conditional ones
+counted again on their own). Mario Kart 8 Deluxe in a race (browser,
+28,000 regions, 2026-12-18): 9.5 KB a module for 50 guest instructions,
+151 B an instruction; loads and stores 224 B (32% of the bytes), branches
+220 B (13%), LDM/STM 403 B (6%), VFP/NEON loads and stores 207 B (10%),
+VFP/NEON arithmetic 141 B (9%), data processing 50 B (10%), conditional
+instructions of any kind 257 B (15%), the rest 20%.
 
 `VOLAND_JIT_FALLBACKS=N` is the browser's `--jit-fallbacks`: every N
 interpreted block starts it logs the most interpreted block PCs and
