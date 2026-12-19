@@ -1024,6 +1024,19 @@ Moving guest core 3 to host core 1 instead lost 0.34 +- 0.29 fps (16
 live measurements at the stable, flipped in one boot). Host core 1 then
 carries the busy threads of guest cores 1 and 3, so the wait only moves.
 
+Also tried and reverted (2026-12-18), on Breath of the Wild in Kakariko
+(M1, fresh boots):
+- Four host cores (`?cores=4`): 17.3 and 15.3 fps against 17.1 and 16.6
+  on three. The fourth core sat 89% idle, since the game's threads are
+  pinned to guest cores 0-2.
+- No idle-core wake after an SVC that changed nothing a core could pick (a
+  counter bumped on wakes, starts, priority, affinity and activity
+  changes). Every guest core's profile showed 2-5% in futex wakes from
+  `parallel_kernel_exit`'s broadcast. In one build, flipped by an
+  environment switch: 17.2 and 16.2 fps against 17.2 and 17.3. Core 2 ran
+  82% of the time instead of 94%, so the wasted work was real but off the
+  frame's critical path, which is the main thread's own game code.
+
 ## Pollers and priority (tried, reverted 2026-10-25)
 
 The pick puts a thread marked polling (`Sched_Thread.spinning`: short runs
