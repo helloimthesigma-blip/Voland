@@ -1036,6 +1036,15 @@ Also tried and reverted (2026-12-18), on Breath of the Wild in Kakariko
   environment switch: 17.2 and 16.2 fps against 17.2 and 17.3. Core 2 ran
   82% of the time instead of 94%, so the wasted work was real but off the
   frame's critical path, which is the main thread's own game code.
+- Preemption across guest cores (2026-12-19). `preempt_for` only stops a
+  thread on the woken thread's own guest core. The main thread still
+  waited ~2.7 ms a frame "ready, no core" while all three host cores ran
+  other guest cores' threads. The change: when every host core is busy
+  and nothing of the woken thread's guest core is running, stop the
+  worst-priority running thread if it ranks below the woken one. In one
+  build, flipped by an environment switch, three boots each in ABBAAB
+  order: medians 18.7, 17.6 and 18.8 fps with it against 18.0 and 18.5
+  without. Noise, so it was dropped.
 
 ## Pollers and priority (tried, reverted 2026-10-25)
 
