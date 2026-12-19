@@ -1448,6 +1448,16 @@ From V8's arm64 output (`node --no-liftoff --no-wasm-lazy-compilation
   in Chrome a region costs ~30 KB per host thread at TOTK's sizes, and a
   synthetic module of similar wasm size only ~6 KB (8 per module: no
   less) - the cost is the machine code real regions compile to.
+  Nor would it make transitions cheaper (2026-12-19, Chromium on an M1,
+  two functions tail-calling each other with one store per hop):
+  `return_call_indirect` with the index loaded from memory takes 5.3 ns
+  a hop whether the two functions share an instance or not, 3.6 ns with
+  a constant index, and a direct `return_call` 0.44 ns. Through a typed
+  table it is the same 5.7 ns; `table.get` + `return_call_ref` is 12.9
+  ns. The cost is the indirect call, not the instance switch, so a
+  batched module would gain only where an exit becomes a direct call -
+  a static target in the same module - and 82% of Mario Kart 8
+  Deluxe's exits are returns, whose targets are only known at run time.
 - SIMD&FP instructions without a fast path still run through the
   interpreter's softfloat.
 - Compiled code does not persist across sessions (see "V8 quirks"); only
