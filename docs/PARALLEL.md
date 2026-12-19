@@ -1046,6 +1046,27 @@ Also tried and reverted (2026-12-18), on Breath of the Wild in Kakariko
   order: medians 18.7, 17.6 and 18.8 fps with it against 18.0 and 18.5
   without. Noise, so it was dropped.
 
+The kernel lock in Kakariko (2026-12-19, M1). A diagnostic timed each
+SVC's hold of the kernel lock and its wait for it, per SVC number:
+- Two threads on guest core 2 (priorities 48 and 49) spin in yield loops:
+  ~69,000 `SleepThread(0)` calls a second. Each held the lock 0.5 us,
+  but together they waited 150 ms a second for it. Host core 2 spent
+  ~10% of its time in "svclock".
+- The main thread's lock and condition-variable SVCs (0x1A-0x1D, ~13,000
+  a second) waited 6-8 us each for the lock and held it ~2.3 us.
+
+Tried, and dropped:
+- Yields without the lock: 15 of 16 on a host core returned at once. Locked
+  yields fell from ~69,000 to ~6,000 a second, and their wait from 150 to
+  15 ms a second. The main thread's SVC waits did not change, and neither
+  did fps (18.0 and 17.9 against 17.9 and 17.9).
+- Spinning on trylock for 6 us before sleeping on the lock: the main
+  thread's waits roughly halved, but fps went to 17.4 and 16.9. The
+  spinning host threads take time from the game's threads.
+
+The main thread runs 46.5 ms of a 57 ms frame there. That frame's
+critical path is the main thread's own game code, as at the stable.
+
 ## Pollers and priority (tried, reverted 2026-10-25)
 
 The pick puts a thread marked polling (`Sched_Thread.spinning`: short runs
