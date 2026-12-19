@@ -195,7 +195,7 @@ _Static_assert(OFF_SP == OFF_X(31), "spill/reload move x30 and SP as one pair");
 #define OFF_V(t) (STATE_OFFSET(interp.v) + (uint64_t)(t) * sizeof(CPU_Vector_Register))
 #define V_HIGH_HALF 8u /* CPU_Vector_Register.hi */
 
-#define ENTRY_OFFSET(field) ((uint64_t)offsetof(Jit_Entry, field))
+#define SLOT_OFFSET(field) ((uint64_t)offsetof(Jit_Slot, field))
 #define TABLE_INDEX 0u
 
 #define ALIGN_8 3u /* memarg alignment hints, log2 */
@@ -284,6 +284,7 @@ typedef struct Ctx {
   uint64_t known_value[31], predicted_value[31];
   uint32_t block_len;             /* the current block's length (final pass) */
   bool uses_helper;               /* some block calls the shared $helper */
+  bool loops_back;                /* a branch back to a block other than 0 (it re-enters $dispatch) */
   Flag_Kind flag_kind;            /* lazy flags, at this point of the block */
   bool flag_sf;
   Carry flag_carry;
@@ -870,6 +871,8 @@ static bool loop_stop(void) {
  * a region block and its instructions fit the budget, else out. */
 static void branch_to(Ctx *c, uint64_t target) {
   if (c->discover) {
+    const int32_t known = find_block(c, target);
+    if (known > 0 && (uint32_t)known <= c->current_block) c->loops_back = true;
     (void)add_block(c, target);
     flags_observed(c); /* conservatively: the target may read them */
   }
@@ -7135,6 +7138,28 @@ typedef struct Probe_Locals {
 } Probe_Locals;
 #define PROBE_TAIL_CALL UINT32_MAX
 
+/* Diagnostics (count_entries): Jit_Entry.entries of `way` of the set at
+ * l->host, += 1. */
+static void emit_count_entry(Ctx *c, const Probe_Locals *l, uint32_t way) {
+  const uint64_t offset = offsetof(Jit_Cache, entries) + way * sizeof(Jit_Entry) + offsetof(Jit_Entry, entries);
+  for (uint32_t i = 0; i < 2u; i++) { /* the address, for the store and the load */
+    lget(c, l->host);
+    state_load64(c, OFF_THREAD_CACHE);
+    op(c, WASM_OP_I64_SUB);
+    i64c(c, sizeof(Jit_Slot));
+    op(c, WASM_OP_I64_DIV_U);
+    i64c(c, sizeof(Jit_Entry));
+    op(c, WASM_OP_I64_MUL);
+    state_load64(c, OFF_THREAD_CACHE);
+    op(c, WASM_OP_I64_ADD);
+  }
+  mem(c, WASM_OP_I64_LOAD, ALIGN_8, offset);
+  i64c(c, 1);
+  op(c, WASM_OP_I64_ADD);
+  mem(c, WASM_OP_I64_STORE, ALIGN_8, offset);
+  state_count(c, OFF_REGION_ENTRIES);
+}
+
 /* Looks l->npc up in this host thread's region cache: if it is compiled,
  * validated in the current code generation and fits the remaining budget
  * (the dispatcher in jit.c makes the same checks), tail-calls it - or,
@@ -7148,7 +7173,7 @@ static void emit_cache_probe(Ctx *c, const Probe_Locals *l, uint32_t found) {
   op(c, WASM_OP_I64_MUL);
   i64c(c, JIT_HASH_BITS - JIT_CACHE_SET_BITS);
   op(c, WASM_OP_I64_SHR_U);
-  i64c(c, sizeof(Jit_Entry) * JIT_CACHE_WAYS);
+  i64c(c, sizeof(Jit_Slot) * JIT_CACHE_WAYS);
   op(c, WASM_OP_I64_MUL);
   state_load64(c, OFF_THREAD_CACHE); /* this host thread's cache */
   op(c, WASM_OP_I64_ADD);
@@ -7156,47 +7181,54 @@ static void emit_cache_probe(Ctx *c, const Probe_Locals *l, uint32_t found) {
   open_block(c);   /* $miss: no way holds an enterable region */
   const uint32_t miss = c->depth;
   for (uint32_t way = 0; way < JIT_CACHE_WAYS; way++) {
-    const uint64_t at = (uint64_t)way * sizeof(Jit_Entry);
+    const uint64_t at = (uint64_t)way * sizeof(Jit_Slot);
     open_block(c); /* $other: not this way */
     lget(c, l->host);
-    mem(c, WASM_OP_I64_LOAD, ALIGN_8, at + ENTRY_OFFSET(pc));
+    mem(c, WASM_OP_I64_LOAD, ALIGN_8, at + SLOT_OFFSET(pc));
     lget(c, l->npc);
     op(c, WASM_OP_I64_NE);
     br_if(c, c->depth);
     /* The pc is in this way (it is in at most one): enter it or give up. */
     lget(c, l->host);
-    mem(c, WASM_OP_I64_LOAD, ALIGN_8, at + ENTRY_OFFSET(generation));
+    mem(c, WASM_OP_I64_LOAD32_U, ALIGN_4, at + SLOT_OFFSET(generation));
     i64c(c, c->link->generation_address);
-    mem(c, WASM_OP_I64_LOAD, ALIGN_8, 0);
+    mem(c, WASM_OP_I64_LOAD32_U, ALIGN_4, 0);
     op(c, WASM_OP_I64_NE);
     hint(c, false);
     br_if(c, miss);
-    lget(c, l->cycles);
     lget(c, l->host);
-    mem(c, WASM_OP_I64_LOAD32_U, ALIGN_4, at + ENTRY_OFFSET(length));
+    mem(c, WASM_OP_I64_LOAD32_U, ALIGN_4, at + SLOT_OFFSET(target));
+    ltee(c, l->addr);
+    i64c(c, JIT_SLOT_LENGTH_MASK);
+    op(c, WASM_OP_I64_AND);
+    lget(c, l->cycles);
     op(c, WASM_OP_I64_ADD);
     state_load64(c, OFF_BUDGET);
     op(c, WASM_OP_I64_GT_U);
     hint(c, false);
     br_if(c, miss);
-    lget(c, l->host);
-    mem(c, WASM_OP_I64_LOAD, ALIGN_8, at + ENTRY_OFFSET(function));
-    ltee(c, l->addr);
+    /* Second chance: entered. Written only when it was not marked, so that
+     * the common entry stores nothing; an empty slot is never marked. */
+    lget(c, l->addr);
+    i64c(c, JIT_SLOT_REFERENCED);
+    op(c, WASM_OP_I64_AND);
     op(c, WASM_OP_I64_EQZ);
     hint(c, false);
+    open_if(c, WASM_BLOCK_VOID);
+    lget(c, l->addr);
+    op(c, WASM_OP_I64_EQZ);
     br_if(c, miss);
-    lget(c, l->host); /* second chance: entered */
-    i32c(c, 1);
-    mem(c, WASM_OP_I32_STORE8, ALIGN_1, at + ENTRY_OFFSET(referenced));
-    if (c->link->count_entries) {
-      lget(c, l->host);
-      lget(c, l->host);
-      mem(c, WASM_OP_I64_LOAD, ALIGN_8, at + ENTRY_OFFSET(entries));
-      i64c(c, 1);
-      op(c, WASM_OP_I64_ADD);
-      mem(c, WASM_OP_I64_STORE, ALIGN_8, at + ENTRY_OFFSET(entries));
-      state_count(c, OFF_REGION_ENTRIES);
-    }
+    lget(c, l->host);
+    lget(c, l->addr);
+    i64c(c, JIT_SLOT_REFERENCED);
+    op(c, WASM_OP_I64_OR);
+    mem(c, WASM_OP_I64_STORE32, ALIGN_4, at + SLOT_OFFSET(target));
+    end_(c);
+    if (c->link->count_entries) emit_count_entry(c, l, way);
+    lget(c, l->addr);
+    i64c(c, JIT_SLOT_FUNCTION_SHIFT);
+    op(c, WASM_OP_I64_SHR_U);
+    lset(c, l->addr);
     if (found == PROBE_TAIL_CALL) {
       lget(c, L_STATE);
       lget(c, l->addr);
@@ -7425,6 +7457,18 @@ static void assign_tlb_slots(Ctx *c, const Ctx *analysis) {
   }
 }
 
+/* Every entry starts at block 0, which a test reaches without the
+ * table's indirect jump (hard to predict in a region seldom entered) -
+ * only in regions that never come back to $dispatch for another block
+ * (a loop, $helper): there the test ran on every round and lost
+ * Breath of the Wild 2-4% (2026-12-17/18).
+ * JIT_ENTRY_TABLE=1 in the environment: through the table, as before. */
+static bool entry_tested(void) {
+  static int tested = -1;
+  if (tested < 0) tested = getenv("JIT_ENTRY_TABLE") == NULL;
+  return tested != 0;
+}
+
 static void emit_function(Ctx *c) {
   /* Locals: runs of i64, i32, f32, f64, v128 - only as far as the
    * analysis pass saw locals used (engines zero every declared local on
@@ -7470,6 +7514,12 @@ static void emit_function(Ctx *c) {
   const uint32_t targets = c->discover ? 1u : c->block_count + (helper ? 1u : 0u);
   if (targets > 1u) {
     for (uint32_t i = 0; i < targets; i++) open_block(c);
+    if (entry_tested() && !helper && !c->loops_back) { /* label 0: block 0 */
+      lget(c, L_IDX);
+      op(c, WASM_OP_I32_EQZ);
+      hint(c, true);
+      br_if(c, c->depth);
+    }
     lget(c, L_IDX);
     op(c, WASM_OP_BR_TABLE);
     wasm_uleb(c->b, targets);
@@ -7779,6 +7829,7 @@ bool jit_compile_block(uint64_t pc, const Jit_Code_Source *source, uint64_t memo
     memcpy(c.blocks, analysis.blocks, sizeof(c.blocks));
     c.block_count = analysis.block_count;
     c.uses_helper = analysis.uses_helper;
+    c.loops_back = analysis.loops_back;
     c.uses_fp_env = analysis.uses_fp_env;
     c.declared_local = analysis.max_local;
     c.uses_tlb = analysis.uses_tlb;

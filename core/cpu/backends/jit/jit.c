@@ -46,7 +46,7 @@
 #include <emscripten/threading.h>
 #endif
 
-#define JIT_CACHE_ENTRIES (1u << JIT_CACHE_BITS)
+_Static_assert(JIT_MAX_BLOCK_INSNS <= JIT_SLOT_LENGTH_MASK, "a block's length fits its slot");
 #define JIT_HIT_COUNTERS (1u << 16)
 /* Interpreted executions before a block is compiled. Measured on
  * a commercial game (docs/JIT.md "Measuring"): 16 compiled ~2.5x the modules of
@@ -143,7 +143,7 @@ static uint64_t jit_now_ns(void) {
 typedef struct Jit_Thread {
   /* Compiled blocks only; cold code is counted in hits (hashed, untagged:
    * an alias just makes a block hot a little early). */
-  Jit_Entry cache[JIT_CACHE_ENTRIES];
+  Jit_Cache cache;
   uint16_t hits[JIT_HIT_COUNTERS];
   /* The code generation the dispatcher last saw (for the counters).
    * Chained blocks check the shared one (vmm.h) - entries validated in it,
@@ -413,7 +413,7 @@ bool jit_region_exits(const CPU_State *state, uint64_t exits[JIT_EXIT_KINDS]) {
 }
 
 void jit_print_hot_regions(uint32_t top) {
-  const Jit_Entry *g_cache = g_main_thread.cache; /* the first core's (the CLI runs one) */
+  const Jit_Entry *g_cache = g_main_thread.cache.entries; /* the first core's (the CLI runs one) */
   static bool printed[JIT_CACHE_ENTRIES];
   memset(printed, 0, sizeof(printed));
   uint64_t entries = 0, weighted = 0;
@@ -694,7 +694,7 @@ static void release_thread_jit(void *data) {
   Jit_Thread *t = (Jit_Thread *)data;
   register_thread(t, false);
   for (uint32_t i = 0; i < JIT_CACHE_ENTRIES; i++) {
-    if (t->cache[i].function) uninstall(t->cache[i].function);
+    if (t->cache.entries[i].function) uninstall(t->cache.entries[i].function);
   }
   free(t);
 }
@@ -709,8 +709,9 @@ static Jit_Thread *thread_jit(void) {
     register_thread(t_jit, true);
     return t_jit;
   }
-  Jit_Thread *t = (Jit_Thread *)calloc(1, sizeof(Jit_Thread)); /* once per extra host thread */
+  Jit_Thread *t = (Jit_Thread *)aligned_alloc(_Alignof(Jit_Thread), sizeof(Jit_Thread)); /* once per extra host thread */
   if (!t) return NULL;
+  memset(t, 0, sizeof(*t));
   (void)pthread_once(&g_jit_key_once, make_jit_key);
   (void)pthread_setspecific(g_jit_key, t);
   register_thread(t, true);
@@ -1106,7 +1107,22 @@ typedef struct Jit_Pending {
 static Jit_Pending g_pending[JIT_PENDING_SLOTS];
 static uint32_t g_next_pending_id = 1;
 
-/* Fills `e` with a compiled region for `pc`. */
+/* The slot compiled code reads follows its entry: after every change of
+ * the entry's pc, generation, function or length. */
+static Jit_Slot *slot_of(Jit_Thread *t, const Jit_Entry *e) { return &t->cache.slots[e - t->cache.entries]; }
+static bool referenced(Jit_Thread *t, const Jit_Entry *e) { return slot_of(t, e)->target & JIT_SLOT_REFERENCED; }
+static void set_referenced(Jit_Thread *t, const Jit_Entry *e, bool on) {
+  Jit_Slot *slot = slot_of(t, e);
+  if (slot->target) slot->target = on ? slot->target | JIT_SLOT_REFERENCED : slot->target & ~JIT_SLOT_REFERENCED;
+}
+static void publish(Jit_Thread *t, const Jit_Entry *e) {
+  const bool enterable = e->function != 0 && e->function < JIT_SLOT_FUNCTION_LIMIT;
+  Jit_Slot *slot = slot_of(t, e);
+  slot->pc = e->pc;
+  slot->generation = (uint32_t)e->generation;
+  slot->target = enterable ? (uint32_t)e->function << JIT_SLOT_FUNCTION_SHIFT | JIT_SLOT_REFERENCED | e->length : 0u;
+}
+
 /* Removes regions not entered since the hand last passed until the live
  * count is back under the cap (the cache's own sets only evict on a
  * conflict, so nothing else bounds it). */
@@ -1114,15 +1130,16 @@ static void trim_live(Jit_Thread *t) {
   if (t->live <= g_max_live) return;
   const uint32_t target = g_max_live - g_max_live / 8u;
   for (uint32_t scanned = 0; t->live > target && scanned < 2u * JIT_CACHE_ENTRIES; scanned++) {
-    Jit_Entry *e = &t->cache[t->sweep++ % JIT_CACHE_ENTRIES];
+    Jit_Entry *e = &t->cache.entries[t->sweep++ % JIT_CACHE_ENTRIES];
     if (!e->function || e->pending) continue;
-    if (e->referenced) {
-      e->referenced = 0;
+    if (referenced(t, e)) {
+      set_referenced(t, e, false);
       continue;
     }
     uninstall(e->function);
     e->function = 0;
     e->pc = 0;
+    publish(t, e);
     t->live--;
     t->stats.evictions++;
     t->stats.trimmed++;
@@ -1175,7 +1192,7 @@ static void install_entry(Jit_Thread *t, Jit_Entry *e, uint64_t pc, uint64_t gen
   e->multicore = multicore;
   e->code_hash = hash;
   e->pending = 0;
-  e->referenced = 1; /* the trim below must not take it straight back */
+  publish(t, e); /* as referenced: the trim below must not take it straight back */
   t->stats.blocks_compiled++;
   note_compiled_pc(t, pc);
   hot_note(pc);
@@ -1204,7 +1221,7 @@ static void finish_pending(Jit_Thread *t, const Interp_State *s, uint64_t genera
       }
       Jit_Entry *e = NULL;
       if (p->id == id) {
-        Jit_Entry *set = &t->cache[jit_cache_set(p->pc) * JIT_CACHE_WAYS];
+        Jit_Entry *set = &t->cache.entries[jit_cache_set(p->pc) * JIT_CACHE_WAYS];
         for (uint32_t w = 0; w < JIT_CACHE_WAYS; w++) {
           if (set[w].pending == id) e = &set[w];
         }
@@ -1228,7 +1245,7 @@ static void finish_pending(Jit_Thread *t, const Interp_State *s, uint64_t genera
  * - the first way not entered since the hand last passed, clearing the
  * marks it passes (all marked: the hand's way). */
 static Jit_Entry *victim(Jit_Thread *t, uint64_t pc) {
-  Jit_Entry *set = &t->cache[jit_cache_set(pc) * JIT_CACHE_WAYS];
+  Jit_Entry *set = &t->cache.entries[jit_cache_set(pc) * JIT_CACHE_WAYS];
   for (uint32_t w = 0; w < JIT_CACHE_WAYS; w++) {
     if (set[w].pc == pc && (set[w].function || set[w].pending)) return &set[w];
   }
@@ -1238,8 +1255,8 @@ static Jit_Entry *victim(Jit_Thread *t, uint64_t pc) {
   const uint32_t hand = (uint32_t)(t->hand++ % JIT_CACHE_WAYS);
   for (uint32_t i = 0; i < JIT_CACHE_WAYS; i++) {
     Jit_Entry *e = &set[(hand + i) % JIT_CACHE_WAYS];
-    if (!e->referenced && !e->pending) return e;
-    e->referenced = 0;
+    if (!referenced(t, e) && !e->pending) return e;
+    set_referenced(t, e, false);
   }
   return &set[hand];
 }
@@ -1253,7 +1270,6 @@ static void compile(Jit_Thread *t, const Interp_State *s, uint64_t pc, uint64_t 
   if (async && slot->pc == pc && slot->pending) return; /* already on its way */
   const Jit_Code_Source source = {source_page_code, source_peek64, source_entry_reg, (void *)(uintptr_t)s, s->fpcr};
   Jit_Link link;
-  link.cache_address = (uint64_t)(uintptr_t)t->cache;
   /* The shared code generation, not this thread's view of it: another
    * core's mapping change must stop chaining here at once (vmm.h). */
   link.generation_address = (uint64_t)(uintptr_t)&g_vmm_generation;
@@ -1302,6 +1318,7 @@ static void compile(Jit_Thread *t, const Interp_State *s, uint64_t pc, uint64_t 
       }
       slot->function = 0;
       slot->pc = pc;
+      publish(t, slot);
     }
     slot->pending = id;
     t->stats.async_compiles++;
@@ -1323,18 +1340,19 @@ static void compile(Jit_Thread *t, const Interp_State *s, uint64_t pc, uint64_t 
 /* The compiled block for `pc`, valid in `generation`, or NULL. A block
  * from an older generation is revalidated here. */
 static Jit_Entry *find(Jit_Thread *t, const Interp_State *s, uint64_t pc, uint64_t generation) {
-  Jit_Entry *set = &t->cache[jit_cache_set(pc) * JIT_CACHE_WAYS], *e = NULL;
+  Jit_Entry *set = &t->cache.entries[jit_cache_set(pc) * JIT_CACHE_WAYS], *e = NULL;
   for (uint32_t w = 0; w < JIT_CACHE_WAYS; w++) {
     if (set[w].pc == pc && set[w].function) e = &set[w];
   }
   if (!e) return NULL;
-  e->referenced = 1;
+  set_referenced(t, e, true);
   if (g_hot_profile) e->entries++;
   if (e->generation == generation) return e;
   if (e->multicore != cpu_multicore()) goto stale; /* exclusives/fences were compiled for the other mode */
   uint64_t hash;
   if (ranges_hash(s, e->ranges, e->range_count, &hash) && hash == e->code_hash) {
     e->generation = generation;
+    publish(t, e);
     t->stats.revalidations++;
     return e;
   }
@@ -1344,6 +1362,7 @@ stale:
   t->live--;
   e->function = 0;
   e->pc = 0;
+  publish(t, e);
   return NULL;
 }
 
@@ -1395,7 +1414,7 @@ static CPU_ExitReason jit_run(CPU_State *state, uint64_t cycle_budget) {
   s->exclusive_valid = false; /* a potential context switch (§7) */
   __atomic_store_n(&s->stop_requested, 0u, __ATOMIC_RELAXED);
   __atomic_store_n(&j->cycle_budget, cycle_budget, __ATOMIC_RELAXED);
-  j->thread_cache = (uint64_t)(uintptr_t)t->cache; /* the guest thread may have moved cores */
+  j->thread_cache = (uint64_t)(uintptr_t)&t->cache; /* the guest thread may have moved cores */
   uint32_t grace = 0;
   CPU_ExitReason exit_reason = CPU_EXIT_CYCLES_ELAPSED;
   for (;;) {

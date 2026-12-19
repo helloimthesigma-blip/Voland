@@ -38,7 +38,7 @@ typedef struct Jit_State {
   CPU_ExitReason exit_reason; /* valid after a block returned JIT_BLOCK_STOP */
   uint64_t cycle_budget;      /* this run()'s; compiled blocks chain while it lasts */
   uint64_t scratch[8];        /* page-crossing accesses (up to four Q registers: LD1/ST1) */
-  /* The running host thread's compiled-block cache (&Jit_Entry[0]), set at
+  /* The running host thread's compiled-block cache (a Jit_Cache), set at
    * every run() entry: compiled code reads it here rather than baking an
    * address in, so a region compiles to the same bytes on every core and
    * the engine shares one compiled module between them (docs/PARALLEL.md). */
@@ -72,10 +72,12 @@ typedef struct Jit_Code_Range {
   uint32_t words;
 } Jit_Code_Range;
 
-/* The compiled-block cache (jit.c), direct-mapped by a hash of the PC.
- * Compiled blocks read it too: a block's exit looks its successor up and
- * tail-calls it when it is compiled, current and fits the budget
- * (jit_compile.c), so the dispatcher in C only sees the misses. */
+/* The compiled-block cache (jit.c), set associative by a hash of the PC.
+ * Each way is a Jit_Entry (everything the dispatcher knows about the
+ * region) and a Jit_Slot (what entering it takes). Compiled blocks read
+ * the slots: a block's exit looks its successor up and tail-calls it when
+ * it is compiled, current and fits the budget (jit_compile.c), so the
+ * dispatcher in C only sees the misses. */
 typedef struct Jit_Entry {
   uint64_t pc;
   uint64_t generation; /* the code generation it was last validated in */
@@ -86,7 +88,6 @@ typedef struct Jit_Entry {
   Jit_Code_Range ranges[JIT_MAX_REGION_PAGES]; /* the code it was compiled from */
   uint64_t entries;    /* times entered (only counted with jit_set_hot_profile) */
   bool multicore;      /* compiled under cpu_multicore() (exclusives, fences) */
-  uint8_t referenced;  /* entered since the replacement hand last passed (second chance) */
   uint32_t pending;    /* an asynchronous compilation for this pc is in flight (its id) */
 } Jit_Entry;
 
@@ -108,11 +109,31 @@ static inline uint64_t jit_cache_index(uint64_t pc) {
 static inline uint64_t jit_cache_set(uint64_t pc) {
   return ((pc >> JIT_INSN_SHIFT) * JIT_HASH_MULTIPLIER) >> (JIT_HASH_BITS - JIT_CACHE_SET_BITS);
 }
+#define JIT_CACHE_ENTRIES (1u << JIT_CACHE_BITS)
+
+/* What a region's exit reads of its successor, 16 bytes a way, so that a
+ * set is half a cache line. Compiled code used to read the Jit_Entry (120
+ * bytes a way, 15.7 MB a host thread): the load of its PC was the largest
+ * wait in Breath of the Wild's compiled code (docs/JIT.md, 0.6.12). */
+typedef struct Jit_Slot {
+  uint64_t pc;
+  uint32_t generation; /* the low half of the entry's */
+  uint32_t target;     /* JIT_SLOT_*; 0 = nothing to enter */
+} Jit_Slot;
+#define JIT_SLOT_LENGTH_MASK 0xFFu  /* Jit_Entry.length */
+#define JIT_SLOT_REFERENCED 0x100u  /* entered since the replacement hand last passed (second chance) */
+#define JIT_SLOT_FUNCTION_SHIFT 9u  /* Jit_Entry.function, from here up */
+#define JIT_SLOT_FUNCTION_LIMIT (1u << (32u - JIT_SLOT_FUNCTION_SHIFT)) /* larger indices are not chained to */
+
+#define JIT_CACHE_ALIGN 128u /* so that no set crosses a line */
+typedef struct Jit_Cache {
+  _Alignas(JIT_CACHE_ALIGN) Jit_Slot slots[JIT_CACHE_ENTRIES];
+  Jit_Entry entries[JIT_CACHE_ENTRIES];
+} Jit_Cache;
 
 /* Where compiled code finds the cache and the current code generation
  * (both are statics in linear memory, so their addresses are constants). */
 typedef struct Jit_Link {
-  uint64_t cache_address;      /* &Jit_Entry[0] */
   uint64_t generation_address; /* the uint64_t generation chained blocks must carry */
   uint64_t map_generation_address; /* the translation generation the carried TLB is checked against */
   bool count_entries;          /* chained entries increment the `entries` of the entry they enter */

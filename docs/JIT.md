@@ -678,9 +678,11 @@ its `br_table`. Two changes went at that: 16-byte slots for the probe
 reaches block 0 without the table's jump. `jit_bench`'s call loop went from
 0.44 to 0.38 ns per instruction, the rest stayed. In the game, eight
 alternating fresh boots gave 16.20 fps with both against 16.95 without,
-and the same host instructions per frame (628 M against 625 M). Not kept.
-A stall that a profile shows on one load is not time won by removing the
-load.
+and the same host instructions per frame (628 M against 625 M). Not kept
+then. A stall that a profile shows on one load is not time won by removing
+the load. (Kept in 0.6.12 with the block-0 test only in regions without
+loops: Breath of the Wild's GPU thread was the limit in those boots, and
+the test had run on every round of every loop.)
 
 **What a transition is made of** (2026-11-10, Chromium 149 on an M1, a
 two-module ping-pong through a shared table, one memory counter per hop):
@@ -1390,6 +1392,22 @@ shows it next to the backend name.
   fps against 41.1 on average, about +2%, inside the boot-to-boot noise
   (40.4-44.8). `a32_jit_diff_test` catches an SP entry refilled with a
   stale host offset in its first stream.
+- **0.6.12** (2026-12-19) - The region cache's probe reads 16-byte
+  `Jit_Slot`s (pc, low half of the generation, function index, length
+  and the `referenced` mark) instead of the 120-byte `Jit_Entry`: 2 MB a
+  host thread instead of 15.7, a set in half a cache line. A region
+  without loops and without `$helper` reaches block 0 by a test instead
+  of its `br_table`'s indirect jump (`JIT_ENTRY_TABLE=1`: always the
+  table). A backward branch goes round `$dispatch` again, so in a region
+  that loops to another block the test ran on every round: that version
+  lost Breath of the Wild 2-4% (17.97 against 18.31 fps in Kakariko, and
+  16.20 against 16.95 at a stable on 2026-12-17); with the test only
+  where nothing comes back, Kakariko gives 18.39 against 18.31 (three
+  fresh boots each, median of three measures). Mario Kart 8 Deluxe races
+  on an M1 (60 s holding A from the grid): 42.9 fps against 41.8 (4
+  against 8 boots, every one of the 4 above the 8's mean), +2.7%; the
+  version with the test everywhere gave the same. Its races are locked
+  to 1/60 s a frame, so that is +2.7% game speed.
 
 ## What a region costs on V8
 
