@@ -92,6 +92,137 @@ static uint32_t rd32(uint64_t gva) {
 }
 
 /* ------------------------------------------------------------------ */
+/* nfp: the virtual amiibo reader (nfp.h).                             */
+/* ------------------------------------------------------------------ */
+
+#define NFP_OUT SCRATCH(0x30000)
+#define NFP_IN SCRATCH(0x30400)
+#define NFP_TEST_ACCESS_ID 0x1234abcdu
+#define NFP_TEST_DUMP_BYTES 540u
+
+static Test_Ipc_Message nfp_out(uint64_t size) {
+  Test_Ipc_Message m;
+  memset(&m, 0, sizeof(m));
+  m.receives[0] = (Test_Ipc_Buffer){NFP_OUT, size, 0};
+  m.receive_count = 1;
+  return m;
+}
+
+static Test_Ipc_Message nfp_in(const void *bytes, uint64_t size) {
+  CHECK_OK(vmm_write_block(g_emu.vmm, NFP_IN, bytes, size));
+  Test_Ipc_Message m;
+  memset(&m, 0, sizeof(m));
+  m.sends[0] = (Test_Ipc_Buffer){NFP_IN, size, 0};
+  m.send_count = 1;
+  return m;
+}
+
+/* The flow a title runs when it asks for an amiibo: list the reader,
+ * attach its events, search, see the figure, mount it, read its id, then
+ * its application area: missing at first (create it), then read back
+ * and rewritten; taking the figure off signals the title. */
+static void test_nfp(void) {
+  const uint32_t user = object(service("nfp:user"), 0, NULL, 0);
+  CHECK(call(user, 0, NULL, 0, NULL).result == 0);
+  CHECK(test_le32(call(user, 19, NULL, 0, NULL).data) == NFP_STATE_INITIALIZED);
+  Test_Ipc_Message out = nfp_out(sizeof(uint64_t));
+  CHECK(test_le32(call(user, 2, NULL, 0, &out).data) == 1);
+  const uint64_t device = rd64(NFP_OUT);
+  CHECK(device == NFP_DEVICE_HANDLE);
+  CHECK(call(user, 17, &device, sizeof(device), NULL).copy_count == 1);
+  CHECK(call(user, 18, &device, sizeof(device), NULL).copy_count == 1);
+  const uint64_t stranger = device + 1u;
+  (void)call_ex(user, 3, &stranger, sizeof(stranger), NULL, NFP_RESULT_DEVICE_NOT_FOUND);
+  /* Searching, nothing on the reader: no figure to mount. */
+  CHECK(call(user, 3, &device, sizeof(device), NULL).result == 0);
+  CHECK(test_le32(call(user, 20, &device, sizeof(device), NULL).data) == NFP_DEVICE_SEARCHING);
+  uint8_t mount[16];
+  memset(mount, 0, sizeof(mount));
+  memcpy(mount, &device, sizeof(device));
+  (void)call_ex(user, 5, mount, sizeof(mount), NULL, NFP_RESULT_WRONG_DEVICE_STATE);
+  /* The player taps a figure: a tag dump with its UID and figure id. */
+  uint8_t dump[NFP_TEST_DUMP_BYTES];
+  memset(dump, 0xee, sizeof(dump));
+  const uint8_t uid[NFP_UID_BYTES] = {0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66};
+  memcpy(dump, uid, 3);
+  memcpy(dump + 4, uid + 3, 4);
+  const uint8_t id[NFP_ID_BYTES] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x02};
+  memcpy(dump + NFP_DUMP_ID, id, sizeof(id));
+  CHECK(!emulator_amiibo_tap(&g_emu, dump, NFP_DUMP_MIN_BYTES - 1u));
+  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump)));
+  CHECK(!g_emu.nfp.activate->signaled); /* not before the run loop's update */
+  nfp_update(&g_emu.nfp, &g_emu.hle);
+  CHECK(g_emu.nfp.activate->signaled);
+  CHECK(test_le32(call(user, 20, &device, sizeof(device), NULL).data) == NFP_DEVICE_TAG_FOUND);
+  out = nfp_out(0x58);
+  CHECK(call(user, 13, &device, sizeof(device), &out).result == 0);
+  uint8_t info[0x58];
+  CHECK_OK(vmm_read_block(g_emu.vmm, NFP_OUT, info, sizeof(info)));
+  CHECK(memcmp(info, uid, sizeof(uid)) == 0 && info[10] == NFP_UID_BYTES);
+  CHECK(call(user, 5, mount, sizeof(mount), NULL).result == 0);
+  CHECK(test_le32(call(user, 20, &device, sizeof(device), NULL).data) == NFP_DEVICE_TAG_MOUNTED);
+  /* ModelInfo: character 0x0102, variant 3, series 7, model 0x0506, type 4. */
+  out = nfp_out(0x40);
+  CHECK(call(user, 16, &device, sizeof(device), &out).result == 0);
+  uint8_t model[0x40];
+  CHECK_OK(vmm_read_block(g_emu.vmm, NFP_OUT, model, sizeof(model)));
+  CHECK(model[0] == 0x02 && model[1] == 0x01 && model[2] == 0x03 && model[3] == 0x07 && model[4] == 0x06 &&
+        model[5] == 0x05 && model[6] == 0x04);
+  (void)call_ex(user, 14, &device, sizeof(device), &out, NFP_RESULT_NOT_REGISTERED);
+  /* Its application area: missing, created, read back, rewritten. */
+  uint8_t open[16];
+  memset(open, 0, sizeof(open));
+  memcpy(open, &device, sizeof(device));
+  const uint32_t access_id = NFP_TEST_ACCESS_ID;
+  memcpy(open + 8, &access_id, sizeof(access_id));
+  (void)call_ex(user, 7, open, sizeof(open), NULL, NFP_RESULT_NO_AREA);
+  const char first[] = "hearts:20";
+  Test_Ipc_Message in = nfp_in(first, sizeof(first));
+  CHECK(call(user, 12, open, sizeof(open), &in).result == 0);
+  in = nfp_in(first, sizeof(first));
+  (void)call_ex(user, 12, open, sizeof(open), &in, NFP_RESULT_AREA_EXISTS);
+  uint8_t other[16];
+  memcpy(other, open, sizeof(other));
+  other[8] ^= 1u;
+  (void)call_ex(user, 7, other, sizeof(other), NULL, NFP_RESULT_WRONG_AREA_ID);
+  CHECK(call(user, 7, open, sizeof(open), NULL).result == 0);
+  out = nfp_out(NFP_AREA_BYTES);
+  CHECK(test_le32(call(user, 8, &device, sizeof(device), &out).data) == NFP_AREA_BYTES);
+  char area[NFP_AREA_BYTES];
+  CHECK_OK(vmm_read_block(g_emu.vmm, NFP_OUT, area, sizeof(area)));
+  CHECK(strcmp(area, first) == 0 && area[NFP_AREA_BYTES - 1u] == 0);
+  const char second[] = "hearts:16";
+  in = nfp_in(second, sizeof(second));
+  CHECK(call(user, 9, &device, sizeof(device), &in).result == 0);
+  CHECK(call(user, 10, &device, sizeof(device), NULL).result == 0);
+  out = nfp_out(0x40);
+  CHECK(call(user, 15, &device, sizeof(device), &out).result == 0);
+  CHECK((rd32(NFP_OUT + 4u) & 0xffffu) == 2u); /* written twice: created, flushed */
+  CHECK(rd32(NFP_OUT + 8u) == NFP_AREA_BYTES);
+  /* Taken off: the title hears of it; the area stays with that figure. */
+  emulator_amiibo_remove(&g_emu);
+  CHECK(!g_emu.nfp.deactivate->signaled);
+  nfp_update(&g_emu.nfp, &g_emu.hle);
+  CHECK(g_emu.nfp.deactivate->signaled);
+  CHECK(test_le32(call(user, 20, &device, sizeof(device), NULL).data) == NFP_DEVICE_TAG_REMOVED);
+  (void)call_ex(user, 16, &device, sizeof(device), &out, NFP_RESULT_WRONG_DEVICE_STATE);
+  g_emu.nfp.activate->signaled = false;
+  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump)));
+  nfp_update(&g_emu.nfp, &g_emu.hle);
+  CHECK(g_emu.nfp.activate->signaled); /* still searching: found again */
+  CHECK(call(user, 5, mount, sizeof(mount), NULL).result == 0);
+  CHECK(call(user, 7, open, sizeof(open), NULL).result == 0);
+  out = nfp_out(NFP_AREA_BYTES);
+  (void)call(user, 8, &device, sizeof(device), &out);
+  CHECK_OK(vmm_read_block(g_emu.vmm, NFP_OUT, area, sizeof(area)));
+  CHECK(strcmp(area, second) == 0);
+  CHECK(call(user, 4, &device, sizeof(device), NULL).result == 0);
+  CHECK(call(user, 1, NULL, 0, NULL).result == 0);
+  emulator_amiibo_remove(&g_emu);
+  nfp_update(&g_emu.nfp, &g_emu.hle);
+}
+
+/* ------------------------------------------------------------------ */
 /* vi + IGraphicBufferProducer.                                        */
 /* ------------------------------------------------------------------ */
 
@@ -1114,10 +1245,7 @@ static void test_sdk_startup_services(void) {
     (void)call_ex(storage, 0, NULL, 0, NULL, BCAT_RESULT_NOT_FOUND);
     CHECK(object(service("bcat:u"), 0, NULL, 0) != 0);
     CHECK(call(service("caps:su"), 32, NULL, 0, NULL).result == 0);
-    const uint32_t nfp = object(service("nfp:user"), 0, NULL, 0);
-    CHECK(call(nfp, 0, NULL, 0, NULL).result == 0);
-    CHECK(test_le32(call(nfp, 2, NULL, 0, NULL).data) == 0);
-    CHECK(test_le32(call(nfp, 19, NULL, 0, NULL).data) == NFP_STATE_INITIALIZED);
+    test_nfp();
     /* mii: an empty database; BuildDefault gives a CharInfo with a create
      * id and a name. */
     const uint32_t mii = object(service("mii:e"), 0, NULL, 0);

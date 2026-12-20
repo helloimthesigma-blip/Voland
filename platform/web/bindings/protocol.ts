@@ -84,6 +84,11 @@ export type MainToCPUMessage =
   | { readonly type: "set-frame-skip"; readonly frames: number }
   /* Docked or handheld, a user setting: the operation mode titles see. */
   | { readonly type: "set-docked"; readonly docked: boolean }
+  /* amiibo: a figure's tag dump goes on the virtual NFC reader (once, on
+   * the player's tap; the core reads only its plain UID and figure id),
+   * or comes off it. */
+  | { readonly type: "amiibo-tap"; readonly name: string; readonly dump: ArrayBuffer }
+  | { readonly type: "amiibo-remove" }
   /* The console clock: seconds added to the host clock when a game loads
    * (?date=YYYY-MM-DD - another season in Animal Crossing, say). */
   | { readonly type: "set-clock-offset"; readonly seconds: number }

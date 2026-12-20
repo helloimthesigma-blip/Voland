@@ -499,6 +499,10 @@ static void reset_process_services(Emulator* emulator) {
   emulator->network_rings_ready = true;
   misc_init(&emulator->misc);
   social_init(&emulator->social);
+  if (emulator->nfp_ready) nfp_restart(&emulator->nfp);
+  else nfp_init(&emulator->nfp);
+  emulator->nfp_ready = true;
+  nfp_set_date(&emulator->nfp, emulator->rtc);
   am_set_social(&emulator->am, &emulator->social);
   hwopus_init(&emulator->hwopus);
   audout_init(&emulator->audout);
@@ -521,6 +525,7 @@ static Error register_services(Emulator* emulator) {
   if (error_is_ok(err)) err = pl_register(&emulator->pl, &emulator->sm);
   if (error_is_ok(err)) err = misc_register(&emulator->misc, &emulator->sm);
   if (error_is_ok(err)) err = social_register(&emulator->social, &emulator->sm);
+  if (error_is_ok(err)) err = nfp_register(&emulator->nfp, &emulator->sm);
   if (error_is_ok(err)) err = hwopus_register(&emulator->hwopus, &emulator->sm);
   if (error_is_ok(err)) err = audout_register(&emulator->audout, &emulator->sm);
   if (error_is_ok(err) && emulator->audren) err = audren_register(emulator->audren, &emulator->sm);
@@ -1164,6 +1169,7 @@ static void update_devices(Emulator* emulator) {
     am_controller_available(&emulator->am, &emulator->hle);
   }
   hid_publish_rumble(&emulator->hid, layout ? (void*)(uintptr_t)layout->input_region_base : NULL);
+  nfp_update(&emulator->nfp, &emulator->hle); /* amiibo put on or taken off the reader */
   /* Wireless play (§20): other consoles' messages, between network calls too. */
   network_update(&emulator->network, &emulator->hle, emulator->scheduler.ticks);
   /* Display (§13): vsync composites queued buffers into the §6 slots. */
@@ -2267,6 +2273,19 @@ void emulator_set_rtc(Emulator* emulator, int64_t unix_seconds) {
   if (!emulator) return;
   emulator->rtc = unix_seconds;
   if (!emulator->program_loaded) emulator->time.rtc_at_boot = unix_seconds;
+}
+
+bool emulator_amiibo_tap(Emulator* emulator, const uint8_t* dump, uint64_t size) {
+  if (!emulator) return false;
+  if (!emulator->nfp_ready) { /* before the first process: it keeps the figure */
+    nfp_init(&emulator->nfp);
+    emulator->nfp_ready = true;
+  }
+  return nfp_tap(&emulator->nfp, dump, size);
+}
+
+void emulator_amiibo_remove(Emulator* emulator) {
+  if (emulator) nfp_remove(&emulator->nfp);
 }
 
 void emulator_set_console_id(Emulator* emulator, uint64_t console_id) {

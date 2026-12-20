@@ -11,6 +11,7 @@
  * needs the CPU and GPU workers to validate the boot path end to end.
  */
 
+import type { AmiiboReader } from "./ui/AmiiboPanel";
 import { inLauncherFrame } from "./blank-launch";
 import type { CPUToMainMessage, DebugTargetImage, GPUToMainMessage, MainToCPUMessage, MainToGPUMessage } from "@bindings/protocol";
 import { AUDIO_RING_CAPACITY_FRAMES, type MemoryLayout, toByteOffset } from "@bindings/layout";
@@ -185,6 +186,7 @@ interface BootResult {
   readonly systemFiles:  SystemFilesApi;
   readonly setFrameSkip: (frames: number) => void;
   readonly setDocked: (docked: boolean) => void;
+  readonly amiibo:       AmiiboReader;
   readonly setHostCores: (cores: number) => void;
   readonly setPaused:    (paused: boolean) => void;
   readonly respondText:  (text: string, accepted: boolean) => void;
@@ -719,6 +721,16 @@ async function boot(): Promise<BootResult | null> {
     cpuWorker.postMessage({ type: "set-docked", docked } satisfies MainToCPUMessage);
   }
 
+  /** amiibo (AmiiboPanel): a figure's tag dump on the virtual reader, or off it. */
+  const amiibo: AmiiboReader = {
+    tap(name: string, dump: ArrayBuffer): void {
+      cpuWorker.postMessage({ type: "amiibo-tap", name, dump } satisfies MainToCPUMessage, [dump]);
+    },
+    remove(): void {
+      cpuWorker.postMessage({ type: "amiibo-remove" } satisfies MainToCPUMessage);
+    },
+  };
+
   /** -1: the default host cores; 0: the serial scheduler (ThreadsSetting). */
   function setHostCores(cores: number): void {
     cpuWorker.postMessage({ type: "set-host-cores", cores } satisfies MainToCPUMessage);
@@ -767,6 +779,7 @@ async function boot(): Promise<BootResult | null> {
     setPaused,
     setFrameSkip,
     setDocked,
+    amiibo,
     setHostCores,
     respondText,
     wireless,

@@ -35,6 +35,7 @@
 #include "hle/services/pl/pl.h"
 #include "hle/services/misc/misc.h"
 #include "hle/services/social/social.h"
+#include "hle/services/nfp/nfp.h"
 #include "hle/services/audio/hwopus.h"
 #include "hle/services/set/set.h"
 #include "hle/services/time/time.h"
@@ -116,8 +117,10 @@ typedef struct Emulator
   Network_State network; /* offline bsd/nifm */
   Pl_State pl;           /* shared font */
   Misc_State misc;       /* psm, ts */
-  Social_State social;
-  Hwopus_State hwopus;   /* Opus decoding (silent until a decoder lands) */   /* prepo, friend, bcat, caps, fatal, nfp: offline answers */
+  Social_State social;   /* prepo, friend, bcat, caps, fatal, mii: offline answers */
+  Nfp_State nfp;         /* amiibo: the virtual reader (nfp_tap) */
+  bool nfp_ready;        /* nfp_init ran: later processes keep the figure (nfp_restart) */
+  Hwopus_State hwopus;   /* Opus decoding (silent until a decoder lands) */
   Audout_State audout;   /* PCM audio out (§14) */
   Audren_State *audren;  /* the audio renderer (§14); service arena */
   Ns_State ns;           /* application records (§12) */
@@ -355,6 +358,11 @@ CPU_ExitReason emulator_run(Emulator *emulator, uint64_t cycle_budget);
  * boot; its clocks then advance with virtual time. Default
  * TIME_DEFAULT_RTC, so headless runs are deterministic. */
 void emulator_set_rtc(Emulator *emulator, int64_t unix_seconds);
+/* amiibo (hle/services/nfp/nfp.h): a figure's tag dump goes on the
+ * virtual reader (false: too short to be one), or comes off it. Any
+ * thread; the title hears of it at the next device update. */
+bool emulator_amiibo_tap(Emulator *emulator, const uint8_t *dump, uint64_t size);
+void emulator_amiibo_remove(Emulator *emulator);
 
 /* The device location's offset from UTC (seconds east) that the time
  * zone service converts with; default 0 (UTC) for deterministic runs. */

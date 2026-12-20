@@ -1250,6 +1250,22 @@ async function writebackGpuSurfaces(c: SwitchCoreExports, memory: WebAssembly.Me
               `${((performance.now() - started) / 1000).toFixed(1)} s`);
 }
 
+/* amiibo-tap: the dump through a short-lived copy in core memory (the
+ * core keeps only its UID and figure id). */
+function tapAmiibo(name: string, dump: ArrayBuffer): void {
+  const c = core, memory = coreMemory;
+  if (!c || !memory) {
+    log("warn", `amiibo ${name}: no game running`);
+    return;
+  }
+  const at = c._malloc(dump.byteLength);
+  if (at === 0) return;
+  new Uint8Array(memory.buffer, at, dump.byteLength).set(new Uint8Array(dump));
+  const ok = c._emulator_amiibo_tap_ffi(BigInt(at), BigInt(dump.byteLength)) === 1;
+  c._free(at);
+  log(ok ? "info" : "warn", ok ? `amiibo ${name} on the reader` : `amiibo ${name}: not a tag dump (${dump.byteLength} bytes)`);
+}
+
 /* Save-state chunks through the core's LZ4 (savestate.ts ChunkCodec): the
  * packed side goes through one scratch area in core memory, allocated on
  * first use and kept for the session. Without it chunks are stored as is. */
@@ -1708,6 +1724,17 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   if (msg.type === "set-docked") {
     docked = msg.docked;
     core?._emulator_set_docked_ffi(docked ? 1 : 0);
+    return;
+  }
+
+  if (msg.type === "amiibo-tap") {
+    tapAmiibo(msg.name, msg.dump);
+    return;
+  }
+
+  if (msg.type === "amiibo-remove") {
+    core?._emulator_amiibo_remove_ffi();
+    log("info", "amiibo taken off the reader");
     return;
   }
 

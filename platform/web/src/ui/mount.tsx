@@ -7,6 +7,7 @@ import { render } from "solid-js/web";
 import type { GameLoadOutcome, SdImportOutcome, SystemFilesApi } from "@bindings/load";
 import type { WirelessLink } from "../net/wireless";
 import App from "./App";
+import type { AmiiboReader } from "./AmiiboPanel";
 import "./shell.css";
 
 export interface MountOptions {
@@ -20,6 +21,7 @@ export interface MountOptions {
   readonly setPaused:    (paused: boolean) => void;
   readonly setFrameSkip: (frames: number) => void;
   readonly setDocked: (docked: boolean) => void;
+  readonly amiibo: AmiiboReader;
   readonly setHostCores: (cores: number) => void;
   readonly respondText:  (text: string, accepted: boolean) => void;
   readonly wireless:     WirelessLink | null;
@@ -66,7 +68,7 @@ export function mountShell(options: MountOptions): void {
   const root = document.getElementById("app-root");
   if (!root) throw new Error("mountShell: #app-root missing from index.html");
 
-  render(() => <App adapterLabel={options.adapterLabel} cpuBackend={options.cpuBackend} guestRamMiB={options.guestRamMiB} loadGame={options.loadGame} addToSdCard={options.addToSdCard} clearSdCard={options.clearSdCard} systemFiles={options.systemFiles} setPaused={options.setPaused} setFrameSkip={options.setFrameSkip} setDocked={options.setDocked} setHostCores={options.setHostCores} respondText={options.respondText} wireless={options.wireless} />, root);
+  render(() => <App adapterLabel={options.adapterLabel} cpuBackend={options.cpuBackend} guestRamMiB={options.guestRamMiB} loadGame={options.loadGame} addToSdCard={options.addToSdCard} clearSdCard={options.clearSdCard} systemFiles={options.systemFiles} setPaused={options.setPaused} setFrameSkip={options.setFrameSkip} setDocked={options.setDocked} amiibo={options.amiibo} setHostCores={options.setHostCores} respondText={options.respondText} wireless={options.wireless} />, root);
 
   attachCanvasToScreen();
 

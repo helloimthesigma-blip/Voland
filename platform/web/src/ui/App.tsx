@@ -17,6 +17,7 @@ import { getLogHistory, getStatus, subscribeLogs, subscribeStatus } from "../log
 import SavesPanel from "./SavesPanel";
 import ModsPanel from "./ModsPanel";
 import ControlsLegend from "./ControlsLegend";
+import AmiiboPanel, { type AmiiboReader } from "./AmiiboPanel";
 import TextInputDialog from "./TextInputDialog";
 import LoadPanel from "./LoadPanel";
 import DockedSetting from "./DockedSetting";
@@ -39,6 +40,7 @@ interface AppProps {
   readonly setPaused:    (paused: boolean) => void;
   readonly setFrameSkip: (frames: number) => void;
   readonly setDocked: (docked: boolean) => void;
+  readonly amiibo: AmiiboReader;
   readonly setHostCores: (cores: number) => void;
   readonly respondText:  (text: string, accepted: boolean) => void;
   readonly wireless:     WirelessLink | null;
@@ -122,7 +124,12 @@ function App(props: AppProps) {
           {pane("games", <div class="voland-tab-stack" ref={setLibraryMount} />)}
           {pane("saves", <section class="voland-panel"><SavesPanel shown={() => tab() === "saves"} /></section>)}
           {pane("mods", <section class="voland-panel"><ModsPanel /></section>)}
-          {pane("controls", <section class="voland-panel"><ControlsLegend /></section>)}
+          {pane("controls", (
+            <div class="voland-tab-stack">
+              <section class="voland-panel"><ControlsLegend /></section>
+              <section class="voland-panel"><AmiiboPanel reader={props.amiibo} /></section>
+            </div>
+          ))}
           {pane("wireless", <section class="voland-panel"><WirelessPanel link={props.wireless} /></section>)}
           {pane("settings", (
             <div class="voland-tab-stack">

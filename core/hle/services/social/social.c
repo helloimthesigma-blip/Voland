@@ -484,48 +484,6 @@ static const Service_Command k_mii_database_commands[] = {
 };
 
 /* ------------------------------------------------------------------ */
-/* nfp (amiibo)                                                        */
-/* ------------------------------------------------------------------ */
-
-static HLE_ServiceResult cmd_create_nfp_user(HLE_Context *c, Service_Object *self, const IPC_Request *req,
-                                             IPC_Response *res) {
-  (void)c;
-  (void)req;
-  (void)ipc_response_push_object(res, &state_of(self)->nfp_user, 0);
-  return HLE_RESULT_SUCCESS;
-}
-
-static HLE_ServiceResult cmd_nfp_event(HLE_Context *c, Service_Object *self, const IPC_Request *req,
-                                       IPC_Response *res) {
-  (void)req;
-  return service_push_event(c, res, &state_of(self)->nfp_event);
-}
-
-static HLE_ServiceResult cmd_nfp_state(HLE_Context *c, Service_Object *self, const IPC_Request *req,
-                                       IPC_Response *res) {
-  (void)c;
-  (void)self;
-  (void)req;
-  (void)ipc_response_push_u32(res, NFP_STATE_INITIALIZED);
-  return HLE_RESULT_SUCCESS;
-}
-
-static const Service_Command k_nfp_commands[] = {
-    {0, cmd_create_nfp_user, "CreateUserInterface"}, /* nfp:sys: CreateSystemInterface */
-};
-
-static const Service_Command k_nfp_user_commands[] = {
-    {0, service_cmd_ok, "Initialize"},
-    {1, service_cmd_ok, "Finalize"},
-    {2, cmd_zero_u32, "ListDevices"},
-    {17, cmd_nfp_event, "AttachActivateEvent"},
-    {18, cmd_nfp_event, "AttachDeactivateEvent"},
-    {19, cmd_nfp_state, "GetState"},
-    {20, cmd_zero_u32, "GetDeviceState"},
-    {23, cmd_nfp_event, "AttachAvailabilityChangeEvent"},
-};
-
-/* ------------------------------------------------------------------ */
 
 void social_init(Social_State *s) {
   memset(s, 0, sizeof(*s));
@@ -545,9 +503,6 @@ void social_init(Social_State *s) {
   static const char *const k_mii[SOCIAL_MII_PORTS] = {"mii:e", "mii:u"};
   for (uint32_t i = 0; i < SOCIAL_MII_PORTS; i++) s->mii[i] = SERVICE_INTERFACE(k_mii[i], k_mii_commands, 0, s);
   s->mii_database = SERVICE_INTERFACE("IDatabaseService", k_mii_database_commands, 0, s);
-  static const char *const k_nfp[SOCIAL_NFP_PORTS] = {"nfp:user", "nfp:sys"};
-  for (uint32_t i = 0; i < SOCIAL_NFP_PORTS; i++) s->nfp[i] = SERVICE_INTERFACE(k_nfp[i], k_nfp_commands, 0, s);
-  s->nfp_user = SERVICE_INTERFACE("IUser", k_nfp_user_commands, 0, s);
 }
 
 Error social_register(Social_State *s, SM_Registry *registry) {
@@ -559,6 +514,5 @@ Error social_register(Social_State *s, SM_Registry *registry) {
   if (error_is_ok(err)) err = sm_registry_add(registry, "caps:u", &s->caps_u);
   if (error_is_ok(err)) err = sm_registry_add(registry, "fatal:u", &s->fatal);
   for (uint32_t i = 0; i < SOCIAL_MII_PORTS && error_is_ok(err); i++) err = sm_registry_add(registry, s->mii[i].name, &s->mii[i]);
-  for (uint32_t i = 0; i < SOCIAL_NFP_PORTS && error_is_ok(err); i++) err = sm_registry_add(registry, s->nfp[i].name, &s->nfp[i]);
   return err;
 }

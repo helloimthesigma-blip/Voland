@@ -2315,6 +2315,8 @@ Mechanics, tightened now that §19 server entries can feed this hook:
 
 Virtual amiibo: `.bin` files in OPFS injected into the `nfc:` HLE service, or generated from the public amiibo API. Physical amiibo: WebNFC scan on Chrome Android only, progressive enhancement, file picker fallback everywhere else.
 
+*Landed 2026-12-19 (deviation, stated):* `nfp:user`/`nfp:sys` (`hle/services/nfp`) model one virtual reader. The page's Controls tab puts a figure's tag dump on it (`emulator_amiibo_tap`; a file picker, nothing kept in OPFS yet) and takes it off. Voland reads only the dump's plain bytes - the UID and the figure id at 0x54, which are all GetTagInfo and GetModelInfo report - and decrypts nothing (§1.6): the owner registration (nickname, Mii) answers "not registered", and a game's application area is kept by Voland in plain form, per UID, for the session (a figure's first use in a session looks new to the game). Not done: generating figures from the amiibo API (an outside service), WebNFC, keeping application areas across sessions. In Super Mario Odyssey (New Donk City, holding Right on the D-pad) the game's amiibo prompt opens, takes the figure, and a Mario figure makes Mario invincible. Breath of the Wild opens the reader at boot, but its Options refuse amiibo before enough story progress, which save edits did not reach.
+
 ```mermaid
 flowchart TD
     GAME["Game requests tag scan"] --> HLE["nfc: HLE"]
@@ -2545,7 +2547,7 @@ Build-verified: both the `native-noop` and `web` presets configure, compile, and
 
 ### Phase 7 — Advanced Features
 
-- [ ] LayeredFS mods, amiibo *2026-11-27: LayeredFS, IPS/pchtxt, exefs replacement and cheats are done (docs/MODS.md); amiibo (nfp) is not.*
+- [ ] LayeredFS mods, amiibo *2026-11-27: LayeredFS, IPS/pchtxt, exefs replacement and cheats are done (docs/MODS.md). 2026-12-19: virtual amiibo from a tag dump (§21); application areas last a session.*
 - [x] **Mod repositories** (add-a-repo, §19): manifest fetch + SHA-256-verified install/update; guest-side content only; zero shipped repos, no CORS proxy *2026-11-27: `ui/ModRepos.tsx` - add a repository by URL, install/update with the archive's SHA-256 checked; none shipped.*
 - [ ] **Save backup & sync framework** + Google Drive and OneDrive backends (§15) — depends only on Phase 6 OPFS saves; deliberately ahead of the companion server
 - [ ] AOT pre-translation (opt-in per game; the answer to per-session compile cost, §11)
@@ -2800,7 +2802,7 @@ The format of this register is "what could go wrong," not "what will go wrong." 
   - Status: skipping the opening movie with A reaches SSBU's **title screen** ("PRESS ANY BUTTON"), then the "How to Play" attract video.
   - Status: SSBU now loads a 9 MB runtime NRO through `ldr:ro` (nn::ro links it) and starts drawing, and with the font fix runs past 600k slices: it loads six more modules, then plays its opening movie, which is VP9 (NVDEC application 9). Only H.264 was decoded then, so the movie showed black; since 2026-10-23 VP9 decodes (§13) and the movie plays in the browser.
 - **§12, `ldr:ro` LoadModule:** `MapManualLoadModuleMemory` maps an NRO and its .bss buffer at a free 2 MB-aligned address past the TLS/IO region (.text RX, .rodata R, .data/.bss RW; the buffers are inaccessible while mapped). The guest's nn::ro links the module. QueryMemory reports module code static or mutable. Unmap undoes it. SSBU loads fighters this way.
-- **§12, offline stubs:** `prepo`, `friend`, `bcat`, `caps:su/u`, `fatal:u` and `nfp:user/sys` answer as a signed-out console (`hle/services/social`). `fatal:u` stops the process as crashed. See docs/NEW_GAMES.md for bringing up a title.
+- **§12, offline stubs:** `prepo`, `friend`, `bcat`, `caps:su/u`, and `fatal:u` answer as a signed-out console (`hle/services/social`); `nfp:user/sys` is the virtual amiibo reader (§21, `hle/services/nfp`). `fatal:u` stops the process as crashed. See docs/NEW_GAMES.md for bringing up a title.
 - **Compatibility report:** the core keeps every distinct warning/error line with a count (`log_distinct_problems`, up to 256 lines). The player area's Compatibility report combines it with renderer counters, run state, speed, browser and GPU into one text to copy or save. It is the first thing to ask for when a new title misbehaves.
 - **JIT code cache: measured, deferred.** Booting Silksong to the title (about 500 s of worker time, `?pacing=0`) spent 4.1 s in JIT codegen and 6.6 s in module compile/install, about 2%. A persistent cache would also need per-title pinned ASLR, because emitted modules bake in guest PCs, plus per-pthread module installation. It is not worth it until compile time is a larger share.
 - **§15, game library:** loaded games are remembered as file handles and launch from tiles in one click.

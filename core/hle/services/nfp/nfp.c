@@ -1,0 +1,493 @@
+#include "hle/services/nfp/nfp.h"
+
+#include <string.h>
+
+#include "common/log.h"
+#include "hle/services/service_util.h"
+
+static Nfp_State *state_of(Service_Object *self) { return (Nfp_State *)self->interface->service_state; }
+
+/* Output layouts (the sizes titles pass for their buffers). */
+#define NFP_TAG_INFO_BYTES 0x58u
+#define NFP_TAG_INFO_UID_LENGTH 10u /* uid[10], then its length */
+#define NFP_TAG_INFO_PROTOCOL 0x24u
+#define NFP_TAG_INFO_TYPE 0x28u
+#define NFP_PROTOCOL_TYPE_A 1u
+#define NFP_TAG_TYPE_2 2u
+#define NFP_COMMON_INFO_BYTES 0x40u
+#define NFP_MODEL_INFO_BYTES 0x40u
+#define NFP_AREA_VERSION_SWITCH 3u
+#define NFP_NPAD_PLAYER_1 0u
+#define NFP_YEAR_DEFAULT 2000u
+
+static uint32_t read_device(const IPC_Request *req, uint64_t *handle) {
+  if (!error_is_ok(ipc_request_read_u64(req, 0, handle))) return HLE_RESULT_INVALID_SIZE;
+  return *handle == NFP_DEVICE_HANDLE ? HLE_RESULT_SUCCESS : NFP_RESULT_DEVICE_NOT_FOUND;
+}
+
+/* The device argument, and that a figure is mounted. */
+static uint32_t mounted(Nfp_State *s, const IPC_Request *req) {
+  uint64_t handle = 0;
+  const uint32_t result = read_device(req, &handle);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  return s->device == NFP_DEVICE_TAG_MOUNTED ? HLE_RESULT_SUCCESS : NFP_RESULT_WRONG_DEVICE_STATE;
+}
+
+static Nfp_Area *area_of(Nfp_State *s, const uint8_t uid[NFP_UID_BYTES]) {
+  for (uint32_t i = 0; i < NFP_TAGS_HELD; i++)
+    if (s->areas[i].used && memcmp(s->areas[i].uid, uid, NFP_UID_BYTES) == 0) return &s->areas[i];
+  return NULL;
+}
+
+static Nfp_Area *open_area(Nfp_State *s) { return s->open_area < NFP_TAGS_HELD ? &s->areas[s->open_area] : NULL; }
+
+static void area_written(const Nfp_State *s, Nfp_Area *a) {
+  if (a->write_counter != UINT16_MAX) a->write_counter++;
+  a->year = s->year;
+  a->month = s->month;
+  a->day = s->day;
+}
+
+/* ------------------------------------------------------------------ */
+
+static HLE_ServiceResult cmd_create_user(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                         IPC_Response *res) {
+  (void)c;
+  (void)req;
+  (void)ipc_response_push_object(res, &state_of(self)->user, 0);
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_initialize(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)c;
+  (void)req;
+  (void)res;
+  Nfp_State *s = state_of(self);
+  s->state = NFP_STATE_INITIALIZED;
+  s->device = NFP_DEVICE_INITIALIZED;
+  s->open_area = NFP_TAGS_HELD;
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_finalize(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)c;
+  (void)req;
+  (void)res;
+  Nfp_State *s = state_of(self);
+  s->state = NFP_STATE_NONE;
+  s->device = NFP_DEVICE_INITIALIZED;
+  s->open_area = NFP_TAGS_HELD;
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_list_devices(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)self;
+  const uint64_t handle = NFP_DEVICE_HANDLE;
+  const uint32_t count = service_write_out(c, req, 0, &handle, sizeof(handle)) == sizeof(handle) ? 1u : 0u;
+  (void)ipc_response_push_u32(res, count);
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_start_detection(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                             IPC_Response *res) {
+  (void)res;
+  Nfp_State *s = state_of(self);
+  uint64_t handle = 0;
+  const uint32_t result = read_device(req, &handle);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  if (s->on_reader) {
+    s->device = NFP_DEVICE_TAG_FOUND;
+    hle_signal_event(c, s->activate);
+  } else {
+    s->device = NFP_DEVICE_SEARCHING;
+  }
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_stop_detection(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                            IPC_Response *res) {
+  (void)c;
+  (void)res;
+  Nfp_State *s = state_of(self);
+  uint64_t handle = 0;
+  const uint32_t result = read_device(req, &handle);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  s->device = NFP_DEVICE_INITIALIZED;
+  s->open_area = NFP_TAGS_HELD;
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_mount(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)c;
+  (void)res;
+  Nfp_State *s = state_of(self);
+  uint64_t handle = 0;
+  const uint32_t result = read_device(req, &handle);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  if (s->device != NFP_DEVICE_TAG_FOUND && s->device != NFP_DEVICE_TAG_MOUNTED) return NFP_RESULT_WRONG_DEVICE_STATE;
+  s->device = NFP_DEVICE_TAG_MOUNTED;
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_unmount(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)c;
+  (void)res;
+  Nfp_State *s = state_of(self);
+  const uint32_t result = mounted(s, req);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  s->device = NFP_DEVICE_TAG_FOUND;
+  s->open_area = NFP_TAGS_HELD;
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_open_area(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)c;
+  (void)res;
+  Nfp_State *s = state_of(self);
+  const uint32_t result = mounted(s, req);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  uint32_t access_id = 0;
+  if (!error_is_ok(ipc_request_read_u32(req, 8, &access_id))) return HLE_RESULT_INVALID_SIZE;
+  Nfp_Area *a = area_of(s, s->tag.uid);
+  if (!a) return NFP_RESULT_NO_AREA;
+  if (a->access_id != access_id) return NFP_RESULT_WRONG_AREA_ID;
+  s->open_area = (uint32_t)(a - s->areas);
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_get_area(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  Nfp_State *s = state_of(self);
+  const uint32_t result = mounted(s, req);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  const Nfp_Area *a = open_area(s);
+  if (!a) return NFP_RESULT_NO_AREA;
+  const uint64_t n = service_write_out(c, req, 0, a->data, NFP_AREA_BYTES);
+  (void)ipc_response_push_u32(res, (uint32_t)n);
+  return HLE_RESULT_SUCCESS;
+}
+
+/* Set/Create/Recreate: the title's bytes into the area, the rest zero. */
+static uint32_t fill_area(HLE_Context *c, const IPC_Request *req, Nfp_Area *a) {
+  const IPC_Buffer *in = service_in_buffer(req, 0);
+  if (in && in->size > NFP_AREA_BYTES) return NFP_RESULT_WRONG_AREA_SIZE;
+  memset(a->data, 0, sizeof(a->data));
+  (void)service_read_in(c, req, 0, a->data, NFP_AREA_BYTES);
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_set_area(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)res;
+  Nfp_State *s = state_of(self);
+  const uint32_t result = mounted(s, req);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  Nfp_Area *a = open_area(s);
+  if (!a) return NFP_RESULT_NO_AREA;
+  return fill_area(c, req, a);
+}
+
+static HLE_ServiceResult cmd_flush(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)c;
+  (void)res;
+  Nfp_State *s = state_of(self);
+  const uint32_t result = mounted(s, req);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  Nfp_Area *a = open_area(s);
+  if (a) area_written(s, a);
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_restore(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)c;
+  (void)res;
+  return mounted(state_of(self), req);
+}
+
+/* Create (12) refuses an existing area; Recreate (24) replaces it. */
+static uint32_t create_area(HLE_Context *c, Nfp_State *s, const IPC_Request *req, bool replace) {
+  const uint32_t result = mounted(s, req);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  uint32_t access_id = 0;
+  if (!error_is_ok(ipc_request_read_u32(req, 8, &access_id))) return HLE_RESULT_INVALID_SIZE;
+  Nfp_Area *a = area_of(s, s->tag.uid);
+  if (a && !replace) return NFP_RESULT_AREA_EXISTS;
+  if (!a) {
+    for (uint32_t i = 0; i < NFP_TAGS_HELD && !a; i++)
+      if (!s->areas[i].used) a = &s->areas[i];
+    if (!a) a = &s->areas[0]; /* full: the oldest slot goes */
+    memset(a, 0, sizeof(*a));
+    a->used = true;
+    memcpy(a->uid, s->tag.uid, NFP_UID_BYTES);
+  }
+  const uint32_t filled = fill_area(c, req, a);
+  if (filled != HLE_RESULT_SUCCESS) return filled;
+  a->access_id = access_id;
+  area_written(s, a);
+  log_info("[nfp] application area 0x%08x created on the figure", access_id);
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_create_area(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)res;
+  return create_area(c, state_of(self), req, false);
+}
+
+static HLE_ServiceResult cmd_recreate_area(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                           IPC_Response *res) {
+  (void)res;
+  return create_area(c, state_of(self), req, true);
+}
+
+static HLE_ServiceResult cmd_tag_info(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)res;
+  Nfp_State *s = state_of(self);
+  uint64_t handle = 0;
+  const uint32_t result = read_device(req, &handle);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  if (s->device != NFP_DEVICE_TAG_FOUND && s->device != NFP_DEVICE_TAG_MOUNTED) return NFP_RESULT_WRONG_DEVICE_STATE;
+  uint8_t info[NFP_TAG_INFO_BYTES];
+  memset(info, 0, sizeof(info));
+  memcpy(info, s->tag.uid, NFP_UID_BYTES);
+  info[NFP_TAG_INFO_UID_LENGTH] = NFP_UID_BYTES;
+  const uint32_t protocol = NFP_PROTOCOL_TYPE_A, type = NFP_TAG_TYPE_2;
+  memcpy(info + NFP_TAG_INFO_PROTOCOL, &protocol, sizeof(protocol));
+  memcpy(info + NFP_TAG_INFO_TYPE, &type, sizeof(type));
+  (void)service_write_out(c, req, 0, info, sizeof(info));
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_register_info(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                           IPC_Response *res) {
+  (void)c;
+  (void)res;
+  const uint32_t result = mounted(state_of(self), req);
+  return result != HLE_RESULT_SUCCESS ? result : NFP_RESULT_NOT_REGISTERED;
+}
+
+static HLE_ServiceResult cmd_common_info(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)res;
+  Nfp_State *s = state_of(self);
+  const uint32_t result = mounted(s, req);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  const Nfp_Area *a = area_of(s, s->tag.uid);
+  uint8_t info[NFP_COMMON_INFO_BYTES];
+  memset(info, 0, sizeof(info));
+  const uint16_t year = a ? a->year : s->year;
+  const uint16_t counter = a ? a->write_counter : 0u, version = 0;
+  const uint32_t size = NFP_AREA_BYTES;
+  memcpy(info + 0, &year, sizeof(year));
+  info[2] = a ? a->month : s->month;
+  info[3] = a ? a->day : s->day;
+  memcpy(info + 4, &counter, sizeof(counter));
+  memcpy(info + 6, &version, sizeof(version));
+  memcpy(info + 8, &size, sizeof(size));
+  (void)service_write_out(c, req, 0, info, sizeof(info));
+  return HLE_RESULT_SUCCESS;
+}
+
+/* The figure id as nn::nfp::ModelInfo: character id (big-endian on the
+ * tag) and variant, series, model number (big-endian), figure type. */
+static HLE_ServiceResult cmd_model_info(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)res;
+  Nfp_State *s = state_of(self);
+  const uint32_t result = mounted(s, req);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  const uint8_t *id = s->tag.id;
+  uint8_t info[NFP_MODEL_INFO_BYTES];
+  memset(info, 0, sizeof(info));
+  const uint16_t character = (uint16_t)((id[0] << 8) | id[1]);
+  const uint16_t model = (uint16_t)((id[4] << 8) | id[5]);
+  memcpy(info + 0, &character, sizeof(character));
+  info[2] = id[2]; /* variant */
+  info[3] = id[6]; /* series */
+  memcpy(info + 4, &model, sizeof(model));
+  info[6] = id[3]; /* figure type */
+  (void)service_write_out(c, req, 0, info, sizeof(info));
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult attach(HLE_Context *c, const IPC_Request *req, IPC_Response *res, Kernel_Event **event) {
+  uint64_t handle = 0;
+  const uint32_t result = read_device(req, &handle);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  return service_push_event(c, res, event);
+}
+
+static HLE_ServiceResult cmd_attach_activate(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                             IPC_Response *res) {
+  return attach(c, req, res, &state_of(self)->activate);
+}
+
+static HLE_ServiceResult cmd_attach_deactivate(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                               IPC_Response *res) {
+  return attach(c, req, res, &state_of(self)->deactivate);
+}
+
+static HLE_ServiceResult cmd_attach_availability(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                 IPC_Response *res) {
+  (void)req;
+  return service_push_event(c, res, &state_of(self)->availability);
+}
+
+static HLE_ServiceResult cmd_get_state(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)c;
+  (void)req;
+  (void)ipc_response_push_u32(res, state_of(self)->state);
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_device_state(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                          IPC_Response *res) {
+  (void)c;
+  uint64_t handle = 0;
+  const uint32_t result = read_device(req, &handle);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  (void)ipc_response_push_u32(res, state_of(self)->device);
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_npad_id(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)c;
+  (void)self;
+  uint64_t handle = 0;
+  const uint32_t result = read_device(req, &handle);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  (void)ipc_response_push_u32(res, NFP_NPAD_PLAYER_1);
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_area_size(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)c;
+  const uint32_t result = mounted(state_of(self), req);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  (void)ipc_response_push_u32(res, NFP_AREA_BYTES);
+  return HLE_RESULT_SUCCESS;
+}
+
+static const Service_Command k_nfp_commands[] = {
+    {0, cmd_create_user, "CreateUserInterface"}, /* nfp:sys: CreateSystemInterface */
+};
+
+static const Service_Command k_user_commands[] = {
+    {0, cmd_initialize, "Initialize"},
+    {1, cmd_finalize, "Finalize"},
+    {2, cmd_list_devices, "ListDevices"},
+    {3, cmd_start_detection, "StartDetection"},
+    {4, cmd_stop_detection, "StopDetection"},
+    {5, cmd_mount, "Mount"},
+    {6, cmd_unmount, "Unmount"},
+    {7, cmd_open_area, "OpenApplicationArea"},
+    {8, cmd_get_area, "GetApplicationArea"},
+    {9, cmd_set_area, "SetApplicationArea"},
+    {10, cmd_flush, "Flush"},
+    {11, cmd_restore, "Restore"},
+    {12, cmd_create_area, "CreateApplicationArea"},
+    {13, cmd_tag_info, "GetTagInfo"},
+    {14, cmd_register_info, "GetRegisterInfo"},
+    {15, cmd_common_info, "GetCommonInfo"},
+    {16, cmd_model_info, "GetModelInfo"},
+    {17, cmd_attach_activate, "AttachActivateEvent"},
+    {18, cmd_attach_deactivate, "AttachDeactivateEvent"},
+    {19, cmd_get_state, "GetState"},
+    {20, cmd_device_state, "GetDeviceState"},
+    {21, cmd_npad_id, "GetNpadId"},
+    {22, cmd_area_size, "GetApplicationAreaSize"},
+    {23, cmd_attach_availability, "AttachAvailabilityChangeEvent"},
+    {24, cmd_recreate_area, "RecreateApplicationArea"},
+};
+
+/* ------------------------------------------------------------------ */
+
+void nfp_init(Nfp_State *s) {
+  memset(s, 0, sizeof(*s));
+  static const char *const k_ports[NFP_PORTS] = {"nfp:user", "nfp:sys"};
+  for (uint32_t i = 0; i < NFP_PORTS; i++) s->ports[i] = SERVICE_INTERFACE(k_ports[i], k_nfp_commands, 0, s);
+  s->user = SERVICE_INTERFACE("IUser", k_user_commands, 0, s);
+  s->open_area = NFP_TAGS_HELD;
+  s->year = NFP_YEAR_DEFAULT;
+  s->month = 1;
+  s->day = 1;
+}
+
+void nfp_restart(Nfp_State *s) {
+  static Nfp_State kept;
+  kept = *s;
+  nfp_init(s);
+  s->on_reader = kept.on_reader;
+  s->tag = kept.tag;
+  memcpy(s->areas, kept.areas, sizeof(s->areas));
+  s->request = kept.request;
+  s->pending = kept.pending;
+  s->year = kept.year;
+  s->month = kept.month;
+  s->day = kept.day;
+}
+
+Error nfp_register(Nfp_State *s, SM_Registry *registry) {
+  Error err = OK;
+  for (uint32_t i = 0; i < NFP_PORTS && error_is_ok(err); i++) err = sm_registry_add(registry, s->ports[i].name, &s->ports[i]);
+  return err;
+}
+
+bool nfp_tap(Nfp_State *s, const uint8_t *dump, uint64_t size) {
+  if (!s || !dump || size < NFP_DUMP_MIN_BYTES) return false;
+  memcpy(s->pending.uid, dump + NFP_DUMP_UID_LOW, NFP_DUMP_UID_LOW_BYTES);
+  memcpy(s->pending.uid + NFP_DUMP_UID_LOW_BYTES, dump + NFP_DUMP_UID_HIGH, NFP_UID_BYTES - NFP_DUMP_UID_LOW_BYTES);
+  memcpy(s->pending.id, dump + NFP_DUMP_ID, NFP_ID_BYTES);
+  __atomic_store_n(&s->request, NFP_REQUEST_TAP, __ATOMIC_RELEASE);
+  return true;
+}
+
+void nfp_remove(Nfp_State *s) {
+  if (s) __atomic_store_n(&s->request, NFP_REQUEST_REMOVE, __ATOMIC_RELEASE);
+}
+
+/* Days since 1970-01-01 to a civil date (proleptic Gregorian). */
+#define DAY_SECONDS 86400
+#define ERA_DAYS 146097
+#define ERA_YEARS 400
+void nfp_set_date(Nfp_State *s, int64_t unix_seconds) {
+  if (!s || unix_seconds <= 0) return;
+  const int64_t z = unix_seconds / DAY_SECONDS + 719468; /* days from 0000-03-01 */
+  const int64_t era = z / ERA_DAYS;
+  const int64_t doe = z - era * ERA_DAYS;
+  const int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / (ERA_DAYS - 1)) / 365;
+  const int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const int64_t mp = (5 * doy + 2) / 153;
+  const int64_t day = doy - (153 * mp + 2) / 5 + 1;
+  const int64_t month = mp < 10 ? mp + 3 : mp - 9;
+  const int64_t year = yoe + era * ERA_YEARS + (month <= 2 ? 1 : 0);
+  s->year = (uint16_t)year;
+  s->month = (uint8_t)month;
+  s->day = (uint8_t)day;
+}
+
+void nfp_update(Nfp_State *s, HLE_Context *c) {
+  const uint32_t request = __atomic_exchange_n(&s->request, NFP_REQUEST_NONE, __ATOMIC_ACQUIRE);
+  if (request == NFP_REQUEST_NONE) return;
+  const bool searching = s->device == NFP_DEVICE_SEARCHING || s->device == NFP_DEVICE_TAG_REMOVED;
+  if (request == NFP_REQUEST_TAP) {
+    const bool other = s->on_reader && memcmp(s->tag.uid, s->pending.uid, NFP_UID_BYTES) != 0;
+    if (other && (s->device == NFP_DEVICE_TAG_FOUND || s->device == NFP_DEVICE_TAG_MOUNTED)) {
+      s->device = NFP_DEVICE_TAG_REMOVED; /* the old figure went first */
+      s->open_area = NFP_TAGS_HELD;
+      hle_signal_event(c, s->deactivate);
+    }
+    s->tag = s->pending;
+    s->on_reader = true;
+    log_info("[nfp] amiibo on the reader: figure %02x%02x%02x%02x-%02x%02x%02x%02x", s->tag.id[0], s->tag.id[1], s->tag.id[2],
+             s->tag.id[3], s->tag.id[4], s->tag.id[5], s->tag.id[6], s->tag.id[7]);
+    if (searching || other) {
+      s->device = NFP_DEVICE_TAG_FOUND;
+      hle_signal_event(c, s->activate);
+    }
+    return;
+  }
+  if (!s->on_reader) return;
+  s->on_reader = false;
+  log_info("[nfp] amiibo taken off the reader");
+  if (s->device == NFP_DEVICE_TAG_FOUND || s->device == NFP_DEVICE_TAG_MOUNTED) {
+    s->device = NFP_DEVICE_TAG_REMOVED;
+    s->open_area = NFP_TAGS_HELD;
+    hle_signal_event(c, s->deactivate);
+  }
+}

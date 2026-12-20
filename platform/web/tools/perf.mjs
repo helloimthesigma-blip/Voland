@@ -1006,6 +1006,9 @@ async function main() {
           await page.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : undefined));
         } else if (cmd === "click") {
           await page.getByTestId(arg).first().click();
+        } else if (cmd === "upload") {
+          /* upload TESTID FILE: FILE into that file input (an amiibo dump, say). */
+          await page.getByTestId(arg).first().setInputFiles(arg2 ?? "");
         } else if (cmd === "export-saves") {
           /* The Saves panel's backup, written to FILE (to edit or restore later). */
           await page.getByTestId("tab-saves").click();

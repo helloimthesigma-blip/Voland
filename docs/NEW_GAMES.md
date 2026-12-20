@@ -76,8 +76,13 @@ titles).
   (MiiModel, the NG word lists) needs the user's own console copy under
   "System files".
 - **Offline services answer "signed out"** (`prepo`, `friend`, `bcat`,
-  `caps`, `nfp`, `pctl`, `nifm`). Online features stay empty by design
+  `caps`, `pctl`, `nifm`). Online features stay empty by design
   (§1.6, §20).
+- **amiibo** (`nfp`): one virtual reader with nothing on it until the
+  player puts a figure's dump on it (Controls tab; DESIGN.md §21). The log
+  says `[nfp] amiibo on the reader` and, when a game writes to it,
+  `application area ... created`. Super Mario Odyssey: hold Right on the D-pad,
+  then put the figure on (a Mario figure makes Mario invincible).
 
 ## 3. Iterating
 

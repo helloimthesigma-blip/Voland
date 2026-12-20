@@ -21,9 +21,7 @@
  *   mii:e / mii:u       the Mii database: 0 GetDatabaseService ->
  *        IDatabaseService with no user Miis: IsUpdated / IsFullDatabase
  *        false, GetCount 0, Get* return none, SetInterfaceVersion accepted.
- *   nfp:user / nfp:sys  amiibo: 0 CreateUserInterface -> IUser: Initialize,
- *        ListDevices (none: no NFC reader), state Initialized, attach events
- *        that never fire. Titles report that no amiibo reader is present.
+ *   (amiibo, nfp:user / nfp:sys: hle/services/nfp/nfp.h.)
  */
 #ifndef SWITCH_HLE_SERVICES_SOCIAL_SOCIAL_H
 #define SWITCH_HLE_SERVICES_SOCIAL_SOCIAL_H
@@ -35,14 +33,12 @@
 #define SOCIAL_PREPO_PORTS 6u
 #define SOCIAL_FRIEND_PORTS 5u
 #define SOCIAL_BCAT_PORTS 4u
-#define SOCIAL_NFP_PORTS 2u
 #define SOCIAL_MII_PORTS 2u
 
 #define BCAT_MODULE 122u
 #define BCAT_RESULT_NOT_FOUND ((2u << 9) | BCAT_MODULE)
 #define FRIENDS_MODULE 121u
 #define FRIENDS_RESULT_NO_NOTIFICATION ((303u << 9) | FRIENDS_MODULE)
-#define NFP_STATE_INITIALIZED 1u
 
 typedef struct Social_State {
   Service_Interface prepo[SOCIAL_PREPO_PORTS];
@@ -58,9 +54,6 @@ typedef struct Social_State {
   Service_Interface fatal;
   Service_Interface mii[SOCIAL_MII_PORTS];
   Service_Interface mii_database;
-  Service_Interface nfp[SOCIAL_NFP_PORTS];
-  Service_Interface nfp_user;
-  Kernel_Event *nfp_event;
   uint32_t user_mii_count; /* Miis "created" through MiiEdit: Voland-generated, not saved yet */
   bool user_miis_updated;  /* IsUpdated(SourceFlag_Database) reports the change once */
 } Social_State;
