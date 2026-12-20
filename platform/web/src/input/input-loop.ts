@@ -15,7 +15,18 @@
  * rate), so a tap between two of the game's input reads still registers.
  */
 import { applyMouseMotion, startMouseMotion } from "./motion.ts";
-import { applyRumble, createRumbleReader, planRumble, RUMBLE_IDLE, RUMBLE_OFF, type RumbleSlotState } from "./rumble.ts";
+import {
+  applyPhoneRumble,
+  applyRumble,
+  createRumbleReader,
+  PHONE_RUMBLE_IDLE,
+  planRumble,
+  RUMBLE_IDLE,
+  RUMBLE_OFF,
+  type PhoneRumbleState,
+  type PhoneVibrator,
+  type RumbleSlotState,
+} from "./rumble.ts";
 import {
   type ControllerState,
   DISCONNECTED,
@@ -83,6 +94,9 @@ export interface InputLoopOptions {
   readonly bindings?: () => Bindings;
   /** Whether games may rumble the controllers (read every frame; default on). */
   readonly rumble?: () => boolean;
+  /** The phone's own vibrator: player 1's rumble plays on it when their
+   * controller has no rumble motor (null/absent: never). */
+  readonly phoneVibrator?: PhoneVibrator | null;
   /** Diagnostics: while true, every controller reads as unplugged. */
   readonly unplugged?: () => boolean;
 }
@@ -135,6 +149,7 @@ export function startInputLoop(options: InputLoopOptions): () => void {
   const writer = createInputRegionWriter(options.buffer, options.regionBase);
   const readRumble = createRumbleReader(options.buffer, options.regionBase);
   let rumble: readonly RumbleSlotState[] = Array.from({ length: INPUT_REGION_SLOT_COUNT }, () => RUMBLE_IDLE);
+  let phoneRumble: PhoneRumbleState = PHONE_RUMBLE_IDLE;
   const pressedKeys = new Set<string>();
   const keyboardActive = true;
   let previous: readonly ControllerState[] = Array.from({ length: INPUT_REGION_SLOT_COUNT }, () => DISCONNECTED);
@@ -216,7 +231,9 @@ export function startInputLoop(options: InputLoopOptions): () => void {
     const rumbleOn = options.rumble?.() ?? true;
     rumble = rumble.map((slotState, slot) => {
       const planned = planRumble(slotState, rumbleOn ? readRumble(slot) : RUMBLE_OFF, now);
-      applyRumble(gamepads[slot]?.vibrationActuator, planned.action);
+      const actuator = gamepads[slot]?.vibrationActuator;
+      applyRumble(actuator, planned.action);
+      if (slot === 0 && !actuator) phoneRumble = applyPhoneRumble(options.phoneVibrator, phoneRumble, planned.action, now);
       return planned.state;
     });
     frame = requestAnimationFrame(tick);

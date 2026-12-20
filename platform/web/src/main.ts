@@ -36,6 +36,7 @@ import { clearTextInput, showTextInput } from "./text-input-store";
 import { setAudioMuted, startAudioOutput } from "./audio/audio-output";
 import { startInputLoop } from "./input/input-loop";
 import { getBindings } from "./input/bindings-store";
+import { phoneVibrator } from "./input/rumble";
 import { rumbleEnabled } from "./input/rumble-setting";
 import { effectiveLanguage, storedLanguageChoice } from "./console-language";
 import { appendLogLine, setStatus } from "./log";
@@ -599,6 +600,7 @@ async function boot(): Promise<BootResult | null> {
       guestFps: () => window.__VOLAND_STATS__?.fps ?? 0,
       bindings: getBindings,
       rumble: rumbleEnabled,
+      phoneVibrator: phoneVibrator(),
       unplugged: () => performance.now() < unpluggedUntil,
       onConnectionChange: (change) => {
         const msg: MainToCPUMessage = change.connected

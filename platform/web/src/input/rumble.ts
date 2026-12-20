@@ -102,3 +102,69 @@ export function applyRumble(actuator: RumbleActuator | null | undefined, action:
     .playEffect("dual-rumble", { duration: action.durationMs, strongMagnitude: action.strong, weakMagnitude: action.weak })
     .catch(() => undefined);
 }
+
+/**
+ * Phone vibration: when player 1's controller has no rumble motor (most
+ * phone-clip and many Bluetooth pads in Android Chrome) the phone itself
+ * vibrates. A phone motor is on or off, with no strength, so a weaker
+ * rumble plays as shorter pulses within each PHONE_PULSE_MS.
+ */
+export const PHONE_PULSE_MS = 40;
+const PHONE_MIN_ON_MS = 8;
+/** At or above this strength the motor just stays on. */
+const PHONE_FULL_LEVEL = 0.85;
+
+/** Structural subset of Navigator. */
+export interface PhoneVibrator {
+  vibrate(pattern: number | number[]): boolean;
+}
+
+/** The vibrate() pattern (alternating on/off ms) for one played effect. Pure. */
+export function phonePattern(strong: number, weak: number, durationMs: number): number[] {
+  const level = Math.max(strong, weak);
+  if (level <= 0 || durationMs <= 0) return [0];
+  if (level >= PHONE_FULL_LEVEL) return [durationMs];
+  const on = Math.max(PHONE_MIN_ON_MS, Math.round(PHONE_PULSE_MS * level));
+  const off = PHONE_PULSE_MS - on;
+  const pulses = Math.max(1, Math.floor(durationMs / PHONE_PULSE_MS));
+  return Array.from({ length: pulses * 2 - 1 }, (_, i) => (i % 2 === 0 ? on : off));
+}
+
+/** What the phone is playing: the pattern's key and when it was issued. */
+export interface PhoneRumbleState {
+  readonly key: string;
+  readonly playedAt: number; // ms
+}
+
+export const PHONE_RUMBLE_IDLE: PhoneRumbleState = { key: "", playedAt: Number.NEGATIVE_INFINITY };
+
+/**
+ * Plays `action` on the phone and returns its next state. Titles send a
+ * fresh value every frame; vibrate() restarts its pattern on each call,
+ * so the same pattern is re-issued only every RUMBLE_REARM_MS.
+ */
+export function applyPhoneRumble(
+  vibrator: PhoneVibrator | null | undefined,
+  state: PhoneRumbleState,
+  action: RumbleAction,
+  now: number,
+): PhoneRumbleState {
+  if (!vibrator || action.kind === "none") return state;
+  // vibrate() is refused (false) before the page has had a tap; nothing to report.
+  if (action.kind === "stop") {
+    vibrator.vibrate(0);
+    return PHONE_RUMBLE_IDLE;
+  }
+  const pattern = phonePattern(action.strong, action.weak, action.durationMs);
+  const key = pattern.join(",");
+  if (key === state.key && now - state.playedAt < RUMBLE_REARM_MS) return state;
+  vibrator.vibrate(pattern);
+  return { key, playedAt: now };
+}
+
+/** The device's vibrator when it is a touch phone that has one, else null. */
+export function phoneVibrator(): PhoneVibrator | null {
+  if (typeof navigator === "undefined" || typeof navigator.vibrate !== "function") return null;
+  if (typeof matchMedia !== "function" || !matchMedia("(pointer: coarse)").matches) return null;
+  return { vibrate: (pattern) => navigator.vibrate(pattern) };
+}

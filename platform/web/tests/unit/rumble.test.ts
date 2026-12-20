@@ -1,15 +1,20 @@
 /**
  * Rumble (input_region.h rumble block -> Gamepad API dual-rumble). The
  * block's offset is pinned to the C layout: 8 slots x 32 bytes + the
- * 32-byte touch block.
+ * 32-byte touch block. A phone without a rumbling pad vibrates itself,
+ * in pulses for weaker rumble.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  applyPhoneRumble,
   applyRumble,
   createRumbleReader,
   decodeRumble,
+  PHONE_PULSE_MS,
+  PHONE_RUMBLE_IDLE,
+  phonePattern,
   planRumble,
   RUMBLE_BLOCK_OFFSET,
   RUMBLE_EFFECT_MS,
@@ -17,6 +22,7 @@ import {
   RUMBLE_OFF,
   RUMBLE_REARM_MS,
   type RumbleAction,
+  type PhoneVibrator,
   type RumbleActuator,
 } from "../../src/input/rumble.ts";
 
@@ -87,4 +93,35 @@ test("applyRumble drives dual-rumble and tolerates missing pads", async () => {
     ["dual-rumble", { duration: RUMBLE_EFFECT_MS, strongMagnitude: 0.5, weakMagnitude: 0.25 }],
     "reset",
   ]);
+});
+
+test("phonePattern: strong rumble stays on, weaker rumble pulses, silence stops", () => {
+  assert.deepEqual(phonePattern(1, 0, RUMBLE_EFFECT_MS), [RUMBLE_EFFECT_MS]);
+  assert.deepEqual(phonePattern(0, 0, RUMBLE_EFFECT_MS), [0]);
+  const half = phonePattern(0, 0.5, 4 * PHONE_PULSE_MS);
+  assert.deepEqual(half, [20, 20, 20, 20, 20, 20, 20]);
+  const faint = phonePattern(0.01, 0, PHONE_PULSE_MS);
+  assert.deepEqual(faint, [8]); // never shorter than a motor can feel
+  const total = phonePattern(0.3, 0.1, RUMBLE_EFFECT_MS).reduce((a, b) => a + b, 0);
+  assert.ok(total <= RUMBLE_EFFECT_MS);
+});
+
+test("applyPhoneRumble vibrates, holds a repeated pattern until the re-arm, and stops with 0", () => {
+  const calls: (number | number[])[] = [];
+  const phone: PhoneVibrator = {
+    vibrate: (p) => {
+      calls.push(p);
+      return true;
+    },
+  };
+  const full: RumbleAction = { kind: "play", strong: 1, weak: 1, durationMs: RUMBLE_EFFECT_MS };
+  let state = applyPhoneRumble(phone, PHONE_RUMBLE_IDLE, full, 0);
+  state = applyPhoneRumble(phone, state, full, 16); // a new frame, same pattern: not restarted
+  state = applyPhoneRumble(phone, state, { kind: "none" }, 32);
+  state = applyPhoneRumble(phone, state, full, RUMBLE_REARM_MS); // re-armed
+  state = applyPhoneRumble(phone, state, { kind: "play", strong: 0.5, weak: 0, durationMs: PHONE_PULSE_MS }, RUMBLE_REARM_MS + 16);
+  state = applyPhoneRumble(phone, state, { kind: "stop" }, RUMBLE_REARM_MS + 32);
+  assert.deepEqual(state, PHONE_RUMBLE_IDLE);
+  assert.deepEqual(applyPhoneRumble(null, PHONE_RUMBLE_IDLE, full, 0), PHONE_RUMBLE_IDLE);
+  assert.deepEqual(calls, [[RUMBLE_EFFECT_MS], [RUMBLE_EFFECT_MS], [20], 0]);
 });
