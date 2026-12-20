@@ -161,12 +161,14 @@ static void test_nfp(void) {
   CHECK(memcmp(info, uid, sizeof(uid)) == 0 && info[10] == NFP_UID_BYTES);
   CHECK(call(user, 5, mount, sizeof(mount), NULL).result == 0);
   CHECK(test_le32(call(user, 20, &device, sizeof(device), NULL).data) == NFP_DEVICE_TAG_MOUNTED);
-  /* ModelInfo: character 0x0102, variant 3, series 7, model 0x0506, type 4. */
+  /* ModelInfo: character 01 02 and variant 3 as on the tag (not swapped:
+   * MK8 Deluxe reads Link's 01 00 as Luigi's 00 01 otherwise), series 7,
+   * model 0x0506 as a number, type 4. */
   out = nfp_out(0x40);
   CHECK(call(user, 16, &device, sizeof(device), &out).result == 0);
   uint8_t model[0x40];
   CHECK_OK(vmm_read_block(g_emu.vmm, NFP_OUT, model, sizeof(model)));
-  CHECK(model[0] == 0x02 && model[1] == 0x01 && model[2] == 0x03 && model[3] == 0x07 && model[4] == 0x06 &&
+  CHECK(model[0] == 0x01 && model[1] == 0x02 && model[2] == 0x03 && model[3] == 0x07 && model[4] == 0x06 &&
         model[5] == 0x05 && model[6] == 0x04);
   (void)call_ex(user, 14, &device, sizeof(device), &out, NFP_RESULT_NOT_REGISTERED);
   /* Its application area: missing, created, read back, rewritten. */

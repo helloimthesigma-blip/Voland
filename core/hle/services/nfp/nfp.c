@@ -16,6 +16,7 @@ static Nfp_State *state_of(Service_Object *self) { return (Nfp_State *)self->int
 #define NFP_TAG_TYPE_2 2u
 #define NFP_COMMON_INFO_BYTES 0x40u
 #define NFP_MODEL_INFO_BYTES 0x40u
+#define NFP_CHARACTER_ID_BYTES 3u
 #define NFP_AREA_VERSION_SWITCH 3u
 #define NFP_NPAD_PLAYER_1 0u
 #define NFP_YEAR_DEFAULT 2000u
@@ -284,8 +285,11 @@ static HLE_ServiceResult cmd_common_info(HLE_Context *c, Service_Object *self, c
   return HLE_RESULT_SUCCESS;
 }
 
-/* The figure id as nn::nfp::ModelInfo: character id (big-endian on the
- * tag) and variant, series, model number (big-endian), figure type. */
+/* The figure id as nn::nfp::ModelInfo: the character id and variant as
+ * the tag's own three bytes (libnx: u8 character_id[3]; Mario Kart 8
+ * Deluxe gives Link's figure, 01 00, the Luigi suit, 00 01, if the id is
+ * byte-swapped), series, model number (big-endian on the tag; a host-order
+ * number here - unverified by a game), figure type. */
 static HLE_ServiceResult cmd_model_info(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)res;
   Nfp_State *s = state_of(self);
@@ -294,10 +298,8 @@ static HLE_ServiceResult cmd_model_info(HLE_Context *c, Service_Object *self, co
   const uint8_t *id = s->tag.id;
   uint8_t info[NFP_MODEL_INFO_BYTES];
   memset(info, 0, sizeof(info));
-  const uint16_t character = (uint16_t)((id[0] << 8) | id[1]);
   const uint16_t model = (uint16_t)((id[4] << 8) | id[5]);
-  memcpy(info + 0, &character, sizeof(character));
-  info[2] = id[2]; /* variant */
+  memcpy(info, id, NFP_CHARACTER_ID_BYTES); /* character id + variant, as on the tag */
   info[3] = id[6]; /* series */
   memcpy(info + 4, &model, sizeof(model));
   info[6] = id[3]; /* figure type */

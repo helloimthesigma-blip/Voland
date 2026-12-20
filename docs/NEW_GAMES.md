@@ -82,7 +82,8 @@ titles).
   player puts a figure's dump on it (Controls tab; DESIGN.md §21). The log
   says `[nfp] amiibo on the reader` and, when a game writes to it,
   `application area ... created`. Super Mario Odyssey: hold Right on the D-pad,
-  then put the figure on (a Mario figure makes Mario invincible).
+  then put the figure on (a Mario figure makes Mario invincible). Mario Kart 8
+  Deluxe: main menu > amiibo (Mii Suits), then put the figure on.
 
 ## 3. Iterating
 
