@@ -88,7 +88,9 @@ titles).
   then put the figure on (a Mario figure makes Mario invincible). Mario Kart 8
   Deluxe: main menu > amiibo (Mii Suits), then put the figure on. Super Smash
   Bros. Ultimate: Games & More > amiibo makes a figure player; the figure is
-  registered to Player under its file name. What a game writes to a figure
+  registered to Player under its file name. Breath of the Wild: the amiibo
+  rune (rune wheel, after the story unlocks it and Options > amiibo is on),
+  L, then put the figure on (Wolf Link's figure summons Wolf Link). What a game writes to a figure
   is stored in the browser (`amiibo: the figure's game data is stored`) and
   comes back with that figure's next tap (`stored application area ... is
   back`), so a figure player keeps its level across reloads.
