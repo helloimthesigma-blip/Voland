@@ -162,7 +162,14 @@ typedef struct Hid_Npad {
   uint32_t tail;             /* LIFO cursor shared by all seven LIFOs */
   uint32_t count;
   Kernel_Event *style_event; /* AcquireNpadStyleSetUpdateEventHandle; NULL until asked */
-  bool shaking;              /* the last sample's Shake (IsSixAxisSensorAtRest) */
+  bool shaking;              /* the last sample shook or turned it (IsSixAxisSensorAtRest) */
+  /* The motion sensor's pose, integrated from the input's gyro axes one
+   * sample at a time: angle (rotations about x, y, z) and orientation (row
+   * r = world axis r in the controller's frame; identity = lying flat).
+   * motion_set false = never moved: the pose is the identity. */
+  bool motion_set;
+  float angle[3];
+  float orientation[9];
 } Hid_Npad;
 
 typedef struct Hid_State {

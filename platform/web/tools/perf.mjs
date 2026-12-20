@@ -1006,6 +1006,23 @@ async function main() {
           await page.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : undefined));
         } else if (cmd === "click") {
           await page.getByTestId(arg).first().click();
+        } else if (cmd === "motion") {
+          /* motion DX DY MS: right button held on the screen (mouse motion =
+           * the gyro, src/input/motion.ts), the mouse moved DX, DY pixels in
+           * even steps over MS milliseconds, then released. */
+          const box = await page.getByTestId("screen").boundingBox();
+          if (box) {
+            const steps = Math.max(1, Math.round(Number(arg3 ?? 500) / 16));
+            let x = box.x + box.width / 2, y = box.y + box.height / 2;
+            await page.mouse.move(x, y);
+            await page.mouse.down({ button: "right" });
+            for (let i = 0; i < steps; i++) {
+              x += Number(arg ?? 0) / steps; y += Number(arg2 ?? 0) / steps;
+              await page.mouse.move(x, y);
+              await page.waitForTimeout(16);
+            }
+            await page.mouse.up({ button: "right" });
+          }
         } else if (cmd === "upload") {
           /* upload TESTID FILE: FILE into that file input (an amiibo dump, say). */
           await page.getByTestId(arg).first().setInputFiles(arg2 ?? "");

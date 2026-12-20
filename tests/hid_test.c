@@ -15,6 +15,7 @@
 #include "hle/services/hid/hid.h"
 #include "ipc_fixtures.h"
 
+#include <math.h>
 #include <string.h>
 
 #define SVC_MAP_SHARED_MEMORY 0x13u
@@ -103,6 +104,21 @@ static void set_slot(uint32_t slot, uint32_t buttons, int16_t lx, int16_t ly, bo
   input_region_write_payload(g_region, slot, &state);
   input_region_write_end(g_region, slot);
 }
+
+/* Slot `slot` connected with no buttons, turning at `gyro` (INPUT_AXIS_GYRO_*). */
+static void set_gyro(uint32_t slot, int16_t gx, int16_t gy, int16_t gz) {
+  Input_Controller_State state;
+  memset(&state, 0, sizeof(state));
+  state.axes[INPUT_AXIS_GYRO_X] = gx;
+  state.axes[INPUT_AXIS_GYRO_Y] = gy;
+  state.axes[INPUT_AXIS_GYRO_Z] = gz;
+  state.flags = INPUT_FLAG_CONNECTED | (INPUT_DEVICE_STANDARD_GAMEPAD << INPUT_FLAG_DEVICE_KIND_SHIFT);
+  input_region_write_begin(g_region, slot);
+  input_region_write_payload(g_region, slot, &state);
+  input_region_write_end(g_region, slot);
+}
+
+static bool near(float a, float b) { return fabsf(a - b) < 0.02f; }
 
 /* True when the sample found a controller plugged in (hid_update). */
 static bool sample(void) {
@@ -314,6 +330,35 @@ static void test_shared_memory_and_npads(void) {
   set_slot(0, 0, 0, 0, true);
   sample();
   CHECK(rdf(sixaxis_newest(0, 0) + HID_SIXAXIS_ACCELERATION) == 0.0f);
+  CHECK(test_le32(call(hid, 82, &no1_sensor, sizeof(no1_sensor), &pid).data) == 1u);
+
+  /* Gyro: a quarter rotation per second about Z (yaw) for one second of
+   * samples (200 x 5 ms) - the rate reads back, the angle reaches 0.25,
+   * the orientation turned 90 degrees (world X now along the controller's
+   * -Y) and gravity stays on -Z. Turning is not at rest. */
+  const int16_t quarter = (int16_t)(INPUT_GYRO_UNITS_PER_ROTATION / 4.0f);
+  for (int i = 0; i < 200; i++) {
+    set_gyro(0, 0, 0, quarter);
+    sample();
+  }
+  six = sixaxis_newest(0, 0);
+  CHECK(near(rdf(six + HID_SIXAXIS_ANGULAR_VELOCITY + 8u), 0.25f) && rdf(six + HID_SIXAXIS_ANGULAR_VELOCITY) == 0.0f);
+  CHECK(near(rdf(six + HID_SIXAXIS_ANGLE + 8u), 0.25f));
+  CHECK(near(rdf(six + HID_SIXAXIS_DIRECTION), 0.0f) && near(rdf(six + HID_SIXAXIS_DIRECTION + 4u), -1.0f));
+  CHECK(near(rdf(six + HID_SIXAXIS_ACCELERATION + 8u), -1.0f) && near(rdf(six + HID_SIXAXIS_ACCELERATION), 0.0f));
+  CHECK(test_le32(call(hid, 82, &no1_sensor, sizeof(no1_sensor), &pid).data) == 0u);
+  /* Then a quarter rotation about X (the far end tipped down, standing
+   * the controller on it): gravity moves onto the controller's -Y.
+   * Stopping holds the pose and is at rest again. */
+  for (int i = 0; i < 200; i++) {
+    set_gyro(0, quarter, 0, 0);
+    sample();
+  }
+  set_gyro(0, 0, 0, 0);
+  sample();
+  six = sixaxis_newest(0, 0);
+  CHECK(rdf(six + HID_SIXAXIS_ANGULAR_VELOCITY) == 0.0f && near(rdf(six + HID_SIXAXIS_ANGLE), 0.25f));
+  CHECK(near(rdf(six + HID_SIXAXIS_ACCELERATION + 4u), -1.0f) && near(rdf(six + HID_SIXAXIS_ACCELERATION + 8u), 0.0f));
   CHECK(test_le32(call(hid, 82, &no1_sensor, sizeof(no1_sensor), &pid).data) == 1u);
 
   /* A read torn by a write in progress is not a disconnect: the sample

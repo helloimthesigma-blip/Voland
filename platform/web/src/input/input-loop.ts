@@ -14,6 +14,7 @@
  * press has lasted a minimum hold (two guest frames at the measured frame
  * rate), so a tap between two of the game's input reads still registers.
  */
+import { applyMouseMotion, startMouseMotion } from "./motion.ts";
 import { applyRumble, createRumbleReader, planRumble, RUMBLE_IDLE, RUMBLE_OFF, type RumbleSlotState } from "./rumble.ts";
 import {
   type ControllerState,
@@ -183,8 +184,15 @@ export function startInputLoop(options: InputLoopOptions): () => void {
     target.addEventListener("pointercancel", onPointerEnd);
   }
 
+  // Motion: right mouse button held on the screen turns the first controller.
+  const mouseMotion = target ? startMouseMotion(target) : null;
+  let lastTick = performance.now();
+
   const tick = (): void => {
     const now = performance.now();
+    const frameMs = now - lastTick;
+    lastTick = now;
+    const motion = mouseMotion?.take() ?? { dx: 0, dy: 0 };
     const holdMs = minimumHoldMs(options.guestFps?.() ?? 0);
     const unplugged = options.unplugged?.() ?? false;
     const gamepads = options.getGamepads();
@@ -192,7 +200,8 @@ export function startInputLoop(options: InputLoopOptions): () => void {
       if (unplugged) return DISCONNECTED;
       const held = applyMinimumHold(holds[slot] ?? new Map(), state.buttons, now, holdMs);
       holds[slot] = held.state;
-      return held.buttons === state.buttons ? state : { ...state, buttons: held.buttons };
+      const pressed = held.buttons === state.buttons ? state : { ...state, buttons: held.buttons };
+      return slot === 0 ? applyMouseMotion(pressed, motion, frameMs) : pressed;
     });
     states.forEach((state, slot) => {
       writer.writeSlot(slot, state);
@@ -216,6 +225,7 @@ export function startInputLoop(options: InputLoopOptions): () => void {
 
   return () => {
     cancelAnimationFrame(frame);
+    mouseMotion?.stop();
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
     window.removeEventListener("blur", onBlur);

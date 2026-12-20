@@ -122,6 +122,10 @@ function ControlsLegend() {
         cannot send that combination (many cannot send 3-4 keys at once, often with the arrow keys) - pick other keys
         for it, or use a gamepad.
       </p>
+      <p class="voland-controls-hint" data-testid="controls-motion-hint">
+        Motion: hold the right mouse button on the game and move the mouse to tilt the controller (motion aiming,
+        if the game has it on); Shake shakes it.
+      </p>
       <div class="voland-bindings" role="table">
         <div class="voland-bindings-head" role="row">
           <span role="columnheader">Switch</span>

@@ -15,7 +15,8 @@
  *   +0   u32  sequence   seqlock counter; odd = write in progress
  *   +4   u32  buttons    INPUT_BUTTON_* bits below
  *   +8   i16  axes[8]    INPUT_AXIS_* indices; sticks in
- *                        [-INPUT_AXIS_MAX, INPUT_AXIS_MAX], +Y = up
+ *                        [-INPUT_AXIS_MAX, INPUT_AXIS_MAX], +Y = up;
+ *                        4-6 the gyro (INPUT_AXIS_GYRO_*)
  *   +24  u32  flags      INPUT_FLAG_* fields below
  *   +28  u32  reserved   written 0
  *
@@ -92,8 +93,20 @@ typedef enum Input_Axis {
   INPUT_AXIS_LEFT_Y = 1,
   INPUT_AXIS_RIGHT_X = 2,
   INPUT_AXIS_RIGHT_Y = 3,
-  /* 4-7 reserved (written 0): motion arrives with its own §18 source. */
+  /* 4-6: the controller's rotation rate (its motion sensor's gyro), in
+   * the controller's frame - x to its left, y toward the player, z up out
+   * of its face (held flat) - right-handed, INPUT_GYRO_UNITS_PER_ROTATION
+   * units per rotation per second; +x tips its far end down, -z turns it
+   * right (as Breath of the Wild's motion aiming reads them). 0 = still.
+   * 7 reserved (written 0). */
+  INPUT_AXIS_GYRO_X = 4,
+  INPUT_AXIS_GYRO_Y = 5,
+  INPUT_AXIS_GYRO_Z = 6,
 } Input_Axis;
+
+/* Gyro axis scale: 4096 units = one rotation per second, so an i16 spans
+ * +-8 rotations per second (about 2900 degrees per second). */
+#define INPUT_GYRO_UNITS_PER_ROTATION 4096.0f
 
 /* HidNpadButton-compatible bits. */
 #define INPUT_BUTTON_A (1u << 0)

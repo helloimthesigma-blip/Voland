@@ -15,6 +15,13 @@ export const INPUT_REGION_SLOT_COUNT = 8;
 export const INPUT_REGION_SLOT_BYTES = 32;
 export const INPUT_AXIS_COUNT = 8;
 export const INPUT_AXIS_MAX = 32767;
+/** Axes 4-6: the controller's rotation rate, x left / y toward the
+ * player / z up out of its face (input_region.h INPUT_AXIS_GYRO_*). */
+export const INPUT_AXIS_GYRO_X = 4;
+export const INPUT_AXIS_GYRO_Y = 5;
+export const INPUT_AXIS_GYRO_Z = 6;
+/** Gyro scale: this many units = one rotation per second. */
+export const INPUT_GYRO_UNITS_PER_ROTATION = 4096;
 
 const OFFSET_SEQUENCE = 0;
 const OFFSET_BUTTONS = 4;

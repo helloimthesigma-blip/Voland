@@ -9,6 +9,7 @@
 #include "hle/kernel/handle_table.h"
 #include "hle/services/service_util.h"
 
+#include <math.h>
 #include <string.h>
 
 #define HID_LIFO_KINDS 7u
@@ -30,6 +31,8 @@
 #define HID_SHAKE_PERIOD_SAMPLES 40u      /* 5Hz at 200Hz */
 #define HID_SHAKE_ACCELERATION_G 3.0f
 #define HID_SHAKE_ANGULAR_VELOCITY 2.0f   /* rotations per second */
+#define HID_NS_PER_SECOND 1e9f
+#define HID_RADIANS_PER_ROTATION 6.28318530718f
 
 /* HidNpadSystemProperties bits. */
 #define HID_PROP_IS_POWERED_SHIFT 3u
@@ -176,16 +179,75 @@ static float shake_phase(uint64_t sampling) {
   return rise * 2.0f - 1.0f;
 }
 
-static void build_sixaxis_state(uint8_t out[HID_SIXAXIS_STATE_BYTES], uint64_t sampling, bool live, bool shaking) {
+/* The pose of a controller that never moved: lying flat. */
+static void motion_reset(Hid_Npad *npad) {
+  memset(npad->angle, 0, sizeof(npad->angle));
+  memset(npad->orientation, 0, sizeof(npad->orientation));
+  for (uint32_t i = 0; i < 3u; i++) npad->orientation[i * 3u + i] = 1.0f;
+  npad->motion_set = true;
+}
+
+/* Gram-Schmidt on the orientation's rows, so rounding over thousands of
+ * samples does not shear or scale it. */
+static void motion_orthonormalize(float m[9]) {
+  float *a = m, *b = m + 3, *c = m + 6;
+  float n = sqrtf(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+  if (n <= 0.0f) return;
+  for (uint32_t i = 0; i < 3u; i++) a[i] /= n;
+  const float d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  for (uint32_t i = 0; i < 3u; i++) b[i] -= d * a[i];
+  n = sqrtf(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+  if (n <= 0.0f) return;
+  for (uint32_t i = 0; i < 3u; i++) b[i] /= n;
+  c[0] = a[1] * b[2] - a[2] * b[1];
+  c[1] = a[2] * b[0] - a[0] * b[2];
+  c[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+/* One sample's turn: `rate` in rotations per second about the controller's
+ * own x, y, z, held for HID_SIXAXIS_DELTA_NS. The world seen from the
+ * controller turns the other way: each row v becomes v - (w x v) dt. */
+static void motion_step(Hid_Npad *npad, const float rate[3]) {
+  if (!npad->motion_set) motion_reset(npad);
+  if (rate[0] == 0.0f && rate[1] == 0.0f && rate[2] == 0.0f) return;
+  const float dt = (float)HID_SIXAXIS_DELTA_NS / HID_NS_PER_SECOND;
+  const float w[3] = {rate[0] * HID_RADIANS_PER_ROTATION * dt, rate[1] * HID_RADIANS_PER_ROTATION * dt,
+                      rate[2] * HID_RADIANS_PER_ROTATION * dt};
+  for (uint32_t i = 0; i < 3u; i++) npad->angle[i] += rate[i] * dt;
+  for (uint32_t r = 0; r < 3u; r++) {
+    float *v = npad->orientation + r * 3u;
+    const float x = v[0], y = v[1], z = v[2];
+    v[0] = x - (w[1] * z - w[2] * y);
+    v[1] = y - (w[2] * x - w[0] * z);
+    v[2] = z - (w[0] * y - w[1] * x);
+  }
+  motion_orthonormalize(npad->orientation);
+}
+
+/* The input's gyro axes in rotations per second. */
+static void input_gyro(const Input_Controller_State *input, float rate[3]) {
+  rate[0] = (float)input->axes[INPUT_AXIS_GYRO_X] / INPUT_GYRO_UNITS_PER_ROTATION;
+  rate[1] = (float)input->axes[INPUT_AXIS_GYRO_Y] / INPUT_GYRO_UNITS_PER_ROTATION;
+  rate[2] = (float)input->axes[INPUT_AXIS_GYRO_Z] / INPUT_GYRO_UNITS_PER_ROTATION;
+}
+
+static void build_sixaxis_state(uint8_t out[HID_SIXAXIS_STATE_BYTES], uint64_t sampling, bool live, bool shaking,
+                                const Hid_Npad *npad, const float rate[3]) {
   memset(out, 0, HID_SIXAXIS_STATE_BYTES);
   wr64(out, HID_SIXAXIS_DELTA_NS);
   wr64(out + 0x08, sampling);
   if (!live) return;
   const float swing = shaking ? shake_phase(sampling) : 0.0f;
-  wrf(out + HID_SIXAXIS_ACCELERATION, swing * HID_SHAKE_ACCELERATION_G);        /* x */
-  wrf(out + HID_SIXAXIS_ACCELERATION + 8u, -1.0f);                              /* z: gravity */
-  wrf(out + HID_SIXAXIS_ANGULAR_VELOCITY + 8u, swing * HID_SHAKE_ANGULAR_VELOCITY); /* about z */
-  for (uint32_t i = 0; i < 3u; i++) wrf(out + HID_SIXAXIS_DIRECTION + (i * 3u + i) * 4u, 1.0f);
+  /* Gravity (world -z) in the controller's frame: minus the world z row. */
+  const float *up = npad->orientation + 6;
+  wrf(out + HID_SIXAXIS_ACCELERATION, -up[0] + swing * HID_SHAKE_ACCELERATION_G);
+  wrf(out + HID_SIXAXIS_ACCELERATION + 4u, -up[1]);
+  wrf(out + HID_SIXAXIS_ACCELERATION + 8u, -up[2]);
+  wrf(out + HID_SIXAXIS_ANGULAR_VELOCITY, rate[0]);
+  wrf(out + HID_SIXAXIS_ANGULAR_VELOCITY + 4u, rate[1]);
+  wrf(out + HID_SIXAXIS_ANGULAR_VELOCITY + 8u, rate[2] + swing * HID_SHAKE_ANGULAR_VELOCITY);
+  for (uint32_t i = 0; i < 3u; i++) wrf(out + HID_SIXAXIS_ANGLE + i * 4u, npad->angle[i]);
+  for (uint32_t i = 0; i < 9u; i++) wrf(out + HID_SIXAXIS_DIRECTION + i * 4u, npad->orientation[i]);
   wr32(out + HID_SIXAXIS_ATTRIBUTES, HID_SIXAXIS_ATTR_IS_CONNECTED);
 }
 
@@ -232,13 +294,16 @@ static void push_sample(HLE_Context *c, Hid_State *s, uint32_t index, const Inpu
   }
   /* The six-axis LIFOs, in step with the button LIFOs. */
   const bool shaking = input && (input->buttons & INPUT_BUTTON_SHAKE) != 0u;
-  npad->shaking = shaking;
+  float rate[3] = {0.0f, 0.0f, 0.0f};
+  if (input) input_gyro(input, rate);
+  motion_step(npad, rate);
+  npad->shaking = shaking || rate[0] != 0.0f || rate[1] != 0.0f || rate[2] != 0.0f;
   for (uint32_t k = 0; k < HID_SIXAXIS_KINDS; k++) {
     const bool live = input && npad->style != 0 && npad->style == k_sixaxis_styles[k];
     uint8_t storage[HID_SIXAXIS_STORAGE_BYTES];
     memset(storage, 0, sizeof(storage));
     wr64(storage, s->sampling_number);
-    build_sixaxis_state(storage + HID_LIFO_STATE_OFFSET, s->sampling_number, live, shaking);
+    build_sixaxis_state(storage + HID_LIFO_STATE_OFFSET, s->sampling_number, live, shaking, npad, rate);
     const uint64_t lifo = base + HID_SIXAXIS_LIFO_OFFSET + (uint64_t)k * HID_SIXAXIS_LIFO_BYTES;
     write_storage(c, lifo + HID_LIFO_STORAGE_OFFSET + (uint64_t)tail * HID_SIXAXIS_STORAGE_BYTES, storage,
                   sizeof(storage), s->sampling_number);
