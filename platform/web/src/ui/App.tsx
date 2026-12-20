@@ -21,6 +21,7 @@ import AmiiboPanel, { type AmiiboReader } from "./AmiiboPanel";
 import TextInputDialog from "./TextInputDialog";
 import LoadPanel from "./LoadPanel";
 import DockedSetting from "./DockedSetting";
+import LanguageSetting from "./LanguageSetting";
 import FrameSkipSetting from "./FrameSkipSetting";
 import ThreadsSetting from "./ThreadsSetting";
 import AutoStateSetting from "./AutoStateSetting";
@@ -40,6 +41,7 @@ interface AppProps {
   readonly setPaused:    (paused: boolean) => void;
   readonly setFrameSkip: (frames: number) => void;
   readonly setDocked: (docked: boolean) => void;
+  readonly setLanguage: (language: number) => void;
   readonly amiibo: AmiiboReader;
   readonly setHostCores: (cores: number) => void;
   readonly respondText:  (text: string, accepted: boolean) => void;
@@ -136,6 +138,7 @@ function App(props: AppProps) {
               <section class="voland-panel">
                 <FrameSkipSetting setFrameSkip={props.setFrameSkip} />
                 <DockedSetting setDocked={props.setDocked} />
+                <LanguageSetting setLanguage={props.setLanguage} />
                 <ThreadsSetting setHostCores={props.setHostCores} />
                 <AutoStateSetting />
                 <RumbleSetting />

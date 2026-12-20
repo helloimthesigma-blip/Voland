@@ -37,6 +37,7 @@ import { setAudioMuted, startAudioOutput } from "./audio/audio-output";
 import { startInputLoop } from "./input/input-loop";
 import { getBindings } from "./input/bindings-store";
 import { rumbleEnabled } from "./input/rumble-setting";
+import { effectiveLanguage, storedLanguageChoice } from "./console-language";
 import { appendLogLine, setStatus } from "./log";
 import { createWirelessLink } from "./net/wireless.ts";
 import type { WirelessLink } from "./net/wireless.ts";
@@ -186,6 +187,7 @@ interface BootResult {
   readonly systemFiles:  SystemFilesApi;
   readonly setFrameSkip: (frames: number) => void;
   readonly setDocked: (docked: boolean) => void;
+  readonly setLanguage: (language: number) => void;
   readonly amiibo:       AmiiboReader;
   readonly setHostCores: (cores: number) => void;
   readonly setPaused:    (paused: boolean) => void;
@@ -579,6 +581,8 @@ async function boot(): Promise<BootResult | null> {
   });
 
   cpuWorker.postMessage({ type: "init", memory } satisfies MainToCPUMessage);
+  /* The console language before any game can load (LanguageSetting changes it later). */
+  cpuWorker.postMessage({ type: "set-language", language: effectiveLanguage(storedLanguageChoice(), navigator.language) } satisfies MainToCPUMessage);
   appendLogLine("debug", "cpu worker posted init message; awaiting layout handshake");
 
   await Promise.race([Promise.all([cpuReady, gpuReady]), timeout]);
@@ -721,6 +725,10 @@ async function boot(): Promise<BootResult | null> {
     cpuWorker.postMessage({ type: "set-docked", docked } satisfies MainToCPUMessage);
   }
 
+  function setLanguage(language: number): void {
+    cpuWorker.postMessage({ type: "set-language", language } satisfies MainToCPUMessage);
+  }
+
   /** amiibo (AmiiboPanel): a figure's tag dump on the virtual reader, or off it. */
   const amiibo: AmiiboReader = {
     tap(name: string, dump: ArrayBuffer): void {
@@ -779,6 +787,7 @@ async function boot(): Promise<BootResult | null> {
     setPaused,
     setFrameSkip,
     setDocked,
+    setLanguage,
     amiibo,
     setHostCores,
     respondText,

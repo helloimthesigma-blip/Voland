@@ -84,6 +84,8 @@ export type MainToCPUMessage =
   | { readonly type: "set-frame-skip"; readonly frames: number }
   /* Docked or handheld, a user setting: the operation mode titles see. */
   | { readonly type: "set-docked"; readonly docked: boolean }
+  /* The console's language (core set.h SetLanguage), a user setting: what titles read as they start. */
+  | { readonly type: "set-language"; readonly language: number }
   /* amiibo: a figure's tag dump goes on the virtual NFC reader (once, on
    * the player's tap; the core reads only its plain UID and figure id),
    * or comes off it. */

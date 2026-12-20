@@ -56,6 +56,7 @@ export interface SwitchCoreExports {
   readonly _emulator_set_console_id_ffi:   (consoleId: bigint) => void;
   readonly _emulator_set_frame_skip_ffi:   (frames: number) => void;
   readonly _emulator_set_docked_ffi:       (docked: number) => void;
+  readonly _emulator_set_language_ffi:     (language: number) => void;
   /* amiibo (nfp.h): a tag dump at `dump` goes on the virtual reader, registered under the NUL-terminated
    * UTF-8 `nickname` (0: "amiibo"), with its stored area record (0: none); 1: it holds a figure id.
    * remove takes it off. */

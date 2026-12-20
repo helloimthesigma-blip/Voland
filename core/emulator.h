@@ -400,6 +400,12 @@ void emulator_set_frame_skip(Emulator *emulator, uint32_t n);
 #define EMULATOR_DOCK_DOCKED 2u
 void emulator_set_docked(Emulator *emulator, bool docked);
 
+/* The console's language (set.h SET_LANGUAGE_*; default American
+ * English): what set reports, the region that follows it, and what
+ * GetDesiredLanguage offers a title that has it (else English). Titles
+ * read it as they start. VOLAND_LANGUAGE=<code> (tests) wins. */
+void emulator_set_language(Emulator *emulator, uint32_t language);
+
 /* GPU mode (§13): draws, clears, copies and presents of GPU-rendered
  * frames stream to the GPU worker's WebGPU renderer through the layout's
  * gpu_ring region (gpu/gpu_stream.h) instead of being rasterised here.

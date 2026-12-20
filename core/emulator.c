@@ -598,6 +598,8 @@ Error emulator_create_with_backend(Emulator* out, const CPU_Backend* backend) {
   out->hle.scheduler = &out->scheduler;
   out->hle.events = &out->events;
   out->rtc = TIME_DEFAULT_RTC;
+  out->hle.language = SET_LANGUAGE_EN_US;
+  emulator_set_language(out, SET_LANGUAGE_EN_US); /* VOLAND_LANGUAGE may override */
   audio_ring_reset();
   out->content_node = RAMFS_NO_NODE;
   snprintf(out->program_path, sizeof(out->program_path), "%s", EMULATOR_DEFAULT_NRO_PATH);
@@ -844,6 +846,7 @@ static void find_addons(Emulator* emulator, uint64_t program_id) {
 /* Tables of a control NCA's RomFS (control.nacp and a dozen icons). */
 #define CONTROL_ROMFS_ARENA_BYTES ((size_t)256 * 1024)
 #define CONTROL_NACP_PATH "/control.nacp"
+#define EMULATOR_NACP_SUPPORTED_LANGUAGES 0x302Cu /* u32 SupportedLanguageFlag */
 #define CONTROL_ICON_PREFIX "icon_"
 #define CONTROL_ICON_PREFERRED "/icon_AmericanEnglish.dat"
 
@@ -919,7 +922,10 @@ static void find_control(Emulator* emulator, uint64_t program_id) {
                (unsigned)emulator->control_icon_size);
     if (id != program_id) break;
   }
+  emulator->hle.supported_languages = 0;
   if (emulator->has_control) {
+    memcpy(&emulator->hle.supported_languages, emulator->control_nacp + EMULATOR_NACP_SUPPORTED_LANGUAGES,
+           sizeof(emulator->hle.supported_languages));
     ns_set_loaded_title(&emulator->ns, program_id, emulator->control_nacp,
                         emulator->control_icon_size ? emulator->control_icon : NULL, emulator->control_icon_size);
   } else {
@@ -2259,6 +2265,15 @@ static void apply_dock_request(Emulator* emulator) {
   if (emulator->am.mode_read) return;
   const uint32_t request = __atomic_exchange_n(&emulator->dock_request, EMULATOR_DOCK_NONE, __ATOMIC_ACQUIRE);
   if (request != EMULATOR_DOCK_NONE) emulator->hle.docked = request == EMULATOR_DOCK_DOCKED;
+}
+
+void emulator_set_language(Emulator* emulator, uint32_t language) {
+  if (!emulator) return;
+  const char* override = getenv("VOLAND_LANGUAGE"); /* tests: a code such as "ja", wins over the user's */
+  const int32_t from_env = override ? set_language_of_code(override) : -1;
+  if (from_env >= 0) language = (uint32_t)from_env;
+  if (language >= SET_LANGUAGE_COUNT) return;
+  __atomic_store_n(&emulator->hle.language, language, __ATOMIC_RELEASE);
 }
 
 void emulator_set_frame_skip(Emulator* emulator, uint32_t n) {

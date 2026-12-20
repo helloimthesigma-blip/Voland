@@ -920,6 +920,29 @@ static void test_set_apm_am(void) {
 
   /* GetSaveDataSize: a non-zero capacity and journal (titles check it). */
   const uint32_t app = object(proxy, 20, NULL, 0);
+
+  /* The console language: set's code and region follow it; a title gets
+   * it from GetDesiredLanguage when its control.nacp lists it, else
+   * English, else its first language. */
+  const uint64_t code_ja = set_language_code(0), code_en = set_language_code(SET_LANGUAGE_EN_US);
+  CHECK(memcmp(&code_ja, "ja", 2) == 0 && set_language_of_code("PT-br") == 17 && set_language_of_code("xx") == -1);
+  CHECK(test_le64(call(app, 21, NULL, 0, NULL).data) == code_en); /* the default */
+  emulator_set_language(&g_emu, (uint32_t)set_language_of_code("ja"));
+  const uint32_t set_user = service("set");
+  CHECK(test_le64(call(set_user, 0, NULL, 0, NULL).data) == code_ja);
+  CHECK(test_le64(call(app, 21, NULL, 0, NULL).data) == code_ja); /* nacp flags unknown: anything goes */
+  CHECK(test_le32(call(set_user, 4, NULL, 0, NULL).data) == SET_REGION_JAPAN);
+  g_emu.hle.supported_languages = (1u << 0) | (1u << 3); /* American English, French */
+  CHECK(test_le64(call(app, 21, NULL, 0, NULL).data) == code_en);
+  emulator_set_language(&g_emu, (uint32_t)set_language_of_code("fr"));
+  CHECK(test_le64(call(app, 21, NULL, 0, NULL).data) == set_language_code(2));
+  CHECK(test_le32(call(set_user, 4, NULL, 0, NULL).data) == SET_REGION_EUROPE);
+  g_emu.hle.supported_languages = 1u << 2; /* Japanese only */
+  CHECK(test_le64(call(app, 21, NULL, 0, NULL).data) == code_ja);
+  emulator_set_language(&g_emu, 99u); /* out of range: ignored */
+  CHECK(g_emu.hle.language == 2u);
+  g_emu.hle.supported_languages = 0;
+  emulator_set_language(&g_emu, SET_LANGUAGE_EN_US);
   uint8_t save_args[24];
   memset(save_args, 0, sizeof(save_args));
   save_args[0] = 1; /* account save */

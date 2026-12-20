@@ -415,6 +415,8 @@ let paused = false;
 let frameSkip = 0;
 /** Docked or handheld (set-docked); applied to every core load. */
 let docked = false;
+/** The console's language (set-language, a SetLanguage); applied to every core load. */
+let consoleLanguage = 1; /* American English until the page says */
 /** Seconds the console clock runs from the host's (set-clock-offset, ?date=). */
 let clockOffsetSeconds = 0;
 /** The renderer the main thread chose (set-gpu-mode); applied to every core load. */
@@ -1431,6 +1433,7 @@ function loadGame(file: File): CPUToMainMessage {
   loadingCore._emulator_set_console_id_ffi(CONSOLE_ID);
   loadingCore._emulator_set_frame_skip_ffi(frameSkip);
   loadingCore._emulator_set_docked_ffi(docked ? 1 : 0);
+  loadingCore._emulator_set_language_ffi(consoleLanguage);
   loadingCore._emulator_set_gpu_mode_ffi(gpuMode ? 1 : 0);
   loadingCore._emulator_set_gpu_compression_ffi(gpuCompression);
   applyGpuAsync(loadingCore);
@@ -1761,6 +1764,12 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   if (msg.type === "set-clock-offset") {
     clockOffsetSeconds = msg.seconds;
     log("info", `console clock ${msg.seconds >= 0 ? "+" : ""}${msg.seconds} s from the host's (from the next load)`);
+    return;
+  }
+
+  if (msg.type === "set-language") {
+    consoleLanguage = msg.language;
+    core?._emulator_set_language_ffi(consoleLanguage);
     return;
   }
 

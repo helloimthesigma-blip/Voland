@@ -104,7 +104,22 @@ static HLE_ServiceResult cmd_get_focus_state(HLE_Context *c, Service_Object *sel
 AM_VALUE_COMMAND(cmd_get_aruid, ipc_response_push_u64, AM_APPLET_RESOURCE_USER_ID)
 AM_VALUE_COMMAND(cmd_get_settings_platform_region, ipc_response_push_u32, 1u) /* Global */
 AM_VALUE_COMMAND(cmd_get_previous_program_index, ipc_response_push_u32, UINT32_MAX) /* -1: none */
-AM_VALUE_COMMAND(cmd_get_desired_language, ipc_response_push_u64, set_language_code(SET_LANGUAGE_EN_US))
+/* GetDesiredLanguage: the console's language if the title has it, else
+ * its fallback (set_desired_language). */
+static HLE_ServiceResult cmd_get_desired_language(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                  IPC_Response *res) {
+  (void)self;
+  (void)req;
+  const uint32_t language = set_desired_language(c->language, c->supported_languages);
+  const uint64_t code = set_language_code(language);
+  char text[sizeof(code) + 1u];
+  memcpy(text, &code, sizeof(code));
+  text[sizeof(code)] = 0;
+  log_info("[am] GetDesiredLanguage: %s (console language %u, the title's languages 0x%04x)", text, c->language,
+           c->supported_languages);
+  (void)ipc_response_push_u64(res, code);
+  return HLE_RESULT_SUCCESS;
+}
 AM_VALUE_COMMAND(cmd_get_this_applet_kind, ipc_response_push_u64, 0) /* application */
 
 static HLE_ServiceResult cmd_get_default_display_resolution(HLE_Context *c, Service_Object *self,

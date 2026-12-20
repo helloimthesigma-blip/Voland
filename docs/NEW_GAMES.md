@@ -78,6 +78,9 @@ titles).
 - **Offline services answer "signed out"** (`prepo`, `friend`, `bcat`,
   `caps`, `pctl`, `nifm`). Online features stay empty by design
   (§1.6, §20).
+- **Language**: Settings > Console language (Auto = the browser's). The log
+  says `[am] GetDesiredLanguage: fr (...)`. Some games (Super Mario Odyssey)
+  keep the language their save was made in: try a new save.
 - **amiibo** (`nfp`): one virtual reader with nothing on it until the
   player puts a figure's dump on it (Controls tab; DESIGN.md §21). The log
   says `[nfp] amiibo on the reader` and, when a game writes to it,

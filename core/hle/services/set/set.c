@@ -1,5 +1,7 @@
 #include "hle/services/set/set.h"
 
+#include <ctype.h>
+
 #include "hle/services/service_util.h"
 
 #define SET_FIRMWARE_VERSION_BYTES 0x100u
@@ -22,12 +24,56 @@ uint64_t set_language_code(uint32_t language) {
   return code;
 }
 
+int32_t set_language_of_code(const char *code) {
+  if (!code) return -1;
+  for (uint32_t i = 0; i < SET_LANGUAGE_COUNT; i++) {
+    const char *known = k_language_codes[i];
+    uint32_t at = 0;
+    while (known[at] && code[at] && tolower((unsigned char)known[at]) == tolower((unsigned char)code[at])) at++;
+    if (!known[at] && !code[at]) return (int32_t)i;
+  }
+  return -1;
+}
+
+/* Each SetLanguage's bit in control.nacp's SupportedLanguageFlag (the
+ * NACP title-language order: American English, British English,
+ * Japanese, French, German, Latin American Spanish, Spanish, Italian,
+ * Dutch, Canadian French, Portuguese, Russian, Korean, Traditional
+ * Chinese, Simplified Chinese, Brazilian Portuguese). */
+static const uint8_t k_nacp_bit[SET_LANGUAGE_COUNT] = {2, 0, 3, 4, 7, 6, 14, 12, 8, 10, 11, 13, 1, 9, 5, 14, 13, 15};
+static const uint8_t k_region[SET_LANGUAGE_COUNT] = {
+    SET_REGION_JAPAN,  SET_REGION_USA,    SET_REGION_EUROPE, SET_REGION_EUROPE, SET_REGION_EUROPE,
+    SET_REGION_EUROPE, SET_REGION_CHINA,  SET_REGION_HONG_KONG_TAIWAN_KOREA,    SET_REGION_EUROPE,
+    SET_REGION_EUROPE, SET_REGION_EUROPE, SET_REGION_HONG_KONG_TAIWAN_KOREA,    SET_REGION_EUROPE,
+    SET_REGION_USA,    SET_REGION_USA,    SET_REGION_CHINA,  SET_REGION_HONG_KONG_TAIWAN_KOREA, SET_REGION_USA};
+#define SET_NACP_LANGUAGE_BITS 16u
+
+uint32_t set_region_of_language(uint32_t language) {
+  return language < SET_LANGUAGE_COUNT ? k_region[language] : SET_REGION_USA;
+}
+
+static bool nacp_supports(uint32_t flags, uint32_t language) {
+  return language < SET_LANGUAGE_COUNT && (flags >> k_nacp_bit[language]) & 1u;
+}
+
+uint32_t set_desired_language(uint32_t system, uint32_t nacp_flags) {
+  if (system >= SET_LANGUAGE_COUNT) system = SET_LANGUAGE_EN_US;
+  if (!nacp_flags || nacp_supports(nacp_flags, system)) return system;
+  if (nacp_supports(nacp_flags, SET_LANGUAGE_EN_US)) return SET_LANGUAGE_EN_US;
+  if (nacp_supports(nacp_flags, SET_LANGUAGE_EN_GB)) return SET_LANGUAGE_EN_GB;
+  for (uint32_t bit = 0; bit < SET_NACP_LANGUAGE_BITS; bit++) {
+    if (!((nacp_flags >> bit) & 1u)) continue;
+    for (uint32_t language = 0; language < SET_LANGUAGE_COUNT; language++)
+      if (k_nacp_bit[language] == bit) return language;
+  }
+  return system;
+}
+
 static HLE_ServiceResult cmd_get_language_code(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                                IPC_Response *res) {
-  (void)c;
   (void)self;
   (void)req;
-  (void)ipc_response_push_u64(res, set_language_code(SET_LANGUAGE_EN_US));
+  (void)ipc_response_push_u64(res, set_language_code(c->language));
   return HLE_RESULT_SUCCESS;
 }
 
@@ -91,10 +137,9 @@ static HLE_ServiceResult cmd_language_count2(HLE_Context *c, Service_Object *sel
 
 static HLE_ServiceResult cmd_get_region_code(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                              IPC_Response *res) {
-  (void)c;
   (void)self;
   (void)req;
-  (void)ipc_response_push_u32(res, SET_REGION_USA);
+  (void)ipc_response_push_u32(res, set_region_of_language(c->language));
   return HLE_RESULT_SUCCESS;
 }
 

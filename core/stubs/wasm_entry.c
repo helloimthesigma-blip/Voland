@@ -83,6 +83,7 @@ EXPORT void emulator_set_utc_offset_ffi(int32_t seconds_east);
 EXPORT void emulator_set_console_id_ffi(uint64_t console_id);
 EXPORT void emulator_set_frame_skip_ffi(uint32_t frames);
 EXPORT void emulator_set_docked_ffi(int docked);
+EXPORT void emulator_set_language_ffi(int language);
 EXPORT int emulator_amiibo_tap_ffi(uint64_t dump, uint64_t size, uint64_t nickname, uint64_t area);
 EXPORT uint32_t emulator_amiibo_area_ffi(uint64_t out);
 EXPORT void emulator_amiibo_remove_ffi(void);
@@ -627,6 +628,12 @@ EXPORT void emulator_set_console_id_ffi(uint64_t console_id)
 EXPORT void emulator_set_utc_offset_ffi(int32_t seconds_east)
 {
   if (g_initialised) emulator_set_utc_offset(&g_emulator, seconds_east);
+}
+
+/* The console's language (a user setting; emulator_set_language). */
+EXPORT void emulator_set_language_ffi(int language)
+{
+  if (g_initialised && language >= 0) emulator_set_language(&g_emulator, (uint32_t)language);
 }
 
 /* Docked or handheld (a user setting; emulator_set_docked). */
