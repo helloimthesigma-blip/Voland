@@ -148,8 +148,8 @@ static void test_nfp(void) {
   memcpy(dump + 4, uid + 3, 4);
   const uint8_t id[NFP_ID_BYTES] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x02};
   memcpy(dump + NFP_DUMP_ID, id, sizeof(id));
-  CHECK(!emulator_amiibo_tap(&g_emu, dump, NFP_DUMP_MIN_BYTES - 1u, NULL));
-  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump), "Fox McCloud of Corneria"));
+  CHECK(!emulator_amiibo_tap(&g_emu, dump, NFP_DUMP_MIN_BYTES - 1u, NULL, NULL));
+  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump), "Fox McCloud of Corneria", NULL));
   CHECK(!g_emu.nfp.activate->signaled); /* not before the run loop's update */
   nfp_update(&g_emu.nfp, &g_emu.hle);
   CHECK(g_emu.nfp.activate->signaled);
@@ -213,6 +213,19 @@ static void test_nfp(void) {
   CHECK(call(user, 15, &device, sizeof(device), &out).result == 0);
   CHECK((rd32(NFP_OUT + 4u) & 0xffffu) == 2u); /* written twice: created, flushed */
   CHECK(rd32(NFP_OUT + 8u) == NFP_AREA_BYTES);
+  /* The host's record of it follows at the next update. */
+  uint8_t record[NFP_AREA_RECORD_BYTES];
+  CHECK(emulator_amiibo_area(&g_emu, record) == 0); /* not exported yet */
+  nfp_update(&g_emu.nfp, &g_emu.hle);
+  const uint32_t seq = emulator_amiibo_area(&g_emu, record);
+  CHECK(seq != 0 && (seq & 1u) == 0);
+  CHECK(memcmp(record, NFP_AREA_RECORD_MAGIC, 4) == 0 && record[4] == NFP_AREA_RECORD_VERSION);
+  CHECK(memcmp(record + NFP_AREA_RECORD_UID, uid, sizeof(uid)) == 0);
+  CHECK(test_le32(record + NFP_AREA_RECORD_ACCESS_ID) == NFP_TEST_ACCESS_ID);
+  CHECK(record[NFP_AREA_RECORD_COUNTER] == 2u && record[NFP_AREA_RECORD_COUNTER + 1u] == 0u);
+  CHECK(strcmp((const char *)record + NFP_AREA_RECORD_DATA, second) == 0);
+  nfp_update(&g_emu.nfp, &g_emu.hle);
+  CHECK(emulator_amiibo_area(&g_emu, record) == seq); /* no new write, same record */
   /* Taken off: the title hears of it; the area stays with that figure. */
   emulator_amiibo_remove(&g_emu);
   CHECK(!g_emu.nfp.deactivate->signaled);
@@ -221,7 +234,7 @@ static void test_nfp(void) {
   CHECK(test_le32(call(user, 20, &device, sizeof(device), NULL).data) == NFP_DEVICE_TAG_REMOVED);
   (void)call_ex(user, 16, &device, sizeof(device), &out, NFP_RESULT_WRONG_DEVICE_STATE);
   g_emu.nfp.activate->signaled = false;
-  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump), NULL));
+  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump), NULL, NULL));
   nfp_update(&g_emu.nfp, &g_emu.hle);
   CHECK(g_emu.nfp.activate->signaled); /* still searching: found again */
   CHECK(call(user, 5, mount, sizeof(mount), NULL).result == 0);
@@ -230,6 +243,36 @@ static void test_nfp(void) {
   (void)call(user, 8, &device, sizeof(device), &out);
   CHECK_OK(vmm_read_block(g_emu.vmm, NFP_OUT, area, sizeof(area)));
   CHECK(strcmp(area, second) == 0);
+  /* A tap with a stored record: a newer one (higher write counter) becomes
+   * the figure's area, an older one or another figure's does not. */
+  uint8_t stored[NFP_AREA_RECORD_BYTES];
+  memcpy(stored, record, sizeof(stored));
+  const char third[] = "hearts:30";
+  memset(stored + NFP_AREA_RECORD_DATA, 0, NFP_AREA_BYTES);
+  memcpy(stored + NFP_AREA_RECORD_DATA, third, sizeof(third));
+  stored[NFP_AREA_RECORD_COUNTER] = 1u; /* older */
+  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump), NULL, stored));
+  nfp_update(&g_emu.nfp, &g_emu.hle);
+  out = nfp_out(NFP_AREA_BYTES);
+  (void)call(user, 8, &device, sizeof(device), &out);
+  CHECK_OK(vmm_read_block(g_emu.vmm, NFP_OUT, area, sizeof(area)));
+  CHECK(strcmp(area, second) == 0);
+  stored[NFP_AREA_RECORD_COUNTER] = 9u; /* newer, but another figure's */
+  stored[NFP_AREA_RECORD_UID] ^= 1u;
+  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump), NULL, stored));
+  nfp_update(&g_emu.nfp, &g_emu.hle);
+  (void)call(user, 8, &device, sizeof(device), &out);
+  CHECK_OK(vmm_read_block(g_emu.vmm, NFP_OUT, area, sizeof(area)));
+  CHECK(strcmp(area, second) == 0);
+  stored[NFP_AREA_RECORD_UID] ^= 1u; /* this figure's, newer */
+  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump), NULL, stored));
+  nfp_update(&g_emu.nfp, &g_emu.hle);
+  (void)call(user, 8, &device, sizeof(device), &out);
+  CHECK_OK(vmm_read_block(g_emu.vmm, NFP_OUT, area, sizeof(area)));
+  CHECK(strcmp(area, third) == 0);
+  out = nfp_out(0x40);
+  CHECK(call(user, 15, &device, sizeof(device), &out).result == 0);
+  CHECK((rd32(NFP_OUT + 4u) & 0xffffu) == 9u);
   CHECK(call(user, 4, &device, sizeof(device), NULL).result == 0);
   CHECK(call(user, 1, NULL, 0, NULL).result == 0);
   emulator_amiibo_remove(&g_emu);

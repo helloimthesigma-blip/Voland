@@ -7,9 +7,11 @@
  * bytes: the 7-byte UID (bytes 0-2 and 4-7) and the 8-byte figure id
  * (0x54-0x5b: character, variant, figure type, model number, series), which
  * are all GetTagInfo and GetModelInfo report. The game's own data on the
- * figure (the application area) is kept by Voland in plain form, per UID,
- * for this session; a figure without one asks the game to create it,
- * like a new amiibo. The owner's registration lives in the tag's
+ * figure (the application area) is kept by Voland in plain form, per UID;
+ * a figure without one asks the game to create it, like a new amiibo. To
+ * outlive the session the host stores each written area as an
+ * NFP_AREA_RECORD (nfp_area_record, after every Create/Recreate/Flush)
+ * and hands it back with the figure's next tap. The owner's registration lives in the tag's
  * encrypted part, which Voland does not read: every figure reports as
  * registered to the console's user (their Mii, nfp_set_owner) under the
  * nickname the host gives with the tap (the dump's file name, say),
@@ -86,6 +88,19 @@ typedef struct Nfp_Tag {
   char nickname[NFP_NICKNAME_BYTES];
 } Nfp_Tag;
 
+/* An application area as the host stores it (little-endian):
+ *   +0 "VNFA"  +4 u8 version  +5 uid[7]  +12 u32 access id
+ *   +16 u16 write counter  +18 u16 year  +20 u8 month  +21 u8 day
+ *   +32 data[NFP_AREA_BYTES]   (the rest 0) */
+#define NFP_AREA_RECORD_BYTES 0x100u
+#define NFP_AREA_RECORD_MAGIC "VNFA"
+#define NFP_AREA_RECORD_VERSION 1u
+#define NFP_AREA_RECORD_UID 5u
+#define NFP_AREA_RECORD_ACCESS_ID 12u
+#define NFP_AREA_RECORD_COUNTER 16u
+#define NFP_AREA_RECORD_DATE 18u
+#define NFP_AREA_RECORD_DATA 32u
+
 typedef struct Nfp_Area {
   bool used;
   uint8_t uid[NFP_UID_BYTES];
@@ -115,6 +130,13 @@ typedef struct Nfp_State {
   Nfp_Area areas[NFP_TAGS_HELD];
   uint32_t request; /* NFP_REQUEST_*, from the host */
   Nfp_Tag pending;
+  bool pending_has_area; /* the tap brought a stored area (pending_area) */
+  uint8_t pending_area[NFP_AREA_RECORD_BYTES];
+  uint32_t written_area;   /* the slot the title last wrote (Create/Recreate/Flush) */
+  uint32_t area_writes;    /* +1 per such write (the title's threads) */
+  uint32_t exported_writes; /* area_writes when the record below was made */
+  uint32_t record_seq;     /* seqlock over record: odd while nfp_update writes it */
+  uint8_t record[NFP_AREA_RECORD_BYTES];
   uint16_t year; /* today, for the figure's write dates (nfp_set_date) */
   uint8_t month, day;
   uint8_t owner[NFP_MII_BYTES]; /* the registered owner's Mii (nfp_set_owner) */
@@ -129,16 +151,22 @@ Error nfp_register(Nfp_State *state, SM_Registry *registry);
 /* Any thread: a figure goes on the reader (false when `dump` is too short
  * to hold a UID and a figure id), or comes off it. The next nfp_update
  * tells the title. `nickname` (UTF-8; NULL or empty = "amiibo") is what
- * RegisterInfo reports, cut to NFP_NICKNAME_CHARS characters. */
-bool nfp_tap(Nfp_State *state, const uint8_t *dump, uint64_t size, const char *nickname);
+ * RegisterInfo reports, cut to NFP_NICKNAME_CHARS characters. `area` (NULL
+ * = none) is the figure's stored NFP_AREA_RECORD: it becomes the figure's
+ * application area unless this session already wrote a newer one. */
+bool nfp_tap(Nfp_State *state, const uint8_t *dump, uint64_t size, const char *nickname, const uint8_t *area);
+/* Any thread: the record of the area the title wrote last, into `out`.
+ * Returns its sequence number (even, > 0; it changes with every write), or
+ * 0 when nothing was written yet or nfp_update was mid-copy (ask again). */
+uint32_t nfp_area_record(const Nfp_State *state, uint8_t out[NFP_AREA_RECORD_BYTES]);
 void nfp_remove(Nfp_State *state);
 /* The Mii every figure is registered to (the console user's). */
 void nfp_set_owner(Nfp_State *state, const uint8_t mii[NFP_MII_BYTES]);
 /* The date write dates take (CommonInfo's last write). */
 void nfp_set_date(Nfp_State *state, int64_t unix_seconds);
 
-/* The run loop, between guest runs: applies the host's tap or removal and
- * signals the title's events. */
+/* The run loop, between guest runs: applies the host's tap or removal,
+ * signals the title's events and refreshes the written-area record. */
 void nfp_update(Nfp_State *state, HLE_Context *context);
 
 #endif /* SWITCH_HLE_SERVICES_NFP_NFP_H */

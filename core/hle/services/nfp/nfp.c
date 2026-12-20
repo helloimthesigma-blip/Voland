@@ -45,11 +45,28 @@ static Nfp_Area *area_of(Nfp_State *s, const uint8_t uid[NFP_UID_BYTES]) {
 
 static Nfp_Area *open_area(Nfp_State *s) { return s->open_area < NFP_TAGS_HELD ? &s->areas[s->open_area] : NULL; }
 
-static void area_written(const Nfp_State *s, Nfp_Area *a) {
+/* The title wrote `a` to the figure: the host's record follows at the
+ * next nfp_update. */
+static void area_written(Nfp_State *s, Nfp_Area *a) {
   if (a->write_counter != UINT16_MAX) a->write_counter++;
   a->year = s->year;
   a->month = s->month;
   a->day = s->day;
+  s->written_area = (uint32_t)(a - s->areas);
+  s->area_writes++;
+}
+
+/* `uid`'s slot, or a cleared one for it (a free slot, else the oldest). */
+static Nfp_Area *area_slot(Nfp_State *s, const uint8_t uid[NFP_UID_BYTES]) {
+  Nfp_Area *a = area_of(s, uid);
+  if (a) return a;
+  for (uint32_t i = 0; i < NFP_TAGS_HELD && !a; i++)
+    if (!s->areas[i].used) a = &s->areas[i];
+  if (!a) a = &s->areas[0]; /* full: the oldest slot goes */
+  memset(a, 0, sizeof(*a));
+  a->used = true;
+  memcpy(a->uid, uid, NFP_UID_BYTES);
+  return a;
 }
 
 /* ------------------------------------------------------------------ */
@@ -212,16 +229,8 @@ static uint32_t create_area(HLE_Context *c, Nfp_State *s, const IPC_Request *req
   if (result != HLE_RESULT_SUCCESS) return result;
   uint32_t access_id = 0;
   if (!error_is_ok(ipc_request_read_u32(req, 8, &access_id))) return HLE_RESULT_INVALID_SIZE;
-  Nfp_Area *a = area_of(s, s->tag.uid);
-  if (a && !replace) return NFP_RESULT_AREA_EXISTS;
-  if (!a) {
-    for (uint32_t i = 0; i < NFP_TAGS_HELD && !a; i++)
-      if (!s->areas[i].used) a = &s->areas[i];
-    if (!a) a = &s->areas[0]; /* full: the oldest slot goes */
-    memset(a, 0, sizeof(*a));
-    a->used = true;
-    memcpy(a->uid, s->tag.uid, NFP_UID_BYTES);
-  }
+  if (area_of(s, s->tag.uid) && !replace) return NFP_RESULT_AREA_EXISTS;
+  Nfp_Area *a = area_slot(s, s->tag.uid);
   const uint32_t filled = fill_area(c, req, a);
   if (filled != HLE_RESULT_SUCCESS) return filled;
   a->access_id = access_id;
@@ -433,6 +442,13 @@ void nfp_restart(Nfp_State *s) {
   memcpy(s->areas, kept.areas, sizeof(s->areas));
   s->request = kept.request;
   s->pending = kept.pending;
+  s->pending_has_area = kept.pending_has_area;
+  memcpy(s->pending_area, kept.pending_area, sizeof(s->pending_area));
+  s->written_area = kept.written_area;
+  s->area_writes = kept.area_writes;
+  s->exported_writes = kept.exported_writes;
+  s->record_seq = kept.record_seq;
+  memcpy(s->record, kept.record, sizeof(s->record));
   s->year = kept.year;
   s->month = kept.month;
   s->day = kept.day;
@@ -465,9 +481,11 @@ void nfp_set_owner(Nfp_State *s, const uint8_t mii[NFP_MII_BYTES]) {
   if (s && mii) memcpy(s->owner, mii, NFP_MII_BYTES);
 }
 
-bool nfp_tap(Nfp_State *s, const uint8_t *dump, uint64_t size, const char *nickname) {
+bool nfp_tap(Nfp_State *s, const uint8_t *dump, uint64_t size, const char *nickname, const uint8_t *area) {
   if (!s || !dump || size < NFP_DUMP_MIN_BYTES) return false;
   copy_nickname(s->pending.nickname, nickname);
+  s->pending_has_area = area != NULL;
+  if (area) memcpy(s->pending_area, area, NFP_AREA_RECORD_BYTES);
   memcpy(s->pending.uid, dump + NFP_DUMP_UID_LOW, NFP_DUMP_UID_LOW_BYTES);
   memcpy(s->pending.uid + NFP_DUMP_UID_LOW_BYTES, dump + NFP_DUMP_UID_HIGH, NFP_UID_BYTES - NFP_DUMP_UID_LOW_BYTES);
   memcpy(s->pending.id, dump + NFP_DUMP_ID, NFP_ID_BYTES);
@@ -499,7 +517,60 @@ void nfp_set_date(Nfp_State *s, int64_t unix_seconds) {
   s->day = (uint8_t)day;
 }
 
+static void put16(uint8_t *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
+static uint16_t get16(const uint8_t *p) { uint16_t v; memcpy(&v, p, sizeof(v)); return v; }
+
+/* The written area as a record, under the seqlock (nfp_area_record reads it). */
+static void export_record(Nfp_State *s) {
+  if (s->area_writes == s->exported_writes || s->written_area >= NFP_TAGS_HELD) return;
+  const Nfp_Area *a = &s->areas[s->written_area];
+  __atomic_add_fetch(&s->record_seq, 1u, __ATOMIC_ACQ_REL); /* odd: copying */
+  memset(s->record, 0, sizeof(s->record));
+  memcpy(s->record, NFP_AREA_RECORD_MAGIC, 4);
+  s->record[4] = NFP_AREA_RECORD_VERSION;
+  memcpy(s->record + NFP_AREA_RECORD_UID, a->uid, NFP_UID_BYTES);
+  memcpy(s->record + NFP_AREA_RECORD_ACCESS_ID, &a->access_id, sizeof(a->access_id));
+  put16(s->record + NFP_AREA_RECORD_COUNTER, a->write_counter);
+  put16(s->record + NFP_AREA_RECORD_DATE, a->year);
+  s->record[NFP_AREA_RECORD_DATE + 2u] = a->month;
+  s->record[NFP_AREA_RECORD_DATE + 3u] = a->day;
+  memcpy(s->record + NFP_AREA_RECORD_DATA, a->data, NFP_AREA_BYTES);
+  __atomic_add_fetch(&s->record_seq, 1u, __ATOMIC_ACQ_REL); /* even: done */
+  s->exported_writes = s->area_writes;
+}
+
+uint32_t nfp_area_record(const Nfp_State *s, uint8_t out[NFP_AREA_RECORD_BYTES]) {
+  if (!s || !out) return 0;
+  const uint32_t before = __atomic_load_n(&s->record_seq, __ATOMIC_ACQUIRE);
+  if (before == 0 || (before & 1u)) return 0;
+  memcpy(out, s->record, NFP_AREA_RECORD_BYTES);
+  __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  return __atomic_load_n(&s->record_seq, __ATOMIC_ACQUIRE) == before ? before : 0;
+}
+
+/* A stored area the tap brought: the figure's, unless this session holds a
+ * newer one (a higher write counter) or the record is not for this figure. */
+static void import_record(Nfp_State *s, const uint8_t *r) {
+  if (memcmp(r, NFP_AREA_RECORD_MAGIC, 4) != 0 || r[4] != NFP_AREA_RECORD_VERSION ||
+      memcmp(r + NFP_AREA_RECORD_UID, s->tag.uid, NFP_UID_BYTES) != 0) {
+    log_warn("[nfp] the stored application area is not this figure's: ignored");
+    return;
+  }
+  const uint16_t counter = get16(r + NFP_AREA_RECORD_COUNTER);
+  const Nfp_Area *held = area_of(s, s->tag.uid);
+  if (held && held->write_counter >= counter) return;
+  Nfp_Area *a = area_slot(s, s->tag.uid);
+  memcpy(&a->access_id, r + NFP_AREA_RECORD_ACCESS_ID, sizeof(a->access_id));
+  a->write_counter = counter;
+  a->year = get16(r + NFP_AREA_RECORD_DATE);
+  a->month = r[NFP_AREA_RECORD_DATE + 2u];
+  a->day = r[NFP_AREA_RECORD_DATE + 3u];
+  memcpy(a->data, r + NFP_AREA_RECORD_DATA, NFP_AREA_BYTES);
+  log_info("[nfp] the figure's stored application area 0x%08x is back (written %u times)", a->access_id, counter);
+}
+
 void nfp_update(Nfp_State *s, HLE_Context *c) {
+  export_record(s);
   const uint32_t request = __atomic_exchange_n(&s->request, NFP_REQUEST_NONE, __ATOMIC_ACQUIRE);
   if (request == NFP_REQUEST_NONE) return;
   const bool searching = s->device == NFP_DEVICE_SEARCHING || s->device == NFP_DEVICE_TAG_REMOVED;
@@ -512,6 +583,7 @@ void nfp_update(Nfp_State *s, HLE_Context *c) {
     }
     s->tag = s->pending;
     s->on_reader = true;
+    if (s->pending_has_area) import_record(s, s->pending_area);
     log_info("[nfp] amiibo on the reader: figure %02x%02x%02x%02x-%02x%02x%02x%02x", s->tag.id[0], s->tag.id[1], s->tag.id[2],
              s->tag.id[3], s->tag.id[4], s->tag.id[5], s->tag.id[6], s->tag.id[7]);
     if (searching || other) {

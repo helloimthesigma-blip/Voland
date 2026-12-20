@@ -31,7 +31,7 @@ import {
 } from "./savestate";
 import { pageWorkerClass } from "./page-worker";
 import { parseTextInputRequest } from "./text-input";
-import { amiiboNickname } from "./amiibo-name";
+import { AMIIBO_AREA_RECORD_BYTES, amiiboNickname, loadAmiiboArea, storeAmiiboArea, uidKeyOfDump } from "./amiibo-store";
 import { JIT_HOT_MAX_OFFSETS, hotListName, readHotList, writeHotList } from "./jit-hot-store";
 
 const self: DedicatedWorkerGlobalScope =
@@ -835,6 +835,36 @@ function listSystemFiles(): CPUToMainMessage {
 
 const SD_MIRROR_MS = 3000;
 
+/* ------------------------------------------------------------------ */
+/* amiibo application areas (workers/amiibo-store.ts): each area a game */
+/* writes to a figure is stored, and comes back with the figure's tap.  */
+/* ------------------------------------------------------------------ */
+const AMIIBO_AREA_POLL_MS = 1000;
+let amiiboAreaBuffer = 0;
+let amiiboAreaSeq = 0;
+let amiiboAreaSaving = false;
+
+async function saveAmiiboArea(): Promise<void> {
+  const c = core, memory = coreMemory;
+  if (!c || !memory || amiiboAreaSaving) return;
+  if (amiiboAreaBuffer === 0) amiiboAreaBuffer = c._malloc(AMIIBO_AREA_RECORD_BYTES);
+  if (amiiboAreaBuffer === 0) return;
+  const seq = c._emulator_amiibo_area_ffi(BigInt(amiiboAreaBuffer));
+  if (seq === 0 || seq === amiiboAreaSeq) return;
+  const record = new Uint8Array(memory.buffer, amiiboAreaBuffer, AMIIBO_AREA_RECORD_BYTES).slice();
+  amiiboAreaSaving = true;
+  try {
+    if (await storeAmiiboArea(record)) {
+      amiiboAreaSeq = seq;
+      log("info", "amiibo: the figure's game data is stored for next time");
+    } else log("warn", "amiibo: no browser storage - the figure's game data will not survive a reload");
+  } catch (e) {
+    log("warn", `amiibo: could not store the figure's game data: ${e instanceof Error ? e.message : String(e)}`);
+  } finally {
+    amiiboAreaSaving = false;
+  }
+}
+
 /** How often a running game's guest RAM use goes to the page
  * (src/memory-guard.ts remembers each game's most, to warn next time). */
 const MEMORY_REPORT_MS = 30_000;
@@ -1251,23 +1281,29 @@ async function writebackGpuSurfaces(c: SwitchCoreExports, memory: WebAssembly.Me
               `${((performance.now() - started) / 1000).toFixed(1)} s`);
 }
 
-/* amiibo-tap: the dump and its nickname (amiiboNickname) through a
- * short-lived copy in core memory (the core keeps only the UID, figure id
- * and nickname). */
-function tapAmiibo(name: string, dump: ArrayBuffer): void {
+/* amiibo-tap: the dump, its nickname (amiiboNickname) and the figure's
+ * stored application area (amiibo-store) through a short-lived copy in
+ * core memory (the core keeps only the UID, figure id, nickname, area). */
+async function tapAmiibo(name: string, dump: ArrayBuffer): Promise<void> {
+  const key = uidKeyOfDump(new Uint8Array(dump));
+  const area = key ? await loadAmiiboArea(key).catch(() => null) : null;
   const c = core, memory = coreMemory;
   if (!c || !memory) {
     log("warn", `amiibo ${name}: no game running`);
     return;
   }
   const nickname = new TextEncoder().encode(amiiboNickname(name));
-  const at = c._malloc(dump.byteLength + nickname.byteLength + 1);
+  const nameAt = dump.byteLength, areaAt = nameAt + nickname.byteLength + 1;
+  const total = areaAt + (area ? area.byteLength : 0);
+  const at = c._malloc(total);
   if (at === 0) return;
-  const bytes = new Uint8Array(memory.buffer, at, dump.byteLength + nickname.byteLength + 1);
+  const bytes = new Uint8Array(memory.buffer, at, total);
   bytes.set(new Uint8Array(dump));
-  bytes.set(nickname, dump.byteLength);
-  bytes[dump.byteLength + nickname.byteLength] = 0; /* NUL-terminated for the core */
-  const ok = c._emulator_amiibo_tap_ffi(BigInt(at), BigInt(dump.byteLength), BigInt(at + dump.byteLength)) === 1;
+  bytes.set(nickname, nameAt);
+  bytes[nameAt + nickname.byteLength] = 0; /* NUL-terminated for the core */
+  if (area) bytes.set(area, areaAt);
+  const ok = c._emulator_amiibo_tap_ffi(BigInt(at), BigInt(dump.byteLength), BigInt(at + nameAt),
+                                        area ? BigInt(at + areaAt) : 0n) === 1;
   c._free(at);
   log(ok ? "info" : "warn", ok ? `amiibo ${name} on the reader` : `amiibo ${name}: not a tag dump (${dump.byteLength} bytes)`);
 }
@@ -1473,6 +1509,7 @@ async function init(memory: WebAssembly.Memory): Promise<void> {
   baselineCommittedSaves();
   setInterval(() => void mirrorSdChanges(), SD_MIRROR_MS);
   setInterval(() => void mirrorCommittedSaves(), SAVE_COMMIT_POLL_MS);
+  setInterval(() => void saveAmiiboArea(), AMIIBO_AREA_POLL_MS);
   setInterval(reportMemoryUse, MEMORY_REPORT_MS);
   setInterval(() => void saveJitHotList(), JIT_HOT_SAVE_MS);
 
@@ -1734,7 +1771,7 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   }
 
   if (msg.type === "amiibo-tap") {
-    tapAmiibo(msg.name, msg.dump);
+    void tapAmiibo(msg.name, msg.dump);
     return;
   }
 

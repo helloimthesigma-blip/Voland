@@ -2278,13 +2278,18 @@ void emulator_set_rtc(Emulator* emulator, int64_t unix_seconds) {
   if (!emulator->program_loaded) emulator->time.rtc_at_boot = unix_seconds;
 }
 
-bool emulator_amiibo_tap(Emulator* emulator, const uint8_t* dump, uint64_t size, const char* nickname) {
+bool emulator_amiibo_tap(Emulator* emulator, const uint8_t* dump, uint64_t size, const char* nickname,
+                         const uint8_t* area) {
   if (!emulator) return false;
   if (!emulator->nfp_ready) { /* before the first process: it keeps the figure */
     nfp_init(&emulator->nfp);
     emulator->nfp_ready = true;
   }
-  return nfp_tap(&emulator->nfp, dump, size, nickname);
+  return nfp_tap(&emulator->nfp, dump, size, nickname, area);
+}
+
+uint32_t emulator_amiibo_area(const Emulator* emulator, uint8_t out[NFP_AREA_RECORD_BYTES]) {
+  return emulator && emulator->nfp_ready ? nfp_area_record(&emulator->nfp, out) : 0;
 }
 
 void emulator_amiibo_remove(Emulator* emulator) {
