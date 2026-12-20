@@ -2095,7 +2095,16 @@ static void find_blocks(Tr *t) {
         t->leader[targets[i]] = true;
         if (!t->reached[targets[i]] && top < SM_MAX_WORDS) work[top++] = targets[i];
       }
-      if (in->op == SM_OP_BRX) t->indirect = true;
+      if (in->op == SM_OP_BRX) {
+        t->indirect = true;
+        /* Jump tables read at draw time (wgsl_resolve_brx): their targets are the blocks. */
+        for (uint32_t k = 0; t->d->brx_known && k < t->d->brx_target_count; k++) {
+          const uint32_t to = t->d->brx_target[k];
+          if (to >= p->word_count) continue;
+          t->leader[to] = true;
+          if (!t->reached[to] && top < SM_MAX_WORDS) work[top++] = to;
+        }
+      }
       if (in->op == SM_OP_EXIT && in->pred == SM_PT) break; /* unconditional: nothing falls through */
       if (in->op == SM_OP_BRA && in->pred == SM_PT && (in->raw & 0x1fu) == 15u) break;
       pc = next;
@@ -2112,7 +2121,7 @@ static void find_blocks(Tr *t) {
  * M1 (one per bundle: 14 s). */
 #define BUNDLE_WORDS 4u
 static void find_indirect_blocks(Tr *t) {
-  if (!t->indirect) return;
+  if (!t->indirect || t->d->brx_known) return;
   for (uint32_t pc = 0; pc < t->p->word_count; pc++) {
     if (pc % BUNDLE_WORDS == 0) continue; /* scheduling words */
     if (pc % BUNDLE_WORDS == 1u) t->leader[pc] = true;
@@ -2338,6 +2347,7 @@ static void emit_block(Tr *t, uint32_t start) {
 #define SC_MAX_DEPTH 160u /* nested ifs and loops */
 #define SC_DUP_INSNS 512u /* instructions emitted again (blocks both arms of a branch reach) */
 #define SC_MEMBER_WORDS (SC_MAX_BLOCKS / 32u)
+#define SC_MAX_MSUCC (WGSL_MAX_BRX_TARGETS + 2u * WGSL_MAX_BRX) /* BRX successor lists in all */
 
 /* Where an edge leads in its region. */
 enum { SC_TO_NODE, SC_TO_EXIT, SC_TO_KILL, SC_TO_FAULT, SC_TO_CONTINUE, SC_TO_BREAK, SC_TO_NOTHING, SC_TO_NOWHERE };
@@ -2350,6 +2360,12 @@ typedef struct Sc_Block {
   uint16_t loop;    /* the innermost loop holding it, SC_NONE */
   uint16_t insns;
   bool emitted;
+  /* A BRX with known targets (Wgsl_Program_Desc brx_*): its successors are
+   * msucc[mfirst .. mfirst + mn) - each target's block, the next block if
+   * it is predicated, then SC_FAULT (a target the table did not hold). */
+  uint16_t mfirst, mn;
+  uint8_t brx;     /* its index in the descriptor's BRX lists */
+  bool mguarded;   /* predicated: the next block is the list's last but one */
 } Sc_Block;
 
 typedef struct Sc_Entry {
@@ -2368,6 +2384,8 @@ typedef struct Sc {
   uint16_t block_of[SM_MAX_WORDS];
   Sc_Block blocks[SC_MAX_BLOCKS];
   uint32_t count;
+  uint16_t msucc[SC_MAX_MSUCC];
+  uint32_t msucc_count;
   Sc_Entry entries[SC_MAX_ENTRIES];
   uint32_t entry_count;
   Sc_Loop loops[SC_MAX_LOOPS];
@@ -2396,6 +2414,14 @@ static bool sc_enabled(void) {
 }
 
 static bool sc_member(const Sc_Loop *l, uint32_t b) { return (l->member[b / 32u] >> (b % 32u)) & 1u; }
+
+/* A block's successors: succ (one or two), or a BRX's list. */
+static uint32_t sc_succ_count(const Sc_Block *k) {
+  if (k->mn) return k->mn;
+  return k->succ[1] == SC_NONE ? 1u : 2u;
+}
+
+static uint16_t sc_succ(const Sc *s, const Sc_Block *k, uint32_t i) { return k->mn ? s->msucc[k->mfirst + i] : k->succ[i]; }
 
 /* `kind` -> `target` pushed on `below`, interned: equal stacks are one id. */
 static uint16_t sc_push(Sc *s, uint16_t below, uint8_t kind, uint16_t target) {
@@ -2436,13 +2462,13 @@ static bool sc_reach(Sc *s, uint16_t b, uint16_t stack, uint32_t *top) {
 static bool sc_build(Tr *t) {
   Sc *s = t->sc;
   const Sm_Program *p = t->p;
-  s->count = s->entry_count = s->loop_count = s->back_count = 0;
+  s->count = s->entry_count = s->loop_count = s->back_count = s->msucc_count = 0;
   for (uint32_t pc = 0; pc < p->word_count; pc++) {
     s->block_of[pc] = SC_NONE;
     if (!t->leader[pc] || !t->reached[pc]) continue;
     if (s->count >= SC_MAX_BLOCKS) return sc_no(s, "more blocks than SC_MAX_BLOCKS");
     s->block_of[pc] = (uint16_t)s->count;
-    s->blocks[s->count++] = (Sc_Block){(uint16_t)pc, SC_NONE, {SC_NONE, SC_NONE}, SC_NONE, SC_NONE, 0, false};
+    s->blocks[s->count++] = (Sc_Block){(uint16_t)pc, SC_NONE, {SC_NONE, SC_NONE}, SC_NONE, SC_NONE, 0, false, 0, 0, 0, false};
   }
   const uint16_t entry = sc_block_at(t, norm_pc(1u));
   if (entry >= SC_MAX_BLOCKS) return sc_no(s, "no entry block");
@@ -2503,7 +2529,31 @@ static bool sc_build(Tr *t) {
     }
     case SM_OP_EXIT: taken = SC_EXIT; break;
     case SM_OP_KIL: taken = SC_KILL; break;
-    default: return sc_no(s, "BRX, CAL or RET"); /* BRX, CAL, RET */
+    case SM_OP_BRX: { /* its targets from the jump tables read at draw time, the flow stack as it is */
+      const Wgsl_Program_Desc *d = t->d;
+      uint32_t j = 0;
+      while (d->brx_known && j < d->brx_count && d->brx_pc[j] != k->term) j++;
+      if (!d->brx_known || j >= d->brx_count) return sc_no(s, "BRX with unknown targets");
+      if (s->msucc_count + d->brx_n[j] + 2u > SC_MAX_MSUCC) return sc_no(s, "more BRX targets than SC_MAX_MSUCC");
+      k->mfirst = (uint16_t)s->msucc_count;
+      k->brx = (uint8_t)j;
+      for (uint32_t i = 0; i < d->brx_n[j]; i++) {
+        const uint16_t to = sc_block_at(t, d->brx_target[d->brx_first[j] + i]);
+        if (to == SC_NONE) return sc_no(s, "a BRX to no block");
+        if (!sc_reach(s, to, stack, &top)) return sc_no(s, "a block reached with two flow stacks");
+        s->msucc[s->msucc_count++] = to;
+      }
+      if (!always) {
+        const uint16_t to = sc_block_at(t, norm_pc(in->next));
+        if (to == SC_NONE || !sc_reach(s, to, stack, &top)) return sc_no(s, "a branch to no block");
+        s->msucc[s->msucc_count++] = to;
+        k->mguarded = true;
+      }
+      s->msucc[s->msucc_count++] = SC_FAULT;
+      k->mn = (uint16_t)(s->msucc_count - k->mfirst);
+      continue;
+    }
+    default: return sc_no(s, "CAL or RET"); /* CAL, RET */
     }
     const uint16_t next = always ? SC_NONE : sc_block_at(t, norm_pc(in->next));
     if (taken == SC_NONE || (!always && next == SC_NONE)) return sc_no(s, "a branch to no block");
@@ -2607,17 +2657,17 @@ static bool sc_dominates(const Sc *s, uint16_t a, uint16_t b) {
 }
 
 /* Edge lists (from, to) of up to 2 * SC_IDS edges. */
-static _Thread_local uint16_t g_sc_from[2u * SC_IDS], g_sc_to[2u * SC_IDS];
+static _Thread_local uint16_t g_sc_from[2u * SC_IDS + SC_MAX_MSUCC], g_sc_to[2u * SC_IDS + SC_MAX_MSUCC];
 
 /* Natural loops: headers, bodies, nesting, exits. */
 static bool sc_loops(Tr *t) {
   Sc *s = t->sc;
   uint32_t edges = 0;
   for (uint32_t b = 0; b < s->count; b++)
-    for (uint32_t i = 0; i < 2u; i++)
-      if (s->blocks[b].stack != SC_NONE && s->blocks[b].succ[i] < SC_MAX_BLOCKS) {
+    for (uint32_t i = 0; i < sc_succ_count(&s->blocks[b]); i++)
+      if (s->blocks[b].stack != SC_NONE && sc_succ(s, &s->blocks[b], i) < SC_MAX_BLOCKS) {
         g_sc_from[edges] = (uint16_t)b;
-        g_sc_to[edges++] = s->blocks[b].succ[i];
+        g_sc_to[edges++] = sc_succ(s, &s->blocks[b], i);
       }
   sc_rows(s, s->count, g_sc_from, g_sc_to, edges, false);
   if (!sc_dominators(s, s->count, sc_block_at(t, norm_pc(1u)), true)) return sc_no(s, "too many back edges");
@@ -2681,8 +2731,8 @@ static bool sc_loops(Tr *t) {
     lp->exit = SC_NONE;
     for (uint32_t b = 0; b < s->count; b++) {
       if (!sc_member(lp, b)) continue;
-      for (uint32_t i = 0; i < 2u; i++) {
-        const uint16_t to = s->blocks[b].succ[i];
+      for (uint32_t i = 0; i < sc_succ_count(&s->blocks[b]); i++) {
+        const uint16_t to = sc_succ(s, &s->blocks[b], i);
         if (to >= SC_MAX_BLOCKS || sc_member(lp, to)) continue;
         if (lp->exit == SC_NONE) lp->exit = to;
         else if (lp->exit != to) return sc_no(s, "a loop with two exits");
@@ -2714,7 +2764,15 @@ static uint32_t sc_target(const Sc *s, uint16_t ctx, uint16_t to, uint16_t *node
   return SC_TO_NOWHERE; /* into a loop's middle, or out of two loops at once */
 }
 
-/* A region node's successors: up to two (target kind, node) pairs. */
+/* A region node's successor count, and successor i's target kind and node. */
+static uint32_t sc_node_nsucc(const Sc *s, uint16_t id) { return id >= SC_MAX_BLOCKS ? 1u : sc_succ_count(&s->blocks[id]); }
+
+static uint32_t sc_node_succ_at(const Sc *s, uint16_t ctx, uint16_t id, uint32_t i, uint16_t *node) {
+  if (id >= SC_MAX_BLOCKS) return sc_target(s, ctx, s->loops[id - SC_MAX_BLOCKS].exit, node);
+  return sc_target(s, ctx, sc_succ(s, &s->blocks[id], i), node);
+}
+
+/* A region node's successors: up to two (target kind, node) pairs (not a BRX's list). */
 static uint32_t sc_node_succ(const Sc *s, uint16_t ctx, uint16_t id, uint32_t kind[2], uint16_t node[2]) {
   if (id >= SC_MAX_BLOCKS) {
     kind[0] = sc_target(s, ctx, s->loops[id - SC_MAX_BLOCKS].exit, &node[0]);
@@ -2748,13 +2806,19 @@ static bool sc_regions(Tr *t) {
     s->id_of[n++] = (uint16_t)SC_SINK(r);
     uint32_t edges = 0;
     for (uint32_t v = 0; v + 1u < n; v++) {
-      uint32_t kind[2];
-      uint16_t node[2];
-      const uint32_t ns = sc_node_succ(s, ctx, s->id_of[v], kind, node);
+      /* A BRX's last successor, the fault (a target its table did not
+       * hold), only ends the program: left out, the arms meet where its
+       * targets do. Kept, the BRX's post-dominator was the program's end and
+       * each arm repeated the rest: Pokemon Scarlet's lighting pass passed
+       * 1 MiB of WGSL. */
+      const uint16_t id = s->id_of[v];
+      const uint32_t ns = sc_node_nsucc(s, id) - (id < SC_MAX_BLOCKS && s->blocks[id].mn ? 1u : 0u);
       for (uint32_t i = 0; i < ns; i++) {
-        if (kind[i] == SC_TO_NOWHERE) return sc_no(s, "a branch into a loop or out of two");
+        uint16_t node;
+        const uint32_t kind = sc_node_succ_at(s, ctx, s->id_of[v], i, &node);
+        if (kind == SC_TO_NOWHERE) return sc_no(s, "a branch into a loop or out of two");
         g_sc_from[edges] = (uint16_t)v;
-        g_sc_to[edges++] = kind[i] == SC_TO_NODE ? s->local_of[node[i]] : sink;
+        g_sc_to[edges++] = kind == SC_TO_NODE ? s->local_of[node] : sink;
       }
     }
     sc_rows(s, n, g_sc_from, g_sc_to, edges, true); /* walked backward from the sink */
@@ -2804,6 +2868,34 @@ static bool sc_emit_arm(Tr *t, uint16_t ctx, uint32_t kind, uint16_t node, uint1
   return node == merge || sc_emit_seq(t, ctx, node, merge);
 }
 
+/* A BRX with known targets: its target word (as emit_control computes it;
+ * misaligned: PC_FAULT), then an if-chain over the targets' arms. */
+static bool sc_emit_brx(Tr *t, uint16_t ctx, const Sc_Block *k, uint16_t merge) {
+  Sc *s = t->sc;
+  const Sm_Insn *in = &t->p->insns[k->term];
+  const Wgsl_Program_Desc *d = t->d;
+  const uint32_t targets = d->brx_n[k->brx];
+  EMIT("{ let bo%u = bitcast<i32>(%s) + %d; let tw%u = bitcast<u32>(%d + (bo%u >> 3)); "
+       "let bt%u = select(select(tw%u, tw%u + 1u, (tw%u & 3u) == 0u), %uu, (bo%u & 7) != 0);\n      ",
+       k->term, reg(t, REG_A(in->raw)).s, (int32_t)in->imm, k->term, (int32_t)k->term + 1, k->term, k->term, k->term,
+       k->term, k->term, PC_FAULT, k->term);
+  uint16_t node;
+  if (k->mguarded) {
+    EMIT("if (!(%s)) {\n      ", control_guard(in).s);
+    if (!sc_emit_arm(t, ctx, sc_node_succ_at(s, ctx, (uint16_t)(k - s->blocks), targets, &node), node, merge)) return false;
+    EMIT("} else ");
+  }
+  for (uint32_t i = 0; i < targets; i++) {
+    EMIT("if (bt%u == %uu) {\n      ", k->term, d->brx_target[d->brx_first[k->brx] + i]);
+    if (!sc_emit_arm(t, ctx, sc_node_succ_at(s, ctx, (uint16_t)(k - s->blocks), i, &node), node, merge)) return false;
+    EMIT("} else ");
+  }
+  EMIT("{\n      ");
+  sc_emit_end(t, SC_TO_FAULT);
+  EMIT("}\n      }\n      ");
+  return true;
+}
+
 static bool sc_emit_node(Tr *t, uint16_t ctx, uint16_t id, uint16_t merge) {
   Sc *s = t->sc;
   uint32_t kind[2];
@@ -2830,6 +2922,7 @@ static bool sc_emit_node(Tr *t, uint16_t ctx, uint16_t id, uint16_t merge) {
     pc = next;
   }
   EMIT("}\n      ");
+  if (k->mn) return sc_emit_brx(t, ctx, k, merge);
   const uint32_t ns = sc_node_succ(s, ctx, id, kind, node);
   if (ns == 1u || (kind[0] == kind[1] && node[0] == node[1])) {
     if (kind[0] != SC_TO_NODE) sc_emit_end(t, kind[0]);
@@ -3814,8 +3907,8 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
   t->structured = false;
   static _Thread_local Sc sc;
   t->sc = &sc;
-  sc.why = !sc_enabled() ? "VOLAND_WGSL_DISPATCH" : (cs_bars ? "a compute program with a barrier" : "BRX");
-  if (!t->straight && !cs_bars && !t->indirect && sc_enabled()) {
+  sc.why = !sc_enabled() ? "VOLAND_WGSL_DISPATCH" : (cs_bars ? "a compute program with a barrier" : "BRX with unknown targets");
+  if (!t->straight && !cs_bars && (!t->indirect || desc->brx_known) && sc_enabled()) {
     t->structured = sc_build(t) && sc_loops(t) && sc_regions(t);
     if (t->structured) t->structured = sc_emit(t); /* set while emitting: lod_expr reads it */
     if (!t->structured) { /* what it emitted goes: the dispatch loop instead */
@@ -4063,6 +4156,115 @@ static uint64_t desc_mix(uint64_t h, const void *data, size_t n) {
   return h;
 }
 
+/* ---- BRX jump tables ---------------------------------------------- */
+
+#define BRX_LOOKBACK 24u      /* instructions searched back for a register's definition */
+#define BRX_SCAN_ENTRIES 64u  /* a table without a clamp: words read until one is no target */
+#define LDC_SIZE_32 4u
+#define BRX_INDEX_SHIFT 2u    /* index * 4: one word per entry */
+
+/* Whether `in` might write register `r` in a way the search cannot follow:
+ * wide destinations (loads, textures) cover up to four registers from D. */
+static bool brx_clobbers(const Sm_Insn *in, uint32_t r) {
+  const uint32_t d = REG_D(in->raw);
+  if (d == r) return true;
+  const bool wide = sm_is_texture_op(in->op) || in->op == SM_OP_LDC || in->op == SM_OP_LD || in->op == SM_OP_LDG ||
+                    in->op == SM_OP_ALD || in->op == SM_OP_LDL || in->op == SM_OP_SHFL;
+  return wide && d != SM_RZ && d < r && r - d < 4u;
+}
+
+/* The instruction defining register `r` for word `pc`: searched back over
+ * straight-line code, -1 when a branch, a wide write or the budget comes
+ * first. */
+static int32_t brx_def(const Sm_Program *p, uint32_t pc, uint32_t r) {
+  uint32_t seen = 0;
+  while (pc > 0 && seen < BRX_LOOKBACK) {
+    pc--;
+    if (pc % 4u == 0) continue; /* scheduling words */
+    const Sm_Insn *in = &p->insns[pc];
+    seen++;
+    if (is_control(in->op) || in->op == SM_OP_SSY || in->op == SM_OP_PBK || in->op == SM_OP_PCNT) return -1;
+    if (!brx_clobbers(in, r)) continue;
+    return REG_D(in->raw) == r && (in->pred & 7u) == SM_PT && !(in->pred & 8u) ? (int32_t)pc : -1;
+  }
+  return -1;
+}
+
+void wgsl_find_brx_tables(const Sm_Program *program, Wgsl_Brx_Tables *out) {
+  memset(out, 0, sizeof(*out));
+  out->resolvable = true;
+  for (uint32_t pc = 0; pc < program->word_count && pc < SM_MAX_WORDS; pc++) {
+    const Sm_Insn *in = &program->insns[pc];
+    if (pc % 4u == 0 || in->op != SM_OP_BRX) continue;
+    if (out->count >= WGSL_MAX_BRX) {
+      out->resolvable = false;
+      return;
+    }
+    /* LDC Rt = c[slot][Ri + first] (32 bits) defines the BRX register. */
+    const int32_t ldc = brx_def(program, pc, REG_A(in->raw));
+    const Sm_Insn *l = ldc >= 0 ? &program->insns[ldc] : NULL;
+    if (!l || l->op != SM_OP_LDC || BITS(l->raw, 48, 3) != LDC_SIZE_32 || BITS(l->raw, 36, 5) >= SM_CBUF_SLOTS) {
+      out->resolvable = false;
+      return;
+    }
+    const uint32_t k = out->count++;
+    out->pc[k] = (uint16_t)pc;
+    out->slot[k] = (uint8_t)BITS(l->raw, 36, 5);
+    out->first[k] = (uint16_t)BITS(l->raw, 20, 16);
+    out->entries[k] = 0;
+    /* Ri = SHL(IMNMX.U32(x, bound), 2): bound + 1 entries. */
+    const int32_t shl = brx_def(program, (uint32_t)ldc, REG_A(l->raw));
+    const Sm_Insn *sh = shl >= 0 ? &program->insns[shl] : NULL;
+    if (!sh || sh->op != SM_OP_SHL || sh->form != SM_FORM_IMM || sh->imm != BRX_INDEX_SHIFT) continue;
+    const int32_t mn = brx_def(program, (uint32_t)shl, REG_A(sh->raw));
+    const Sm_Insn *m = mn >= 0 ? &program->insns[mn] : NULL;
+    /* Unsigned, and the minimum (predicate PT): index in [0, bound]. */
+    if (!m || m->op != SM_OP_IMNMX || (m->form != SM_FORM_IMM && m->form != SM_FORM_IMM32) || BIT(m->raw, 48) ||
+        BITS(m->raw, 39, 3) != SM_PT || BIT(m->raw, 42) || m->imm >= WGSL_MAX_BRX_TARGETS)
+      continue;
+    out->entries[k] = (uint16_t)(m->imm + 1u);
+  }
+}
+
+void wgsl_resolve_brx(const Sm_Program *program, const Wgsl_Brx_Tables *tables, const uint8_t *const *cbuf,
+                      const uint32_t *cbuf_size, Wgsl_Program_Desc *desc) {
+  desc->brx_known = false;
+  desc->brx_count = 0;
+  desc->brx_target_count = 0;
+  if (!tables->resolvable || !tables->count) return;
+  uint32_t n = 0;
+  for (uint32_t k = 0; k < tables->count; k++) {
+    const uint32_t slot = tables->slot[k];
+    const Sm_Insn *in = &program->insns[tables->pc[k]];
+    if (!cbuf[slot]) return;
+    const uint32_t entries = tables->entries[k] ? tables->entries[k] : BRX_SCAN_ENTRIES;
+    const uint32_t first = n;
+    uint32_t e = 0;
+    for (; e < entries; e++) {
+      const uint32_t at = tables->first[k] + 4u * e;
+      if (at + 4u > cbuf_size[slot]) break;
+      uint32_t word;
+      memcpy(&word, cbuf[slot] + at, sizeof(word));
+      const int64_t to = sm_brx_target(in, tables->pc[k], word);
+      if (to < 0 || (uint64_t)to >= program->word_count || norm_pc((uint32_t)to) >= program->word_count) break;
+      const uint16_t target = (uint16_t)norm_pc((uint32_t)to);
+      bool seen = false;
+      for (uint32_t i = first; i < n && !seen; i++) seen = desc->brx_target[i] == target;
+      if (seen) continue;
+      if (n >= WGSL_MAX_BRX_TARGETS) return;
+      desc->brx_target[n++] = target;
+    }
+    /* A clamped table must be whole; an unclamped one must end before the scan's budget. */
+    if (tables->entries[k] ? e < entries : e == entries || e == 0) return;
+    desc->brx_pc[k] = tables->pc[k];
+    desc->brx_first[k] = (uint16_t)first;
+    desc->brx_n[k] = (uint16_t)(n - first);
+  }
+  desc->brx_count = (uint8_t)tables->count;
+  desc->brx_target_count = (uint16_t)n;
+  desc->brx_known = true;
+}
+
 uint64_t wgsl_desc_hash(const Wgsl_Program_Desc *desc, const Sm_Program *program) {
   uint64_t h = 0xcbf29ce484222325ull;
 #define MIX(ptr, n) (h = desc_mix(h, (ptr), (size_t)(n)))
@@ -4102,6 +4304,14 @@ uint64_t wgsl_desc_hash(const Wgsl_Program_Desc *desc, const Sm_Program *program
     MIX(&desc->subgroups, sizeof(desc->subgroups));
   }
   if (desc->stage != SM_STAGE_COMPUTE) MIX(&desc->global_windows, sizeof(desc->global_windows));
+  if (desc->brx_known) {
+    MIX(&desc->brx_count, sizeof(desc->brx_count));
+    MIX(desc->brx_pc, sizeof(desc->brx_pc[0]) * desc->brx_count);
+    MIX(desc->brx_first, sizeof(desc->brx_first[0]) * desc->brx_count);
+    MIX(desc->brx_n, sizeof(desc->brx_n[0]) * desc->brx_count);
+    MIX(&desc->brx_target_count, sizeof(desc->brx_target_count));
+    MIX(desc->brx_target, sizeof(desc->brx_target[0]) * desc->brx_target_count);
+  }
 #undef MIX
   h ^= h >> 33; /* avalanche (murmur3's finalizer) */
   h *= 0xff51afd7ed558ccdull;

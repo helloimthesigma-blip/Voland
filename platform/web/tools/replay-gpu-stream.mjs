@@ -84,6 +84,10 @@ const bundle = `${transpile("bindings/gpu-records.ts")}\n${transpile("workers/sh
 const streamBytes = statSync(file).size;
 const launchArgs = ["--enable-unsafe-webgpu", "--enable-features=Vulkan"];
 launchArgs.push(adapter === "swiftshader" ? "--use-webgpu-adapter=swiftshader" : "--use-angle=metal");
+/* On the CPU a full-screen pass can outlast Chrome's GPU watchdog, which then
+ * takes the GPU process down ("A valid external Instance reference no longer
+ * exists"): Pokemon Scarlet's 1920x1080 lighting pass did. */
+if (adapter === "swiftshader") launchArgs.push("--disable-gpu-watchdog");
 const browser = await chromium.launch({ args: launchArgs });
 const page = await browser.newPage();
 page.on("console", (m) => console.log(`[page] ${m.text()}`));

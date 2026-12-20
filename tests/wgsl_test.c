@@ -49,6 +49,10 @@ static uint64_t FMUL_C(uint32_t d, uint32_t a, uint32_t slot, uint32_t off) { re
 static uint64_t FFMA_RR(uint32_t d, uint32_t a, uint32_t b, uint32_t c) { return op_top(0x5980) | GUARD | rc(c) | rb(b) | ra(a) | rd(d); }
 static uint64_t IADD_R(uint32_t d, uint32_t a, uint32_t b) { return op_top(0x5c10) | GUARD | rb(b) | ra(a) | rd(d); }
 static uint64_t IADD32I(uint32_t d, uint32_t a, uint32_t imm) { return op_top(0x1c00) | GUARD | ((uint64_t)imm << 20) | ra(a) | rd(d); }
+/* IMNMX.U32 Rd = min(Ra, imm) (predicate PT selects the minimum). */
+static uint64_t IMNMX_MIN_I(uint32_t d, uint32_t a, uint32_t imm) {
+  return op_top(0x3820) | GUARD | (PT << 39) | ((uint64_t)imm << 20) | ra(a) | rd(d);
+}
 static uint64_t SHL_I(uint32_t d, uint32_t a, uint32_t s) { return op_top(0x3848) | GUARD | ((uint64_t)s << 20) | ra(a) | rd(d); }
 static uint64_t LOP_R(uint32_t d, uint32_t a, uint32_t b, uint32_t op) { return op_top(0x5c40) | GUARD | (PT << 48) | ((uint64_t)op << 41) | rb(b) | ra(a) | rd(d); }
 static uint64_t XMAD_R(uint32_t d, uint32_t a, uint32_t b, uint32_t c) { return op_top(0x5b00) | GUARD | rc(c) | rb(b) | ra(a) | rd(d); }
@@ -235,6 +239,7 @@ static bool g_mip_vector;
  * wgsl_default_desc's descriptor, over a binding table another program
  * left behind. */
 static Wgsl_Program_Desc g_desc_from;
+static bool g_brx_known; /* the last vector's BRX targets came from its jump tables */
 static void check_desc_from(const Wgsl_Program_Desc *desc) {
   Wgsl_Desc_Defaults defaults;
   wgsl_desc_defaults(&g_prog, &defaults, WGSL_BASE_VARYINGS);
@@ -255,6 +260,15 @@ static void finish(const Builder *b, const char *name, bool float_compare) {
   desc.hw_sample_mask = g_hw_sample_mask;
   g_hw_sample_mask = 0;
   desc.planar_mask = g_vector_3d ? 0u : ~0u; /* as a draw's: only a 3D texture's samples blend slices */
+  /* Jump tables from the constant buffer, as program_desc reads them for a draw. */
+  Wgsl_Brx_Tables tables;
+  wgsl_find_brx_tables(&g_prog, &tables);
+  const uint8_t *cbufs[SM_CBUF_SLOTS] = {0};
+  uint32_t cbuf_sizes[SM_CBUF_SLOTS] = {0};
+  cbufs[CB_SLOT] = (const uint8_t *)g_cb;
+  cbuf_sizes[CB_SLOT] = sizeof(g_cb);
+  if (tables.count) wgsl_resolve_brx(&g_prog, &tables, cbufs, cbuf_sizes, &desc);
+  g_brx_known = desc.brx_known;
   const Wgsl_Result r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
   if (!r.ok) fprintf(stderr, "[wgsl_test] %s: %s\n", name, r.reason);
   CHECK(r.ok);
@@ -867,6 +881,49 @@ static void vector_brx_nested(void) {
   CHECK(g_thread.r[0][0] == 0x33u);
 }
 
+/* A switch as NVN compiles it (Pokemon Scarlet's lighting pass): the case
+ * index - 2, clamped to [0, 2] (IMNMX.U32), times 4, the offset from a jump
+ * table in a constant buffer (LDC), BRX; each case SYNCs to the join. The
+ * table read at draw time gives the targets, and the translation is an
+ * if-chain in structured flow, not the dispatch loop (727 cases, ~280 ms a
+ * frame on an M1). `select` 103 is clamped to the last case. */
+#define BRX_TABLE_WORD 8u  /* g_cb words 8..10 */
+#define BRX_TABLE_BIAS 64  /* the BRX's immediate: -64, so entries are offsets + 64 */
+static void vector_brx_table(uint32_t select, uint32_t want_r0, uint32_t want_r3, const char *name) {
+  Builder b;
+  begin(&b);
+  emit(&b, MOV32I(6, select));
+  emit(&b, MOV32I(1, 0x44));
+  emit(&b, MOV32I(2, 0x55));
+  emit(&b, MOV32I(3, 7));
+  const uint32_t ssy = next_index(&b);
+  emit(&b, SSY(0)); /* patched: the join */
+  emit(&b, IADD32I(5, 6, 0xfffffffeu));
+  emit(&b, IMNMX_MIN_I(5, 5, 2));
+  emit(&b, SHL_I(5, 5, 2));
+  emit(&b, LDC(5, 5, CB_SLOT, 4u * BRX_TABLE_WORD));
+  const uint32_t brx = next_index(&b);
+  emit(&b, BRX(5, -BRX_TABLE_BIAS));
+  uint32_t cases[3];
+  for (uint32_t k = 0; k < 3u; k++) {
+    while (b.words % 4u != 0) emit(&b, MOV32I(0, 0x11)); /* not run */
+    cases[k] = b.words; /* a bundle start, as the tables hold */
+    emit(&b, MOV32I(0, 0x10u * (k + 1u)));
+    if (k == 1u) emit(&b, MOV32I(3, 9));
+    emit(&b, SYNC());
+  }
+  const uint32_t join = next_index(&b);
+  emit(&b, IADD32I(2, 2, 1));
+  emit(&b, EXIT());
+  const uint64_t w = SSY(offset_to(ssy, join));
+  memcpy(b.bytes + SM_SPH_BYTES + 8u * ssy, &w, 8);
+  for (uint32_t k = 0; k < 3u; k++) g_cb[BRX_TABLE_WORD + k] = (uint32_t)(offset_to(brx, cases[k]) + BRX_TABLE_BIAS);
+  finish(&b, name, false);
+  CHECK(g_brx_known);
+  CHECK(g_thread.r[0][0] == want_r0 && g_thread.r[2][0] == 0x56u && g_thread.r[3][0] == want_r3);
+  CHECK(strstr(g_text, "switch (pc)") == NULL && strstr(g_text, "let bt") != NULL);
+}
+
 /* ---- structural ---------------------------------------------------- */
 
 static void structural(void) {
@@ -1155,6 +1212,8 @@ int main(int argc, char **argv) {
   vector_ldc();
   vector_brx_bundle();
   vector_brx_nested();
+  vector_brx_table(3, 0x20u, 9u, "brx_table");
+  vector_brx_table(103, 0x30u, 7u, "brx_table_clamp");
   vector_nested_ifs();
   vector_short_circuit();
   vector_loop_exit();

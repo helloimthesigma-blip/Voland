@@ -100,6 +100,9 @@
  * words WGSL_DRAW_GLOBALS + 4 k hold its base address (low, high), its size
  * and the byte offset in this buffer where its bytes were copied. */
 #define WGSL_MAX_GLOBALS 4u
+/* BRX jump tables (Wgsl_Brx_Tables): instructions per program, targets in all. */
+#define WGSL_MAX_BRX 16u
+#define WGSL_MAX_BRX_TARGETS 256u
 #define WGSL_GLOBAL_WORDS 4u
 #define WGSL_DRAW_GLOBALS (WGSL_DRAW_VS_INSTANCE + 2u)
 /* The pixel program's global memory, the same four words per buffer. */
@@ -234,7 +237,38 @@ typedef struct Wgsl_Program_Desc {
    * hold its base (low, high), size and byte offset in its mirror. A pixel
    * program's STGs then store there (read-write); else they are dropped. */
   bool global_windows;
+  /* BRX jump tables as the bound constant buffers hold them
+   * (wgsl_resolve_brx): the words each BRX can reach (bundle starts
+   * already moved on to their first instruction); the structured
+   * translation makes a BRX an if-chain over them. brx_known false:
+   * every bundle start is a block - Pokemon Scarlet's 1,937-word lighting
+   * pass became a dispatch switch of 727 cases, ~280 ms a frame on an M1. */
+  bool brx_known;
+  uint8_t brx_count;                  /* BRX instructions, each with its own targets: */
+  uint16_t brx_pc[WGSL_MAX_BRX];      /* its word */
+  uint16_t brx_first[WGSL_MAX_BRX];   /* its targets: brx_target[first .. first + n), distinct, table order */
+  uint16_t brx_n[WGSL_MAX_BRX];
+  uint16_t brx_target_count;
+  uint16_t brx_target[WGSL_MAX_BRX_TARGETS];
 } Wgsl_Program_Desc;
+
+/* Each BRX's jump table, worked out from the program once: the offset
+ * comes from LDC Rt = c[slot][Ri + first] just before it, Ri clamped by
+ * IMNMX to entries - 1 (0: no clamp found; the table then runs until a
+ * word is no target). resolvable false: some BRX does not follow that. */
+typedef struct Wgsl_Brx_Tables {
+  bool resolvable;
+  uint32_t count;
+  uint16_t pc[WGSL_MAX_BRX];
+  uint8_t slot[WGSL_MAX_BRX];
+  uint16_t first[WGSL_MAX_BRX];
+  uint16_t entries[WGSL_MAX_BRX];
+} Wgsl_Brx_Tables;
+void wgsl_find_brx_tables(const Sm_Program *program, Wgsl_Brx_Tables *out);
+/* desc->brx_known and the targets, from the tables' words in the bound
+ * constant buffers (cbuf / cbuf_size per slot, as Sm_Env holds them). */
+void wgsl_resolve_brx(const Sm_Program *program, const Wgsl_Brx_Tables *tables, const uint8_t *const *cbuf,
+                      const uint32_t *cbuf_size, Wgsl_Program_Desc *desc);
 
 /* The storage buffers a vertex program's LDGs read: each LDG's 64-bit
  * address is a buffer base from a constant buffer plus an offset -

@@ -6192,13 +6192,16 @@ static uint32_t gpu_max_varyings(const Raster3d *r) {
 
 /* wgsl_default_desc of a graphics program (ctx->vs / ctx->ps, from
  * program_get), from the defaults its cache entry keeps. */
-static void program_desc(const Raster3d *r, const Sm_Program *program, Wgsl_Program_Desc *desc) {
+/* `env`: the stage's bound constant buffers, where BRX jump tables are read. */
+static void program_desc(const Raster3d *r, const Sm_Program *program, const Sm_Env *env, Wgsl_Program_Desc *desc) {
   Raster3d_Program *p = (Raster3d_Program *)((uint8_t *)(uintptr_t)program - offsetof(Raster3d_Program, program));
   if (!p->desc_ready) {
     wgsl_desc_defaults(program, &p->desc_defaults, gpu_max_varyings(r));
+    wgsl_find_brx_tables(program, &p->brx);
     p->desc_ready = true;
   }
   wgsl_default_desc_from(program, &p->desc_defaults, desc, gpu_max_varyings(r));
+  if (p->brx.count) wgsl_resolve_brx(program, &p->brx, env->cbuf, env->cbuf_size, desc);
 }
 
 /* A pixel program's global stores: STG, and ATOM / RED (they update the
@@ -6583,7 +6586,7 @@ static void gpu_choose_vertex_stage(Draw_Context *ctx, Raster_State *rs, uint32_
     return;
   }
   Wgsl_Program_Desc *d = &g->vs_desc;
-  program_desc(ctx->r, ctx->vs, d);
+  program_desc(ctx->r, ctx->vs, &ctx->env[0], d);
   /* Texture bindings come with the pixel program's (gpu_prepare_textures). */
   wgsl_clear_bindings(d, ctx->vs);
   d->texture_count = 0;
@@ -6677,7 +6680,7 @@ static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, uint32_t topolog
   /* Varying locations: each generic vector the pixel program reads. */
   memset(g->varying_index, 0xff, sizeof(g->varying_index));
   for (uint32_t i = 0; i < rs->varyings.count; i++) g->varying_index[rs->varyings.word[i]] = (uint8_t)i;
-  program_desc(r, ctx->ps, &g->desc);
+  program_desc(r, ctx->ps, &ctx->env[1], &g->desc);
   for (uint32_t v = 0; v < SM_ATTR_GENERIC_COUNT; v++) {
     const uint8_t loc = g->desc.varying_location[v];
     if (loc != 0xffu && loc < WGSL_MAX_VARYINGS) g->location_vector[loc] = (uint8_t)v;

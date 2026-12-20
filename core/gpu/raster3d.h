@@ -182,6 +182,8 @@ typedef struct Raster3d_Program {
    * draw after a decode (program_desc): every draw starts from it. */
   bool desc_ready;
   Wgsl_Desc_Defaults desc_defaults;
+  /* Its BRX jump tables (wgsl_find_brx_tables), found with the defaults. */
+  Wgsl_Brx_Tables brx;
   Sm_Program program;
 } Raster3d_Program;
 
