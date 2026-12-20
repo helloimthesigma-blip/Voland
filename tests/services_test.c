@@ -148,8 +148,8 @@ static void test_nfp(void) {
   memcpy(dump + 4, uid + 3, 4);
   const uint8_t id[NFP_ID_BYTES] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x02};
   memcpy(dump + NFP_DUMP_ID, id, sizeof(id));
-  CHECK(!emulator_amiibo_tap(&g_emu, dump, NFP_DUMP_MIN_BYTES - 1u));
-  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump)));
+  CHECK(!emulator_amiibo_tap(&g_emu, dump, NFP_DUMP_MIN_BYTES - 1u, NULL));
+  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump), "Fox McCloud of Corneria"));
   CHECK(!g_emu.nfp.activate->signaled); /* not before the run loop's update */
   nfp_update(&g_emu.nfp, &g_emu.hle);
   CHECK(g_emu.nfp.activate->signaled);
@@ -170,7 +170,19 @@ static void test_nfp(void) {
   CHECK_OK(vmm_read_block(g_emu.vmm, NFP_OUT, model, sizeof(model)));
   CHECK(model[0] == 0x01 && model[1] == 0x02 && model[2] == 0x03 && model[3] == 0x07 && model[4] == 0x06 &&
         model[5] == 0x05 && model[6] == 0x04);
-  (void)call_ex(user, 14, &device, sizeof(device), &out, NFP_RESULT_NOT_REGISTERED);
+  /* RegisterInfo: registered to the console user (social's user Mii),
+   * today, under the tap's nickname cut to ten characters. */
+  out = nfp_out(0x100);
+  CHECK(call(user, 14, &device, sizeof(device), &out).result == 0);
+  uint8_t reg[0x100];
+  CHECK_OK(vmm_read_block(g_emu.vmm, NFP_OUT, reg, sizeof(reg)));
+  uint8_t owner[SOCIAL_MII_CHAR_INFO_BYTES];
+  social_user_mii(owner);
+  CHECK(memcmp(reg, owner, sizeof(owner)) == 0 && reg[0x10] == 'P'); /* "Player" */
+  uint16_t reg_year = 0;
+  memcpy(&reg_year, reg + 0x58, sizeof(reg_year));
+  CHECK(reg_year == g_emu.nfp.year && reg[0x5a] == g_emu.nfp.month && reg[0x5b] == g_emu.nfp.day);
+  CHECK(strcmp((const char *)reg + 0x5c, "Fox McClou") == 0 && reg[0x85] == 0);
   /* Its application area: missing, created, read back, rewritten. */
   uint8_t open[16];
   memset(open, 0, sizeof(open));
@@ -209,7 +221,7 @@ static void test_nfp(void) {
   CHECK(test_le32(call(user, 20, &device, sizeof(device), NULL).data) == NFP_DEVICE_TAG_REMOVED);
   (void)call_ex(user, 16, &device, sizeof(device), &out, NFP_RESULT_WRONG_DEVICE_STATE);
   g_emu.nfp.activate->signaled = false;
-  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump)));
+  CHECK(emulator_amiibo_tap(&g_emu, dump, sizeof(dump), NULL));
   nfp_update(&g_emu.nfp, &g_emu.hle);
   CHECK(g_emu.nfp.activate->signaled); /* still searching: found again */
   CHECK(call(user, 5, mount, sizeof(mount), NULL).result == 0);

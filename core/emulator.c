@@ -503,6 +503,9 @@ static void reset_process_services(Emulator* emulator) {
   else nfp_init(&emulator->nfp);
   emulator->nfp_ready = true;
   nfp_set_date(&emulator->nfp, emulator->rtc);
+  uint8_t owner[SOCIAL_MII_CHAR_INFO_BYTES];
+  social_user_mii(owner);
+  nfp_set_owner(&emulator->nfp, owner);
   am_set_social(&emulator->am, &emulator->social);
   hwopus_init(&emulator->hwopus);
   audout_init(&emulator->audout);
@@ -2275,13 +2278,13 @@ void emulator_set_rtc(Emulator* emulator, int64_t unix_seconds) {
   if (!emulator->program_loaded) emulator->time.rtc_at_boot = unix_seconds;
 }
 
-bool emulator_amiibo_tap(Emulator* emulator, const uint8_t* dump, uint64_t size) {
+bool emulator_amiibo_tap(Emulator* emulator, const uint8_t* dump, uint64_t size, const char* nickname) {
   if (!emulator) return false;
   if (!emulator->nfp_ready) { /* before the first process: it keeps the figure */
     nfp_init(&emulator->nfp);
     emulator->nfp_ready = true;
   }
-  return nfp_tap(&emulator->nfp, dump, size);
+  return nfp_tap(&emulator->nfp, dump, size, nickname);
 }
 
 void emulator_amiibo_remove(Emulator* emulator) {

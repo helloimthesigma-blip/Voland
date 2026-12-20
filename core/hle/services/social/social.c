@@ -309,6 +309,11 @@ static void mii_fill_named(uint8_t info[MII_CHAR_INFO_BYTES], uint32_t index, co
 }
 static void mii_fill(uint8_t info[MII_CHAR_INFO_BYTES], uint32_t index) { mii_fill_named(info, index, "Mii"); }
 
+_Static_assert(SOCIAL_MII_CHAR_INFO_BYTES == MII_CHAR_INFO_BYTES, "social.h's CharInfo size");
+void social_user_mii(uint8_t info[SOCIAL_MII_CHAR_INFO_BYTES]) {
+  mii_fill_named(info, MII_DEFAULT_COUNT, "Player"); /* the first user Mii, as Get lists it */
+}
+
 static HLE_ServiceResult cmd_mii_build(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                        IPC_Response *res) {
   (void)c;

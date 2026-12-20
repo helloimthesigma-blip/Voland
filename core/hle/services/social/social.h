@@ -65,6 +65,11 @@ typedef struct Social_State {
  * there, or -1 when the database is full. */
 int32_t social_mii_append(Social_State *state);
 
+/* The console user's own Mii (nn::mii::CharInfo, SOCIAL_MII_CHAR_INFO_BYTES),
+ * as the database lists it first: the owner amiibo report (nfp). */
+#define SOCIAL_MII_CHAR_INFO_BYTES 0x58u
+void social_user_mii(uint8_t info[SOCIAL_MII_CHAR_INFO_BYTES]);
+
 void social_init(Social_State *state);
 Error social_register(Social_State *state, SM_Registry *registry);
 

@@ -31,6 +31,7 @@ import {
 } from "./savestate";
 import { pageWorkerClass } from "./page-worker";
 import { parseTextInputRequest } from "./text-input";
+import { amiiboNickname } from "./amiibo-name";
 import { JIT_HOT_MAX_OFFSETS, hotListName, readHotList, writeHotList } from "./jit-hot-store";
 
 const self: DedicatedWorkerGlobalScope =
@@ -1250,18 +1251,23 @@ async function writebackGpuSurfaces(c: SwitchCoreExports, memory: WebAssembly.Me
               `${((performance.now() - started) / 1000).toFixed(1)} s`);
 }
 
-/* amiibo-tap: the dump through a short-lived copy in core memory (the
- * core keeps only its UID and figure id). */
+/* amiibo-tap: the dump and its nickname (amiiboNickname) through a
+ * short-lived copy in core memory (the core keeps only the UID, figure id
+ * and nickname). */
 function tapAmiibo(name: string, dump: ArrayBuffer): void {
   const c = core, memory = coreMemory;
   if (!c || !memory) {
     log("warn", `amiibo ${name}: no game running`);
     return;
   }
-  const at = c._malloc(dump.byteLength);
+  const nickname = new TextEncoder().encode(amiiboNickname(name));
+  const at = c._malloc(dump.byteLength + nickname.byteLength + 1);
   if (at === 0) return;
-  new Uint8Array(memory.buffer, at, dump.byteLength).set(new Uint8Array(dump));
-  const ok = c._emulator_amiibo_tap_ffi(BigInt(at), BigInt(dump.byteLength)) === 1;
+  const bytes = new Uint8Array(memory.buffer, at, dump.byteLength + nickname.byteLength + 1);
+  bytes.set(new Uint8Array(dump));
+  bytes.set(nickname, dump.byteLength);
+  bytes[dump.byteLength + nickname.byteLength] = 0; /* NUL-terminated for the core */
+  const ok = c._emulator_amiibo_tap_ffi(BigInt(at), BigInt(dump.byteLength), BigInt(at + dump.byteLength)) === 1;
   c._free(at);
   log(ok ? "info" : "warn", ok ? `amiibo ${name} on the reader` : `amiibo ${name}: not a tag dump (${dump.byteLength} bytes)`);
 }

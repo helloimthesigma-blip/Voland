@@ -17,6 +17,9 @@ static Nfp_State *state_of(Service_Object *self) { return (Nfp_State *)self->int
 #define NFP_COMMON_INFO_BYTES 0x40u
 #define NFP_MODEL_INFO_BYTES 0x40u
 #define NFP_CHARACTER_ID_BYTES 3u
+#define NFP_REGISTER_INFO_BYTES 0x100u
+#define NFP_REGISTER_INFO_DATE NFP_MII_BYTES          /* u16 year, u8 month, u8 day */
+#define NFP_REGISTER_INFO_NAME (NFP_MII_BYTES + 4u)   /* char[41], then u8 font region */
 #define NFP_AREA_VERSION_SWITCH 3u
 #define NFP_NPAD_PLAYER_1 0u
 #define NFP_YEAR_DEFAULT 2000u
@@ -256,12 +259,23 @@ static HLE_ServiceResult cmd_tag_info(HLE_Context *c, Service_Object *self, cons
   return HLE_RESULT_SUCCESS;
 }
 
+/* GetRegisterInfo -> nn::nfp::RegisterInfo: the owner's Mii, the
+ * registration date (today), the nickname (UTF-8), font region 0. */
 static HLE_ServiceResult cmd_register_info(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                            IPC_Response *res) {
-  (void)c;
   (void)res;
-  const uint32_t result = mounted(state_of(self), req);
-  return result != HLE_RESULT_SUCCESS ? result : NFP_RESULT_NOT_REGISTERED;
+  Nfp_State *s = state_of(self);
+  const uint32_t result = mounted(s, req);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  uint8_t info[NFP_REGISTER_INFO_BYTES];
+  memset(info, 0, sizeof(info));
+  memcpy(info, s->owner, NFP_MII_BYTES);
+  memcpy(info + NFP_REGISTER_INFO_DATE, &s->year, sizeof(s->year));
+  info[NFP_REGISTER_INFO_DATE + 2u] = s->month;
+  info[NFP_REGISTER_INFO_DATE + 3u] = s->day;
+  memcpy(info + NFP_REGISTER_INFO_NAME, s->tag.nickname, NFP_NICKNAME_BYTES);
+  (void)service_write_out(c, req, 0, info, sizeof(info));
+  return HLE_RESULT_SUCCESS;
 }
 
 static HLE_ServiceResult cmd_common_info(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
@@ -422,6 +436,7 @@ void nfp_restart(Nfp_State *s) {
   s->year = kept.year;
   s->month = kept.month;
   s->day = kept.day;
+  memcpy(s->owner, kept.owner, sizeof(s->owner));
 }
 
 Error nfp_register(Nfp_State *s, SM_Registry *registry) {
@@ -430,8 +445,29 @@ Error nfp_register(Nfp_State *s, SM_Registry *registry) {
   return err;
 }
 
-bool nfp_tap(Nfp_State *s, const uint8_t *dump, uint64_t size) {
+/* `name` cut to NFP_NICKNAME_CHARS UTF-8 characters (never mid-character)
+ * into `out`; NULL or empty gives "amiibo". */
+static void copy_nickname(char out[NFP_NICKNAME_BYTES], const char *name) {
+  memset(out, 0, NFP_NICKNAME_BYTES);
+  if (!name || !name[0]) name = "amiibo";
+  uint32_t chars = 0, at = 0;
+  while (name[at] && chars < NFP_NICKNAME_CHARS) {
+    uint32_t len = 1;
+    while (len < 4u && ((uint8_t)name[at + len] & 0xC0u) == 0x80u) len++; /* continuation bytes */
+    if (at + len >= NFP_NICKNAME_BYTES) break;
+    memcpy(out + at, name + at, len);
+    at += len;
+    chars++;
+  }
+}
+
+void nfp_set_owner(Nfp_State *s, const uint8_t mii[NFP_MII_BYTES]) {
+  if (s && mii) memcpy(s->owner, mii, NFP_MII_BYTES);
+}
+
+bool nfp_tap(Nfp_State *s, const uint8_t *dump, uint64_t size, const char *nickname) {
   if (!s || !dump || size < NFP_DUMP_MIN_BYTES) return false;
+  copy_nickname(s->pending.nickname, nickname);
   memcpy(s->pending.uid, dump + NFP_DUMP_UID_LOW, NFP_DUMP_UID_LOW_BYTES);
   memcpy(s->pending.uid + NFP_DUMP_UID_LOW_BYTES, dump + NFP_DUMP_UID_HIGH, NFP_UID_BYTES - NFP_DUMP_UID_LOW_BYTES);
   memcpy(s->pending.id, dump + NFP_DUMP_ID, NFP_ID_BYTES);

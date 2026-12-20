@@ -83,7 +83,7 @@ EXPORT void emulator_set_utc_offset_ffi(int32_t seconds_east);
 EXPORT void emulator_set_console_id_ffi(uint64_t console_id);
 EXPORT void emulator_set_frame_skip_ffi(uint32_t frames);
 EXPORT void emulator_set_docked_ffi(int docked);
-EXPORT int emulator_amiibo_tap_ffi(uint64_t dump, uint64_t size);
+EXPORT int emulator_amiibo_tap_ffi(uint64_t dump, uint64_t size, uint64_t nickname);
 EXPORT void emulator_amiibo_remove_ffi(void);
 EXPORT void emulator_set_gpu_mode_ffi(uint32_t on);
 EXPORT void emulator_set_gpu_compression_ffi(uint32_t mask);
@@ -635,10 +635,13 @@ EXPORT void emulator_set_docked_ffi(int docked)
 }
 
 /* amiibo: a figure's tag dump (bytes the page put at `dump`) goes on
- * the virtual reader; 1 if it holds a UID and a figure id. */
-EXPORT int emulator_amiibo_tap_ffi(uint64_t dump, uint64_t size)
+ * the virtual reader, registered under `nickname` (a NUL-terminated UTF-8
+ * string the page put there; 0 = "amiibo"); 1 if it holds a UID and a
+ * figure id. */
+EXPORT int emulator_amiibo_tap_ffi(uint64_t dump, uint64_t size, uint64_t nickname)
 {
-  return g_initialised && emulator_amiibo_tap(&g_emulator, (const uint8_t *)(uintptr_t)dump, size) ? 1 : 0;
+  return g_initialised && emulator_amiibo_tap(&g_emulator, (const uint8_t *)(uintptr_t)dump, size,
+                                              (const char *)(uintptr_t)nickname) ? 1 : 0;
 }
 
 /* amiibo: the figure comes off the reader. */

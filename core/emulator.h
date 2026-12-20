@@ -360,8 +360,9 @@ CPU_ExitReason emulator_run(Emulator *emulator, uint64_t cycle_budget);
 void emulator_set_rtc(Emulator *emulator, int64_t unix_seconds);
 /* amiibo (hle/services/nfp/nfp.h): a figure's tag dump goes on the
  * virtual reader (false: too short to be one), or comes off it. Any
- * thread; the title hears of it at the next device update. */
-bool emulator_amiibo_tap(Emulator *emulator, const uint8_t *dump, uint64_t size);
+ * thread; the title hears of it at the next device update. `nickname`
+ * (UTF-8, NULL = "amiibo") is the name it is registered under. */
+bool emulator_amiibo_tap(Emulator *emulator, const uint8_t *dump, uint64_t size, const char *nickname);
 void emulator_amiibo_remove(Emulator *emulator);
 
 /* The device location's offset from UTC (seconds east) that the time

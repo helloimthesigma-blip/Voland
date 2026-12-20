@@ -56,8 +56,9 @@ export interface SwitchCoreExports {
   readonly _emulator_set_console_id_ffi:   (consoleId: bigint) => void;
   readonly _emulator_set_frame_skip_ffi:   (frames: number) => void;
   readonly _emulator_set_docked_ffi:       (docked: number) => void;
-  /* amiibo (nfp.h): a tag dump at `dump` goes on the virtual reader (1: it holds a figure id); remove takes it off. */
-  readonly _emulator_amiibo_tap_ffi:       (dump: bigint, size: bigint) => number;
+  /* amiibo (nfp.h): a tag dump at `dump` goes on the virtual reader, registered under the NUL-terminated
+   * UTF-8 `nickname` (0: "amiibo"); 1: it holds a figure id. remove takes it off. */
+  readonly _emulator_amiibo_tap_ffi:       (dump: bigint, size: bigint, nickname: bigint) => number;
   readonly _emulator_amiibo_remove_ffi:    () => void;
   readonly _emulator_recent_problems_ffi: () => bigint;
   /* Compatibility report: distinct problems text, renderer counters (u64[10]). */
