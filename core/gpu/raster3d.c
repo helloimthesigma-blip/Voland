@@ -35,10 +35,12 @@
 #define REG_STREAM_OUT_LAYOUT_STRIDE 32u
 #define REG_RT 0x200u               /* + 16 * target: A, B, WIDTH, HEIGHT, FORMAT, MEMORY, LAYERS, ARRAY_PITCH */
 #define REG_RT_STRIDE 16u
+#define RT_WORD_MEMORY 5u           /* block width 0-3, height 4-7, depth 8-11, pitch 12, volume 16 */
 #define RT_WORD_LAYERS 6u           /* layers (bits 0-15); bit 16: a volume (slices, not layers) */
 #define RT_WORD_ARRAY_PITCH 7u      /* bytes from one layer to the next, in 4-byte units */
 #define RT_LAYER_COUNT_MASK 0xffffu
 #define RT_LAYERS_VOLUME (1u << 16)
+#define RT_MEMORY_VOLUME (1u << 16) /* RT word 5 (MEMORY): the third dimension is depth (a volume), not array layers */
 #define RT_ARRAY_PITCH_SHIFT 2u
 #define RT_MEMORY_BLOCK_DEPTH_SHIFT 8u /* RT word 5 (MEMORY): block width 0-3, height 4-7, depth 8-11, pitch 12 */
 #define BLOCK_DEPTH_LOG2_MAX 5u
@@ -706,7 +708,9 @@ static bool clear_target_desc(const uint32_t *regs, uint32_t target, uint32_t cl
   const uint32_t layer = (clear >> CLEAR_LAYER_SHIFT) & CLEAR_LAYER_MASK;
   if (!layer) return true;
   const uint32_t *rt = regs + REG_RT + target * REG_RT_STRIDE;
-  if ((rt[RT_WORD_LAYERS] & RT_LAYERS_VOLUME) || layer >= (rt[RT_WORD_LAYERS] & RT_LAYER_COUNT_MASK)) return false;
+  if ((rt[RT_WORD_LAYERS] & RT_LAYERS_VOLUME) || (rt[RT_WORD_MEMORY] & RT_MEMORY_VOLUME) ||
+      layer >= (rt[RT_WORD_LAYERS] & RT_LAYER_COUNT_MASK))
+    return false;
   out->address += (uint64_t)layer * ((uint64_t)rt[RT_WORD_ARRAY_PITCH] << RT_ARRAY_PITCH_SHIFT);
   return true;
 }
@@ -5562,6 +5566,18 @@ static uint32_t gpu_new_id(Raster3d *r);
 #define CUBE_FACES 6u
 #define GATHER_MAX_LEVELS 16u
 #define FNV64_PRIME 1099511628211ull
+/* A volume whose first slice no draw wrote: its second slice's target, the
+ * template gpu_gather builds the volume from (the first then comes from
+ * guest memory). Pokemon Scarlet keeps blue level k of its grading volume
+ * in slice k + 1 (its vertex program writes the layer plus one, its pixel
+ * program reads the layer less one, its composite samples a slice on);
+ * slice 0 is never drawn, and with no target there the composite sampled
+ * the volume from guest memory, all zeros, and cutscenes were black. */
+static Raster3d_Gpu_Surface *gpu_volume_slice(Raster3d *r, const Tex_Header *h) {
+  if (h->type != TEX_TYPE_3D || h->depth < 2u || h->layout != TEX_LAYOUT_BLOCK_LINEAR || !h->block_depth_log2) return NULL;
+  return gpu_surface_at(r, h->address + ((uint64_t)GOB_BYTES << h->block_height_log2), h->width);
+}
+
 static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_Surface *first, const Gpu_Memory *mem) {
   if (h->layout != TEX_LAYOUT_BLOCK_LINEAR) return 0;
   uint32_t layers = 0, levels = 1;
@@ -6942,11 +6958,14 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
   bool padded = false; /* the image fills only part of its GPU texture (TEXP_SIZE) */
   Raster3d_Gpu_Surface *surf = gpu_surface_at(r, h.address, h.width);
   if (!surf) surf = gpu_surface_corner(r, &h);
+  Raster3d_Gpu_Surface *slice = surf ? NULL : gpu_volume_slice(r, &h);
+  if (slice) surf = slice;
   /* Sampled after a CPU / copy-engine write (SSBU copies each movie
    * frame into textures it once cleared as targets): the written
    * rows first, or the draw samples the old GPU contents. */
   if (surf) gpu_surface_refresh(r, surf, mem);
   const uint32_t gathered = surf ? gpu_gather(r, &h, surf, mem) : 0u;
+  if (slice && !gathered) surf = NULL; /* a slice alone is no volume */
   if (surf) {
     /* Gathered slices keep the target's GPU format: an integer target
      * (Pokemon Scarlet's rgba32uint 1024x1024, sampled as float) is
@@ -8385,7 +8404,11 @@ static bool layer_targets(const uint32_t *regs, uint32_t layer, uint32_t *out) {
     const uint32_t count = rt[RT_WORD_LAYERS] & RT_LAYER_COUNT_MASK;
     if (layer >= (count ? count : 1u)) return false;
     uint64_t offset = 0;
-    if (rt[RT_WORD_LAYERS] & RT_LAYERS_VOLUME) {
+    /* A volume by its MEMORY word: Pokemon Scarlet renders its 32x32x32
+     * grading volume with that bit set (LAYERS' bit clear) and ARRAY_PITCH
+     * the whole volume's size; as array layers its slices landed past the
+     * volume. */
+    if ((rt[RT_WORD_LAYERS] & RT_LAYERS_VOLUME) || (rt[RT_WORD_MEMORY] & RT_MEMORY_VOLUME)) {
       if (!d.block_linear) return false;
       const uint32_t depth_log2 = d.block_depth_log2;
       offset = ((uint64_t)(layer & ((1u << depth_log2) - 1u)) * GOB_BYTES << d.block_height_log2) +

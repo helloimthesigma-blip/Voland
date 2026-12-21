@@ -3800,6 +3800,8 @@ static void test_stream_out(Raster3d *r) {
  * every slice drawn into layer 0, its cutscenes graded to black. */
 #define VS_LAYER_OFFSET 0x262000u
 #define PS_LAYER_OFFSET 0x262400u /* colour = (layer input, 0, 0, 1) */
+#define VOLUME_RT (GPU_BASE + 0x270000u) /* bytes no earlier test drew */
+#define GOB_TEST_BYTES 512u
 #define LAYER_INPUT 0x64u
 #define ONE_F32 0x3f800000u
 static uint64_t I2F_S32(uint32_t d, uint32_t b) { return (0x5cb8ull << 48) | GUARD | ((uint64_t)b << 20) | (0x2aull << 8) | d; }
@@ -3873,6 +3875,29 @@ static void test_layered(Raster3d *r) {
   raster3d_flush(r, &k_mem);
   CHECK(rgba_is(pixel(RT + RT_LAYER_BYTES, false, 10, 10), 255, 0, 0, 255), "layer input: 1 in layer 1");
   CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 0, 0, 255), "layer input: 0 in layer 0");
+  /* A volume by its MEMORY word, LAYERS' volume bit clear (Scarlet's
+   * grading volume): the layers are slices, one GOB stack apart, whatever
+   * ARRAY_PITCH says. */
+  {
+    const uint32_t depth_log2 = 2u, height_log2 = 1u;
+    const uint64_t slice = (uint64_t)GOB_TEST_BYTES << height_log2;
+    base_state(VOLUME_RT, true, PS_LAYER_OFFSET);
+    g_vs_offset = VS_LAYER_OFFSET;
+    base_state(VOLUME_RT, true, PS_LAYER_OFFSET);
+    g_vs_offset = VS_OFFSET;
+    g_regs[0x205] |= (depth_log2 << 8) | (1u << 16); /* RT0 MEMORY: block depth; the third dimension is depth */
+    g_regs[REG_RT_LAYERS_TEST] = 4u;
+    g_regs[REG_RT_ARRAY_PITCH_TEST] = 0x10000u / 4u; /* the volume's size: not used */
+    memset(g_gpu + (VOLUME_RT - GPU_BASE), 0, GPU_BYTES - (VOLUME_RT - GPU_BASE));
+    raster3d_begin_submission(r);
+    draw_instance(r, 1);
+    raster3d_flush(r, &k_mem);
+    const uint8_t *p = g_gpu + (VOLUME_RT - GPU_BASE) + slice +
+                       block_linear_offset_d(10u * 4u, 10u, RT_SIZE * 4u, height_log2, depth_log2);
+    CHECK(rgba_is(p, 255, 0, 0, 255), "volume by MEMORY: slice 1 drawn");
+    const uint8_t *q = g_gpu + (VOLUME_RT - GPU_BASE) + 0x10000u;
+    CHECK(q[0] == 0 && q[3] == 0, "volume by MEMORY: nothing at ARRAY_PITCH");
+  }
   /* A layer past the array's last: nothing is drawn. */
   draw_instance(r, 2);
   raster3d_flush(r, &k_mem);
