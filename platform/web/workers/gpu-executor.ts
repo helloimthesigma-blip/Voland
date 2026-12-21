@@ -31,6 +31,7 @@ import { SKIP_HISTORY_MASK, skipAllowed } from "./skip-building";
 import {
   BIND_DATA,
   BIND_FILTERED,
+  BIND_STENCIL,
   BIND_BUFFER,
   BIND_WRITABLE,
   PS_WINDOW_BINDING_BASE,
@@ -697,6 +698,10 @@ export class GpuExecutor {
   private readonly dynamicOffset = new Uint32Array(1);
   private readonly scratchTextureIds: number[] = [];
   private readonly scratchFiltered: boolean[] = [];
+  private readonly scratchStencils: boolean[] = [];
+  /* Depth-stencil textures' stencil-only views, as textures of their own
+   * (BIND_STENCIL). */
+  private readonly stencilViews = new WeakMap<Tex, Tex>();
   private readonly scratchSamplers: number[] = []; /* binding, sampler state pairs */
   private readonly scratchWindows: ScratchWindow[] = [];
   private readonly windowPool: ScratchWindow[] = [];
@@ -1284,6 +1289,7 @@ export class GpuExecutor {
     const windows: { binding: number; buffer: GPUBuffer }[] = [];
     const textureIds: number[] = [];
     const filtered: boolean[] = [];
+    const stencils: boolean[] = [];
     const samplerStates = new Map<number, number>();
     for (let i = 0; i < c.bindingCount; i++) {
       const kind = v.getUint32(at, true);
@@ -1304,6 +1310,7 @@ export class GpuExecutor {
       } else if (kind === BIND_TEXTURE) {
         textureIds.push(id);
         filtered.push((bytes & BIND_FILTERED) !== 0);
+        stencils.push((bytes & BIND_STENCIL) !== 0);
       } else if (kind === BIND_SAMPLER) {
         samplerStates.set(binding, id);
       }
@@ -1319,7 +1326,7 @@ export class GpuExecutor {
       if (this.mipsStale.has(t.texture)) this.buildMips(t);
       this.materialize(id);
       this.touched.add(t.texture);
-      textures.push(t);
+      textures.push(stencils[textures.length] ? this.stencilOf(t) : t);
     }
     const kinds = textures.map((t, i) => (filtered[i] ? "F" : t.sampleType));
     /* A window the shader declares but the dispatch does not bind would
@@ -1698,6 +1705,18 @@ export class GpuExecutor {
   /** Time the stream stood still for a pipeline being built ahead (the log's). */
   noteAheadWait(ms: number): void { this.aheadWaitMs += ms; }
 
+  /** `t` as its stencil (a BIND_STENCIL binding): a stencil-only view,
+   * sampled as uint. A texture with no stencil stays itself. */
+  private stencilOf(t: Tex): Tex {
+    if (!hasStencil(t.format) || !hasDepth(t.format)) return t;
+    let s = this.stencilViews.get(t);
+    if (!s) {
+      s = { ...t, sampleType: "uint", sampleView: t.texture.createView({ dimension: "2d-array", aspect: "stencil-only" }) };
+      this.stencilViews.set(t, s);
+    }
+    return s;
+  }
+
   /** Texture `id` as the scan knows it (undefined: no such texture). */
   private aheadKind(id: number): TexKind | undefined {
     const ahead = this.aheadTextures.get(id);
@@ -1728,7 +1747,7 @@ export class GpuExecutor {
       } else if (kind === BIND_TEXTURE) {
         const t = this.aheadKind(texture);
         if (!t) return;
-        textures.push(t);
+        textures.push((bytes & BIND_STENCIL) !== 0 && hasStencil(t.format) ? { ...t, sampleType: "uint" } : t);
         filtered.push((bytes & BIND_FILTERED) !== 0);
       } else if (kind === BIND_BUFFER && binding !== VS_RESIDENT_BINDING) {
         windows.push({ binding, writable: (bytes & BIND_WRITABLE) !== 0 });
@@ -2640,8 +2659,10 @@ export class GpuExecutor {
     let data: Uint8Array | null = null;
     const textureIds = this.scratchTextureIds, filtered = this.scratchFiltered, samplerStates = this.scratchSamplers;
     const windows = this.scratchWindows;
+    const stencils = this.scratchStencils;
     textureIds.length = 0;
     filtered.length = 0;
+    stencils.length = 0;
     samplerStates.length = 0;
     windows.length = 0;
     let resident: GPUBuffer | undefined;
@@ -2657,6 +2678,7 @@ export class GpuExecutor {
       } else if (kind === BIND_TEXTURE) {
         textureIds.push(texture);
         filtered.push((bytes & BIND_FILTERED) !== 0);
+        stencils.push((bytes & BIND_STENCIL) !== 0);
       } else if (kind === BIND_SAMPLER) {
         let k = 0;
         while (k < samplerStates.length && samplerStates[k] !== binding) k += 2;
@@ -2767,7 +2789,8 @@ export class GpuExecutor {
       const attached = id === depthId || colorIds.includes(id);
       if (!attached) this.materialize(id);
       this.touched.add(t.texture);
-      textures.push(attached ? this.shadowOf(id, t, d.shaderId) : t);
+      const sampled = attached ? this.shadowOf(id, t, d.shaderId) : t;
+      textures.push(stencils[i] ? this.stencilOf(sampled) : sampled);
     }
     /* A texture whose sample type is not the one its program declares: the
      * device refuses the pipeline, but only later (asynchronously), after

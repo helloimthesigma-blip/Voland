@@ -6956,6 +6956,7 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
     tex_sampler_parse(tsc, &s);
   uint32_t id = 0, sample_type = WGSL_SAMPLE_FLOAT, gpu_format = 0, levels = 1;
   bool padded = false; /* the image fills only part of its GPU texture (TEXP_SIZE) */
+  bool stencil = false; /* bound as its stencil (GPU_BIND_STENCIL) */
   Raster3d_Gpu_Surface *surf = gpu_surface_at(r, h.address, h.width);
   if (!surf) surf = gpu_surface_corner(r, &h);
   Raster3d_Gpu_Surface *slice = surf ? NULL : gpu_volume_slice(r, &h);
@@ -6974,6 +6975,27 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
     id = gathered ? gathered : surf->id;
     gpu_format = surf->gpu_format;
     if (gpu_format_is_int(surf->gpu_format, &is_signed)) sample_type = is_signed ? WGSL_SAMPLE_SINT : WGSL_SAMPLE_UINT;
+    /* A depth-stencil target sampled: which component is its depth and
+     * which its stencil. R typed UINT, R is the stencil byte and G the
+     * depth, as Z24S8's bits lie (Pokemon Scarlet's lighting reads the
+     * stencil as R of a G24R8 view of its depth buffer, the depth as G of
+     * a Z24S8 one); otherwise R is the depth and G the stencil
+     * (tex_decode_texel's order). The stencil is bound as a view of its
+     * own: a depth view gave depth bits for it, and random pixels went
+     * unlit. */
+    if (!gathered && (surf->gpu_format == GPU_FMT_DEPTH24_STENCIL8 || surf->gpu_format == GPU_FMT_DEPTH32F_STENCIL8)) {
+      const bool stencil_r = h.data_type[0] == TEX_DATA_UINT;
+      const uint8_t stencil_src = stencil_r ? TEX_SOURCE_R : TEX_SOURCE_G;
+      const uint8_t keep = h.swizzle[0] == stencil_src ? stencil_src : stencil_r ? TEX_SOURCE_G : TEX_SOURCE_R;
+      stencil = keep == stencil_src;
+      if (stencil) sample_type = WGSL_SAMPLE_UINT;
+      if (keep != TEX_SOURCE_R || stencil) {
+        for (uint32_t c = 0; c < 4u; c++) { /* the view's one component is R */
+          if (h.swizzle[c] == keep) h.swizzle[c] = TEX_SOURCE_R;
+          else if (h.swizzle[c] >= TEX_SOURCE_R && h.swizzle[c] <= TEX_SOURCE_A) h.swizzle[c] = TEX_SOURCE_ZERO;
+        }
+      }
+    }
   } else {
     gpu_note_partial_surface(r, &h);
     Raster3d_Texture *tex = texture_load(r, tic, mem, false);
@@ -7025,6 +7047,7 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
   }
   texture_id[b] = id;
   desc->sample_type[b] = (uint8_t)sample_type;
+  if (stencil) desc->stencil_mask |= 1u << b;
   if (h.type != TEX_TYPE_3D) desc->planar_mask |= 1u << b;
   uint32_t *p = data + WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * b;
   const bool cube = h.type == TEX_TYPE_CUBE || h.type == TEX_TYPE_CUBE_ARRAY;
@@ -7071,6 +7094,7 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
   wgsl_clear_bindings(desc, ctx->ps);
   desc->texture_count = 0;
   desc->hw_sample_mask = 0;
+  desc->stencil_mask = 0;
   desc->planar_mask = 0;
   uint32_t *data = r->gpu_data;
   memset(data, 0, WGSL_DRAW_CONSTANT_WORDS * 4u);
@@ -7417,8 +7441,8 @@ static void gpu_emit_draw(Raster_State *rs) {
   }
   for (uint32_t i = 0; i < g->texture_count; i++) {
     const bool hw = (g->desc.hw_sample_mask >> i) & 1u;
-    const Gpu_Rec_Binding tb = {GPU_BIND_TEXTURE, WGSL_TEXTURE_BINDING_BASE + i, hw ? GPU_BIND_FILTERED : 0u,
-                                g->texture_id[i]};
+    const uint32_t flags = (hw ? GPU_BIND_FILTERED : 0u) | ((g->desc.stencil_mask >> i) & 1u ? GPU_BIND_STENCIL : 0u);
+    const Gpu_Rec_Binding tb = {GPU_BIND_TEXTURE, WGSL_TEXTURE_BINDING_BASE + i, flags, g->texture_id[i]};
     memcpy(p, &tb, sizeof(tb));
     p += sizeof(tb);
     if (!hw) continue;
@@ -9227,6 +9251,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   wgsl_clear_bindings(&desc, program);
   desc.texture_count = 0;
   desc.hw_sample_mask = 0;
+  desc.stencil_mask = 0;
   desc.planar_mask = 0;
   uint32_t handles[WGSL_MAX_TEXTURES], texture_id[WGSL_MAX_TEXTURES], sampler_state[WGSL_MAX_TEXTURES];
   for (uint32_t i = 0; i < probe.count; i++) {
@@ -9304,8 +9329,8 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   }
   for (uint32_t i = 0; i < textures; i++) {
     const bool hw = (desc.hw_sample_mask >> i) & 1u;
-    const Gpu_Rec_Binding tb = {GPU_BIND_TEXTURE, WGSL_TEXTURE_BINDING_BASE + i, hw ? GPU_BIND_FILTERED : 0u,
-                                texture_id[i]};
+    const uint32_t flags = (hw ? GPU_BIND_FILTERED : 0u) | ((desc.stencil_mask >> i) & 1u ? GPU_BIND_STENCIL : 0u);
+    const Gpu_Rec_Binding tb = {GPU_BIND_TEXTURE, WGSL_TEXTURE_BINDING_BASE + i, flags, texture_id[i]};
     memcpy(p, &tb, sizeof(tb));
     p += sizeof(tb);
     if (!hw) continue;

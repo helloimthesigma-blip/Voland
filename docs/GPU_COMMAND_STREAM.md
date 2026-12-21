@@ -1,4 +1,4 @@
-# GPU command stream (version 22)
+# GPU command stream (version 23)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -113,6 +113,13 @@ Bindings follow the header:
   and swizzle itself, from the draw constants. A compare against
   fixed-point depth (Z16, Z24; flag `WGSL_TEXP_DREF_CLAMP`) clamps its
   reference to [0, 1] first, as GL and Vulkan do; ZF32 does not.
+  `bytes` = 2 (`GPU_BIND_STENCIL`, version 23): the texture is a
+  depth-stencil target bound as its stencil, a stencil-only view sampled
+  as uint (the program declares it `u32`). The producer sets it when the
+  texture's first component reads the stencil: R when R is typed UINT
+  (R is then the stencil byte and G the depth, as Z24S8's bits lie; Pokemon
+  Scarlet's lighting reads the stencil as R of a G24R8 view of its depth
+  buffer), else G. A depth view read depth bits in its place.
 - **SAMPLER** (kind 3, binding 17 + i): a hardware sampler for texture i
   where that gives the reference's result; its state word is bit 0
   magnification linear, 2 bits per axis u, v, w (0 repeat, 1 mirror, 2

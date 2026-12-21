@@ -728,6 +728,13 @@ void tex_decode_texel(uint32_t format, const uint8_t data_type[4], bool srgb, co
     return;
   }
   case FMT_Z24S8:
+    /* R typed UINT: R is the stencil byte, G the depth, as the bits lie
+     * (Pokemon Scarlet's lighting); otherwise depth first. */
+    if (data_type[0] == TEX_DATA_UINT) {
+      out[0] = extract_bits(texel, 0, 8);
+      out[1] = u32f((float)(extract_bits(texel, 8, 24)) / 16777215.0f);
+      return;
+    }
     out[0] = u32f((float)(extract_bits(texel, 8, 24)) / 16777215.0f);
     out[1] = extract_bits(texel, 0, 8);
     return;

@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 22;
+export const GPU_STREAM_VERSION = 23;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -200,6 +200,9 @@ export const VS_WINDOW_BINDING_BASE = 41;
 export const PS_WINDOW_BINDING_BASE = 45;
 export const MAX_WINDOW_BINDINGS = 4;
 export const BIND_FILTERED = 1;
+/* A TEXTURE binding of a depth-stencil texture's stencil (version 23):
+ * a stencil-only view, sampled as uint. */
+export const BIND_STENCIL = 2;
 /* A BUFFER binding's bytes word: the shader writes it (read-write storage). */
 export const BIND_WRITABLE = 1;
 export const SAMPLER_LINEAR = 1;

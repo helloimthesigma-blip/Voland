@@ -315,6 +315,9 @@ _Static_assert(sizeof(Gpu_Rec_Draw) % 8u == 0u, "a draw's tail data starts align
 #define GPU_BIND_SAMPLER 3u /* filtering sampler; `texture_id` = GPU_SAMPLER_* state */
 #define GPU_BIND_BUFFER 4u  /* read-write storage buffer: `texture_id` = a BUFFER_CREATE id, whole (version 6) */
 #define GPU_BIND_FILTERED 1u
+/* A TEXTURE binding of a depth-stencil texture's stencil (version 23): a
+ * stencil-only view, sampled as uint. */
+#define GPU_BIND_STENCIL 2u
 /* A BUFFER binding (stream version 14) the shader writes: read-write
  * storage (else read-only). */
 #define GPU_BIND_WRITABLE 1u
@@ -329,7 +332,7 @@ _Static_assert(sizeof(Gpu_Rec_Draw) % 8u == 0u, "a draw's tail data starts align
 typedef struct Gpu_Rec_Binding {
   uint32_t kind;
   uint32_t binding;
-  uint32_t bytes;        /* DATA: data bytes that follow; TEXTURE: GPU_BIND_FILTERED or 0 */
+  uint32_t bytes;        /* DATA: data bytes that follow; TEXTURE: GPU_BIND_FILTERED, GPU_BIND_STENCIL or 0 */
   uint32_t texture_id;   /* TEXTURE: the texture; SAMPLER: its state */
 } Gpu_Rec_Binding;
 

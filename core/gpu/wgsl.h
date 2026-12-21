@@ -191,6 +191,9 @@ typedef struct Wgsl_Program_Desc {
    * filterable and its wrap modes are WebGPU's (repeat, mirror, clamp to
    * edge), so the result is the reference's (filtering weights aside). */
   uint32_t hw_sample_mask;
+  /* Textures bound as their stencil (GPU_BIND_STENCIL): not part of the
+   * program, which sees them as uint textures (sample_type). */
+  uint32_t stencil_mask;
   /* Bit per texture: not a 3D texture (WGSL_TEXP_3D never set for it), so
    * its samples carry no slice blend - a third of the code otherwise, and
    * of the time the GPU's compiler takes over the pipeline. */

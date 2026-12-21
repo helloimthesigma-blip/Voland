@@ -210,6 +210,22 @@ int main(void) {
     memcpy(&g1, &t1[1], 4);
     CHECK(r0 == 1.0f && r1 == -1.0f && g0 == -1.0f && g1 == 1.0f && a0 == 1.0f);
   }
+  /* Z24S8 (0x29): depth first, unless R is typed UINT - then R is the
+   * stencil byte and G the depth, as the bits lie (Pokemon Scarlet's
+   * lighting reads its depth buffer's stencil so). */
+  {
+    static const uint8_t unorm4[4] = {TEX_DATA_UNORM, TEX_DATA_UNORM, TEX_DATA_UNORM, TEX_DATA_UNORM};
+    static const uint8_t uint_r[4] = {TEX_DATA_UINT, TEX_DATA_UNORM, TEX_DATA_UNORM, TEX_DATA_UNORM};
+    const uint8_t texel[4] = {0x41u, 0xffu, 0xffu, 0xffu}; /* stencil 0x41, depth 1.0 */
+    uint32_t depth_first[4], stencil_first[4];
+    tex_decode_texel(0x29u, unorm4, false, texel, depth_first);
+    tex_decode_texel(0x29u, uint_r, false, texel, stencil_first);
+    float d0, d1;
+    memcpy(&d0, &depth_first[0], 4);
+    memcpy(&d1, &stencil_first[1], 4);
+    CHECK(d0 == 1.0f && depth_first[1] == 0x41u);
+    CHECK(stencil_first[0] == 0x41u && d1 == 1.0f);
+  }
   /* SUST encoding: what tex_encode_texel stores, tex_decode_texel reads
    * back (RGBA16F, RGBA8 UNORM, a masked write), and 3D block-linear
    * addresses stay inside the image's bytes and never collide. */
