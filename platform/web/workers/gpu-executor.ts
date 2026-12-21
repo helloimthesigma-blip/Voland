@@ -601,6 +601,8 @@ export class GpuExecutor {
   /* Per-session shader ids -> WGSL content hash; modules shared by hash. */
   private readonly shaderHashes = new Map<number, string>();
   private readonly codeByHash = new Map<string, string>();
+  /* Each program's texture declarations (T0, T1, ...): u32, i32 or f32, by WGSL hash. */
+  private readonly declaredTextures = new Map<string, readonly string[]>();
   private readonly tracedShaders = new Set<number>(); /* debugging: shaders whose WGSL a trace printed */
   private readonly liveModules = new Map<string, GPUShaderModule>(); /* LIVE_MODULE_LIMIT, oldest first */
   private readonly madeModules = new Set<string>(); /* hashes a module was ever made for */
@@ -1774,6 +1776,40 @@ export class GpuExecutor {
     this.aheadPending.set(key, built);
   }
 
+  /** The texture declarations of program `hash` (parsed once). */
+  private texturesDeclared(hash: string | undefined): readonly string[] {
+    if (!hash) return [];
+    let types = this.declaredTextures.get(hash);
+    if (!types) {
+      const found: string[] = [];
+      const code = this.codeByHash.get(hash) ?? "";
+      for (const m of code.matchAll(/var T(\d+): texture_2d_array<(u32|i32|f32)>/g)) found[Number(m[1])] = m[2] as string;
+      types = found;
+      this.declaredTextures.set(hash, types);
+    }
+    return types;
+  }
+
+  /** A description of the first texture whose sample type a program of draw
+   * `d` declares otherwise, or null when all match. */
+  private textureTypeMismatch(d: Draw, textures: readonly Tex[], ids: readonly number[]): string | null {
+    const programs = [this.shaderHashes.get(d.shaderId), d.vsShaderId ? this.shaderHashes.get(d.vsShaderId) : undefined];
+    for (const hash of programs) {
+      const declared = this.texturesDeclared(hash);
+      for (let i = 0; i < textures.length; i++) {
+        const want = declared[i];
+        const t = textures[i];
+        if (!want || !t) continue;
+        const have = t.sampleType === "uint" ? "u32" : t.sampleType === "sint" ? "i32" : "f32";
+        if (have !== want) {
+          return `${hash === programs[0] ? "pixel" : "vertex"} program declares texture ${i} ${want}, ` +
+            `bound texture ${ids[i] ?? "?"} is ${t.format} ${t.width}x${t.height}`;
+        }
+      }
+    }
+    return null;
+  }
+
   /** Pipeline `key` is not valid on this device: its draws are skipped from
    * now on. Each refusal is logged with the device's message, the first also
    * with its programs' WGSL (a compiler bug to work around). */
@@ -2731,6 +2767,15 @@ export class GpuExecutor {
       if (!attached) this.materialize(id);
       this.touched.add(t.texture);
       textures.push(attached ? this.shadowOf(id, t, d.shaderId) : t);
+    }
+    /* A texture whose sample type is not the one its program declares: the
+     * device refuses the pipeline, but only later (asynchronously), after
+     * the pipeline is recorded, and the whole command buffer is lost with
+     * it (every draw of the batch). Such a draw is skipped here instead. */
+    const mismatch = this.textureTypeMismatch(d, textures, textureIds);
+    if (mismatch) {
+      this.warnOnce(`texture type ${mismatch}`, `[gpu] draw skipped: ${mismatch}`);
+      return;
     }
     /* What this draw writes no longer matches a copy of it. */
     if (this.shadowHolds.size) {

@@ -6926,12 +6926,12 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
    * rows first, or the draw samples the old GPU contents. */
   if (surf) gpu_surface_refresh(r, surf, mem);
   const uint32_t gathered = surf ? gpu_gather(r, &h, surf, mem) : 0u;
-  if (gathered) {
-    id = gathered;
-    gpu_format = surf->gpu_format;
-  } else if (surf) {
+  if (surf) {
+    /* Gathered slices keep the target's GPU format: an integer target
+     * (Pokemon Scarlet's rgba32uint 1024x1024, sampled as float) is
+     * declared as one in the program, or the device refuses the pipeline. */
     bool is_signed = false;
-    id = surf->id;
+    id = gathered ? gathered : surf->id;
     gpu_format = surf->gpu_format;
     if (gpu_format_is_int(surf->gpu_format, &is_signed)) sample_type = is_signed ? WGSL_SAMPLE_SINT : WGSL_SAMPLE_UINT;
   } else {
