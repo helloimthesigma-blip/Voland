@@ -3967,6 +3967,16 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
     out_add(&head, "  let ql = 0u;\n");
     out_add(&head, "  var ain: array<u32, %u>; var aout: array<u32, %u>;\n  aout[%uu] = 0x3f800000u;\n",
             SM_ATTRIBUTE_WORDS, SM_ATTRIBUTE_WORDS, SM_ATTR_POSITION / 4u + 3u);
+    /* A generic output the program does not write reads as (0, 0, 0, 1):
+     * Pokemon Scarlet's sky pass divides by the w of a position its
+     * full-screen vertex program writes only x and y of (0 made the whole
+     * sky one colour, black). */
+    for (uint32_t l = 0; l < desc->varying_count; l++)
+      for (uint32_t c = 0; c < 4u; c++) {
+        const uint16_t word = desc->output_word[l][c];
+        if (word >= SM_ATTR_GENERIC / 4u && word < SM_ATTR_GENERIC / 4u + 4u * SM_ATTR_GENERIC_COUNT && (word & 3u) == 3u)
+          out_add(&head, "  aout[%uu] = 0x3f800000u;\n", word);
+      }
     for (uint32_t v = 0; v < SM_ATTR_GENERIC_COUNT; v++) {
       const uint8_t loc = desc->input_location[v];
       if (loc == 0xffu || loc >= desc->input_count) continue;

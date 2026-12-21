@@ -960,6 +960,18 @@ static void structural(void) {
   r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
   CHECK(r.ok && strstr(g_text, "@vertex fn vs(vin: VIn) -> VOut") && strstr(g_text, "var aout: array<u32, 256>"));
   CHECK(strstr(g_text, "@fragment") == NULL && strstr(g_text, "dpdxFine") == NULL && strstr(g_text, "discard") == NULL);
+  /* A varying's w the program never writes reads as 1, the hardware's
+   * default (Pokemon Scarlet's sky divides by it). */
+  desc.varying_count = 1;
+  for (uint32_t c = 0; c < 4u; c++) desc.output_word[0][c] = (uint16_t)(SM_ATTR_GENERIC / 4u + c);
+  r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+  {
+    char want[64];
+    snprintf(want, sizeof(want), "aout[%uu] = 0x3f800000u;", SM_ATTR_GENERIC / 4u + 3u);
+    CHECK(r.ok && strstr(g_text, want) != NULL);
+  }
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
   /* Its position is invariant: a depth pre-pass and the colour pass testing
    * against it compute the same depth in different programs. */
   CHECK(strstr(g_text, "@invariant @builtin(position) pos: vec4<f32>") != NULL);

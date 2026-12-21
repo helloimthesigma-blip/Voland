@@ -2495,6 +2495,9 @@ static bool vertex_program_run(Draw_Context *ctx, const uint32_t *indices, uint3
     }
   }
   memset(t->attr_out, 0, sizeof(t->attr_out));
+  /* Outputs the program does not write read as (0, 0, 0, 1) (wgsl.c). */
+  for (uint32_t v = 0; v < SM_ATTR_GENERIC_COUNT; v++)
+    for (uint32_t l = 0; l < n; l++) t->attr_out[SM_ATTR_GENERIC / 4u + 4u * v + 3u][l] = u32f(1.0f);
   for (uint32_t l = 0; l < n; l++) {
     t->attr_out[(SM_ATTR_POSITION / 4u) + 3u][l] = u32f(1.0f);
     t->vertex_id[l] = indices[l];
