@@ -378,6 +378,22 @@ interface DepthProxy {
   dirty: boolean; /* a draw wrote depth into it since it was filled */
 }
 
+/* A depth-stencil buffer larger than the colour targets, with the stencil
+ * test on: stencil cannot be drawn into a depth proxy, so the colour
+ * targets get proxies of the depth buffer's size instead. Each is a copy
+ * of its target when its pass begins (in its top-left corner), and the
+ * corner is copied back when the pass ends. Pokemon Scarlet draws its
+ * characters into a 1280x840 target against the 1920x1080 depth buffer,
+ * writing stencil (a value for each body part); without depth, the back
+ * of the hair covered the face. Ids from COLOR_PROXY_ID_BASE up. */
+const COLOR_PROXY_ID_BASE = 0x7e000000;
+
+interface ColorProxy {
+  readonly id: number;
+  readonly source: number;
+  readonly tex: Tex;
+}
+
 /* Whether a draw's stencil test can change the stencil buffer: a write
  * mask, and an operation other than keep on some face (Tears of the
  * Kingdom's deferred passes test stencil without writing it). */
@@ -577,6 +593,11 @@ export class GpuExecutor {
   private nextProxyId = DEPTH_PROXY_ID_BASE;
   private readonly depthCopyPipelines = new Map<GPUTextureFormat, GPURenderPipeline>();
   private passProxy: DepthProxy | null = null; /* the open pass's depth attachment, when a proxy */
+  /* Colour proxies (COLOR_PROXY_ID_BASE): by `${source}:${w}x${h}`, and by id. */
+  private readonly colorProxies = new Map<string, ColorProxy>();
+  private readonly colorProxyById = new Map<number, ColorProxy>();
+  private nextColorProxyId = COLOR_PROXY_ID_BASE;
+  private passColorProxies: ColorProxy[] = []; /* the open pass's colour attachments that are proxies */
   /* Per-session shader ids -> WGSL content hash; modules shared by hash. */
   private readonly shaderHashes = new Map<number, string>();
   private readonly codeByHash = new Map<string, string>();
@@ -1367,6 +1388,7 @@ export class GpuExecutor {
     if (!t) { this.unknownDestroys++; return; }
     if (t.renderView) this.renderDestroys++;
     if (this.depthProxies.size) this.dropDepthProxies(id);
+    if (this.colorProxies.size) this.dropColorProxies(id);
     this.textures.delete(id);
     this.mipsStale.delete(t.texture);
     this.pendingColor.delete(id);
@@ -1796,6 +1818,7 @@ export class GpuExecutor {
   /** Whether the open pass attaches texture `id`. */
   private attachedNow(id: number): boolean {
     if (!this.pass) return false;
+    if (this.passColorProxies.some((p) => p.source === id)) return true;
     const [colors, depth] = this.passKey.split("|");
     return depth === String(id) || (colors ?? "").split(",").includes(String(id));
   }
@@ -1814,6 +1837,15 @@ export class GpuExecutor {
     this.pass = null;
     this.passKey = "";
     this.passColorIds = null;
+    /* Colour proxies: their corners back into their targets. */
+    if (this.passColorProxies.length) {
+      const proxies = this.passColorProxies;
+      this.passColorProxies = [];
+      for (const p of proxies) {
+        const source = this.textures.get(p.source);
+        if (source) this.copyCorner(p.tex, source);
+      }
+    }
     /* A proxy the pass wrote depth into: back into its depth buffer. */
     const proxy = this.passProxy;
     this.passProxy = null;
@@ -1836,6 +1868,39 @@ export class GpuExecutor {
       this.textures.set(proxy.id, proxy.tex);
     }
     return proxy;
+  }
+
+  /** The proxy a colour target is drawn through (ColorProxy). */
+  private colorProxyFor(sourceId: number, width: number, height: number, format: GPUTextureFormat): ColorProxy {
+    const key = `${sourceId}:${width}x${height}`;
+    let proxy = this.colorProxies.get(key);
+    if (!proxy) {
+      proxy = { id: this.nextColorProxyId++, source: sourceId, tex: this.makeTex(format, width, height, 1, true, false) };
+      this.colorProxies.set(key, proxy);
+      this.colorProxyById.set(proxy.id, proxy);
+      this.textures.set(proxy.id, proxy.tex);
+    }
+    return proxy;
+  }
+
+  /** Proxies of a colour target that is going away go with it. */
+  private dropColorProxies(sourceId: number): void {
+    for (const [key, proxy] of this.colorProxies) {
+      if (proxy.source !== sourceId) continue;
+      if (this.passColorProxies.includes(proxy)) this.endPass("colour-proxy");
+      this.colorProxies.delete(key);
+      this.colorProxyById.delete(proxy.id);
+      this.textures.delete(proxy.id);
+      this.pendingDestroy.push(proxy.tex.texture);
+    }
+  }
+
+  /** `from`'s top-left corner (as much as both hold) into `to`, outside any pass. */
+  private copyCorner(from: Tex, to: Tex): void {
+    const width = Math.min(from.width, to.width), height = Math.min(from.height, to.height);
+    this.touched.add(from.texture);
+    this.touched.add(to.texture);
+    this.ensureEncoder().copyTextureToTexture({ texture: from.texture }, { texture: to.texture }, [width, height, 1]);
   }
 
   /** Proxies of a depth buffer that is going away go with it. */
@@ -1955,6 +2020,19 @@ export class GpuExecutor {
       this.endPass("targets");
       if (proxySource) this.blitDepth(proxySource, proxy.tex, proxy.id, Math.min(proxy.tex.width, proxySource.width), Math.min(proxy.tex.height, proxySource.height));
     }
+    /* Colour proxies start each pass as copies of their targets. */
+    const colorProxies: ColorProxy[] = [];
+    for (const id of colorIds) {
+      const p = id ? this.colorProxyById.get(id) : undefined;
+      if (p) colorProxies.push(p);
+    }
+    if (colorProxies.length) {
+      this.endPass("targets");
+      for (const p of colorProxies) {
+        const source = this.textures.get(p.source);
+        if (source) this.copyCorner(source, p.tex);
+      }
+    }
     let size: [number, number] | null = null;
     const colors: (GPURenderPassColorAttachment | null)[] = colorIds.map((id) => {
       const t = id ? this.textures.get(id) : undefined;
@@ -1976,6 +2054,15 @@ export class GpuExecutor {
     const pass = this.beginPass(key, colors, depth, size);
     /* A depth buffer smaller than the targets: the console draws only where both are (scissor()). */
     if (proxySource) this.passSize = [Math.min(this.passSize[0], proxySource.width), Math.min(this.passSize[1], proxySource.height)];
+    /* Colour proxies: the pass draws only over their targets (scissor()),
+     * and clip space spans the targets, not the larger proxy (the draws'
+     * NDC are the targets'). */
+    for (const p of colorProxies) {
+      const source = this.textures.get(p.source);
+      if (source) this.passSize = [Math.min(this.passSize[0], source.width), Math.min(this.passSize[1], source.height)];
+    }
+    if (colorProxies.length) pass.setViewport(0, 0, this.passSize[0], this.passSize[1], 0, 1);
+    this.passColorProxies = colorProxies;
     this.passColorIds = colorIds.slice();
     this.passDepthId = depthId;
     this.passProxy = proxy;
@@ -2608,6 +2695,19 @@ export class GpuExecutor {
         }
         depthTex = proxy.tex;
         depthId = proxy.id;
+      } else if (depthTex.width >= colorSize.width && depthTex.height >= colorSize.height &&
+                 colorIds.every((id) => !id || this.textures.get(id)?.layers === 1)) {
+        for (let i = 0; i < colorIds.length; i++) {
+          const id = colorIds[i] as number;
+          const t = id ? this.textures.get(id) : undefined;
+          if (!t) continue;
+          /* A clear still pending lands before the proxy copies the target. */
+          if (this.pendingColor.has(id)) {
+            this.endPass("colour-proxy");
+            this.materialize(id);
+          }
+          colorIds[i] = this.colorProxyFor(id, depthTex.width, depthTex.height, t.format).id;
+        }
       } else {
         this.warnOnce(`depth size ${depthTex.width}x${depthTex.height}:${colorSize.width}x${colorSize.height}`,
           `[gpu] depth ${depthTex.width}x${depthTex.height} with colour ${colorSize.width}x${colorSize.height}` +
