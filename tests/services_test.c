@@ -1609,8 +1609,11 @@ static void test_software_keyboard(void) {
   memset(common, 0, sizeof(common));
   static uint8_t config[0x4C8];
   memset(config, 0, sizeof(config));
-  const uint16_t header[] = {'N', 'a', 'm', 'e', 0};
-  memcpy(config + 0x3C, header, sizeof(header));
+  /* The texts at 0x24 (header), 0xA6 (sub) and 0x1A8 (guide), as Pokemon Scarlet's name prompt sends them. */
+  const uint16_t header[] = {'N', 'a', 'm', 'e', 0}, sub[] = {'S', 'u', 'b', 0}, guide[] = {'G', 'u', 'i', 'd', 'e', 0};
+  memcpy(config + 0x24, header, sizeof(header));
+  memcpy(config + 0xA6, sub, sizeof(sub));
+  memcpy(config + 0x1A8, guide, sizeof(guide));
   const uint32_t max_length = 8;
   memcpy(config + 0x3AC, &max_length, 4);
   const uint32_t storages[2] = {dom_storage(oe, creator, common, sizeof(common)),
@@ -1627,6 +1630,7 @@ static void test_software_keyboard(void) {
   CHECK(test_le32(r.data) == 0); /* waiting for the host */
   Am_Text_Request request;
   CHECK(emulator_text_request(&g_emu, &request) && strcmp(request.header, "Name") == 0 && request.max_length == 8);
+  CHECK(strcmp(request.sub, "Sub") == 0 && strcmp(request.guide, "Guide") == 0);
   emulator_text_respond(&g_emu, "Voland in a browser", true);
   CHECK(!emulator_text_request(&g_emu, NULL));
   r = dom(oe, applet, 1, NULL, 0, NULL, 4);

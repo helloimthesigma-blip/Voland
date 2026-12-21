@@ -591,13 +591,18 @@ static uint32_t utf8_to_utf16(const char *in, uint16_t *out, uint32_t max_units)
 
 /* Software keyboard argument (SwkbdArgCommon, the prefix of every
  * version): header/sub/guide text, length limits, password flag, and the
- * initial text's offset/size in the work buffer. */
-#define SWKBD_HEADER_TEXT 0x3Cu
+ * initial text's offset/size in the work buffer. The texts follow the type,
+ * the OK label (9 units), two symbol keys, the dictionary flag, the disabled
+ * keys and the cursor position: the header at 0x24, each text right after
+ * the last. Read from 0x3C, Pokemon Scarlet's "What is your name?" came out
+ * as " name?". */
+#define SWKBD_HEADER_TEXT 0x24u
 #define SWKBD_HEADER_UNITS 65u
-#define SWKBD_SUB_TEXT 0x7Eu
+#define SWKBD_SUB_TEXT 0xA6u
 #define SWKBD_SUB_UNITS 129u
-#define SWKBD_GUIDE_TEXT 0x180u
+#define SWKBD_GUIDE_TEXT 0x1A8u
 #define SWKBD_GUIDE_UNITS 257u
+_Static_assert(SWKBD_SUB_TEXT == SWKBD_HEADER_TEXT + 2u * SWKBD_HEADER_UNITS && SWKBD_GUIDE_TEXT == SWKBD_SUB_TEXT + 2u * SWKBD_SUB_UNITS, "the texts follow one another");
 #define SWKBD_LEN_MAX 0x3ACu
 #define SWKBD_LEN_MIN 0x3B0u
 #define SWKBD_PASSWORD 0x3B4u
