@@ -91,6 +91,9 @@ struct Gpu_Stream;
  * that many frames, not when the periodic budget comes round (Tears of the
  * Kingdom's 8 MB atlas, drawn after the scene: up to 141 frames). */
 #define RASTER_TEXTURE_STRIPES 16u
+/* A whole hash this many frames late is taken past the periodic budget
+ * (a texture drawn after the scene's found it spent every frame). */
+#define RASTER_TEXTURE_OVERDUE (4u * RASTER_TEXTURE_FULL_EVERY)
 #define RASTER_TEXTURE_RAW_BYTES ((size_t)64 * 1024 * 1024) /* a 4096x4096 RGBA8 texture */
 #define RASTER_INLINE_INDICES 0x10000u
 #define RASTER_STREAMS 32u

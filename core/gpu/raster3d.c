@@ -1830,8 +1830,12 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
     stripe_changed = !guest_stripe_hash(mem, h.address, raw_bytes, k, &stripe) || stripe != t->stripe_hash[k];
     r->gpu_stats.hashed_stripes += raw_bytes / RASTER_TEXTURE_STRIPES;
   }
+  /* A whole hash overdue past the frame budget is taken anyway: a texture
+   * drawn after the scene's (a font atlas) otherwise found the budget spent
+   * every frame. */
+  const bool overdue = usable && r->texture_epoch - t->full_epoch >= RASTER_TEXTURE_OVERDUE;
   if (usable && sampled && t->raw_bytes == raw_bytes && t->sample_hash == sample && !stripe_changed &&
-      (r->texture_epoch - t->full_epoch < RASTER_TEXTURE_FULL_EVERY || (!t->forced && !periodic_room(r, raw_bytes)))) {
+      (r->texture_epoch - t->full_epoch < RASTER_TEXTURE_FULL_EVERY || (!t->forced && !overdue && !periodic_room(r, raw_bytes)))) {
     t->validated = r->texture_epoch;
     return t;
   }
@@ -1850,6 +1854,7 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
               (unsigned long long)(raw_bytes >> 10),
               !usable ? "new" : t->forced ? "forced" : (!sampled || t->raw_bytes != raw_bytes) ? "unsampled"
                       : t->sample_hash != sample ? "sample changed" : stripe_changed ? "stripe changed" : "periodic");
+  const bool was_forced = t && t->forced;
   if (t) t->forced = false;
   if (!guest_hash(mem, h.address, raw_bytes, &hash)) {
     texture_miss(r, &h, "unreadable");
@@ -1861,8 +1866,11 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
     t->sample_hash = sample;
     return t;
   }
-  /* Changed where its samples did not look: watch it from now on. */
-  const bool watch = usable && (t->watched || (sampled && t->raw_bytes == raw_bytes && t->sample_hash == sample));
+  /* Its contents changed: watch it from now on - also when the samples
+   * saw the change, as the next one may land where they do not look (Pokemon
+   * Scarlet's font atlas: its first glyphs hit a sample, later ones stayed
+   * blank for seconds). A forced re-hash (the GPU wrote there) does not. */
+  const bool watch = usable && t->raw_bytes == raw_bytes && (t->watched || !was_forced);
   if (native) {
     /* Uploaded as it is: no decoded copy, no pool block. */
     if (!t) {

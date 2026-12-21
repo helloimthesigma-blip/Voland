@@ -739,9 +739,10 @@ static void triangle(float ax, float ay, float bx, float by, float cx, float cy)
 
 /* Texture change detection: a 64x64 texture (past the size hashed whole
  * each frame) changed everywhere between frames is caught by its sampled
- * hash at once; a change in bytes between the samples, by the whole hash
- * within RASTER_TEXTURE_FULL_EVERY frames, and after that by its stripes
- * within RASTER_TEXTURE_STRIPES. */
+ * hash at once, and is watched from then on: a change in bytes between the
+ * samples shows through its stripes within RASTER_TEXTURE_STRIPES frames
+ * (Pokemon Scarlet's font atlas: a first glyph caught by the samples left
+ * later ones to the periodic whole hash, seconds late). */
 #define TEX_CHANGE (GPU_BASE + 0xF0000u)
 #define TEX_CHANGE_SIZE 64u
 #define TEX_CHANGE_ROW_BYTES (TEX_CHANGE_SIZE * 4u)
@@ -782,19 +783,18 @@ static void test_texture_change(Raster3d *r) {
   fill_rows(0, TEX_CHANGE_SIZE, green);
   draw_textured_quad(r);
   CHECK(rgba_is(pixel(RT, false, 30, 30), 0, 255, 0, 255), "texture change: rewritten whole, green the next frame");
+  _Static_assert(RASTER_TEXTURE_STRIPES < RASTER_TEXTURE_FULL_EVERY, "a watched texture's stripes come round first");
   fill_rows(TEX_CHANGE_ROW, 1, blue);
   bool seen = false;
-  for (uint32_t f = 0; f <= RASTER_TEXTURE_FULL_EVERY && !seen; f++) {
+  for (uint32_t f = 0; f < RASTER_TEXTURE_STRIPES && !seen; f++) {
     raster3d_end_frame(r);
     draw_textured_quad(r);
     seen = rgba_is(pixel(RT, false, 30, TEX_CHANGE_ROW), 0, 0, 255, 255);
   }
-  CHECK(seen, "texture change: a row between the samples shows within %u frames", RASTER_TEXTURE_FULL_EVERY);
+  CHECK(seen, "texture change: watched since it changed, a row between the samples shows within %u frames", RASTER_TEXTURE_STRIPES);
   CHECK(rgba_is(pixel(RT, false, 30, 30), 0, 255, 0, 255), "texture change: the other rows stay green");
-  /* Its samples missed that change, so it is watched: the next one between
-   * the samples shows within RASTER_TEXTURE_STRIPES frames, before the next
-   * whole hash (a font atlas the game writes glyphs into). */
-  _Static_assert(RASTER_TEXTURE_STRIPES < RASTER_TEXTURE_FULL_EVERY, "a watched texture's stripes come round first");
+  /* And the next one, again before a whole hash comes round (a font atlas
+   * the game writes glyphs into). */
   fill_rows(TEX_CHANGE_ROW2, 1, red);
   seen = false;
   for (uint32_t f = 0; f < RASTER_TEXTURE_STRIPES && !seen; f++) {
