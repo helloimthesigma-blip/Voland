@@ -2882,12 +2882,15 @@ static bool sc_emit_brx(Tr *t, uint16_t ctx, const Sc_Block *k, uint16_t merge) 
   uint16_t node;
   if (k->mguarded) {
     EMIT("if (!(%s)) {\n      ", control_guard(in).s);
-    if (!sc_emit_arm(t, ctx, sc_node_succ_at(s, ctx, (uint16_t)(k - s->blocks), targets, &node), node, merge)) return false;
+    const uint32_t kind = sc_node_succ_at(s, ctx, (uint16_t)(k - s->blocks), targets, &node);
+    if (!sc_emit_arm(t, ctx, kind, node, merge)) return false;
     EMIT("} else ");
   }
   for (uint32_t i = 0; i < targets; i++) {
     EMIT("if (bt%u == %uu) {\n      ", k->term, d->brx_target[d->brx_first[k->brx] + i]);
-    if (!sc_emit_arm(t, ctx, sc_node_succ_at(s, ctx, (uint16_t)(k - s->blocks), i, &node), node, merge)) return false;
+    /* (node is set by the call: not in the same argument list, whose order C leaves open - GCC read it first) */
+    const uint32_t kind = sc_node_succ_at(s, ctx, (uint16_t)(k - s->blocks), i, &node);
+    if (!sc_emit_arm(t, ctx, kind, node, merge)) return false;
     EMIT("} else ");
   }
   EMIT("{\n      ");

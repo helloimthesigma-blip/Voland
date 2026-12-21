@@ -122,7 +122,8 @@ static HLE_ServiceResult cmd_bsd_bind(HLE_Context *c, Service_Object *self, cons
   uint32_t ip = 0, err = 0;
   uint16_t port = 0;
   if (!read_sockaddr(c, req, 0, &ip, &port)) return reply(res, -1, BSD_EINVAL);
-  return reply(res, bsd_udp_bind(&state_of(self)->udp, fd, port, &err), err);
+  const int32_t ret = bsd_udp_bind(&state_of(self)->udp, fd, port, &err); /* before err is read (argument order is open) */
+  return reply(res, ret, err);
 }
 
 static HLE_ServiceResult cmd_bsd_connect(HLE_Context *c, Service_Object *self, const IPC_Request *req,
@@ -132,7 +133,8 @@ static HLE_ServiceResult cmd_bsd_connect(HLE_Context *c, Service_Object *self, c
   uint32_t ip = 0, err = 0;
   uint16_t port = 0;
   if (!read_sockaddr(c, req, 0, &ip, &port)) return reply(res, -1, BSD_EINVAL);
-  return reply(res, bsd_udp_connect(&state_of(self)->udp, fd, ip, port, &err), err);
+  const int32_t ret = bsd_udp_connect(&state_of(self)->udp, fd, ip, port, &err); /* before err is read (argument order is open) */
+  return reply(res, ret, err);
 }
 
 static HLE_ServiceResult send_common(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res,
@@ -148,7 +150,8 @@ static HLE_ServiceResult send_common(HLE_Context *c, Service_Object *self, const
   if (in && in->size > BSD_UDP_PAYLOAD_MAX) return reply(res, -1, BSD_EMSGSIZE);
   uint8_t data[BSD_UDP_PAYLOAD_MAX];
   const uint32_t length = (uint32_t)service_read_in(c, req, 0, data, sizeof(data));
-  return reply(res, bsd_udp_sendto(&s->udp, fd, own, dst, port, data, length, &err), err);
+  const int32_t ret = bsd_udp_sendto(&s->udp, fd, own, dst, port, data, length, &err); /* before err is read (argument order is open) */
+  return reply(res, ret, err);
 }
 
 static HLE_ServiceResult cmd_bsd_send(HLE_Context *c, Service_Object *self, const IPC_Request *req,
@@ -268,7 +271,8 @@ static HLE_ServiceResult cmd_bsd_close(HLE_Context *c, Service_Object *self, con
   const int32_t fd = udp_fd(c, self, req);
   if (fd < 0) return cmd_socket_call(c, self, req, res);
   uint32_t err = 0;
-  return reply(res, bsd_udp_close(&state_of(self)->udp, fd, &err), err);
+  const int32_t ret = bsd_udp_close(&state_of(self)->udp, fd, &err); /* before err is read (argument order is open) */
+  return reply(res, ret, err);
 }
 
 /* ------------------------------------------------------------------ */
