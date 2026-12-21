@@ -2286,6 +2286,9 @@ static int run(int argc, char **argv) {
               (unsigned long long)g->clears, (unsigned long long)g->draws, (unsigned long long)g->skipped_draws,
               (unsigned long long)g->stores_only_draws, (unsigned long long)g->triangles, (unsigned long long)g->pixels, (unsigned long long)g->shader_faults,
               (unsigned long long)g->unknown_ops, (unsigned long long)g->texture_misses);
+    if (g->stream_out_vertices)
+      fprintf(stderr, "voland-cli: stream output: %llu vertices written to transform feedback buffers\n",
+              (unsigned long long)g->stream_out_vertices);
     if (gpu_thread_async(&emu.gpu_thread)) { /* --gpu-async: what the GPU thread's command processing cost */
       const uint64_t draws = g->draws - gpu_thread_draws_from;
       fprintf(stderr, "voland-cli: gpu thread ran %.3f s for %llu draws (%.2f us a draw)\n",

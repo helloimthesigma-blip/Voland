@@ -3691,6 +3691,109 @@ static void test_gpu_record_destroys(Raster3d *r) {
         rt_destroyed ? "destroyed" : "kept", marks);
 }
 
+/* Stream output (transform feedback): with SET_STREAM_OUTPUT on, the
+ * vertex program's outputs the layout selects land in each enabled buffer,
+ * primitive by primitive (a strip as separate triangles), from the load
+ * write pointer, a vertex every STRIDE bytes, until the buffer is full.
+ * Pokemon Scarlet skins its characters this way. */
+#define SO_BUF0 (GPU_BASE + 0x260000u)
+#define SO_BUF1 (GPU_BASE + 0x261000u)
+#define SO_SENTINEL 0xdeadbeefu
+#define REG_SO_BUFFER 0x0e0u  /* + 8 * buffer: enable, address hi, lo, size, load write pointer */
+#define REG_SO_CONTROL 0x1c0u /* + 4 * buffer: stream, components, stride */
+#define REG_SO_ENABLE 0x1d1u
+#define REG_SO_LAYOUT 0xa00u  /* + 32 * buffer: an attribute word index a byte */
+#define REG_BASE_VERTEX_TEST 0x50du
+
+static uint32_t so_word(uint64_t va) {
+  uint32_t w;
+  memcpy(&w, g_gpu + (va - GPU_BASE), 4);
+  return w;
+}
+
+static float so_float(uint64_t va) {
+  float f;
+  memcpy(&f, g_gpu + (va - GPU_BASE), 4);
+  return f;
+}
+
+static void so_fill(uint64_t va, uint32_t words) {
+  for (uint32_t i = 0; i < words; i++) {
+    const uint32_t s = SO_SENTINEL;
+    memcpy(g_gpu + (va - GPU_BASE) + 4u * i, &s, 4);
+  }
+}
+
+static void so_buffer(uint32_t b, uint64_t va, uint32_t size, uint32_t start, uint32_t comps, uint32_t stride,
+                      const uint8_t *layout) {
+  g_regs[REG_SO_BUFFER + 8u * b] = 1u;
+  g_regs[REG_SO_BUFFER + 8u * b + 1u] = (uint32_t)(va >> 32);
+  g_regs[REG_SO_BUFFER + 8u * b + 2u] = (uint32_t)va;
+  g_regs[REG_SO_BUFFER + 8u * b + 3u] = size;
+  g_regs[REG_SO_BUFFER + 8u * b + 4u] = start;
+  g_regs[REG_SO_CONTROL + 4u * b] = 0u;
+  g_regs[REG_SO_CONTROL + 4u * b + 1u] = comps;
+  g_regs[REG_SO_CONTROL + 4u * b + 2u] = stride;
+  for (uint32_t k = 0; k < comps; k++) {
+    uint32_t *w = &g_regs[REG_SO_LAYOUT + 32u * b + k / 4u];
+    *w = (*w & ~(0xffu << (8u * (k % 4u)))) | ((uint32_t)layout[k] << (8u * (k % 4u)));
+  }
+}
+
+static void test_stream_out(Raster3d *r) {
+  base_state(RT, false, PS_OFFSET);
+  raster3d_begin_submission(r);
+  /* Vertex i: position (i, 10 + i), colour (100 + i, 200 + i, 300 + i, 400 + i). */
+  for (uint32_t i = 0; i < 4u; i++)
+    vertex(i, (float)i, 10.0f + (float)i, 100.0f + (float)i, 200.0f + (float)i, 300.0f + (float)i, 400.0f + (float)i);
+  const uint8_t colour_xyz[] = {0x20, 0x21, 0x22}; /* generic 0 .xyz */
+  const uint8_t y_and_w[] = {0x1d, 0x23};          /* position .y, generic 0 .w */
+  so_fill(SO_BUF0, 64);
+  so_fill(SO_BUF1, 64);
+  /* Buffer 0 packed (12 bytes a vertex), room for 5 of the strip's 6;
+   * buffer 1 with gaps (16 bytes a vertex for 8 of data), from byte 8. */
+  so_buffer(0, SO_BUF0, 5u * 12u, 0, 3, 12, colour_xyz);
+  so_buffer(1, SO_BUF1, 0x100u, 8, 2, 16, y_and_w);
+  g_regs[REG_SO_ENABLE] = 1u;
+  draw_arrays(r, 5 /* triangle strip */, 4);
+  /* The strip's triangles: 0 1 2, then 2 1 3 (odd: first two swapped). */
+  const uint32_t order[] = {0, 1, 2, 2, 1, 3};
+  for (uint32_t o = 0; o < 5u; o++)
+    CHECK(so_float(SO_BUF0 + 12u * o) == 100.0f + (float)order[o] && so_float(SO_BUF0 + 12u * o + 4u) == 200.0f + (float)order[o] &&
+              so_float(SO_BUF0 + 12u * o + 8u) == 300.0f + (float)order[o],
+          "stream out: buffer 0 vertex %u is source vertex %u's colour .xyz (%g %g %g)", o, order[o], so_float(SO_BUF0 + 12u * o),
+          so_float(SO_BUF0 + 12u * o + 4u), so_float(SO_BUF0 + 12u * o + 8u));
+  CHECK(so_word(SO_BUF0 + 60u) == SO_SENTINEL, "stream out: nothing written past a full buffer");
+  CHECK(so_word(SO_BUF1) == SO_SENTINEL && so_word(SO_BUF1 + 4u) == SO_SENTINEL, "stream out: writes start at the load write pointer");
+  for (uint32_t o = 0; o < 6u; o++) {
+    const uint64_t at = SO_BUF1 + 8u + 16u * o;
+    CHECK(so_float(at) == 10.0f + (float)order[o] && so_float(at + 4u) == 400.0f + (float)order[o],
+          "stream out: buffer 1 vertex %u is position .y, colour .w (%g %g)", o, so_float(at), so_float(at + 4u));
+    CHECK(so_word(at + 8u) == SO_SENTINEL && so_word(at + 12u) == SO_SENTINEL, "stream out: the stride's gap is left alone");
+  }
+  /* Indexed, with a base vertex: ids 2 0 1 + 1 stream out vertices 3 1 2. */
+  so_fill(SO_BUF0, 64);
+  g_regs[REG_SO_BUFFER + 8u] = 0u; /* buffer 1 off */
+  g_regs[REG_SO_BUFFER + 3u] = 0x100u;
+  g_regs[REG_BASE_VERTEX_TEST] = 1u;
+  const uint32_t ids[] = {2, 0, 1};
+  g_index_ids = ids;
+  draw_indexed(r, 4 /* triangles */, 3, 2);
+  g_index_ids = NULL;
+  g_regs[REG_BASE_VERTEX_TEST] = 0u;
+  const uint32_t want[] = {3, 1, 2};
+  for (uint32_t o = 0; o < 3u; o++)
+    CHECK(so_float(SO_BUF0 + 12u * o) == 100.0f + (float)want[o], "stream out: indexed vertex %u is source vertex %u (%g)", o, want[o],
+          so_float(SO_BUF0 + 12u * o));
+  CHECK(so_word(SO_BUF0 + 36u) == SO_SENTINEL, "stream out: an indexed list writes its vertices only");
+  /* Stream output off: the buffers are untouched. */
+  so_fill(SO_BUF0, 64);
+  g_regs[REG_SO_ENABLE] = 0u;
+  draw_arrays(r, 4, 3);
+  CHECK(so_word(SO_BUF0) == SO_SENTINEL, "stream out: off, nothing is written");
+  raster3d_flush(r, &k_mem);
+}
+
 int main(void) {
   const size_t bytes = raster3d_storage_bytes();
   uint8_t *storage = (uint8_t *)malloc(bytes + 64u);
@@ -3722,6 +3825,7 @@ int main(void) {
   test_stores_only(&r);
   test_gpu_colour_stores(&r);
   test_depth_clamp(&r);
+  test_stream_out(&r);
   test_gpu_aliased_targets(&r);
   test_gpu_packed_upload(&r);
   test_gpu_compressed_upload(&r);

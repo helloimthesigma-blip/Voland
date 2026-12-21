@@ -26,6 +26,13 @@
 /* ---- B197 register words ------------------------------------------ */
 
 #define REG_RASTER_ENABLE 0x0dfu
+#define REG_STREAM_OUT_BUFFER 0x0e0u   /* + 8 * buffer: ENABLE, ADDRESS_A, ADDRESS_B, SIZE, LOAD_WRITE_POINTER */
+#define REG_STREAM_OUT_BUFFER_STRIDE 8u
+#define REG_STREAM_OUT_CONTROL 0x1c0u  /* + 4 * buffer: STREAM, COMPONENT_COUNT, STRIDE */
+#define REG_STREAM_OUT_CONTROL_STRIDE 4u
+#define REG_STREAM_OUTPUT 0x1d1u       /* SET_STREAM_OUTPUT: bit 0 enables */
+#define REG_STREAM_OUT_LAYOUT 0xa00u   /* + 32 * buffer: one attribute word index a byte */
+#define REG_STREAM_OUT_LAYOUT_STRIDE 32u
 #define REG_RT 0x200u               /* + 16 * target: A, B, WIDTH, HEIGHT, FORMAT, MEMORY, LAYERS, ARRAY_PITCH */
 #define REG_RT_STRIDE 16u
 #define RT_WORD_LAYERS 6u           /* layers (bits 0-15); bit 16: a volume (slices, not layers) */
@@ -2457,7 +2464,9 @@ static void viewport_swizzle(uint32_t swizzle, float pos[4]) {
   }
 }
 
-static bool shade_vertices(Draw_Context *ctx, const uint32_t *indices, uint32_t n, Vertex *const *out) {
+/* Runs the draw's vertex program for n vertices (their ids in indices):
+ * the outputs are left in the renderer's thread (attr_out). */
+static bool vertex_program_run(Draw_Context *ctx, const uint32_t *indices, uint32_t n) {
   Sm_Thread *t = ctx->r->thread;
   sm_thread_reset(t, n);
   const Sm_Header *h = &ctx->vs->header;
@@ -2489,6 +2498,12 @@ static bool shade_vertices(Draw_Context *ctx, const uint32_t *indices, uint32_t 
     }
     return false;
   }
+  return true;
+}
+
+static bool shade_vertices(Draw_Context *ctx, const uint32_t *indices, uint32_t n, Vertex *const *out) {
+  Sm_Thread *t = ctx->r->thread;
+  if (!vertex_program_run(ctx, indices, n)) return false;
   if (ctx->r->vertex_capture) ctx->r->vertex_capture(ctx->r->vertex_capture_user, ctx->vs, &ctx->env[0], t);
   const uint32_t swizzle = ctx->regs[REG_VIEWPORT_SWIZZLE];
   for (uint32_t l = 0; l < n; l++) {
@@ -8132,6 +8147,145 @@ static void find_repeat_cb(const Raster3d_Bindings *bindings, const Gpu_Memory *
   }
 }
 
+/* ---- stream output (transform feedback) ---------------------------- */
+
+#define STREAM_OUT_BUFFERS 4u
+#define STREAM_OUT_MAX_COMPONENTS (REG_STREAM_OUT_LAYOUT_STRIDE * 4u) /* a layout byte each */
+#define STREAM_OUT_MAX_SOURCE 65536u /* vertices one draw streams out */
+#define STREAM_OUT_LOG_LIMIT 8u
+
+/* The source vertex the o-th streamed vertex comes from: primitives are
+ * written whole, one after another, strips and fans as separate ones. */
+static uint32_t stream_out_source(uint32_t topology, const uint32_t *src, uint32_t o) {
+  const uint32_t k = o / TRIANGLE_INDICES, j = o % TRIANGLE_INDICES;
+  switch (topology) {
+  case TOPOLOGY_LINE_STRIP: return src[o / 2u + o % 2u];
+  case TOPOLOGY_TRIANGLE_STRIP: return (k & 1u) && j < 2u ? src[k + 1u - j] : src[k + j];
+  case TOPOLOGY_TRIANGLE_FAN: return j ? src[k + j] : src[0];
+  default: return src[o];
+  }
+}
+
+/* How many vertices n source vertices stream out as. */
+static uint32_t stream_out_count(uint32_t topology, uint32_t n) {
+  switch (topology) {
+  case TOPOLOGY_LINES: return n - n % 2u;
+  case TOPOLOGY_LINE_STRIP: return n >= 2u ? 2u * (n - 1u) : 0u;
+  case TOPOLOGY_TRIANGLES: return n - n % TRIANGLE_INDICES;
+  case TOPOLOGY_TRIANGLE_STRIP:
+  case TOPOLOGY_TRIANGLE_FAN: return n >= TRIANGLE_INDICES ? TRIANGLE_INDICES * (n - 2u) : 0u;
+  default: return n;
+  }
+}
+
+/* A draw with stream output on (SET_STREAM_OUTPUT) writes the vertex
+ * program's outputs the layout selects into each enabled buffer, one
+ * vertex every STRIDE bytes from its load write pointer, until the buffer
+ * is full - whether or not the draw rasterizes. Pokemon Scarlet skins its
+ * models this way and draws them from the buffers (left unwritten, every
+ * character was a heap of zero-position triangles). The vertex program
+ * runs here on the interpreter, for every draw, skipped frames included:
+ * the buffers are guest memory that later draws read. */
+static void stream_out(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
+                       const Raster3d_Draw *draw) {
+  static uint32_t logged;
+  const uint64_t region = addr40(regs[REG_PROGRAM_REGION], regs[REG_PROGRAM_REGION + 1u]);
+  const Sm_Program *vs = NULL;
+  uint32_t vs_group = 0;
+  for (uint32_t j = 0; j < PIPELINE_STAGES && !vs; j++) {
+    const uint32_t *p = regs + REG_PIPELINE + j * REG_PIPELINE_STRIDE;
+    const uint32_t type = (p[0] >> 4) & 0xfu;
+    if (!(p[0] & 1u) || (type != SM_STAGE_VERTEX && type != 0u)) continue;
+    vs = program_get(r, region + p[1], mem);
+    vs_group = p[4] & 7u;
+  }
+  if (!vs) return;
+  /* The source vertices, in draw order. */
+  static uint32_t src[STREAM_OUT_MAX_SOURCE];
+  uint32_t n = draw->count < STREAM_OUT_MAX_SOURCE ? draw->count : STREAM_OUT_MAX_SOURCE;
+  if (n < draw->count && logged++ < STREAM_OUT_LOG_LIMIT)
+    log_warn("[gpu] stream output: a draw of %u vertices streams out only its first %u", draw->count, n);
+  if (draw->kind == RASTER_DRAW_ARRAYS) {
+    for (uint32_t i = 0; i < n; i++) src[i] = draw->first + i;
+  } else {
+    const bool inline_indices = draw->kind == RASTER_DRAW_INLINE;
+    const uint32_t size = inline_indices ? 4u : draw->index_size;
+    if (size != 1u && size != 2u && size != 4u) return;
+    const uint64_t base = addr40(regs[REG_INDEX_BUFFER], regs[REG_INDEX_BUFFER + 1u]) + (uint64_t)draw->first * size;
+    static uint8_t batch[INDEX_BATCH * 4u];
+    for (uint32_t done = 0; done < n;) {
+      const uint32_t m = n - done < INDEX_BATCH ? n - done : INDEX_BATCH;
+      if (inline_indices) memcpy(batch, draw->inline_indices + done, (size_t)m * 4u);
+      else if (!mem->read(mem->user, base + (uint64_t)done * size, batch, (uint64_t)m * size)) return;
+      read_indices(batch, m, size, src + done);
+      done += m;
+    }
+    for (uint32_t i = 0; i < n; i++) src[i] += regs[REG_BASE_VERTEX];
+    if ((regs[REG_PRIMITIVE_RESTART] & 1u) && logged++ < STREAM_OUT_LOG_LIMIT)
+      log_warn("[gpu] stream output: a draw with primitive restart streams out as one primitive run");
+  }
+  const uint32_t total = stream_out_count(draw->topology, n);
+  if (draw->topology > TOPOLOGY_TRIANGLE_FAN && logged++ < STREAM_OUT_LOG_LIMIT)
+    log_warn("[gpu] stream output: topology %u streams out its vertices in draw order", draw->topology);
+  /* The buffers: where each streamed vertex goes, and which outputs. */
+  uint64_t va[STREAM_OUT_BUFFERS];
+  uint32_t limit[STREAM_OUT_BUFFERS], start[STREAM_OUT_BUFFERS], comps[STREAM_OUT_BUFFERS], stride[STREAM_OUT_BUFFERS];
+  uint8_t layout[STREAM_OUT_BUFFERS][STREAM_OUT_MAX_COMPONENTS];
+  bool any = false;
+  for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++) {
+    const uint32_t *buf = regs + REG_STREAM_OUT_BUFFER + b * REG_STREAM_OUT_BUFFER_STRIDE;
+    const uint32_t *ctl = regs + REG_STREAM_OUT_CONTROL + b * REG_STREAM_OUT_CONTROL_STRIDE;
+    comps[b] = 0;
+    /* A vertex program feeds stream 0 only. */
+    if (!(buf[0] & 1u) || ctl[0] != 0u || !ctl[1] || !ctl[2]) continue;
+    va[b] = addr40(buf[1], buf[2]);
+    limit[b] = buf[3];
+    start[b] = buf[4];
+    comps[b] = ctl[1] < STREAM_OUT_MAX_COMPONENTS ? ctl[1] : STREAM_OUT_MAX_COMPONENTS;
+    stride[b] = ctl[2];
+    for (uint32_t k = 0; k < comps[b]; k++)
+      layout[b][k] = (uint8_t)(regs[REG_STREAM_OUT_LAYOUT + b * REG_STREAM_OUT_LAYOUT_STRIDE + k / 4u] >> (8u * (k % 4u)));
+    any = true;
+  }
+  if (!any || !total) return;
+  Draw_Context *ctx = &g_draw_context;
+  ctx->r = r;
+  ctx->regs = regs;
+  ctx->mem = mem;
+  ctx->instance = draw->instance;
+  ctx->resolver.ctx = ctx;
+  ctx->resolver.count = 0;
+  ctx->vs = vs;
+  ctx->ps = NULL;
+  memset(ctx->window_size, 0, sizeof(ctx->window_size));
+  env_setup(ctx, 0, vs, bindings, vs_group);
+  const Sm_Thread *t = r->thread;
+  static uint32_t words[SM_LANES * STREAM_OUT_MAX_COMPONENTS];
+  uint32_t lane_index[SM_LANES];
+  for (uint32_t o = 0; o < total; o += SM_LANES) {
+    const uint32_t lanes = total - o < SM_LANES ? total - o : SM_LANES;
+    for (uint32_t l = 0; l < lanes; l++) lane_index[l] = stream_out_source(draw->topology, src, o + l);
+    if (!vertex_program_run(ctx, lane_index, lanes)) return;
+    for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++) {
+      if (!comps[b]) continue;
+      const uint32_t bytes = comps[b] * 4u;
+      /* The lanes that fit before the buffer is full. */
+      uint32_t fit = 0;
+      while (fit < lanes && (uint64_t)start[b] + (uint64_t)(o + fit) * stride[b] + bytes <= limit[b]) fit++;
+      for (uint32_t l = 0; l < fit; l++)
+        for (uint32_t k = 0; k < comps[b]; k++) words[l * comps[b] + k] = t->attr_out[layout[b][k]][l];
+      const uint64_t at = va[b] + start[b] + (uint64_t)o * stride[b];
+      if (stride[b] == bytes) {
+        if (fit) (void)mem->write(mem->user, at, words, (uint64_t)fit * bytes);
+      } else {
+        for (uint32_t l = 0; l < fit; l++)
+          (void)mem->write(mem->user, at + (uint64_t)l * stride[b], words + l * comps[b], bytes);
+      }
+    }
+  }
+  r->stats.stream_out_vertices += total;
+}
+
 void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
                    const Raster3d_Draw *draw) {
   if (g_find_repeat_cb == -2) {
@@ -8139,6 +8293,7 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
     g_find_repeat_cb = v && (uint32_t)atoi(v) < SM_CBUF_SLOTS ? atoi(v) : -1;
   }
   if (g_find_repeat_cb >= 0) find_repeat_cb(bindings, mem);
+  if (r && r->ready && draw->count && (regs[REG_STREAM_OUTPUT] & 1u)) stream_out(r, regs, bindings, mem, draw);
   if (!r || !r->ready || !draw->count || frame_skips(r, frame_target(regs, 0))) return;
   if (g_readback_all < 0) {
     const char *v = getenv("VOLAND_READBACK_ALL");
