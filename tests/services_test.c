@@ -2229,6 +2229,7 @@ static void test_audren(int mode) {
     putf(voice + 0x20, 0.5f);   /* voice volume 1 -> 0.5 */
     putf(channels + 8, 0.25f);  /* channel resource 0, right: 0.5 -> 0.25 */
     voice[0x08] = 0;
+    voice[0x60 + 0x1A] = 1; /* sent: the client marks its buffers after each update */
     CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x10000), in, sizeof(in)));
     (void)call(renderer, 4, NULL, 0, &m);
   }
@@ -2347,8 +2348,10 @@ static void test_audren(int mode) {
     CHECK(ring[2 * 100] == 5000.0f / 32768.0f && ring[2 * 100 + 1] == 2500.0f / 32768.0f);
   }
 
-  /* The next update reports the buffer consumed and 480 samples played. */
+  /* The next update reports the buffer consumed and 480 samples played;
+   * the buffer is marked sent, as the client does after each update. */
   voice[0x08] = 0;
+  voice[0x60 + 0x1A] = 1;
   CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x10000), in, sizeof(in)));
   (void)call(renderer, 4, NULL, 0, &m);
   CHECK_OK(vmm_read_block(g_emu.vmm, SCRATCH(0x18000), out, sizeof(out)));
@@ -2356,6 +2359,15 @@ static void test_audren(int mode) {
   CHECK(test_le64(out + voice_out) == FRAMES && test_le32(out + voice_out + 8) == 1);
   r = call(renderer, 3, NULL, 0, NULL);
   CHECK(test_le32(r.data) == 0); /* started */
+  /* The game has not taken the buffer back yet (its count is still 1 at
+   * head 0): an update, two more frames and an update - the buffer is not
+   * played or counted again (Pokemon Scarlet released more buffers than it
+   * queued). */
+  (void)call(renderer, 4, NULL, 0, &m);
+  audren_update(g_emu.audren, &g_emu.hle, t0 + 4u * AUDREN_TICKS_PER_FRAME);
+  (void)call(renderer, 4, NULL, 0, &m);
+  CHECK_OK(vmm_read_block(g_emu.vmm, SCRATCH(0x18000), out, sizeof(out)));
+  CHECK(test_le64(out + voice_out) == FRAMES && test_le32(out + voice_out + 8) == 1);
 
   /* REV7+ dirty-only mixes (Animal Crossing): a 0x20-byte header naming no
    * dirty mix, then the sinks - the final mix from the first update stays,

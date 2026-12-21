@@ -190,6 +190,8 @@
 #define PERF_OUT_BYTES 0x10u
 #define RENDER_INFO_OUT_BYTES 0x10u
 #define WAVEBUF_BYTES 0x38u
+#define WAVEBUF_SENT 0x1Au /* u8: the client sent this slot's buffer before (0: appended since) */
+#define AUDREN_QUEUE_LOG 4u /* queue-end mismatches logged per voice */
 
 #define H_REVISION 0x00u
 #define H_BEHAVIOR 0x04u
@@ -315,7 +317,6 @@ static void reset_voice_progress(Audren_Voice *v, uint32_t head) {
   v->position = 0;
   v->buffer_started = false;
   v->consumed = 0;
-  v->consumed_reported = 0;
   v->played = 0;
   v->frac = 0.0f;
   v->primed = false;
@@ -1787,15 +1788,22 @@ static void parse_voice(Audren_Renderer *s, HLE_Context *c, const uint8_t *p, ui
   for (uint32_t i = 0; i < AUDREN_VOICE_CHANNELS; i++) v->channel_ids[i] = rd32(p + 0x140u + 4u * i);
   if (v->format == PCM_ADPCM && v->extra_params && v->extra_params_size >= sizeof(v->adpcm_coefs))
     (void)vmm_read_block(c->vmm, v->extra_params, v->adpcm_coefs, sizeof(v->adpcm_coefs));
-  /* The client's queue starts at its head and counts buffers it has not
-   * yet seen consumed; we may have finished some since our last report. */
-  const uint32_t unseen = v->consumed - v->consumed_reported;
-  v->pending = count > unseen ? count - unseen : 0u;
-  if (v->pending > AUDREN_WAVEBUFS) v->pending = AUDREN_WAVEBUFS;
-  const uint32_t ring = (head + unseen) & 3u;
-  if (ring != v->ring) {
-    v->ring = ring;
-    v->buffer_started = false;
+  /* Buffers the client appended since the last update queue behind ours:
+   * it clears a slot's sent byte when it appends into it and sets all four
+   * after each update. The play position is ours - the client's head and
+   * count move only when the game takes released buffers back, often
+   * updates after we report them consumed, so counting from them played
+   * a finished buffer again (Pokemon Scarlet's queue count went negative
+   * and its next wave buffer was written over the voice list's links). */
+  for (uint32_t k = 0; k < AUDREN_WAVEBUFS; k++) {
+    const bool queued = ((k - v->ring) & 3u) < v->pending;
+    const uint8_t *w = p + 0x60u + k * WAVEBUF_BYTES;
+    if (!queued && w[WAVEBUF_SENT] == 0 && rd64(w) != 0 && v->pending < AUDREN_WAVEBUFS) v->pending++;
+  }
+  if (v->used_log < AUDREN_QUEUE_LOG && ((v->ring + v->pending) & 3u) != ((head + count) & 3u) && v->state == VOICE_STARTED) {
+    v->used_log++;
+    log_debug("[audren] voice %u: queue ends at %u, the client's at %u (head %u, count %u)", id, (v->ring + v->pending) & 3u,
+              (head + count) & 3u, head, count);
   }
   /* A stopped voice gives back everything queued (the DSP drops it), as
    * does an explicit flush of the queue's head: both count as consumed,
@@ -1951,7 +1959,6 @@ static uint32_t request_update(Audren_Renderer *s, HLE_Context *c, const uint8_t
     Audren_Voice *v = &s->voices[i];
     wr64(out + o, v->played);
     wr32(out + o + 8u, v->consumed);
-    v->consumed_reported = v->consumed;
   }
   /* Effects: each reports the usage state a renderer would - Enabled
    * while the client enables it, Disabled once it does not - since clients

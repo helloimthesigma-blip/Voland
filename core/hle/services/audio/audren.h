@@ -186,7 +186,7 @@ typedef struct Audren_Voice {
   int64_t position;        /* sample index in the current buffer */
   bool buffer_started;
   uint32_t consumed;       /* wave buffers finished (cumulative) */
-  uint32_t consumed_reported;
+  uint32_t used_log; /* queue-end mismatches logged (diagnostics) */
   uint64_t played;
   float frac;
   float cur[AUDREN_VOICE_CHANNELS];
