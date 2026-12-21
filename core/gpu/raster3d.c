@@ -220,15 +220,26 @@ static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); 
 #define SMALL_TARGET_GUEST_BYTES (16u << 10) /* with its block padding */
 /* A larger target in plain rows (rows_targets_send). Breath of the Wild's
  * CPU reads a 512x512 RGBA8 one (1 MiB): the grass colours under Link,
- * which tint the blades a sword cuts; unread, they flew up black. */
-#define ROWS_TARGET_BYTES (1u << 20)
+ * which tint the blades a sword cuts; unread, they flew up black. Pokemon
+ * Scarlet draws the player's enrollment photo into two 1280x720 RGBA8 ones
+ * (3.5 MiB each) and compresses it on the CPU: under a 1 MiB limit the
+ * photo on the application form was black. */
+#define ROWS_TARGET_BYTES RASTER_READBACK_BYTES
 #define ROWS_TARGET_LAG 1u /* frames its answer may take */
+/* One over this many texel bytes not drawn the frame before (a photo, not
+ * a map redrawn every frame) is waited for at the fence of the submission
+ * that drew it: Scarlet's CPU reads the photo right after that fence. */
+#define ROWS_WAIT_BYTES (1u << 20)
 #define SMALL_TARGET_STRIDE (GPU_READBACK_PIXELS + SMALL_TARGET_BYTES + 56u) /* a multiple of 64 */
 #define SMALL_READBACK_OFFSET ((READBACK_OFFSET + GPU_READBACK_PIXELS + RASTER_READBACK_BYTES + 63u) & ~(size_t)63u)
 #define SMALL_READBACK_STORAGE ((size_t)RASTER_SMALL_READBACKS * SMALL_TARGET_STRIDE)
 #define ROWS_TARGET_STRIDE (GPU_READBACK_PIXELS + ROWS_TARGET_BYTES + 56u) /* a multiple of 64 */
 #define ROWS_READBACK_OFFSET (SMALL_READBACK_OFFSET + SMALL_READBACK_STORAGE)
 #define ROWS_READBACK_STORAGE ((size_t)RASTER_ROWS_READBACKS * ROWS_TARGET_STRIDE)
+/* The layer the current draw renders into (raster3d_draw's layered draws;
+ * 0 otherwise): the pixel program's layer input on the GPU. */
+static uint32_t g_draw_layer;
+
 /* Targets a compute program running on the CPU samples (compute_read_back). */
 #define COMPUTE_TARGET_BYTES (((size_t)1 << 20) + ((size_t)64 << 10)) /* 736x720 Z16: Tears of the Kingdom's ground */
 #define COMPUTE_TARGET_LAG 1u /* frames its texels may be old */
@@ -1174,13 +1185,12 @@ static const Sm_Program *program_get(Raster3d *r, uint64_t address, const Gpu_Me
   slot->last_used = r->tick;
   r->stats.unknown_ops += slot->program.unknown_ops;
   if (slot->program.unknown_ops) warn_unknown_ops("shader", &slot->program);
-  if (slot->program.writes_layer || slot->program.writes_viewport_index) {
+  /* The layer is followed per instance (draw_layer); the viewport index is not. */
+  if (slot->program.writes_viewport_index) {
     static uint32_t logged;
     if (logged++ < LAYER_LOG_LIMIT)
-      log_warn("[gpu] program %llx writes %s%s%s (not honoured: viewport/scissor 0 and layer 0 are used)",
-               (unsigned long long)address, slot->program.writes_layer ? "the layer" : "",
-               slot->program.writes_layer && slot->program.writes_viewport_index ? " and " : "",
-               slot->program.writes_viewport_index ? "the viewport index" : "");
+      log_warn("[gpu] program %llx writes the viewport index (not honoured: viewport/scissor 0 are used)",
+               (unsigned long long)address);
   }
   return &slot->program;
 }
@@ -2599,6 +2609,7 @@ typedef struct Raster_State {
   bool viewport_transform;
   uint32_t viewport_swizzle;
   bool lower_left;
+  uint32_t layer; /* the layer the draw renders into: the pixel program's layer input */
   bool z_zero_to_one;
   bool clamp_near, clamp_far; /* depth clamped there, not clipped */
   bool cull;
@@ -2977,6 +2988,7 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs) {
   }
   rs->viewport_swizzle = regs[REG_VIEWPORT_SWIZZLE];
   rs->lower_left = (regs[REG_WINDOW_ORIGIN] & WINDOW_ORIGIN_LOWER_LEFT) != 0;
+  rs->layer = g_draw_layer;
   rs->z_zero_to_one = (regs[REG_Z_CLIP_RANGE] & 1u) != 0;
   const uint32_t clip_control = regs[REG_VIEW_VOLUME_CLIP_CONTROL];
   const uint32_t geometry_clip = (clip_control >> CLIP_CONTROL_GEOMETRY_SHIFT) & CLIP_CONTROL_GEOMETRY_MASK;
@@ -3055,6 +3067,7 @@ static void setup_lane(const Raster_State *rs, Sm_Thread *t, uint32_t l, int32_t
   t->attr_in[SM_ATTR_POSITION / 4u + 1u][l] = u32f(fy);
   t->attr_in[SM_ATTR_POSITION / 4u + 2u][l] = u32f(depth);
   t->attr_in[SM_ATTR_POSITION / 4u + 3u][l] = u32f(plane_at(inv_w, dx, dy));
+  t->attr_in[SM_ATTR_LAYER / 4u][l] = rs->layer;
   for (uint32_t i = 0; i < rs->varyings.count; i++) {
     const uint32_t word = SM_ATTR_GENERIC / 4u + rs->varyings.word[i];
     if (rs->varyings.interp[i] == SM_INTERP_CONSTANT)
@@ -5074,13 +5087,16 @@ static void rows_targets_send(Raster3d *r, const Gpu_Memory *mem) {
     s->small_sent = s->written;
     uint64_t hash = 0;
     if (!small_target_hash(r, s, mem, &hash)) continue;
+    const bool every_frame = s->rows_epoch && r->texture_epoch + 1u - s->rows_epoch <= 1u;
+    const bool wait = rows_target_texel_bytes(s) > ROWS_WAIT_BYTES && !every_frame;
+    s->rows_epoch = r->texture_epoch + 1u;
     uint8_t *dest = rows_answer(r, r->rows_tail);
     const Gpu_Rec_Readback rec = {s->id, s->width, s->height, s->bytes_per_pixel, (uint64_t)(uintptr_t)dest,
                                   ++r->readback_sequence, GPU_READBACK_LATER};
     memset(dest, 0, GPU_READBACK_PIXELS);
     gpu_stream_write(r->gpu, GPU_REC_READBACK, &rec, sizeof(rec));
     r->rows[r->rows_tail % RASTER_ROWS_READBACKS] =
-        (Raster3d_Small_Readback){i, s->id, s->written, rec.sequence, r->texture_epoch, hash, true};
+        (Raster3d_Small_Readback){i, s->id, s->written, rec.sequence, r->texture_epoch, hash, wait};
     r->rows_tail++;
     asked = true;
   }
@@ -5102,10 +5118,14 @@ static bool rows_target_land(Raster3d *r, const Gpu_Memory *mem, const Raster3d_
 }
 
 static void rows_targets_land(Raster3d *r, const Gpu_Memory *mem) {
+  /* Up to the last one waited for at its fence, all are (they land in order). */
+  uint32_t wait_through = r->rows_head;
+  for (uint32_t n = r->rows_head; n != r->rows_tail; n++)
+    if (r->rows[n % RASTER_ROWS_READBACKS].linear) wait_through = n + 1u;
   while (r->rows_head != r->rows_tail) {
     const Raster3d_Small_Readback b = r->rows[r->rows_head % RASTER_ROWS_READBACKS];
     uint8_t *answer = rows_answer(r, r->rows_head);
-    const bool overdue = r->texture_epoch - b.epoch >= g_rows_lag;
+    const bool overdue = (int32_t)(wait_through - r->rows_head) > 0 || r->texture_epoch - b.epoch >= g_rows_lag;
     const int32_t got = later_answer(r, answer, b.sequence, overdue, &r->gpu_stats.rows_waited);
     if (!got && !overdue) return;
     if (got == (int32_t)GPU_READBACK_OK && rows_target_land(r, mem, &b, answer)) r->gpu_stats.rows_read++;
@@ -6801,6 +6821,7 @@ static bool gpu_prepare(Raster_State *rs, const Screen_Vertex *at, const Vertex 
   t->attr_in[SM_ATTR_POSITION / 4u + 1u][0] = u32f(rs->lower_left ? (float)rs->surface_height - at->y : at->y);
   t->attr_in[SM_ATTR_POSITION / 4u + 2u][0] = u32f(at->z);
   t->attr_in[SM_ATTR_POSITION / 4u + 3u][0] = u32f(at->inv_w);
+  t->attr_in[SM_ATTR_LAYER / 4u][0] = rs->layer;
   for (uint32_t i = 0; i < rs->varyings.count; i++) {
     const uint32_t word = SM_ATTR_GENERIC / 4u + rs->varyings.word[i];
     t->attr_in[word][0] = rs->varyings.interp[i] == SM_INTERP_CONSTANT ? provoking->varying[rs->varyings.word[i]]
@@ -7145,6 +7166,7 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
      * pulled draw's - every instance of an instanced draw at one place. */
     data[WGSL_DRAW_VS_INSTANCE] = shader_instance_id(ctx);
   }
+  data[WGSL_DRAW_LAYER] = g_draw_layer;
   if (!g->ps_windows)
     gpu_copy_globals(ctx, data, scratch, WGSL_DRAW_PS_GLOBALS, GPU_POOL_KEY_PS_GLOBALS, g->ps_global_count,
                      g->ps_global_base, g->ps_global_size);
@@ -8186,19 +8208,42 @@ static uint32_t stream_out_count(uint32_t topology, uint32_t n) {
  * character was a heap of zero-position triangles). The vertex program
  * runs here on the interpreter, for every draw, skipped frames included:
  * the buffers are guest memory that later draws read. */
-static void stream_out(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
-                       const Raster3d_Draw *draw) {
-  static uint32_t logged;
+/* The draw's vertex program and its constant-buffer group, or NULL. */
+static const Sm_Program *draw_vertex_program(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, uint32_t *group) {
   const uint64_t region = addr40(regs[REG_PROGRAM_REGION], regs[REG_PROGRAM_REGION + 1u]);
-  const Sm_Program *vs = NULL;
-  uint32_t vs_group = 0;
-  for (uint32_t j = 0; j < PIPELINE_STAGES && !vs; j++) {
+  for (uint32_t j = 0; j < PIPELINE_STAGES; j++) {
     const uint32_t *p = regs + REG_PIPELINE + j * REG_PIPELINE_STRIDE;
     const uint32_t type = (p[0] >> 4) & 0xfu;
     if (!(p[0] & 1u) || (type != SM_STAGE_VERTEX && type != 0u)) continue;
-    vs = program_get(r, region + p[1], mem);
-    vs_group = p[4] & 7u;
+    *group = p[4] & 7u;
+    return program_get(r, region + p[1], mem);
   }
+  return NULL;
+}
+
+/* The draw context set up to run vertex program `vs` alone
+ * (vertex_program_run) before the draw itself. */
+static Draw_Context *vertex_context(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
+                                    const Raster3d_Draw *draw, const Sm_Program *vs, uint32_t vs_group) {
+  Draw_Context *ctx = &g_draw_context;
+  ctx->r = r;
+  ctx->regs = regs;
+  ctx->mem = mem;
+  ctx->instance = draw->instance;
+  ctx->resolver.ctx = ctx;
+  ctx->resolver.count = 0;
+  ctx->vs = vs;
+  ctx->ps = NULL;
+  memset(ctx->window_size, 0, sizeof(ctx->window_size));
+  env_setup(ctx, 0, vs, bindings, vs_group);
+  return ctx;
+}
+
+static void stream_out(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
+                       const Raster3d_Draw *draw) {
+  static uint32_t logged;
+  uint32_t vs_group = 0;
+  const Sm_Program *vs = draw_vertex_program(r, regs, mem, &vs_group);
   if (!vs) return;
   /* The source vertices, in draw order. */
   static uint32_t src[STREAM_OUT_MAX_SOURCE];
@@ -8248,17 +8293,7 @@ static void stream_out(Raster3d *r, const uint32_t *regs, const Raster3d_Binding
     any = true;
   }
   if (!any || !total) return;
-  Draw_Context *ctx = &g_draw_context;
-  ctx->r = r;
-  ctx->regs = regs;
-  ctx->mem = mem;
-  ctx->instance = draw->instance;
-  ctx->resolver.ctx = ctx;
-  ctx->resolver.count = 0;
-  ctx->vs = vs;
-  ctx->ps = NULL;
-  memset(ctx->window_size, 0, sizeof(ctx->window_size));
-  env_setup(ctx, 0, vs, bindings, vs_group);
+  Draw_Context *ctx = vertex_context(r, regs, bindings, mem, draw, vs, vs_group);
   const Sm_Thread *t = r->thread;
   static uint32_t words[SM_LANES * STREAM_OUT_MAX_COMPONENTS];
   uint32_t lane_index[SM_LANES];
@@ -8286,6 +8321,87 @@ static void stream_out(Raster3d *r, const uint32_t *regs, const Raster3d_Binding
   r->stats.stream_out_vertices += total;
 }
 
+/* ---- layered rendering --------------------------------------------- */
+
+#define LAYER_LOG_LIMIT_DRAWS 8u
+
+/* Vertex `which` of the draw (0 first, 1 last): its id as the vertex
+ * program sees it. */
+static bool draw_vertex_id(const Raster3d_Draw *draw, const uint32_t *regs, const Gpu_Memory *mem, uint32_t which, uint32_t *id) {
+  const uint32_t at = which ? draw->count - 1u : 0u;
+  if (draw->kind == RASTER_DRAW_ARRAYS) {
+    *id = draw->first + at;
+    return true;
+  }
+  if (draw->kind == RASTER_DRAW_INLINE) {
+    *id = draw->inline_indices[at] + regs[REG_BASE_VERTEX];
+    return true;
+  }
+  const uint32_t size = draw->index_size;
+  if (size != 1u && size != 2u && size != 4u) return false;
+  uint8_t raw[4] = {0, 0, 0, 0};
+  const uint64_t va = addr40(regs[REG_INDEX_BUFFER], regs[REG_INDEX_BUFFER + 1u]) + (uint64_t)(draw->first + at) * size;
+  if (!mem->read(mem->user, va, raw, size)) return false;
+  read_indices(raw, 1, size, id);
+  *id += regs[REG_BASE_VERTEX];
+  return true;
+}
+
+/* A draw whose vertex program writes the layer (gl_Layer): the layer its
+ * first vertex names, from the program run here for that vertex alone.
+ * Each instance is its own draw, so a layer per instance (Pokemon
+ * Scarlet's colour-grading LUT: 32 slices, one instance each, layer =
+ * instance + a base) is followed exactly; a layer that changes within an
+ * instance is not (logged; the first vertex's is used). */
+static uint32_t draw_layer(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
+                           const Raster3d_Draw *draw, const Sm_Program *vs, uint32_t vs_group) {
+  uint32_t ids[2];
+  if (!draw_vertex_id(draw, regs, mem, 0, &ids[0]) || !draw_vertex_id(draw, regs, mem, 1, &ids[1])) return 0;
+  Draw_Context *ctx = vertex_context(r, regs, bindings, mem, draw, vs, vs_group);
+  if (!vertex_program_run(ctx, ids, 2)) return 0;
+  const Sm_Thread *t = r->thread;
+  const uint32_t layer = t->attr_out[SM_ATTR_LAYER / 4u][0];
+  static uint32_t logged;
+  if (t->attr_out[SM_ATTR_LAYER / 4u][1] != layer && logged++ < LAYER_LOG_LIMIT_DRAWS)
+    log_warn("[gpu] vertex program %llx changes the layer within a draw (%u, then %u): the first is used",
+             (unsigned long long)vs->address, layer, t->attr_out[SM_ATTR_LAYER / 4u][1]);
+  return layer;
+}
+
+/* `regs` with every colour target moved to its layer `layer`: an array's
+ * layers lie ARRAY_PITCH apart, a volume's slices as gpu_gather finds them
+ * (block-deep slices a GOB stack apart, slabs of the block depth beyond).
+ * False when a target has no such layer: the draw writes nothing. */
+static bool layer_targets(const uint32_t *regs, uint32_t layer, uint32_t *out) {
+  memcpy(out, regs, sizeof(uint32_t) * GPU_3D_REGISTER_WORDS);
+  bool any = false;
+  const uint32_t select = regs[REG_CT_SELECT];
+  const uint32_t targets = (select & 0xfu) < MAX_TARGETS ? (select & 0xfu) : MAX_TARGETS;
+  for (uint32_t i = 0; i < targets; i++) {
+    const uint32_t j = (select >> (4u + 3u * i)) & 7u; /* the RT slot output i writes */
+    uint32_t *rt = out + REG_RT + j * REG_RT_STRIDE;
+    Surface_Desc d;
+    if (!color_target_desc(regs, j, &d)) continue;
+    const uint32_t count = rt[RT_WORD_LAYERS] & RT_LAYER_COUNT_MASK;
+    if (layer >= (count ? count : 1u)) return false;
+    uint64_t offset = 0;
+    if (rt[RT_WORD_LAYERS] & RT_LAYERS_VOLUME) {
+      if (!d.block_linear) return false;
+      const uint32_t depth_log2 = d.block_depth_log2;
+      offset = ((uint64_t)(layer & ((1u << depth_log2) - 1u)) * GOB_BYTES << d.block_height_log2) +
+               (uint64_t)(layer >> depth_log2) *
+                   (block_linear_size(d.width * d.bytes_per_pixel, d.height, d.block_height_log2) << depth_log2);
+    } else {
+      offset = (uint64_t)layer * ((uint64_t)rt[RT_WORD_ARRAY_PITCH] << RT_ARRAY_PITCH_SHIFT);
+    }
+    const uint64_t va = d.address + offset;
+    rt[0] = (uint32_t)(va >> 32);
+    rt[1] = (uint32_t)va;
+    any = true;
+  }
+  return any;
+}
+
 void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
                    const Raster3d_Draw *draw) {
   if (g_find_repeat_cb == -2) {
@@ -8294,6 +8410,20 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
   }
   if (g_find_repeat_cb >= 0) find_repeat_cb(bindings, mem);
   if (r && r->ready && draw->count && (regs[REG_STREAM_OUTPUT] & 1u)) stream_out(r, regs, bindings, mem, draw);
+  g_draw_layer = 0;
+  if (r && r->ready && draw->count) {
+    uint32_t vs_group = 0;
+    const Sm_Program *vs = draw_vertex_program(r, regs, mem, &vs_group);
+    if (vs && vs->writes_layer) {
+      const uint32_t layer = draw_layer(r, regs, bindings, mem, draw, vs, vs_group);
+      if (layer) {
+        static uint32_t layered[GPU_3D_REGISTER_WORDS];
+        if (!layer_targets(regs, layer, layered)) return;
+        regs = layered;
+        g_draw_layer = layer;
+      }
+    }
+  }
   if (!r || !r->ready || !draw->count || frame_skips(r, frame_target(regs, 0))) return;
   if (g_readback_all < 0) {
     const char *v = getenv("VOLAND_READBACK_ALL");

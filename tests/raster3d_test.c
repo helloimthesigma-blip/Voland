@@ -3794,6 +3794,92 @@ static void test_stream_out(Raster3d *r) {
   raster3d_flush(r, &k_mem);
 }
 
+/* Layered rendering: a vertex program that writes the layer (here the
+ * instance id) draws each instance into that layer of an array target.
+ * Pokemon Scarlet renders its 32-slice colour-grading LUT this way; with
+ * every slice drawn into layer 0, its cutscenes graded to black. */
+#define VS_LAYER_OFFSET 0x262000u
+#define PS_LAYER_OFFSET 0x262400u /* colour = (layer input, 0, 0, 1) */
+#define LAYER_INPUT 0x64u
+#define ONE_F32 0x3f800000u
+static uint64_t I2F_S32(uint32_t d, uint32_t b) { return (0x5cb8ull << 48) | GUARD | ((uint64_t)b << 20) | (0x2aull << 8) | d; }
+#define RT_LAYER_BYTES (RT_SIZE * RT_SIZE * 4u)
+#define REG_RT_LAYERS_TEST 0x206u      /* RT0 LAYERS */
+#define REG_RT_ARRAY_PITCH_TEST 0x207u /* RT0 ARRAY_PITCH, 4-byte units */
+#define CLEAR_LAYER_SHIFT_TEST 10u
+
+static void draw_instance(Raster3d *r, uint32_t instance) {
+  Raster3d_Draw d;
+  memset(&d, 0, sizeof(d));
+  d.kind = RASTER_DRAW_ARRAYS;
+  d.topology = 4;
+  d.count = 3;
+  d.instance = instance;
+  raster3d_draw(r, g_regs, &g_bindings, &k_mem, &d);
+}
+
+static void test_layered(Raster3d *r) {
+  uint8_t sph[SM_SPH_BYTES];
+  memset(sph, 0, sizeof(sph));
+  const uint32_t sph0 = (1u << 10) | (3u << 5) | 1u;
+  memcpy(sph, &sph0, 4);
+  sph[0x18] = 0xff; /* inputs: generic 0 and 1 */
+  sph[0x35] = 0xf0; /* outputs: position */
+  sph[0x36] = 0x0f; /* outputs: generic 0 */
+  const uint64_t code[] = {ALD(0, 0x80, 4), AST(0, 0x70, 4), ALD(4, 0x90, 4), AST(4, 0x80, 4),
+                           ALD(8, 0x2f8, 1) /* instance id */, AST(8, 0x64, 1) /* layer */, EXIT()};
+  write_program(VS_LAYER_OFFSET, sph, code, 7);
+  g_vs_offset = VS_LAYER_OFFSET;
+  base_state(RT, false, PS_OFFSET);
+  g_vs_offset = VS_OFFSET;
+  g_regs[REG_RT_LAYERS_TEST] = 2u;
+  g_regs[REG_RT_ARRAY_PITCH_TEST] = RT_LAYER_BYTES / 4u;
+  raster3d_begin_submission(r);
+  clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+  raster3d_clear(r, g_regs, &k_mem, 0x3cu | (1u << CLEAR_LAYER_SHIFT_TEST)); /* layer 1 too */
+  vertex(0, -1.0f, -1.0f, 1, 0, 0, 1);
+  vertex(1, 3.0f, -1.0f, 1, 0, 0, 1);
+  vertex(2, -1.0f, 3.0f, 1, 0, 0, 1);
+  draw_instance(r, 1);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT + RT_LAYER_BYTES, false, 10, 10), 255, 0, 0, 255), "layer 1: instance 1's triangle");
+  CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 0, 255, 255), "layer 0: untouched by instance 1");
+  for (uint32_t i = 0; i < 3u; i++) {
+    putf(VERTICES + 32u * i + 16u, 0.0f);
+    putf(VERTICES + 32u * i + 20u, 1.0f);
+  }
+  draw_instance(r, 0);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 255, 0, 255), "layer 0: instance 0's triangle");
+  CHECK(rgba_is(pixel(RT + RT_LAYER_BYTES, false, 10, 10), 255, 0, 0, 255), "layer 1: untouched by instance 0");
+  /* The pixel program reads the layer it is drawn into (gl_Layer). */
+  uint8_t ps_sph[SM_SPH_BYTES];
+  memset(ps_sph, 0, sizeof(ps_sph));
+  const uint32_t ps0 = (5u << 10) | (3u << 5) | 2u;
+  memcpy(ps_sph, &ps0, 4);
+  ps_sph[0x48] = 0x0f; /* RT0 rgba */
+  const uint64_t ps[] = {IPA(0, LAYER_INPUT, 0), I2F_S32(0, 0), MOV32I(1, 0), MOV32I(2, 0), MOV32I(3, ONE_F32), EXIT()};
+  write_program(PS_LAYER_OFFSET, ps_sph, ps, 6);
+  g_vs_offset = VS_LAYER_OFFSET;
+  base_state(RT, false, PS_LAYER_OFFSET);
+  g_vs_offset = VS_OFFSET;
+  g_regs[REG_RT_LAYERS_TEST] = 2u;
+  g_regs[REG_RT_ARRAY_PITCH_TEST] = RT_LAYER_BYTES / 4u;
+  raster3d_begin_submission(r);
+  clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+  raster3d_clear(r, g_regs, &k_mem, 0x3cu | (1u << CLEAR_LAYER_SHIFT_TEST));
+  draw_instance(r, 1);
+  draw_instance(r, 0);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT + RT_LAYER_BYTES, false, 10, 10), 255, 0, 0, 255), "layer input: 1 in layer 1");
+  CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 0, 0, 255), "layer input: 0 in layer 0");
+  /* A layer past the array's last: nothing is drawn. */
+  draw_instance(r, 2);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 0, 0, 255) && rgba_is(pixel(RT + RT_LAYER_BYTES, false, 10, 10), 255, 0, 0, 255),
+        "layer 2 of 2: no layer is drawn");
+}
+
 int main(void) {
   const size_t bytes = raster3d_storage_bytes();
   uint8_t *storage = (uint8_t *)malloc(bytes + 64u);
@@ -3826,6 +3912,7 @@ int main(void) {
   test_gpu_colour_stores(&r);
   test_depth_clamp(&r);
   test_stream_out(&r);
+  test_layered(&r);
   test_gpu_aliased_targets(&r);
   test_gpu_packed_upload(&r);
   test_gpu_compressed_upload(&r);

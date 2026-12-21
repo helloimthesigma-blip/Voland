@@ -96,6 +96,9 @@
 #define WGSL_VSI_INSTANCED 0x80000000u /* one element (the draw's instance) is copied */
 #define WGSL_VSI_RESIDENT 0x20000000u  /* the stream is read from R (a GPU mirror), at word 0's byte offset */
 #define WGSL_DRAW_VS_INSTANCE (WGSL_DRAW_VS_INPUTS + WGSL_VSI_WORDS * WGSL_VSI_MAX)
+/* The layer the draw renders into (raster3d's layered draws): what a pixel
+ * program reads as its layer input (gl_Layer). */
+#define WGSL_DRAW_LAYER (WGSL_DRAW_VS_INSTANCE + 1u)
 /* Global memory a vertex program reads (wgsl_find_globals): per buffer k,
  * words WGSL_DRAW_GLOBALS + 4 k hold its base address (low, high), its size
  * and the byte offset in this buffer where its bytes were copied. */

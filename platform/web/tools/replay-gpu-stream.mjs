@@ -125,6 +125,8 @@ if (process.env.TRACE_SHAPES) await page.evaluate((n) => { globalThis.TRACE_SHAP
 if (process.env.TRACE_VERTEX_WORDS) await page.evaluate(() => { globalThis.TRACE_VERTEX_WORDS = true; });
 if (process.env.TEX_NAN_STEP) await page.evaluate((t) => { globalThis.TEX_NAN_STEP = t; }, process.env.TEX_NAN_STEP.split(":").map(Number));
 if (process.env.TEX_NAN) await page.evaluate((t) => { globalThis.TEX_NAN = t; }, process.env.TEX_NAN.split(/[:,]/).map(Number));
+/* DUMP_TEX=id,...: those textures too (sampled, not drawn into), with the targets. */
+if (process.env.DUMP_TEX) await page.evaluate((t) => { globalThis.DUMP_TEX = t; }, process.env.DUMP_TEX.split(",").map(Number));
 if (process.env.TEX_INFO) await page.evaluate((t) => { globalThis.TEX_INFO = t; }, process.env.TEX_INFO.split(",").map(Number));
 /* NAN_SCAN=P1,P2,...: after those presents, each float render target holding NaN or infinite texels (count, first texel). */
 if (process.env.NAN_SCAN) await page.evaluate((t) => { globalThis.NAN_SCAN = t; }, process.env.NAN_SCAN.split(",").map(Number));
@@ -231,7 +233,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
     for (const [id, t] of ex.textures) {
       const isDepth = t.format === "depth32float" || t.format === "depth32float-stencil8";
       const texel = isDepth ? 4 : TEXEL_BYTES[t.format];
-      if (!t.renderView || !texel) continue;
+      if ((!t.renderView && !(globalThis.DUMP_TEX && globalThis.DUMP_TEX.includes(id))) || !texel) continue;
       const bytesPerRow = Math.ceil((t.width * texel) / 256) * 256;
       const buffer = device.createBuffer({ size: bytesPerRow * t.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
       const enc = device.createCommandEncoder();

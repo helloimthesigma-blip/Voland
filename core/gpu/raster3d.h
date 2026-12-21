@@ -236,6 +236,7 @@ typedef struct Raster3d_Gpu_Surface {
   uint32_t read_back;   /* `written` when its texels were last read back into guest memory */
   uint32_t small_sent;  /* `written` when last asked for by small_targets_send */
   uint32_t compute_sent; /* `written` when last asked for by compute_read_back */
+  uint32_t rows_epoch;  /* 1 + the frame (texture_epoch) it was last asked for by rows_targets_send; 0: never */
   uint32_t guest_epoch; /* 1 + the frame (texture_epoch) whose texels guest memory was last given; 0: never */
   uint64_t guest_hash;  /* a small target's guest bytes when last bound (small_targets_send) */
   uint32_t last_frame;  /* texture_epoch when last drawn or read (budget eviction: idle frames) */
@@ -249,7 +250,7 @@ typedef struct Raster3d_Small_Readback {
   int32_t sequence;
   uint32_t epoch;      /* texture_epoch when asked */
   uint64_t guest_hash; /* its guest bytes when asked: changed since, the answer is dropped */
-  bool linear;         /* a pitch-linear target: waited for at its fence */
+  bool linear;         /* a pitch-linear small target, or a large target in rows drawn now and then: waited for at its fence */
 } Raster3d_Small_Readback;
 #define RASTER_SMALL_READBACKS 64u /* a power of two. Breath of the Wild asks for ~14 a frame; each takes a frame or two */
 #define RASTER_COMPUTE_READBACKS 8u /* targets CPU compute samples, a power of two: Breath of the Wild has 3 a frame, Tears of the Kingdom 5 */

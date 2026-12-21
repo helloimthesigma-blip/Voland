@@ -605,6 +605,20 @@ static void vector_kill_in_if(void) {
   CHECK(strstr(g_text, "switch (pc)") == NULL && strstr(g_text, "discard;") != NULL);
 }
 
+/* The layer input (gl_Layer, attribute 0x64) is the draw's layer word,
+ * read as integer bits (a float round trip would make them a denormal). */
+static void vector_layer_input(void) {
+  Builder b;
+  begin(&b);
+  emit(&b, IPA(0, SM_ATTR_LAYER, 0, RZ));
+  emit(&b, I2F_R(1, 0));
+  emit(&b, EXIT());
+  finish(&b, "layer_input", false);
+  char want[32];
+  snprintf(want, sizeof(want), "r0 = D[%uu];", WGSL_DRAW_LAYER);
+  CHECK(strstr(g_text, want) != NULL);
+}
+
 /* An automatic-LOD sample inside a structured branch takes its level from
  * derivatives (t0_lod) as in straight code; one pixel, so level 0 here. */
 static void vector_branch_texture(void) {
@@ -1218,6 +1232,7 @@ int main(int argc, char **argv) {
   vector_short_circuit();
   vector_loop_exit();
   vector_kill_in_if();
+  vector_layer_input();
   vector_branch_texture();
   nested_loops(false);
   nested_loops(true);

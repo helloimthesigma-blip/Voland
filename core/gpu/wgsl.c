@@ -1104,6 +1104,7 @@ static Ex attribute(Tr *t, uint32_t addr) {
   case SM_ATTR_POSITION + 8u: return ex("U(fin.pos.z)");
   case SM_ATTR_POSITION + 12u: return ex("U(fin.pos.w)");
   case SM_ATTR_FRONT_FACING: return ex("select(0u, 0xffffffffu, ff)");
+  case SM_ATTR_LAYER: return ex("D[%uu]", WGSL_DRAW_LAYER);
   default: break;
   }
   if (addr >= SM_ATTR_GENERIC && addr < SM_ATTR_GENERIC + 16u * SM_ATTR_GENERIC_COUNT) {
@@ -1121,7 +1122,8 @@ static void emit_ipa(Tr *t, const Sm_Insn *in) {
   const uint32_t addr0 = BITS(w, 28, 10);
   const bool indexed = BIT(w, 38) != 0, multiply = BITS(w, 54, 2) == 1u, sat = BIT(w, 51) != 0;
   const Ex d = reg_dst(t, REG_D(w));
-  if (!indexed && addr0 == SM_ATTR_FRONT_FACING) {
+  /* Integer inputs, read as they are (the layer's bits would be a denormal float). */
+  if (!indexed && (addr0 == SM_ATTR_FRONT_FACING || addr0 == SM_ATTR_LAYER)) {
     EMIT("%s = %s; ", d.s, attribute(t, addr0).s);
     return;
   }
@@ -1138,6 +1140,7 @@ static void emit_ipa(Tr *t, const Sm_Insn *in) {
         EMIT("case %uu: { av = %s; } ", a, attribute(t, a).s);
       }
     }
+    EMIT("case %uu: { av = %s; } ", SM_ATTR_LAYER, attribute(t, SM_ATTR_LAYER).s);
     EMIT("case %uu: { av = %s; } default: { } } ", SM_ATTR_FRONT_FACING, attribute(t, SM_ATTR_FRONT_FACING).s);
     EMIT("var f = F(av); ");
   } else {
@@ -1145,7 +1148,7 @@ static void emit_ipa(Tr *t, const Sm_Insn *in) {
   }
   if (multiply) EMIT("f = f * F(%s); ", reg(t, REG_B(w)).s);
   if (sat) EMIT("f = sat(f); ");
-  if (indexed) EMIT("%s = select(U(f), av, ia == %uu); } ", d.s, SM_ATTR_FRONT_FACING);
+  if (indexed) EMIT("%s = select(U(f), av, ia == %uu || ia == %uu); } ", d.s, SM_ATTR_FRONT_FACING, SM_ATTR_LAYER);
   else EMIT("%s = U(f); } ", d.s);
 }
 

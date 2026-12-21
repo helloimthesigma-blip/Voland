@@ -209,10 +209,11 @@ const NO_SHADOW_SERIES = -1;
 const READBACK_BATCH = 16;
 /* Small targets read back without the producer waiting (readbackLater)
  * share staging buffers of this size, kept for reuse once read; a larger
- * target gets a buffer of its own, up to the maximum (the 1088 KiB of texels
- * of a target CPU compute samples, with rows padded for the copy). */
+ * target gets a buffer of its own, up to the maximum: the core's 4 MiB of
+ * texels for a target in rows (ROWS_TARGET_BYTES, Pokemon Scarlet's
+ * 1280x720 RGBA8 photo), with rows padded for the copy. */
 const LATER_BUFFER_BYTES = 64 * 1024;
-const LATER_MAX_BYTES = 2 * 1024 * 1024;
+const LATER_MAX_BYTES = 5 * 1024 * 1024;
 interface LaterReadback {
   readonly offset: number;
   readonly row: number;
