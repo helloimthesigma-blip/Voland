@@ -518,6 +518,27 @@ EM_JS(int64_t, jit_js_install,
 
 EM_JS(void, jit_js_remove, (int64_t index), { removeFunction(Number(index)); })
 
+/* Whether relaxed_madd and relaxed_nmadd exist here and round once, for
+ * f64 and f32: (1 + e)^2 - (1 + 2e) is e^2 fused, 0 when the product was
+ * rounded first. The module has a = f64x2 madd, b = nmadd, c, d = f32x4. */
+EM_JS(int, jit_js_fuses, (void), {
+  const body = (splat, op, extract) => [20, 0, 0x20, 0, 0xfd, splat, 0x20, 1, 0xfd, splat, 0x20, 2, 0xfd, splat,
+    0xfd, op, 2, 0xfd, extract, 0, 0x0b];
+  const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+    1, 15, 2, 0x60, 3, 0x7c, 0x7c, 0x7c, 1, 0x7c, 0x60, 3, 0x7d, 0x7d, 0x7d, 1, 0x7d,
+    3, 5, 4, 0, 0, 1, 1,
+    7, 17, 4, 1, 0x61, 0, 0, 1, 0x62, 0, 1, 1, 0x63, 0, 2, 1, 0x64, 0, 3,
+    10, 85, 4].concat(body(0x14, 0x87, 0x21), body(0x14, 0x88, 0x21), body(0x13, 0x85, 0x1f), body(0x13, 0x86, 0x1f)));
+  try {
+    if (!WebAssembly.validate(bytes)) return 0;
+    const f = new WebAssembly.Instance(new WebAssembly.Module(bytes), {}).exports;
+    const e = 2 ** -30, x = 1 + e, y = 1 + 2 * e, g = 2 ** -13, p = 1 + g, q = 1 + 2 * g;
+    return f.a(x, x, -y) === e * e && f.b(x, x, y) === -e * e && f.c(p, p, -q) === g * g && f.d(p, p, q) === -g * g ? 1 : 0;
+  } catch (error) {
+    return 0;
+  }
+})
+
 /* Asynchronous compilation (browser CPU worker only): V8 compiles on its
  * background threads while the block keeps running in the interpreter;
  * the promise resolves between the worker's bursts, instantiates, and
@@ -1477,6 +1498,18 @@ static void jit_request_stop(CPU_State *state) {
   __atomic_store_n(&j->cycle_budget, 0u, __ATOMIC_RELAXED);
 }
 
+/* The host is asked once; the environment every time, as below. */
+static void apply_fused_madd(void) {
+#ifdef __EMSCRIPTEN__
+  static int host = -1, last = -1;
+  if (host < 0) host = jit_js_fuses();
+  const int fuses = host != 0 && !getenv("JIT_NO_FUSED");
+  jit_set_fused_madd(fuses != 0);
+  if (fuses != last) log_info("[jit] fused multiply-adds: %s", fuses ? "the host's" : "in doubles, or softfloat");
+  last = fuses;
+#endif
+}
+
 /* The diagnostics and tuning the environment sets (?env= in the browser,
  * which arrives after the emulator's first CPU state is made): read at
  * every guest thread's creation, A64 or A32. */
@@ -1504,6 +1537,7 @@ static void read_jit_environment(void) {
   /* VOLAND_JIT_ENTRIES=1 (diagnostics): count region entries and
    * translation-cache misses per guest thread (the [threads] dump). */
   if (getenv("VOLAND_JIT_ENTRIES")) jit_set_hot_profile(true);
+  apply_fused_madd();
 }
 
 static CPU_State *jit_create(VMM_Context *vmm, void *userdata) {

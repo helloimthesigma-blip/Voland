@@ -249,6 +249,10 @@ static inline void interp_maybe_trace_return(Interp_State *s, uint64_t target) {
  * and a store-exclusive also needs the sequence its load saw. */
 #define INTERP_EXCLUSIVE_SEQ_SLOTS 4096u
 #define INTERP_EXCLUSIVE_GRANULE_BITS 6u
+/* 1 while a core compares and swaps 16 bytes where the host cannot do so
+ * at once (wasm): the granule's sequence is by guest address, and one
+ * page may be mapped at two. */
+extern uint32_t interp_exclusive_pair_lock;
 extern uint32_t interp_exclusive_seq[INTERP_EXCLUSIVE_SEQ_SLOTS];
 static inline uint32_t *interp_exclusive_seq_slot(uint64_t address) {
   return &interp_exclusive_seq[(address >> INTERP_EXCLUSIVE_GRANULE_BITS) & (INTERP_EXCLUSIVE_SEQ_SLOTS - 1u)];

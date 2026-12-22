@@ -264,6 +264,7 @@ static Interp_Status pair(Interp_State *s, uint32_t insn) {
 /* Exclusive and acquire/release (ARMv8.0 subset).                     */
 /* ------------------------------------------------------------------ */
 
+uint32_t interp_exclusive_pair_lock;
 /* Compare-and-swap of `size` bytes at `host`: true if it held `expected`
  * and now holds `desired` (both little-endian byte images). */
 bool interp_compare_and_swap(uint8_t *host, const void *expected, const void *desired, uint32_t size) {
@@ -299,12 +300,11 @@ bool interp_compare_and_swap(uint8_t *host, const void *expected, const void *de
      * a lock. A plain store racing into the same 16 bytes can still be
      * lost - rare (LDXP/STXP of two X registers) and documented in
      * docs/PARALLEL.md. */
-    static volatile int lock;
-    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {
+    while (__atomic_exchange_n(&interp_exclusive_pair_lock, 1u, __ATOMIC_ACQUIRE)) {
     }
     const bool same = memcmp(host, expected, 16) == 0;
     if (same) memcpy(host, desired, 16);
-    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&interp_exclusive_pair_lock, 0u, __ATOMIC_RELEASE);
     return same;
 #endif
   }

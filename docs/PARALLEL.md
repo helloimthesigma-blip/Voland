@@ -742,9 +742,15 @@ core nothing changes.
   - 1, 2, 4 and 8 bytes use `__atomic_compare_exchange_n`.
   - The 16-byte pair (LDXP/STXP of two X registers) uses the native
     128-bit CAS on AArch64 hosts.
-  - On wasm, which has no 16-byte atomics, the pair is serialized by a
-    spinlock. A plain store racing into those 16 bytes can still be lost
+  - On wasm, which has no 16-byte atomics, the pair is compared and
+    stored in two halves under one lock (`interp_exclusive_pair_lock`),
+    by the interpreter and the JIT alike. The granule's sequence is not
+    enough: it goes by guest address, and one page can be mapped at two.
+    The JIT tries the lock once and leaves to the interpreter, which
+    waits. A plain store racing into those 16 bytes can still be lost
     there. It is rare and documented here.
+  - The pair of two W registers is one 8-byte load and one 8-byte CAS: it
+    is single-copy atomic, so its halves may be used without a store.
 - **Barriers.** DMB and DSB are full host fences (`__atomic_thread_fence`,
   seq_cst). ISB stays a no-op.
 - **Acquire/release.** LDAR and STLR get a full fence before and after

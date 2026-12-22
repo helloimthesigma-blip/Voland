@@ -404,6 +404,33 @@ retires it.
     interpreted block starts (300000 or more: a small N floods the log; and
     classifies the vector single FMLA and FCMEQ/GE/GT calls by the guard
     their lanes miss: NaN, infinity, subnormal, tiny result, midpoint).
+  - **Fused multiply-add** (0.6.13). WebAssembly's relaxed SIMD has
+    `relaxed_madd`, one instruction that rounds once on ARM64 and on x86
+    with FMA3, and may round twice elsewhere. The JIT asks the host once
+    (`jit_js_fuses`: `(1 + e)^2 - (1 + 2e)` is `e^2` fused and 0
+    otherwise, for both precisions and `relaxed_nmadd`) and uses it only
+    where every answer is the fused one. `JIT_NO_FUSED=1` says no.
+    - It carries FMADD/FMSUB/FNMADD/FNMSUB, FMLA/FMLS (vector, by
+      element, scalar), FRECPS/FRSQRTS and A32's VFMA family, in single
+      and double precision. Doubles were softfloat calls before; singles
+      were widened to f64, multiplied, added, narrowed and checked for a
+      double rounding.
+    - A lane passes if its result is normal and larger than the least
+      normal number (tininess is detected before rounding, so that one is
+      in doubt), or if it is zero exactly: a factor is zero, or the
+      addend is at least 2^-100 (2^-960 for doubles), where what the
+      product leaves of it cannot be small enough to round to zero.
+      Subnormal inputs fail under FZ. The rest is softfloat's.
+    - Without a host that fuses, the code is what it was.
+  - **Exclusive pairs and lane structures inline** (0.6.13). LDXP/STXP &
+    co. left through the interpreter, and LD2-LD4/ST2-ST4 of one lane and
+    LD2R-LD4R were direct calls: 47% and 22% of the fallbacks listed
+    (`VOLAND_JIT_FALLBACKS`) for Pokemon Scarlet outdoors. The pairs follow the single forms
+    (docs/PARALLEL.md has the 16-byte store).
+  - 0.6.13 against 0.6.12 in Pokemon Scarlet outdoors on an M1, four
+    alternating pairs of runs: 17.4 -> 19.2 fps on average (+4 to +19%
+    per pair, on a busy machine), direct SIMD&FP calls 13M -> 4.7M per
+    10 s.
   - Under FZ a subnormal input lane is flushed to a signed zero (and
     raises IDC). `JIT_FLUSH_RETRY=1` gives vector FP exact arms a native
     retry on flushed inputs when FZ and IDC are set; off by default -

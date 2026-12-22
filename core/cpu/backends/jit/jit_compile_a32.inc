@@ -1468,9 +1468,29 @@ static void a32_vfp_multiply_accumulate(Ctx *c, bool dbl, bool negate_d, bool ne
   a32_fp_else_exact(c);
 }
 
-/* VFMA, VFMS, VFNMA, VFNMS (F32): emit_fp_fused_single's f64 sum, with
- * A32 registers; o1 negates the addend, o0 != o1 the product. */
-static void a32_vfp_fused_single(Ctx *c, bool o1, bool o0, uint32_t d, uint32_t n, uint32_t m) {
+/* VFMA, VFMS, VFNMA, VFNMS: the host's fused operation, or for F32
+ * emit_fp_fused_single_as's f64 sum, with A32 registers; o1 negates the addend, o0 != o1 the product. */
+static void a32_vfp_fused(Ctx *c, bool dbl, bool o1, bool o0, uint32_t d, uint32_t n, uint32_t m) {
+  if (host_fuses()) {
+    a32_fp_load(c, d, dbl);
+    if (o1) op(c, dbl ? WASM_OP_F64_NEG : WASM_OP_F32_NEG);
+    splat_to(c, dbl, L_VD);
+    a32_fp_load(c, n, dbl);
+    splat_to(c, dbl, L_VA);
+    a32_fp_load(c, m, dbl);
+    splat_to(c, dbl, L_VB);
+    emit_host_fused(c, dbl, o0 != o1, true);
+    emit_fp_env_ok(c);
+    op(c, WASM_OP_I32_AND);
+    fp_fast_arm(c);
+    lget(c, L_VR);
+    simd(c, dbl ? WASM_SIMD_F64X2_EXTRACT_LANE : WASM_SIMD_F32X4_EXTRACT_LANE);
+    wasm_u8(c->b, 0);
+    lset(c, fp_result_local(dbl));
+    a32_fp_store(c, d, dbl, fp_result_local(dbl));
+    a32_fp_else_exact(c);
+    return;
+  }
   a32_fp_load(c, d, false);
   op(c, WASM_OP_F64_PROMOTE_F32);
   if (o1) op(c, WASM_OP_F64_NEG);
@@ -1581,9 +1601,9 @@ static bool a32_vfp_more(Ctx *c, uint32_t insn) {
     return true;
   }
   if (opc1 == 0xAu || opc1 == 0x9u) { /* VFMA / VFMS, VFNMS / VFNMA */
-    if (dbl) return false;            /* needs a true fused multiply-add */
+    if (dbl && !host_fuses()) return false; /* needs a true fused multiply-add */
     const bool o1 = opc1 == 0x9u;
-    a32_vfp_fused_single(c, o1, op6 != o1, d, n, m);
+    a32_vfp_fused(c, dbl, o1, op6 != o1, d, n, m);
     return true;
   }
   if (opc1 != 0xBu) return false;

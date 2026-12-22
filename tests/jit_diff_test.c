@@ -218,9 +218,9 @@ static uint32_t gen_simd_ldst(void) {
 }
 /* LDXR/STXR/LDAXR/STLXR/LDAR/STLR (and the odd pair/undefined form). */
 static uint32_t gen_exclusive(void) {
-  const uint32_t o2 = pick(3) == 0, o1 = pick(8) == 0, o0 = o2 ? (pick(8) != 0) : pick(2);
+  const uint32_t o2 = pick(3) == 0, o1 = pick(4) == 0, o0 = o2 ? (pick(8) != 0) : pick(2);
   return (pick(4) << 30) | (0x08u << 24) | (o2 << 23) | (pick(2) << 22) | (o1 << 21) | (dst() << 16) | (o0 << 15) |
-         (31u << 10) | (base_reg() << 5) | reg();
+         ((o1 ? reg() : 31u) << 10) | (base_reg() << 5) | reg();
 }
 
 /* SIMD&FP data processing and structure loads/stores (direct calls). */
@@ -381,6 +381,76 @@ static uint32_t gen_simd_fp(void) {
  * and short forward branches: the JIT's cached scalars (fp_cache) must
  * be forgotten wherever the state's copy changes or paths join. */
 static uint32_t cache_vreg(void) { return 16u + pick(4); }
+
+/* This stream stores between a load-exclusive and its store-exclusive:
+ * the parallel mode's compare sees that, the serial monitor does not, so
+ * the reference must run in the mode the JIT does. */
+static bool g_stores_between;
+
+/* A fused operation (FMADD & co., FMLA and FMLS as vectors and by element,
+ * FRECPS, FRSQRTS) on operands made for the edges its fast arm guards:
+ * v18 + v16 * v17 with FPSR = IXC and FPCR 0 or FZ, then MRS FPSR. With
+ * u = 1 + k ulp, u * u = 1 + 2k ulp + (k ulp)^2: an addend of
+ * -(1 + 2k ulp) leaves the last term alone, which is normal, subnormal or
+ * rounds to zero as the exponent says. Returns the words written (17). */
+static uint32_t fused_edge(uint32_t *code) {
+  const bool dbl = pick(2);
+  const uint32_t k = 1u + pick(7), bias = dbl ? 1023u : 127u, kind = pick(6);
+  /* 2 * e + 2 * mantissa bits crosses the least normal and least subnormal exponents */
+  const uint32_t half = dbl ? 455u + pick(40) : 35u + pick(25);
+  uint32_t e[3] = {bias - half, bias - half, bias - 2u * half}, low[3] = {k, k, 2u * k};
+  uint32_t sign[3] = {0, 0, 1};
+  switch (kind) {
+  case 1: /* no addend: the product itself is tiny or zero */
+    e[0] = e[1] = bias - (dbl ? 505u + pick(40) : 58u + pick(22));
+    e[2] = low[2] = 0;
+    break;
+  case 2: /* a subnormal operand or addend beside ordinary ones */
+    e[0] = e[1] = e[2] = bias;
+    e[pick(3)] = 0;
+    break;
+  case 3: /* the least normal number, less a little: rounds back up to it, or not */
+    e[0] = e[1] = bias - (dbl ? 520u + pick(25) : 65u + pick(15));
+    e[2] = 1;
+    low[2] = 0;
+    sign[2] = 0;
+    sign[0] = 1;
+    break;
+  case 4: /* towards overflow */
+    e[0] = e[1] = bias + (dbl ? 509u + pick(4) : 61u + pick(4));
+    e[2] = 2u * bias - pick(3);
+    break;
+  case 5: /* zeros, exact cancellation */
+    e[0] = e[1] = e[2] = bias;
+    low[0] = low[1] = low[2] = 0;
+    if (pick(2)) e[pick(3)] = 0;
+    break;
+  default: break;
+  }
+  if (pick(4) == 0) sign[pick(3)] ^= 1u;
+  uint32_t n = 0;
+  code[n++] = 0xD2A00009u | ((pick(2) ? 0x100u : 0u) << 5); /* movz x9: FPCR = FZ or 0 */
+  code[n++] = 0xD51B4409u;
+  code[n++] = 0xD280020Bu; /* movz x11: FPSR = IXC */
+  code[n++] = 0xD51B442Bu;
+  for (uint32_t r = 0; r < 3u; r++) { /* x10 = the value; v16 + r = it in every lane */
+    const uint32_t top = (sign[r] << 15) | (e[r] << (dbl ? 4 : 7));
+    code[n++] = (dbl ? 0xD2E0000Au : 0x52A0000Au) | (top << 5);
+    code[n++] = (dbl ? 0xF280000Au : 0x7280000Au) | (low[r] << 5);
+    code[n++] = (dbl ? 0x4E080D50u : 0x4E040D50u) + r; /* dup v.2d, x10; v.4s, w10 */
+  }
+  const uint32_t size = dbl ? 1u << 22 : 0u, regs = (17u << 16) | (16u << 5);
+  switch (pick(5)) {
+  case 0: code[n++] = 0x4E20CC00u | size | (pick(2) << 23) | regs | 18u; break;              /* fmla, fmls v18, v16, v17 */
+  case 1: code[n++] = 0x4F801000u | size | (pick(2) << 14) | (pick(2) << 11) | regs | 18u; break; /* ... by element */
+  case 2: code[n++] = 0x5F801000u | size | (pick(2) << 14) | (pick(2) << 11) | regs | 18u; break; /* ... scalar */
+  case 3: code[n++] = (pick(2) ? 0x4E20FC00u : 0x5E20FC00u) | size | (pick(2) << 23) | regs | 18u; break; /* frecps, frsqrts */
+  default: code[n++] = 0x1F000000u | size | (pick(2) << 21) | (pick(2) << 15) | (18u << 10) | regs | 19u; break; /* fmadd & co. */
+  }
+  code[n++] = 0xD53B442Bu; /* mrs x11, fpsr */
+  for (; n < 17u; n++) code[n] = 0xD503201Fu;
+  return n;
+}
 static uint32_t gen_fp_cache_mix(void) {
   const uint32_t type = pick(2) << 22, d = cache_vreg(), n = cache_vreg(), m = cache_vreg();
   static const uint32_t arith[5] = {0u, 1u, 2u, 3u, 8u}; /* FMUL FDIV FADD FSUB FNMUL */
@@ -568,6 +638,7 @@ static void run_case(uint32_t iteration) {
    * a large one or garbage; later runs may have x29 changed. Half of them
    * come after a branch to the next instruction: in a block of their own. */
   const bool vcall = length > 5u && pick(4) == 0, vcall_later = pick(2);
+  g_stores_between = false;
   for (uint32_t i = 0; i < length; i++) {
     if (vcall && i == 0) {
       if (vcall_later) code[i++] = 0x14000001u; /* b +1 */
@@ -739,6 +810,10 @@ static void run_case(uint32_t iteration) {
       i--;
       continue;
     }
+    if (i + 16u < length && pick(24) == 0) { /* fused operations where a guard decides: fused_edge */
+      i += fused_edge(code + i) - 1u;
+      continue;
+    }
     if (i + 7u < length && pick(48) == 0) { /* a single FMADD whose f64 sum rounds onto an f32 midpoint */
       static const uint32_t twice[7] = {
           0x52810009u, 0x72A7F009u, /* w9 = 1 + 2^-12 */
@@ -770,10 +845,28 @@ static void run_case(uint32_t iteration) {
       code[i] = (0x25u << 26) | (uint32_t)(((target - (CODE_GVA + 4u * i)) >> 2) & 0x3FFFFFFu);
       continue;
     }
+    if (i + 2u < length && pick(32) == 0) { /* LDXP, a plain store to one half, STXP: the parallel mode's compare fails */
+      const uint32_t base = base_reg();
+      code[i++] = 0xC8600000u | (31u << 16) | (pick(2) << 15) | (reg() << 10) | (base << 5) | reg();
+      code[i++] = 0xF9000000u | (pick(2) << 10) | (base << 5) | reg(); /* str x, [base, #0 or #8] */
+      code[i] = 0xC8200000u | (dst() << 16) | (pick(2) << 15) | (reg() << 10) | (base << 5) | reg();
+      g_stores_between = true;
+      continue;
+    }
+    if (pick(24) == 0) { /* LD2R-LD4R or a lane of LD2-LD4/ST2-ST4, post-indexed by its own size */
+      const uint32_t opcode = pick(2) ? 6u + pick(2) : pick(6), replicate = opcode >= 6u;
+      const uint32_t size = replicate || opcode < 2u ? pick(4) : opcode < 4u ? 2u * pick(2) : 0u;
+      code[i] = 0x0D9F0000u | (pick(2) << 30) | ((replicate ? 1u : pick(2)) << 22) | (((opcode & 1u) ? pick(2) : 1u) << 21) |
+                (opcode << 13) | ((replicate ? 0u : pick(2)) << 12) | (size << 10) | (base_reg() << 5) | vreg();
+      continue;
+    }
     if (i + 1u < length && pick(16) == 0) { /* LDAXR then STLXR on the same base: the monitor passes */
       const uint32_t size = 2u + pick(2), base = base_reg();
-      code[i++] = (size << 30) | (0x08u << 24) | (1u << 22) | (31u << 16) | (pick(2) << 15) | (31u << 10) | (base << 5) | reg();
-      code[i] = (size << 30) | (0x08u << 24) | (dst() << 16) | (pick(2) << 15) | (31u << 10) | (base << 5) | reg();
+      const uint32_t load_pair = pick(2), store_pair = pick(4) ? load_pair : 1u - load_pair; /* LDXP, STXP; or one of each */
+      code[i++] = (size << 30) | (0x08u << 24) | (1u << 22) | (load_pair << 21) | (31u << 16) | (pick(2) << 15) |
+                  ((load_pair ? reg() : 31u) << 10) | (base << 5) | reg();
+      code[i] = (size << 30) | (0x08u << 24) | (store_pair << 21) | (dst() << 16) | (pick(2) << 15) |
+                ((store_pair ? reg() : 31u) << 10) | (base << 5) | reg();
     } else if (i + 1u < length && pick(4) == 0) {
       code[i++] = gen_flag_setter();
       code[i] = gen_flag_reader();
@@ -855,6 +948,8 @@ static void run_case(uint32_t iteration) {
   uint64_t budgets[STEP_LIMIT];
   for (uint32_t i = 0; i < STEP_LIMIT; i++) budgets[i] = 1u + pick(pick(2) ? 8u : 200u);
 
+  const bool multicore = (iteration & 3u) == 3u;
+  if (g_stores_between) cpu_set_multicore(multicore);
   /* Reference: the interpreter's run() (its exclusive-monitor grace past a
    * budget is the run loop's, and the JIT must match it). */
   CHECK_OK(vmm_write_physical(g_vmm, DATA_PA, g_data_init, DATA_BYTES));
@@ -868,6 +963,7 @@ static void run_case(uint32_t iteration) {
     if (ref_exit != CPU_EXIT_CYCLES_ELAPSED) break;
   }
   const Snapshot ref = snapshot(g_ref_cpu, g_ref, ref_exit, ref_cycles);
+  cpu_set_multicore(false);
   CHECK_OK(vmm_read_physical(g_vmm, DATA_PA, g_data_ref, DATA_BYTES));
 
   /* Debugging: JIT_ONLY=N skips the JIT (and the comparison) for every
@@ -879,7 +975,7 @@ static void run_case(uint32_t iteration) {
   /* JIT: run() with the same budgets - every fourth stream compiled as
    * for parallel guest threads (fenced, CAS exclusives, generation-checked
    * translation caches), which one thread must not be able to tell apart. */
-  cpu_set_multicore((iteration & 3u) == 3u);
+  cpu_set_multicore(multicore);
   CHECK_OK(vmm_write_physical(g_vmm, DATA_PA, g_data_init, DATA_BYTES));
   set_state(g_jit_cpu, g_jit, x, sp, nzcv);
   CPU_ExitReason jit_exit = CPU_EXIT_CYCLES_ELAPSED;

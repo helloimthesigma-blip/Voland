@@ -60,7 +60,7 @@ void jit_set_span_calls(bool enabled);
 
 /* The JIT's version, shared by CPU_BACKEND_JIT (A64) and
  * CPU_BACKEND_A32_JIT (the UI shows it; docs/JIT.md "Versions"). */
-#define JIT_VERSION "0.6.12"
+#define JIT_VERSION "0.6.13"
 
 /* Interpreted executions of a block before it is compiled. */
 void jit_set_hot_threshold(uint32_t executions);
@@ -73,6 +73,12 @@ void jit_set_max_live_regions(uint32_t regions);
  * from now on (0: the default, 8; docs/JIT.md "Guest registers").
  * JIT_LOCAL_REGS in the environment overrides it. */
 void jit_set_local_regs(uint32_t count);
+
+/* Whether the host's relaxed SIMD multiply-adds round once, for regions
+ * compiled from now on: fused operations then use them. jit.c asks the
+ * host, and sets it whenever a backend state is made; JIT_NO_FUSED in the
+ * environment makes it no (docs/JIT.md "Fused multiply-add"). */
+void jit_set_fused_madd(bool fused);
 
 /* Diagnostics: count interpreter fallbacks per opcode (register fields
  * masked out) and print the commonest `top` to stderr. */

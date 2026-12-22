@@ -3386,13 +3386,106 @@ static void emit_fp_arith(Ctx *c, bool dbl, uint32_t opcode, bool two, uint32_t 
   emit_fp_arith_lane(c, dbl, opcode, two, n, m, 0, d);
 }
 
+/* ---- fused multiply-add by the host's own --------------------------- */
+
+#define F64_HALF 0x3FE0000000000000ull
+#define F32_HALF 0x3F000000u
+static bool g_fused_madd; /* jit_set_fused_madd */
+void jit_set_fused_madd(bool fused) { __atomic_store_n(&g_fused_madd, fused, __ATOMIC_RELAXED); }
+static bool host_fuses(void) { return __atomic_load_n(&g_fused_madd, __ATOMIC_RELAXED); }
+
+static void emit_lane_normal(Ctx *c, uint32_t local, bool dbl);
+static void emit_lane_zero(Ctx *c, uint32_t local, bool dbl);
+static void emit_all_lanes(Ctx *c, bool q);
+static void and_lanes_not_subnormal(Ctx *c, uint32_t local, bool dbl);
+
+/* From this magnitude on, an addend that a product cancels to a rounded
+ * zero cancelled exactly: the exact sum is a multiple of the product's
+ * last bit, 48 (106) places below the addend's first, and that is above
+ * what rounds to zero. */
+#define F32_CANCELS_EXACTLY 0x0D800000u           /* 2^-100 */
+#define F64_CANCELS_EXACTLY 0x03F0000000000000ull /* 2^-960 */
+
+/* L_VR = L_VD + L_VA * L_VB, or L_VD - L_VA * L_VB (`subtract`), rounded
+ * once, and an i32: every lane (`q`: or the lower half's) is the
+ * architecture's result and raises at most Inexact. A lane passes when it
+ * is normal, or zero and exact; NaNs, infinities and tiny results are for
+ * softfloat, and so, under FZ, are subnormal inputs. */
+static void emit_host_fused(Ctx *c, bool dbl, bool subtract, bool q) {
+  lget(c, L_VA);
+  lget(c, L_VB);
+  lget(c, L_VD);
+  if (dbl) simd(c, subtract ? WASM_SIMD_F64X2_RELAXED_NMADD : WASM_SIMD_F64X2_RELAXED_MADD);
+  else simd(c, subtract ? WASM_SIMD_F32X4_RELAXED_NMADD : WASM_SIMD_F32X4_RELAXED_MADD);
+  lset(c, L_VR);
+  emit_lane_normal(c, L_VR, dbl);
+  emit_lane_zero(c, L_VR, dbl);
+  lget(c, L_VD);
+  simd(c, dbl ? WASM_SIMD_F64X2_ABS : WASM_SIMD_F32X4_ABS);
+  if (dbl) f64c(c, F64_CANCELS_EXACTLY);
+  else f32c(c, F32_CANCELS_EXACTLY);
+  simd(c, dbl ? WASM_SIMD_F64X2_SPLAT : WASM_SIMD_F32X4_SPLAT);
+  simd(c, dbl ? WASM_SIMD_F64X2_GE : WASM_SIMD_F32X4_GE);
+  emit_lane_zero(c, L_VA, dbl);
+  simd(c, WASM_SIMD_V128_OR);
+  emit_lane_zero(c, L_VB, dbl);
+  simd(c, WASM_SIMD_V128_OR);
+  simd(c, WASM_SIMD_V128_AND);
+  simd(c, WASM_SIMD_V128_OR);
+  and_lanes_not_subnormal(c, L_VA, dbl);
+  and_lanes_not_subnormal(c, L_VB, dbl);
+  and_lanes_not_subnormal(c, L_VD, dbl);
+  emit_all_lanes(c, q);
+}
+
+static void splat_to(Ctx *c, bool dbl, uint32_t local) {
+  simd(c, dbl ? WASM_SIMD_F64X2_SPLAT : WASM_SIMD_F32X4_SPLAT);
+  lset(c, local);
+}
+
+/* The scalar forms, addend + n*m with o1 negating the addend and o0 != o1
+ * the product: in every lane. Arguments as emit_fp_fused_single_as's. */
+static void emit_fp_host_fused(Ctx *c, bool dbl, bool o1, bool o0, uint32_t n, uint32_t m, uint32_t m_lane, uint32_t a,
+                               uint64_t addend_bits, bool halve, uint32_t d) {
+  if (addend_bits && dbl) f64c(c, addend_bits);
+  else if (addend_bits) f32c(c, (uint32_t)addend_bits);
+  else load_fp(c, a, dbl);
+  if (o1) op(c, dbl ? WASM_OP_F64_NEG : WASM_OP_F32_NEG);
+  splat_to(c, dbl, L_VD);
+  load_fp(c, n, dbl);
+  splat_to(c, dbl, L_VA);
+  if (m_lane == 0) {
+    load_fp(c, m, dbl);
+  } else {
+    lget(c, L_STATE);
+    mem(c, dbl ? WASM_OP_F64_LOAD : WASM_OP_F32_LOAD, dbl ? ALIGN_8 : ALIGN_4,
+        OFF_V(m) + m_lane * (dbl ? sizeof(uint64_t) : sizeof(uint32_t)));
+  }
+  splat_to(c, dbl, L_VB);
+  emit_host_fused(c, dbl, o0 != o1, true);
+  emit_fp_env_ok_as(c, true);
+  op(c, WASM_OP_I32_AND);
+  fp_fast_arm(c);
+  const uint32_t r = fp_result_local(dbl);
+  lget(c, L_VR);
+  simd(c, dbl ? WASM_SIMD_F64X2_EXTRACT_LANE : WASM_SIMD_F32X4_EXTRACT_LANE);
+  wasm_u8(c->b, 0);
+  if (halve) { /* exact: 3 - n*m is no smaller than its last bit, far from tiny */
+    if (dbl) f64c(c, F64_HALF);
+    else f32c(c, F32_HALF);
+    op(c, dbl ? WASM_OP_F64_MUL : WASM_OP_F32_MUL);
+  }
+  lset(c, r);
+  store_fp_local(c, d, dbl, r);
+  fp_else_exact_scalar(c, d, dbl);
+}
+
 /* Single-precision FMADD/FMSUB/FNMADD/FNMSUB: addend + n*m in f64 (the
  * product is exact there, the sum rounds once), then to f32 - the same
  * as one rounding unless the f64 sum sits exactly on an f32 midpoint.
  * FZ-safe (Silksong runs with FZ: every FMADD took softfloat): no input
  * subnormal, and the result is never tiny. */
 #define F64_ONE 0x3FF0000000000000ull
-#define F64_HALF 0x3FE0000000000000ull
 /* The addend is S[a], or (FRECPS, FRSQRTS) the f64 constant `addend_bits`
  * when that is non-zero; `halve` halves the sum (FRSQRTS), exactly in f64
  * - the f32 rounding is then of the same bits, as the result is not tiny.
@@ -3463,19 +3556,24 @@ static void emit_fp_fused_single_as(Ctx *c, bool o1, bool o0, uint32_t n, uint32
   store_fp_local(c, d, false, L_FS);
   fp_else_exact_scalar(c, d, false);
 }
-static void emit_fp_fused_single(Ctx *c, bool o1, bool o0, uint32_t n, uint32_t m, uint32_t a, uint32_t d) {
-  emit_fp_fused_single_as(c, o1, o0, n, m, 0, a, 0, false, d);
-}
 
 /* FRECPS / FRSQRTS (scalar, single): 2 - n*m and (3 - n*m) / 2, fused.
  * inf * 0 (2.0 or 1.5, no IOC) makes a NaN here: the helper takes it. */
+#define F32_TWO_BITS 0x40000000u
+#define F32_THREE_BITS 0x40400000u
 #define F64_TWO_BITS 0x4000000000000000ull
 #define F64_THREE_BITS 0x4008000000000000ull
 static bool c_simd_scalar_step(Ctx *c, uint32_t insn) {
-  if ((insn & 0xFF60FC00u) != 0x5E20FC00u) return false; /* single only */
+  const bool dbl = bit(insn, 22);
+  if ((insn & 0xFF20FC00u) != 0x5E20FC00u || (dbl && !host_fuses())) return false;
   const bool rsqrt = bit(insn, 23);
-  emit_fp_fused_single_as(c, false, true, bits(insn, 9, 5), bits(insn, 20, 16), 0, 0,
-                          rsqrt ? F64_THREE_BITS : F64_TWO_BITS, rsqrt, bits(insn, 4, 0));
+  const uint32_t n = bits(insn, 9, 5), m = bits(insn, 20, 16), d = bits(insn, 4, 0);
+  if (host_fuses()) {
+    const uint64_t addend = dbl ? (rsqrt ? F64_THREE_BITS : F64_TWO_BITS) : rsqrt ? F32_THREE_BITS : F32_TWO_BITS;
+    emit_fp_host_fused(c, dbl, false, true, n, m, 0, 0, addend, rsqrt, d);
+    return true;
+  }
+  emit_fp_fused_single_as(c, false, true, n, m, 0, 0, rsqrt ? F64_THREE_BITS : F64_TWO_BITS, rsqrt, d);
   return true;
 }
 
@@ -3879,9 +3977,12 @@ static bool c_scalar_fp_fast(Ctx *c, uint32_t insn) {
   }
   const uint32_t ftype = bits(insn, 23, 22);
   const uint32_t rn = bits(insn, 9, 5), rd = bits(insn, 4, 0), rm = bits(insn, 20, 16);
-  if (bit(insn, 24)) { /* FMADD & co.: single only (doubles need a true fused multiply-add) */
-    if (bit(insn, 31) || ftype != 0) return false;
-    emit_fp_fused_single(c, bit(insn, 21), bit(insn, 15), rn, rm, bits(insn, 14, 10), rd);
+  if (bit(insn, 24)) { /* FMADD & co.: doubles need a true fused multiply-add */
+    if (bit(insn, 31) || ftype > 1u || (ftype == 1u && !host_fuses())) return false;
+    const bool o1 = bit(insn, 21), o0 = bit(insn, 15);
+    const uint32_t ra = bits(insn, 14, 10);
+    if (host_fuses()) emit_fp_host_fused(c, ftype == 1u, o1, o0, rn, rm, 0, ra, 0, false, rd);
+    else emit_fp_fused_single_as(c, o1, o0, rn, rm, 0, ra, 0, false, rd);
     return true;
   }
   const bool dbl = ftype == 1u;
@@ -4218,8 +4319,6 @@ static void emit_fused_pair(Ctx *c, bool high) {
 typedef enum Vector_Fp_Op {
   VFP_ADD, VFP_SUB, VFP_MUL, VFP_DIV, VFP_MLA, VFP_MLS, VFP_MAX, VFP_MIN, VFP_ABD, VFP_RECPS, VFP_RSQRTS
 } Vector_Fp_Op;
-#define F32_TWO_BITS 0x40000000u
-#define F32_THREE_BITS 0x40400000u
 
 /* The f64x2 in `local`, halved. */
 static void emit_halve_pair(Ctx *c, uint32_t local) {
@@ -4310,7 +4409,28 @@ static void emit_vector_fp_as(Ctx *c, Vector_Fp_Op vop, bool dbl, bool q, uint32
     emit_flush_lanes(c, L_VB, dbl);
   }
   const bool step = vop == VFP_RECPS || vop == VFP_RSQRTS;
-  if (vop == VFP_MLA || vop == VFP_MLS || step) { /* single precision only */
+  if ((vop == VFP_MLA || vop == VFP_MLS || step) && host_fuses()) {
+    if (step && dbl) {
+      const uint64_t lane = vop == VFP_RSQRTS ? F64_THREE_BITS : F64_TWO_BITS;
+      v128_const(c, lane, lane);
+    } else if (step) {
+      const uint32_t lane = vop == VFP_RSQRTS ? F32_THREE_BITS : F32_TWO_BITS;
+      v128_const(c, lane | ((uint64_t)lane << 32), lane | ((uint64_t)lane << 32));
+    } else {
+      load_v(c, d);
+    }
+    lset(c, L_VD);
+    if (flushed) emit_flush_lanes(c, L_VD, dbl);
+    emit_host_fused(c, dbl, vop != VFP_MLA, q);
+    if (vop == VFP_RSQRTS) { /* halved exactly (emit_fp_host_fused) */
+      lget(c, L_VR);
+      if (dbl) f64c(c, F64_HALF);
+      else f32c(c, F32_HALF);
+      simd(c, dbl ? WASM_SIMD_F64X2_SPLAT : WASM_SIMD_F32X4_SPLAT);
+      simd(c, dbl ? WASM_SIMD_F64X2_MUL : WASM_SIMD_F32X4_MUL);
+      lset(c, L_VR);
+    }
+  } else if (vop == VFP_MLA || vop == VFP_MLS || step) { /* single precision only */
     if (vop != VFP_MLA) {
       lget(c, L_VA);
       simd(c, WASM_SIMD_F32X4_NEG);
@@ -4868,8 +4988,16 @@ static bool c_vector_fp_fast(Ctx *c, uint32_t insn) {
     emit_fp_arith_lane(c, dbl, 0, true, bits(insn, 9, 5), rm, index, bits(insn, 4, 0));
     return true;
   }
-  if ((insn & 0xFFC0B400u) == 0x5F801000u) { /* FMLA, FMLS (by element, scalar, single): FMADD, FMSUB with Sd as the addend */
+  if ((insn & 0xFFC0B400u) == 0x5F801000u || (insn & 0xFFE0B400u) == 0x5FC01000u) {
+    /* FMLA, FMLS (by element, scalar): FMADD, FMSUB with Sd (Dd) as the addend */
     const uint32_t d = bits(insn, 4, 0);
+    const bool dbl = bit(insn, 22);
+    if (dbl && !host_fuses()) return false;
+    if (host_fuses()) {
+      emit_fp_host_fused(c, dbl, false, bit(insn, 14), bits(insn, 9, 5), bits(insn, 20, 16),
+                         dbl ? bit(insn, 11) : (bit(insn, 11) << 1) | bit(insn, 21), d, 0, false, d);
+      return true;
+    }
     emit_fp_fused_single_as(c, false, bit(insn, 14), bits(insn, 9, 5), bits(insn, 20, 16), (bit(insn, 11) << 1) | bit(insn, 21),
                             d, 0, false, d);
     return true;
@@ -4910,7 +5038,7 @@ static bool c_vector_fp_fast(Ctx *c, uint32_t insn) {
     case 0x0E: case 0x08: vop = VFP_MIN; break; /* FMIN, FMINNM */
     default: return false;
     }
-    if (dbl && (vop == VFP_MLA || vop == VFP_MLS || vop == VFP_RECPS || vop == VFP_RSQRTS)) {
+    if (dbl && !host_fuses() && (vop == VFP_MLA || vop == VFP_MLS || vop == VFP_RECPS || vop == VFP_RSQRTS)) {
       return false; /* needs a true fused multiply-add */
     }
     load_v(c, bits(insn, 20, 16));
@@ -4926,7 +5054,7 @@ static bool c_vector_fp_fast(Ctx *c, uint32_t insn) {
     else if (opcode == 0x1 && !u) vop = VFP_MLA;
     else if (opcode == 0x5 && !u) vop = VFP_MLS;
     else return false;
-    if (dbl && (!q || bit(insn, 21) || vop != VFP_MUL)) return false;
+    if (dbl && (!q || bit(insn, 21) || (vop != VFP_MUL && !host_fuses()))) return false;
     const uint32_t index = dbl ? bit(insn, 11) : ((bit(insn, 11) << 1) | bit(insn, 21));
     const uint32_t rm = bits(insn, 20, 16);
     /* A scalar load and a splat, not v128.load32/64_splat: V8's Liftoff
@@ -6102,27 +6230,30 @@ static void emit_vector_store_regs(Ctx *c, uint32_t bytes, uint32_t t, uint32_t 
 }
 
 /* One element (log2 size `lsize`) of v[t], lane `index`, to L_ADDR. */
-static void emit_lane_store(Ctx *c, uint32_t lsize, uint32_t t, uint32_t index) {
+static void emit_lanes_to(Ctx *c, uint32_t host, uint64_t offset, uint32_t lsize, uint32_t t, uint32_t index,
+                          uint32_t count) { /* element `index` of V[t], V[t + 1]... beside each other */
   const uint32_t bytes = 1u << lsize;
-  const uint64_t lane = OFF_V(t) + (uint64_t)index * bytes;
+  for (uint32_t r = 0; r < count; r++) {
+    lget(c, host);
+    lget(c, L_STATE);
+    mem(c, k_element_load_u[lsize], ALIGN_1, OFF_V((t + r) % 32u) + (uint64_t)index * bytes);
+    mem(c, k_element_store[lsize], ALIGN_1, offset + (uint64_t)r * bytes);
+  }
+}
+static void emit_lane_store(Ctx *c, uint32_t lsize, uint32_t t, uint32_t index, uint32_t count) {
+  const uint32_t total = count << lsize;
   open_block(c); /* $done */
   const uint32_t done = c->depth;
   open_block(c); /* $slow */
-  emit_walk(c, bytes, VMM_PERM_W, c->depth);
-  lget(c, L_HOST);
-  lget(c, L_STATE);
-  mem(c, k_element_load_u[lsize], ALIGN_1, lane);
-  mem(c, k_element_store[lsize], ALIGN_1, 0);
+  emit_walk(c, total, VMM_PERM_W, c->depth);
+  emit_lanes_to(c, L_HOST, 0, lsize, t, index, count);
   br(c, done);
   end_(c);
   if (emit_slow_leave(c)) return;
-  lget(c, L_STATE);
-  lget(c, L_STATE);
-  mem(c, k_element_load_u[lsize], ALIGN_1, lane);
-  mem(c, k_element_store[lsize], ALIGN_1, OFF_SCRATCH);
+  emit_lanes_to(c, L_STATE, OFF_SCRATCH, lsize, t, index, count);
   lget(c, L_STATE);
   lget(c, L_ADDR);
-  i32c(c, bytes);
+  i32c(c, total);
   op(c, WASM_OP_CALL);
   wasm_uleb(c->b, FUNC_WRITE);
   op(c, WASM_OP_I32_EQZ);
@@ -6270,39 +6401,42 @@ static bool c_simd_struct(Ctx *c, uint32_t insn) {
     if (post) struct_writeback(c, n, m, total);
     return true;
   }
-  /* Single structure: LD1/ST1 (one lane) and LD1R. */
-  if (bit(insn, 21)) return false; /* LD2/LD4 & co. */
+  /* Single structure: LD1-LD4/ST1-ST4 (one lane of each) and LD1R-LD4R. */
   const uint32_t opcode = bits(insn, 15, 13), s_bit = bit(insn, 12), size = bits(insn, 11, 10);
-  if (opcode == 6u) { /* LD1R */
+  const uint32_t count = (((opcode & 1u) << 1) | bit(insn, 21)) + 1u;
+  if ((opcode >> 1) == 3u) { /* LD1R & co. */
     if (!load || s_bit) return false;
     const uint32_t bytes = 1u << size;
     static const uint64_t k_replicate[4] = {0x0101010101010101ull, 0x0001000100010001ull, 0x0000000100000001ull, 1};
     address_from_base(c, n, true, 0);
-    emit_load_address(c, bytes);
-    lget(c, L_STATE);
-    lget(c, L_HOST);
-    mem(c, k_element_load_u[size], ALIGN_1, 0);
-    i64c(c, k_replicate[size]);
-    op(c, WASM_OP_I64_MUL);
-    lset(c, L_VAL);
-    lget(c, L_VAL);
-    mem(c, WASM_OP_I64_STORE, ALIGN_8, OFF_V(t));
-    lget(c, L_STATE);
-    if (q) lget(c, L_VAL);
-    else i64c(c, 0);
-    mem(c, WASM_OP_I64_STORE, ALIGN_8, OFF_V(t) + V_HIGH_HALF);
-    if (post) struct_writeback(c, n, m, bytes);
+    emit_load_address(c, count * bytes);
+    for (uint32_t r = 0; r < count; r++) {
+      const uint32_t v = (t + r) % 32u;
+      lget(c, L_STATE);
+      lget(c, L_HOST);
+      mem(c, k_element_load_u[size], ALIGN_1, (uint64_t)r * bytes);
+      i64c(c, k_replicate[size]);
+      op(c, WASM_OP_I64_MUL);
+      lset(c, L_VAL);
+      lget(c, L_VAL);
+      mem(c, WASM_OP_I64_STORE, ALIGN_8, OFF_V(v));
+      lget(c, L_STATE);
+      if (q) lget(c, L_VAL);
+      else i64c(c, 0);
+      mem(c, WASM_OP_I64_STORE, ALIGN_8, OFF_V(v) + V_HIGH_HALF);
+    }
+    if (post) struct_writeback(c, n, m, count * bytes);
     return true;
   }
   uint32_t lsize, index;
-  switch (opcode) {
+  switch (opcode >> 1) {
   case 0: lsize = 0; index = ((uint32_t)q << 3) | (s_bit << 2) | size; break;
-  case 2:
+  case 1:
     if (size & 1u) return false;
     lsize = 1;
     index = ((uint32_t)q << 2) | (s_bit << 1) | (size >> 1);
     break;
-  case 4:
+  default:
     if (size == 0) {
       lsize = 2;
       index = ((uint32_t)q << 1) | s_bit;
@@ -6313,20 +6447,21 @@ static bool c_simd_struct(Ctx *c, uint32_t insn) {
       return false;
     }
     break;
-  default: return false; /* LD3 & co. */
   }
   const uint32_t bytes = 1u << lsize;
   address_from_base(c, n, true, 0);
   if (load) {
-    emit_load_address(c, bytes);
-    lget(c, L_STATE);
-    lget(c, L_HOST);
-    mem(c, k_element_load_u[lsize], ALIGN_1, 0);
-    mem(c, k_element_store[lsize], ALIGN_1, OFF_V(t) + (uint64_t)index * bytes);
+    emit_load_address(c, count * bytes);
+    for (uint32_t r = 0; r < count; r++) {
+      lget(c, L_STATE);
+      lget(c, L_HOST);
+      mem(c, k_element_load_u[lsize], ALIGN_1, (uint64_t)r * bytes);
+      mem(c, k_element_store[lsize], ALIGN_1, OFF_V((t + r) % 32u) + (uint64_t)index * bytes);
+    }
   } else {
-    emit_lane_store(c, lsize, t, index);
+    emit_lane_store(c, lsize, t, index, count);
   }
-  if (post) struct_writeback(c, n, m, bytes);
+  if (post) struct_writeback(c, n, m, count * bytes);
   return true;
 }
 
@@ -6387,7 +6522,7 @@ static bool c_vector_load_store(Ctx *c, uint32_t insn) {
     emit_vector_transfer(c, load, bytes, t, false, 0, n, false, 0);
     return true;
   }
-  default: { /* LD1-LD4 & co.: LD1/ST1/LD1R inline, the rest the interpreter's, called directly */
+  default: { /* LD1-LD4 & co.: LD3/LD4/ST3/ST4 of whole registers are the interpreter's, called directly */
     if (bit(insn, 31)) return false;
     if (c_simd_struct(c, insn)) return true;
     Sync sync = {0};
@@ -6530,9 +6665,14 @@ static void emit_exclusive_release(Ctx *c, bool stored_from_pass) {
  * store by another core in between makes it fail rather than be lost.
  * Unmapped or read-only pages leave through the interpreter, which faults
  * precisely; a failing store still probes translation, as serially
- * (`probe`; the A32 interpreter does not). A32 doublewords store x[t] in
- * the low and x[t2] in the high word (`t2` = NO_PAIR otherwise). */
+ * (`probe`; the A32 interpreter does not). Pairs of words (A32's
+ * doublewords, STXP W) store x[t] in the low and x[t2] in the high word
+ * (`t2` = NO_PAIR otherwise). `element` 16 is STXP X: wasm swaps no 16
+ * bytes at once, so it compares and stores two halves under
+ * interp_exclusive_pair_lock, as the interpreter does (docs/PARALLEL.md);
+ * where another core holds that, the interpreter waits for it. */
 #define NO_PAIR 0xFFFFFFFFu
+#define EXCLUSIVE_PAIR_BYTES 16u
 static void emit_store_exclusive_shared(Ctx *c, uint32_t element, uint32_t t, uint32_t t2, uint32_t rs, bool probe) {
   lget(c, L_STATE);
   mem(c, WASM_OP_I32_LOAD8_U, ALIGN_1, OFF_EXCLUSIVE_VALID);
@@ -6579,25 +6719,53 @@ static void emit_store_exclusive_shared(Ctx *c, uint32_t element, uint32_t t, ui
     const uint32_t done = c->depth;
     open_block(c); /* $slow */
     emit_walk(c, element, VMM_PERM_W, c->depth); /* aligned: never crosses a page */
-    lget(c, L_HOST);
-    lget(c, L_STATE);
-    mem(c, load_opcode(ACCESS_LOAD_ZERO, element), ALIGN_1, OFF_EXCLUSIVE_VALUE);
-    get_x(c, t);
-    if (t2 != NO_PAIR) {
-      mask32(c);
+    if (element == EXCLUSIVE_PAIR_BYTES) {
+      i64c(c, (uint64_t)(uintptr_t)&interp_exclusive_pair_lock);
+      i32c(c, 0);
+      i32c(c, 1);
+      emit_atomic_i32(c, WASM_ATOMIC_I32_RMW_CMPXCHG);
+      br_if(c, c->depth);
+      for (uint32_t half = 0; half < EXCLUSIVE_PAIR_BYTES; half += (uint32_t)sizeof(uint64_t)) {
+        lget(c, L_HOST);
+        mem(c, WASM_OP_I64_LOAD, ALIGN_8, half);
+        state_load64(c, OFF_EXCLUSIVE_VALUE + half);
+        op(c, WASM_OP_I64_EQ);
+        if (half) op(c, WASM_OP_I32_AND);
+      }
+      ltee(c, L_PASS);
+      hint(c, true);
+      open_if(c, WASM_BLOCK_VOID);
+      lget(c, L_HOST);
+      get_x(c, t);
+      mem(c, WASM_OP_I64_STORE, ALIGN_8, 0);
+      lget(c, L_HOST);
       get_x(c, t2);
-      i64c(c, 32);
-      op(c, WASM_OP_I64_SHL);
-      op(c, WASM_OP_I64_OR);
+      mem(c, WASM_OP_I64_STORE, ALIGN_8, sizeof(uint64_t));
+      end_(c);
+      i64c(c, (uint64_t)(uintptr_t)&interp_exclusive_pair_lock);
+      i32c(c, 0);
+      emit_atomic_i32(c, WASM_ATOMIC_I32_STORE);
+    } else {
+      lget(c, L_HOST);
+      lget(c, L_STATE);
+      mem(c, load_opcode(ACCESS_LOAD_ZERO, element), ALIGN_1, OFF_EXCLUSIVE_VALUE);
+      get_x(c, t);
+      if (t2 != NO_PAIR) {
+        mask32(c);
+        get_x(c, t2);
+        i64c(c, 32);
+        op(c, WASM_OP_I64_SHL);
+        op(c, WASM_OP_I64_OR);
+      }
+      op(c, WASM_ATOMIC_PREFIX);
+      wasm_uleb(c->b, cmpxchg_opcode(element));
+      wasm_uleb(c->b, log2_size(element)); /* atomics need natural alignment */
+      wasm_uleb(c->b, 0);
+      lget(c, L_STATE);
+      mem(c, load_opcode(ACCESS_LOAD_ZERO, element), ALIGN_1, OFF_EXCLUSIVE_VALUE);
+      op(c, WASM_OP_I64_EQ);
+      lset(c, L_PASS);
     }
-    op(c, WASM_ATOMIC_PREFIX);
-    wasm_uleb(c->b, cmpxchg_opcode(element));
-    wasm_uleb(c->b, log2_size(element)); /* atomics need natural alignment */
-    wasm_uleb(c->b, 0);
-    lget(c, L_STATE);
-    mem(c, load_opcode(ACCESS_LOAD_ZERO, element), ALIGN_1, OFF_EXCLUSIVE_VALUE);
-    op(c, WASM_OP_I64_EQ);
-    lset(c, L_PASS);
     emit_exclusive_release(c, true); /* bumped iff it stored */
     br(c, done);
     end_(c); /* $slow: release unchanged, then the interpreter redoes it */
@@ -6628,15 +6796,16 @@ static bool c_exclusive(Ctx *c, uint32_t insn) {
   const uint32_t size = bits(insn, 31, 30);
   const bool o2 = bit(insn, 23), load = bit(insn, 22), o1 = bit(insn, 21), o0 = bit(insn, 15);
   const uint32_t rs = bits(insn, 20, 16), n = bits(insn, 9, 5), t = bits(insn, 4, 0);
-  const uint32_t element = 1u << size;
-  if (o1) return false;        /* pairs (and LSE CAS): the interpreter */
+  const uint32_t element = 1u << size, t2 = bits(insn, 14, 10);
+  const uint32_t total = o1 ? 2u * element : element; /* LDXP & co.: x[t] and x[t2], one after the other */
+  if (o1 && (o2 || size < 2u)) return false; /* LSE CAS and CASP */
   if (o2 && !o0) return false; /* LORegion: undefined */
 
   get_xsp(c, n);
   lset(c, L_ADDR);
-  if (element > 1u) { /* alignment fault: the interpreter raises it */
+  if (total > 1u) { /* alignment fault: the interpreter raises it */
     lget(c, L_ADDR);
-    i64c(c, element - 1u);
+    i64c(c, total - 1u);
     op(c, WASM_OP_I64_AND);
     op(c, WASM_OP_I64_EQZ);
     op(c, WASM_OP_I32_EQZ);
@@ -6666,25 +6835,48 @@ static bool c_exclusive(Ctx *c, uint32_t insn) {
       emit_atomic_i32(c, WASM_ATOMIC_I32_LOAD);
       mem(c, WASM_OP_I32_STORE, ALIGN_4, OFF_EXCLUSIVE_SEQ);
     }
-    emit_load_address(c, element);
-    emit_host_load(c, ACCESS_LOAD_ZERO, element, 0, L_VAL);
+    emit_load_address(c, total);
+    if (total == EXCLUSIVE_PAIR_BYTES) { /* to where the store-exclusive compares them */
+      for (uint32_t half = 0; half < total; half += element) {
+        lget(c, L_STATE);
+        lget(c, L_HOST);
+        mem(c, load_opcode(ACCESS_LOAD_ZERO, element), ALIGN_1, half);
+        mem(c, store_opcode(element), ALIGN_1, OFF_EXCLUSIVE_VALUE + half);
+      }
+    } else {
+      emit_host_load(c, ACCESS_LOAD_ZERO, total, 0, L_VAL); /* a pair of words in one load: it must not tear */
+    }
     lget(c, L_STATE);
     i32c(c, 1);
     mem(c, WASM_OP_I32_STORE8, ALIGN_1, OFF_EXCLUSIVE_VALID);
     state_store64_local(c, OFF_EXCLUSIVE_ADDRESS, L_ADDR);
     lget(c, L_STATE); /* what was read, for the multicore store-exclusive's compare-and-swap */
-    i32c(c, element);
+    i32c(c, total);
     mem(c, WASM_OP_I32_STORE, ALIGN_4, OFF_EXCLUSIVE_SIZE);
-    lget(c, L_STATE);
-    lget(c, L_VAL);
-    mem(c, store_opcode(element), ALIGN_1, OFF_EXCLUSIVE_VALUE);
-    lget(c, L_VAL);
-    set_x(c, t);
+    if (total == EXCLUSIVE_PAIR_BYTES) {
+      state_load64(c, OFF_EXCLUSIVE_VALUE);
+      set_x(c, t);
+      state_load64(c, OFF_EXCLUSIVE_VALUE + element);
+      set_x(c, t2);
+    } else {
+      lget(c, L_STATE);
+      lget(c, L_VAL);
+      mem(c, store_opcode(total), ALIGN_1, OFF_EXCLUSIVE_VALUE);
+      lget(c, L_VAL);
+      if (o1) mask32(c);
+      set_x(c, t);
+      if (o1) {
+        lget(c, L_VAL);
+        i64c(c, 32);
+        op(c, WASM_OP_I64_SHR_U);
+        set_x(c, t2);
+      }
+    }
     if (o0) emit_multicore_fence(c); /* LDAXR: acquire */
     return true;
   }
   if (cpu_multicore()) { /* STXR / STLXR: a compare-and-swap */
-    emit_store_exclusive_shared(c, element, t, NO_PAIR, rs, true);
+    emit_store_exclusive_shared(c, total, t, o1 ? t2 : NO_PAIR, rs, true);
     return true;
   }
   /* STXR / STLXR: stores iff the monitor holds this address, whatever
@@ -6699,7 +6891,7 @@ static bool c_exclusive(Ctx *c, uint32_t insn) {
   op(c, WASM_OP_I32_AND);
   ltee(c, L_PASS);
   open_if(c, WASM_BLOCK_VOID);
-  emit_store(c, element, t, false, 0);
+  emit_store(c, element, t, o1, o1 ? t2 : 0);
   else_(c);
   emit_load_address(c, 1u);
   end_(c);

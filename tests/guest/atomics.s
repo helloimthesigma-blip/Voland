@@ -7,8 +7,15 @@
 // verdict. On several host threads (parallel mode) the workers really run
 // at once: a lost update means the store-exclusive is not atomic.
 //
+// The workers also advance two pairs 50000 times each, with LDXP/STXP: two
+// 64-bit registers {n, 3n} and two 32-bit ones {n, n}. A 64-bit pair whose
+// store-exclusive passed must have been loaded whole; the 32-bit load is
+// single-copy atomic, so its halves must agree whether the store passes or
+// not. A torn pair sets the flag.
+//
 // Shared block (page-aligned, carved from the main stack):
 //   +0 counter32   +8..+16 worker handles   +0x20 counter64
+//   +0x40 the 64-bit pair   +0x80 the 32-bit pair   +0xC0 torn flag
 // Worker stacks: block + 0x8000 * (i + 1) (tops).
 
   .text
@@ -18,6 +25,9 @@ _start:
   mov   x20, sp                     // x20 = shared block
   str   wzr, [x20]
   str   xzr, [x20, #0x20]
+  stp   xzr, xzr, [x20, #0x40]
+  str   xzr, [x20, #0x80]
+  str   wzr, [x20, #0xC0]
   add   x21, x20, #8                // x21 = handle slots
 
   mov   x24, #0
@@ -63,6 +73,19 @@ join:
   ldr   x9, [x20, #0x20]
   cmp   x9, x10
   b.ne  fail
+  ldp   x11, x12, [x20, #0x40]
+  cmp   x11, x10
+  b.ne  fail
+  add   x13, x10, x10, lsl #1
+  cmp   x12, x13
+  b.ne  fail
+  ldp   w11, w12, [x20, #0x80]
+  cmp   w11, w10
+  b.ne  fail
+  cmp   w12, w10
+  b.ne  fail
+  ldr   w11, [x20, #0xC0]
+  cbnz  w11, fail
 
   adr   x0, message_ok
   mov   x1, #(message_ok_end - message_ok)
@@ -78,6 +101,9 @@ fail:
 // x0 = the shared block.
 worker:
   add   x1, x0, #0x20
+  add   x2, x0, #0x40
+  add   x3, x0, #0x80
+  mov   w4, #1
   movz  w22, #0xC350                // 50000
 1:
   ldaxr w9, [x0]
@@ -89,6 +115,26 @@ worker:
   add   x11, x11, #1
   stxr  w12, x11, [x1]
   cbnz  w12, 2b
+3:
+  ldaxp x5, x6, [x2]                // {n, 3n}
+  add   x7, x5, #1
+  add   x8, x6, #3
+  stlxp w12, x7, x8, [x2]
+  cbnz  w12, 3b
+  add   x9, x5, x5, lsl #1
+  cmp   x9, x6
+  b.eq  4f
+  str   w4, [x0, #0xC0]
+4:
+  ldxp  w5, w6, [x3]                // {n, n}
+  cmp   w5, w6
+  b.eq  5f
+  str   w4, [x0, #0xC0]
+5:
+  add   w5, w5, #1
+  add   w6, w6, #1
+  stxp  w12, w5, w6, [x3]
+  cbnz  w12, 4b
   dmb   ish
   subs  w22, w22, #1
   b.ne  1b
