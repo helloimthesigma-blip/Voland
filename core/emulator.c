@@ -1680,7 +1680,9 @@ uint32_t emulator_set_host_cores(Emulator* emulator, uint32_t cores) {
   /* Every host thread comes from the fixed pthread pool (§24): the pixel
    * workers give up as many as the cores take (never grow). */
   const uint32_t pixel_workers = WORKERS_MAX + 1u - cores - (gpu_thread_async(&emulator->gpu_thread) ? 1u : 0u);
+  gpu_thread_lock(&emulator->gpu_thread); /* a draw queued since the drain may be using them */
   if (emulator->renderer.workers.count > pixel_workers) raster3d_set_workers(&emulator->renderer, pixel_workers);
+  gpu_thread_unlock(&emulator->gpu_thread);
 #endif
   emulator->parallel = parallel_create(&emulator->scheduler, emulator->cpu_backend, cores);
   if (!emulator->parallel) return 0;

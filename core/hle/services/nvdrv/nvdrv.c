@@ -837,10 +837,14 @@ static void queue_gpfifo(Nvdrv_State *s, Gpfifo_Call call, const uint64_t *chunk
         return;
       }
     }
-    /* Too large to carry: run it now, in order, once the thread is idle. */
+    /* Too large to carry: run it now, in order, once the thread is idle -
+     * and with its lock, as another core may queue a submission meanwhile
+     * and the renderer (its workers included) serves one thread at a time. */
     s->uncaptured_submissions++;
     gpu_thread_drain(s->gpu_thread);
+    gpu_thread_lock(s->gpu_thread);
     gpfifo_run(NULL, payload, bytes);
+    gpu_thread_unlock(s->gpu_thread);
     return;
   }
   /* Synchronously the commands run outside the kernel lock

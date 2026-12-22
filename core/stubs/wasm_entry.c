@@ -680,8 +680,11 @@ EXPORT uint32_t emulator_set_render_workers_ffi(uint32_t count)
 {
   if (!g_initialised) return 0;
   gpu_thread_drain(&g_emulator.gpu_thread);
+  gpu_thread_lock(&g_emulator.gpu_thread); /* other cores may queue draws meanwhile */
   if (count && count < g_emulator.renderer.workers.count) raster3d_set_workers(&g_emulator.renderer, count);
-  return g_emulator.renderer.workers.count;
+  const uint32_t now = g_emulator.renderer.workers.count;
+  gpu_thread_unlock(&g_emulator.gpu_thread);
+  return now;
 }
 
 /* Compute dispatches on the GPU (stream version 6; on by default). */

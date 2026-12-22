@@ -340,6 +340,8 @@ typedef struct Raster3d_Stats {
   uint64_t stores_only_draws; /* no target written, the pixel program stores to memory (shaded on the CPU) */
   uint64_t shader_faults;
   uint64_t stream_out_vertices; /* vertices written to stream-output (transform feedback) buffers */
+  uint64_t stream_out_shaded;   /* ...vertex program runs for them: each distinct vertex once */
+  uint64_t stream_out_shared;   /* ...times the workers shared that shading */
   uint64_t compute_dispatches; /* compute launches run (raster3d_compute) */
   uint64_t compute_threads;
   uint64_t compute_faults;

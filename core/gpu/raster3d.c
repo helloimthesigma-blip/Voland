@@ -1223,6 +1223,7 @@ typedef struct Draw_Context {
   const Sm_Program *vs;
   const Sm_Program *ps;
   uint32_t instance;
+  Sm_Thread *thread;     /* the vertex stage's */
   Tex_Resolver resolver; /* the vertex stage's (and the pixel template's) */
   uint64_t cbuf_address[2][SM_CBUF_SLOTS]; /* each stage's bound constant buffers (0: none) */
   /* vertex fetch windows */
@@ -2487,9 +2488,10 @@ static void viewport_swizzle(uint32_t swizzle, float pos[4]) {
 }
 
 /* Runs the draw's vertex program for n vertices (their ids in indices):
- * the outputs are left in the renderer's thread (attr_out). */
-static bool vertex_program_run(Draw_Context *ctx, const uint32_t *indices, uint32_t n) {
-  Sm_Thread *t = ctx->r->thread;
+ * the outputs are left in the context's thread (attr_out). Touches only
+ * the context, so stream output runs it on several threads. */
+static bool vertex_program_exec(Draw_Context *ctx, const uint32_t *indices, uint32_t n) {
+  Sm_Thread *t = ctx->thread;
   sm_thread_reset(t, n);
   const Sm_Header *h = &ctx->vs->header;
   for (uint32_t v = 0; v < SM_ATTR_GENERIC_COUNT; v++) {
@@ -2511,23 +2513,29 @@ static bool vertex_program_run(Draw_Context *ctx, const uint32_t *indices, uint3
     t->vertex_id[l] = indices[l];
     t->instance_id[l] = shader_instance_id(ctx);
   }
-  if (!sm_run(ctx->vs, &ctx->env[0], t)) {
-    ctx->r->stats.shader_faults++;
-    static uint64_t faulted[VS_FAULT_LOG_LIMIT];
-    static uint32_t faulted_count;
-    bool seen = false;
-    for (uint32_t i = 0; i < faulted_count && !seen; i++) seen = faulted[i] == ctx->vs->address;
-    if (!seen && faulted_count < VS_FAULT_LOG_LIMIT) {
-      faulted[faulted_count++] = ctx->vs->address;
-      log_warn("[gpu] vertex program %llx faults in the interpreter: its draws are dropped", (unsigned long long)ctx->vs->address);
-    }
-    return false;
-  }
-  return true;
+  return sm_run(ctx->vs, &ctx->env[0], t);
+}
+
+/* Counts a vertex program's fault; logs each program's first. */
+static void vertex_program_fault(Draw_Context *ctx) {
+  ctx->r->stats.shader_faults++;
+  static uint64_t faulted[VS_FAULT_LOG_LIMIT];
+  static uint32_t faulted_count;
+  for (uint32_t i = 0; i < faulted_count; i++)
+    if (faulted[i] == ctx->vs->address) return;
+  if (faulted_count == VS_FAULT_LOG_LIMIT) return;
+  faulted[faulted_count++] = ctx->vs->address;
+  log_warn("[gpu] vertex program %llx faults in the interpreter: its draws are dropped", (unsigned long long)ctx->vs->address);
+}
+
+static bool vertex_program_run(Draw_Context *ctx, const uint32_t *indices, uint32_t n) {
+  if (vertex_program_exec(ctx, indices, n)) return true;
+  vertex_program_fault(ctx);
+  return false;
 }
 
 static bool shade_vertices(Draw_Context *ctx, const uint32_t *indices, uint32_t n, Vertex *const *out) {
-  Sm_Thread *t = ctx->r->thread;
+  Sm_Thread *t = ctx->thread;
   if (!vertex_program_run(ctx, indices, n)) return false;
   if (ctx->r->vertex_capture) ctx->r->vertex_capture(ctx->r->vertex_capture_user, ctx->vs, &ctx->env[0], t);
   const uint32_t swizzle = ctx->regs[REG_VIEWPORT_SWIZZLE];
@@ -8292,14 +8300,6 @@ static uint32_t stream_out_count(uint32_t topology, uint32_t n) {
   }
 }
 
-/* A draw with stream output on (SET_STREAM_OUTPUT) writes the vertex
- * program's outputs the layout selects into each enabled buffer, one
- * vertex every STRIDE bytes from its load write pointer, until the buffer
- * is full - whether or not the draw rasterizes. Pokemon Scarlet skins its
- * models this way and draws them from the buffers (left unwritten, every
- * character was a heap of zero-position triangles). The vertex program
- * runs here on the interpreter, for every draw, skipped frames included:
- * the buffers are guest memory that later draws read. */
 /* The draw's vertex program and its constant-buffer group, or NULL. */
 static const Sm_Program *draw_vertex_program(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, uint32_t *group) {
   const uint64_t region = addr40(regs[REG_PROGRAM_REGION], regs[REG_PROGRAM_REGION + 1u]);
@@ -8322,6 +8322,7 @@ static Draw_Context *vertex_context(Raster3d *r, const uint32_t *regs, const Ras
   ctx->regs = regs;
   ctx->mem = mem;
   ctx->instance = draw->instance;
+  ctx->thread = r->thread;
   ctx->resolver.ctx = ctx;
   ctx->resolver.count = 0;
   ctx->vs = vs;
@@ -8331,6 +8332,154 @@ static Draw_Context *vertex_context(Raster3d *r, const uint32_t *regs, const Ras
   return ctx;
 }
 
+#define STREAM_OUT_SHADED 4096u                       /* distinct vertices shaded at a time */
+#define STREAM_OUT_ROW_WORDS (STREAM_OUT_SHADED * 16u) /* ...and the outputs kept of them */
+#define STREAM_OUT_SEGMENT 16384u                     /* vertices streamed out at a time */
+#define STREAM_OUT_SLOTS 8192u                        /* vertex id -> row: a power of two over STREAM_OUT_SHADED */
+#define STREAM_OUT_SLOT_SHIFT 19u                     /* 32 - log2(STREAM_OUT_SLOTS) */
+#define STREAM_OUT_SLOT_MUL 0x9E3779B1u
+#define STREAM_OUT_STAGING_WORDS 4096u
+#define STREAM_OUT_SHARE (2u * SM_LANES)              /* vertices a worker takes at a time */
+#define STREAM_OUT_SHARED_MIN (4u * STREAM_OUT_SHARE) /* fewer are not worth waking the helpers for */
+
+/* Where each streamed vertex goes, and which outputs. */
+typedef struct Stream_Out_Buffers {
+  uint64_t va[STREAM_OUT_BUFFERS];
+  uint32_t limit[STREAM_OUT_BUFFERS], start[STREAM_OUT_BUFFERS], comps[STREAM_OUT_BUFFERS], stride[STREAM_OUT_BUFFERS];
+  uint32_t first[STREAM_OUT_BUFFERS]; /* the buffer's words within a vertex's row */
+  uint32_t row;                       /* words a vertex keeps */
+  uint8_t layout[STREAM_OUT_BUFFERS][STREAM_OUT_MAX_COMPONENTS];
+} Stream_Out_Buffers;
+
+static struct {
+  uint32_t id[STREAM_OUT_SHADED];       /* the distinct vertices, by row */
+  uint32_t rows[STREAM_OUT_ROW_WORDS];  /* their outputs */
+  uint16_t row_of[STREAM_OUT_SEGMENT];  /* each streamed vertex's row */
+  uint16_t slot[STREAM_OUT_SLOTS];      /* row + 1; 0: free */
+  uint32_t staging[STREAM_OUT_STAGING_WORDS];
+} g_stream_out;
+static Draw_Context g_stream_out_contexts[WORKERS_MAX - 1u]; /* the helpers' */
+
+typedef struct Stream_Out_Job {
+  Draw_Context *caller;
+  Workers *workers;
+  const Stream_Out_Buffers *to;
+  uint32_t vertices;
+  uint32_t next;    /* workers_take: shares of STREAM_OUT_SHARE */
+  uint32_t faulted; /* atomic */
+} Stream_Out_Job;
+
+static bool compute_read_unlocked(void *user, uint64_t va, void *out, uint32_t size);
+static bool program_samples_textures(const Sm_Program *program);
+
+/* Shades shares of the distinct vertices into their rows. Guest memory is
+ * only read: the caller writes the buffers after the join. */
+static void stream_out_task(void *user, uint32_t index, uint32_t count) {
+  (void)count;
+  Stream_Out_Job *job = (Stream_Out_Job *)user;
+  Draw_Context *ctx = index ? &g_stream_out_contexts[index - 1u] : job->caller;
+  const Stream_Out_Buffers *to = job->to;
+  const Sm_Thread *t = ctx->thread;
+  for (;;) {
+    const uint32_t first = workers_take(job->workers, &job->next) * STREAM_OUT_SHARE;
+    if (first >= job->vertices || __atomic_load_n(&job->faulted, __ATOMIC_RELAXED)) return;
+    const uint32_t end = job->vertices - first < STREAM_OUT_SHARE ? job->vertices : first + STREAM_OUT_SHARE;
+    for (uint32_t v = first; v < end; v += SM_LANES) {
+      const uint32_t lanes = end - v < SM_LANES ? end - v : SM_LANES;
+      if (!vertex_program_exec(ctx, g_stream_out.id + v, lanes)) {
+        __atomic_store_n(&job->faulted, 1u, __ATOMIC_RELAXED);
+        return;
+      }
+      for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++)
+        for (uint32_t k = 0; k < to->comps[b]; k++) {
+          const uint32_t *from = t->attr_out[to->layout[b][k]];
+          uint32_t *out = g_stream_out.rows + (size_t)v * to->row + to->first[b] + k;
+          for (uint32_t l = 0; l < lanes; l++) out[(size_t)l * to->row] = from[l];
+        }
+    }
+  }
+}
+
+/* A helper's own context for the caller's draw: its own thread, vertex
+ * windows and texture cache; the constant buffers are shared. */
+static void stream_out_context(Draw_Context *ctx, const Draw_Context *from, Sm_Thread *thread) {
+  memcpy(ctx, from, offsetof(Draw_Context, window_base));
+  memset(ctx->window_size, 0, sizeof(ctx->window_size));
+  ctx->thread = thread;
+  ctx->resolver.ctx = ctx;
+  ctx->env[0].user = &ctx->resolver;
+}
+
+/* Shades g_stream_out.id[0..vertices), on the idle workers too when
+ * `shared`. False on a fault. */
+static bool stream_out_shade(Raster3d *r, Draw_Context *ctx, const Stream_Out_Buffers *to, uint32_t vertices, bool shared) {
+  Stream_Out_Job job = {ctx, &r->workers, to, vertices, 0, 0};
+  uint32_t n = 1;
+  if (shared && vertices >= STREAM_OUT_SHARED_MIN) {
+    const uint32_t shares = (vertices + STREAM_OUT_SHARE - 1u) / STREAM_OUT_SHARE;
+    n = r->workers.count < shares ? r->workers.count : shares;
+  }
+  if (n > 1u) {
+    /* Reads need no lock (compute's workers read this way too). */
+    ctx->env[0].global_read = compute_read_unlocked;
+    for (uint32_t i = 1; i < n; i++) stream_out_context(&g_stream_out_contexts[i - 1u], ctx, r->band_threads[i]);
+    r->stats.stream_out_shared++;
+    workers_run(&r->workers, n, stream_out_task, &job);
+  } else {
+    stream_out_task(&job, 0, 1);
+  }
+  if (job.faulted) vertex_program_fault(ctx);
+  r->stats.stream_out_shaded += vertices;
+  return !job.faulted;
+}
+
+/* Writes streamed vertices [o, o + count), whose rows are row_of, to
+ * buffer b as far as it has room. */
+static void stream_out_write(const Gpu_Memory *mem, const Stream_Out_Buffers *to, uint32_t b, uint32_t o, uint32_t count) {
+  const uint32_t comps = to->comps[b], stride = to->stride[b], bytes = comps * 4u;
+  if (!comps || (uint64_t)to->start[b] + bytes > to->limit[b]) return;
+  const uint32_t room = (to->limit[b] - to->start[b] - bytes) / stride + 1u; /* vertices the buffer holds */
+  if (o >= room) return;
+  const uint32_t fit = room - o < count ? room - o : count;
+  const uint64_t at = to->va[b] + to->start[b] + (uint64_t)o * stride;
+  const uint32_t *rows = g_stream_out.rows + to->first[b];
+  if (stride != bytes) {
+    for (uint32_t i = 0; i < fit; i++)
+      (void)mem->write(mem->user, at + (uint64_t)i * stride, rows + (size_t)g_stream_out.row_of[i] * to->row, bytes);
+    return;
+  }
+  const uint32_t batch = STREAM_OUT_STAGING_WORDS / comps;
+  for (uint32_t i = 0; i < fit; i += batch) {
+    const uint32_t n = fit - i < batch ? fit - i : batch;
+    for (uint32_t j = 0; j < n; j++)
+      memcpy(g_stream_out.staging + (size_t)j * comps, rows + (size_t)g_stream_out.row_of[i + j] * to->row, bytes);
+    (void)mem->write(mem->user, at + (uint64_t)i * bytes, g_stream_out.staging, (uint64_t)n * bytes);
+  }
+}
+
+/* The program changes guest memory as it runs. */
+static bool program_writes_memory(const Sm_Program *program) {
+  for (uint32_t i = 0; i < program->word_count; i++) {
+    const uint32_t op = program->insns[i].op;
+    if (op == SM_OP_ST || op == SM_OP_STG || op == SM_OP_ATOM || op == SM_OP_RED || op == SM_OP_SUST) return true;
+  }
+  return false;
+}
+
+/* A draw with stream output on (SET_STREAM_OUTPUT) writes the vertex
+ * program's outputs the layout selects into each enabled buffer, one
+ * vertex every STRIDE bytes from its load write pointer, until the buffer
+ * is full - whether or not the draw rasterizes. Pokemon Scarlet skins its
+ * models this way and draws them from the buffers (left unwritten, every
+ * character was a heap of zero-position triangles). The vertex program
+ * runs here on the interpreter, for every draw, skipped frames included:
+ * the buffers are guest memory that later draws read.
+ *
+ * An indexed list names most vertices several times. A vertex program's
+ * outputs depend only on the vertex, so each distinct one is shaded once
+ * and its outputs written wherever it is streamed; the shading is shared
+ * with the renderer's workers, idle in GPU mode (VOLAND_GPU_HELPERS=0: not).
+ * A program that writes memory runs for every vertex, in order. */
 static void stream_out(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
                        const Raster3d_Draw *draw) {
   static uint32_t logged;
@@ -8364,51 +8513,53 @@ static void stream_out(Raster3d *r, const uint32_t *regs, const Raster3d_Binding
   const uint32_t total = stream_out_count(draw->topology, n);
   if (draw->topology > TOPOLOGY_TRIANGLE_FAN && logged++ < STREAM_OUT_LOG_LIMIT)
     log_warn("[gpu] stream output: topology %u streams out its vertices in draw order", draw->topology);
-  /* The buffers: where each streamed vertex goes, and which outputs. */
-  uint64_t va[STREAM_OUT_BUFFERS];
-  uint32_t limit[STREAM_OUT_BUFFERS], start[STREAM_OUT_BUFFERS], comps[STREAM_OUT_BUFFERS], stride[STREAM_OUT_BUFFERS];
-  uint8_t layout[STREAM_OUT_BUFFERS][STREAM_OUT_MAX_COMPONENTS];
-  bool any = false;
+  Stream_Out_Buffers to;
+  to.row = 0;
   for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++) {
     const uint32_t *buf = regs + REG_STREAM_OUT_BUFFER + b * REG_STREAM_OUT_BUFFER_STRIDE;
     const uint32_t *ctl = regs + REG_STREAM_OUT_CONTROL + b * REG_STREAM_OUT_CONTROL_STRIDE;
-    comps[b] = 0;
+    to.comps[b] = 0;
     /* A vertex program feeds stream 0 only. */
     if (!(buf[0] & 1u) || ctl[0] != 0u || !ctl[1] || !ctl[2]) continue;
-    va[b] = addr40(buf[1], buf[2]);
-    limit[b] = buf[3];
-    start[b] = buf[4];
-    comps[b] = ctl[1] < STREAM_OUT_MAX_COMPONENTS ? ctl[1] : STREAM_OUT_MAX_COMPONENTS;
-    stride[b] = ctl[2];
-    for (uint32_t k = 0; k < comps[b]; k++)
-      layout[b][k] = (uint8_t)(regs[REG_STREAM_OUT_LAYOUT + b * REG_STREAM_OUT_LAYOUT_STRIDE + k / 4u] >> (8u * (k % 4u)));
-    any = true;
+    to.va[b] = addr40(buf[1], buf[2]);
+    to.limit[b] = buf[3];
+    to.start[b] = buf[4];
+    to.comps[b] = ctl[1] < STREAM_OUT_MAX_COMPONENTS ? ctl[1] : STREAM_OUT_MAX_COMPONENTS;
+    to.stride[b] = ctl[2];
+    to.first[b] = to.row;
+    to.row += to.comps[b];
+    for (uint32_t k = 0; k < to.comps[b]; k++)
+      to.layout[b][k] = (uint8_t)(regs[REG_STREAM_OUT_LAYOUT + b * REG_STREAM_OUT_LAYOUT_STRIDE + k / 4u] >> (8u * (k % 4u)));
   }
-  if (!any || !total) return;
+  if (!to.row || !total) return;
   Draw_Context *ctx = vertex_context(r, regs, bindings, mem, draw, vs, vs_group);
-  const Sm_Thread *t = r->thread;
-  static uint32_t words[SM_LANES * STREAM_OUT_MAX_COMPONENTS];
-  uint32_t lane_index[SM_LANES];
-  for (uint32_t o = 0; o < total; o += SM_LANES) {
-    const uint32_t lanes = total - o < SM_LANES ? total - o : SM_LANES;
-    for (uint32_t l = 0; l < lanes; l++) lane_index[l] = stream_out_source(draw->topology, src, o + l);
-    if (!vertex_program_run(ctx, lane_index, lanes)) return;
-    for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++) {
-      if (!comps[b]) continue;
-      const uint32_t bytes = comps[b] * 4u;
-      /* The lanes that fit before the buffer is full. */
-      uint32_t fit = 0;
-      while (fit < lanes && (uint64_t)start[b] + (uint64_t)(o + fit) * stride[b] + bytes <= limit[b]) fit++;
-      for (uint32_t l = 0; l < fit; l++)
-        for (uint32_t k = 0; k < comps[b]; k++) words[l * comps[b] + k] = t->attr_out[layout[b][k]][l];
-      const uint64_t at = va[b] + start[b] + (uint64_t)o * stride[b];
-      if (stride[b] == bytes) {
-        if (fit) (void)mem->write(mem->user, at, words, (uint64_t)fit * bytes);
-      } else {
-        for (uint32_t l = 0; l < fit; l++)
-          (void)mem->write(mem->user, at + (uint64_t)l * stride[b], words + l * comps[b], bytes);
+  static int helpers = -1;
+  if (helpers < 0) {
+    const char *set = getenv("VOLAND_GPU_HELPERS");
+    helpers = !(set && set[0] == '0');
+  }
+  const bool pure = !program_writes_memory(vs);
+  const bool shared = helpers && pure && !program_samples_textures(vs); /* the texture cache is not shared */
+  const uint32_t most = STREAM_OUT_ROW_WORDS / to.row < STREAM_OUT_SHADED ? STREAM_OUT_ROW_WORDS / to.row : STREAM_OUT_SHADED;
+  for (uint32_t o = 0; o < total;) {
+    uint32_t vertices = 0, count = 0;
+    if (pure) memset(g_stream_out.slot, 0, sizeof(g_stream_out.slot));
+    for (; o + count < total && count < STREAM_OUT_SEGMENT; count++) {
+      const uint32_t id = stream_out_source(draw->topology, src, o + count);
+      uint32_t at = (id * STREAM_OUT_SLOT_MUL) >> STREAM_OUT_SLOT_SHIFT;
+      while (pure && g_stream_out.slot[at] && g_stream_out.id[g_stream_out.slot[at] - 1u] != id) at = (at + 1u) % STREAM_OUT_SLOTS;
+      if (pure && g_stream_out.slot[at]) {
+        g_stream_out.row_of[count] = (uint16_t)(g_stream_out.slot[at] - 1u);
+        continue;
       }
+      if (vertices == most) break;
+      g_stream_out.id[vertices] = id;
+      g_stream_out.row_of[count] = (uint16_t)vertices++;
+      if (pure) g_stream_out.slot[at] = (uint16_t)vertices;
     }
+    if (!stream_out_shade(r, ctx, &to, vertices, shared)) return;
+    for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++) stream_out_write(mem, &to, b, o, count);
+    o += count;
   }
   r->stats.stream_out_vertices += total;
 }
@@ -8537,6 +8688,7 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
   ctx->regs = regs;
   ctx->mem = mem;
   ctx->instance = draw->instance;
+  ctx->thread = r->thread;
   ctx->resolver.ctx = ctx;
   ctx->resolver.count = 0;
   ctx->vs = NULL;

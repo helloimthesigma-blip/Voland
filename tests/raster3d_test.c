@@ -3853,6 +3853,73 @@ static void test_stream_out(Raster3d *r) {
   raster3d_flush(r, &k_mem);
 }
 
+/* A long indexed list streams the same bytes whether its vertices are shaded
+ * by one thread or shared with the workers, each distinct vertex shaded
+ * once: a grid's triangles name its vertices up to six times. The first
+ * buffer is packed, the second strided and full before the end. */
+#define SO_GRID 40u /* vertices a side */
+#define SO_GRID_INDICES (6u * (SO_GRID - 1u) * (SO_GRID - 1u))
+#define SO_GRID_VERTICES (SO_GRID * SO_GRID)
+#define SO_GRID_VB (GPU_BASE + 0x200000u)
+#define SO_GRID_OUT0 (GPU_BASE + 0x210000u)
+#define SO_GRID_OUT0_BYTES (SO_GRID_INDICES * 12u)
+#define SO_GRID_OUT1 (GPU_BASE + 0x230000u)
+#define SO_GRID_ROOM 9000u /* vertices the second buffer has room for */
+#define SO_GRID_OUT1_BYTES (SO_GRID_ROOM * 16u)
+static void test_stream_out_shared(Raster3d *r) {
+  static uint8_t saved[SO_GRID_OUT1 + SO_GRID_OUT1_BYTES + 64u - SO_GRID_VB];
+  static uint8_t serial[sizeof(saved)];
+  static uint32_t ids[SO_GRID_INDICES];
+  uint8_t *const area = g_gpu + (SO_GRID_VB - GPU_BASE);
+  memcpy(saved, area, sizeof(saved));
+  uint32_t n = 0;
+  for (uint32_t y = 0; y + 1u < SO_GRID; y++)
+    for (uint32_t x = 0; x + 1u < SO_GRID; x++) {
+      const uint32_t v = y * SO_GRID + x, quad[] = {v, v + 1u, v + SO_GRID, v + SO_GRID, v + 1u, v + SO_GRID + 1u};
+      memcpy(ids + n, quad, sizeof(quad));
+      n += 6u;
+    }
+  const uint8_t colour_xyz[] = {0x20, 0x21, 0x22}, y_and_w[] = {0x1d, 0x23};
+  for (uint32_t workers = 1; workers <= 4u; workers += 3u) {
+    raster3d_set_workers(r, workers);
+    g_vertices = SO_GRID_VB;
+    base_state(RT, false, PS_OFFSET);
+    raster3d_begin_submission(r);
+    for (uint32_t i = 0; i < SO_GRID_VERTICES; i++) { /* position, colour */
+      const float v[8] = {(float)i, 0.5f * (float)i, 0.0f, 1.0f, 1.0f + (float)i, 2.0f * (float)i, 3.0f * (float)i, 4.0f + (float)i};
+      memcpy(area + i * sizeof(v), v, sizeof(v));
+    }
+    memset(area + (SO_GRID_OUT0 - SO_GRID_VB), 0xa5, SO_GRID_OUT1 + SO_GRID_OUT1_BYTES + 64u - SO_GRID_OUT0);
+    so_buffer(0, SO_GRID_OUT0, SO_GRID_OUT0_BYTES, 0, 3, 12, colour_xyz);
+    so_buffer(1, SO_GRID_OUT1, SO_GRID_OUT1_BYTES, 0, 2, 16, y_and_w);
+    g_regs[REG_SO_ENABLE] = 1u;
+    const uint64_t shaded = r->stats.stream_out_shaded, streamed = r->stats.stream_out_vertices, shared = r->stats.stream_out_shared;
+    g_index_ids = ids;
+    draw_indexed(r, 4 /* triangles */, n, 2);
+    g_index_ids = NULL;
+    raster3d_flush(r, &k_mem);
+    CHECK(r->stats.stream_out_vertices - streamed == n && r->stats.stream_out_shaded - shaded == SO_GRID_VERTICES,
+          "stream out: %u vertices from %llu shader runs", n, (unsigned long long)(r->stats.stream_out_shaded - shaded));
+    CHECK(r->stats.stream_out_shared - shared == (r->workers.count > 1u ? 1u : 0u), "stream out: shared with the workers");
+    if (workers == 1u) {
+      memcpy(serial, area, sizeof(serial));
+      uint32_t wrong = 0;
+      for (uint32_t o = 0; o < n; o++) {
+        wrong += so_float(SO_GRID_OUT0 + 12u * o) != 1.0f + (float)ids[o] || so_float(SO_GRID_OUT0 + 12u * o + 8u) != 3.0f * (float)ids[o];
+        if (o < SO_GRID_ROOM)
+          wrong += so_float(SO_GRID_OUT1 + 16u * o) != 0.5f * (float)ids[o] || so_word(SO_GRID_OUT1 + 16u * o + 8u) != 0xa5a5a5a5u;
+      }
+      CHECK(!wrong && so_word(SO_GRID_OUT1 + SO_GRID_OUT1_BYTES) == 0xa5a5a5a5u, "stream out: %u vertices of a long list wrong", wrong);
+    } else {
+      CHECK(!memcmp(serial, area, sizeof(serial)), "stream out: %u workers write the same bytes", r->workers.count);
+    }
+  }
+  raster3d_set_workers(r, workers_default_count());
+  g_vertices = VERTICES;
+  g_regs[REG_SO_ENABLE] = 0u;
+  memcpy(area, saved, sizeof(saved));
+}
+
 /* Layered rendering: a vertex program that writes the layer (here the
  * instance id) draws each instance into that layer of an array target.
  * Pokemon Scarlet renders its 32-slice colour-grading LUT this way; with
@@ -3996,6 +4063,7 @@ int main(void) {
   test_gpu_colour_stores(&r);
   test_depth_clamp(&r);
   test_stream_out(&r);
+  test_stream_out_shared(&r);
   test_layered(&r);
   test_gpu_aliased_targets(&r);
   test_gpu_packed_upload(&r);
