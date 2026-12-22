@@ -2291,6 +2291,9 @@ static void env_surface_load(void *user, uint32_t handle, uint32_t target, const
 static uint64_t env_surface_atomic(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], uint32_t op,
                                    uint32_t size, uint64_t src, uint64_t compare);
 static void surfaces_begin(void);
+static void surface_band_begin(uint32_t index, bool stores_alone);
+static void surface_band_end(void);
+static void surface_bands_join(uint32_t count);
 static void draw_surfaces_begin(Raster3d *r, const Gpu_Memory *mem);
 static void draw_surfaces_end(Raster3d *r, const Gpu_Memory *mem);
 static void draw_surfaces_read_back(const Draw_Context *ctx, const Sm_Program *program);
@@ -3790,6 +3793,8 @@ static void band_task(void *user, uint32_t index, uint32_t count) {
   w->thread = r->band_threads[index];
   w->ps_env.user = &w->resolver;
   memset(&w->stats, 0, sizeof(w->stats));
+  const Sm_Program *ps = master->ctx->ps;
+  if (ps->uses_surfaces) surface_band_begin(index, !ps->loads_surfaces);
   for (;;) {
     const uint32_t band = count > 1u ? workers_take(&r->workers, &job->next) : job->next++;
     if (band >= job->bands) break;
@@ -3801,6 +3806,7 @@ static void band_task(void *user, uint32_t index, uint32_t count) {
       raster_triangle_now(w, &q->v[0], &q->v[1], &q->v[2], &q->provoking);
     }
   }
+  if (ps->uses_surfaces) surface_band_end();
 }
 
 static void flush_triangles(Raster_State *rs) {
@@ -3818,6 +3824,7 @@ static void flush_triangles(Raster_State *rs) {
     job.bands = (uint32_t)(((int64_t)rs->clip.y1 - job.first_row + BAND_ROWS - 1) / BAND_ROWS);
   }
   workers_run(&r->workers, n, band_task, &job);
+  if (rs->ctx->ps->uses_surfaces) surface_bands_join(n);
   for (uint32_t i = 0; i < n && i < WORKERS_MAX; i++) {
     r->stats.triangles += g_band_state[i].stats.triangles;
     r->stats.pixels += g_band_state[i].stats.pixels;
@@ -9998,10 +10005,14 @@ static bool compute_global_write(void *user, uint64_t va, const void *src, uint3
  *
  * A surface is a texture header in the pool (handle = its index); a texel
  * is converted to or from its format in guest memory, so textures over it
- * re-validate like any compute output. Each access holds the workers'
- * lock: pixel programs run on several threads, and SUATOM's read and write
- * are one step. Compute programs with surfaces run serially anyway
- * (compute_blocks_shared, program_keeps_groups_serial). */
+ * re-validate like any compute output. Pixel programs run on several
+ * threads: each access holds the workers' lock, SUATOM's read and write
+ * being one step - except a whole texel's store by a program that only
+ * stores (t_stores_alone), whose threads have nothing to share. With the
+ * lock taken for every pixel, one such pass of Pokemon Scarlet's kept the
+ * GPU thread waiting for 46% of its time. Compute programs with surfaces
+ * run serially anyway (compute_blocks_shared,
+ * program_keeps_groups_serial). */
 #define SURFACE_HEADERS 8u /* parsed headers kept, by handle */
 #define SURFACE_TEXEL_BYTES 16u
 typedef struct Surface_Header {
@@ -10009,7 +10020,9 @@ typedef struct Surface_Header {
   uint32_t handle, epoch;
   Tex_Header header;
 } Surface_Header;
-static Surface_Header g_surface_headers[SURFACE_HEADERS];
+static _Thread_local Surface_Header t_surface_headers[SURFACE_HEADERS]; /* read again in each epoch */
+static _Thread_local bool t_stores_alone; /* a band of a program that stores to surfaces and does not read them */
+static Compute_Writes g_band_writes[WORKERS_MAX]; /* each band thread's stores (surface_bands_join) */
 static bool g_cpu_compute_loads; /* the dispatch running here loads from surfaces, in GPU mode */
 static uint32_t g_surface_epoch = 1; /* counts draws and dispatches: headers are read again in each */
 
@@ -10019,11 +10032,31 @@ static void surfaces_begin(void) {
   g_compute_writes.count = 0;
 }
 
+/* Around a band thread's triangles, and after all of them have returned:
+ * each notes its stores in a list of its own. */
+static void surface_band_begin(uint32_t index, bool stores_alone) {
+  g_band_writes[index].count = 0;
+  t_compute_writes = &g_band_writes[index];
+  t_stores_alone = stores_alone;
+}
+
+static void surface_band_end(void) {
+  t_compute_writes = NULL;
+  t_stores_alone = false;
+}
+
+static void surface_bands_join(uint32_t count) {
+  for (uint32_t i = 0; i < count && i < WORKERS_MAX; i++) {
+    const Compute_Writes *w = &g_band_writes[i];
+    for (uint32_t k = 0; k < w->count; k++) compute_note_write(w->lo[k], w->hi[k]);
+  }
+}
+
 /* The surface `handle` names, NULL when its header cannot be read. */
 static const Tex_Header *surface_header(const Draw_Context *ctx, uint32_t handle) {
   const uint64_t pool = addr40(ctx->regs[REG_TEX_HEADER_POOL], ctx->regs[REG_TEX_HEADER_POOL + 1u]);
   handle &= 0xfffffu;
-  Surface_Header *s = &g_surface_headers[handle % SURFACE_HEADERS];
+  Surface_Header *s = &t_surface_headers[handle % SURFACE_HEADERS];
   if (s->epoch == g_surface_epoch && s->pool == pool && s->handle == handle) return &s->header;
   uint32_t words[8];
   if (!pool || !ctx->mem->read(ctx->mem->user, pool + (uint64_t)handle * TEX_HEADER_BYTES, words, sizeof(words))) return NULL;
@@ -10055,7 +10088,8 @@ static bool surface_texel(const Tex_Header *h, uint32_t target, const uint32_t c
 static void env_surface_store(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3],
                               const uint32_t data[4], uint32_t mask, uint32_t raw_bytes) {
   const Draw_Context *ctx = ((const Tex_Resolver *)user)->ctx;
-  workers_lock(&ctx->r->workers);
+  bool locked = !t_stores_alone;
+  if (locked) workers_lock(&ctx->r->workers);
   const Tex_Header *h = surface_header(ctx, handle);
   uint64_t va = 0;
   uint32_t bytes = 0;
@@ -10072,6 +10106,10 @@ static void env_surface_store(void *user, uint32_t handle, uint32_t target, cons
     if (ok && bytes <= sizeof(texel)) {
       bool partial = false;
       for (uint32_t i = 0; i < bytes; i++) partial = partial || keep[i] != 0xffu;
+      if (partial && !locked) { /* reads what it keeps: one step with its write */
+        workers_lock(&ctx->r->workers);
+        locked = true;
+      }
       uint8_t old[SURFACE_TEXEL_BYTES];
       if (partial && ctx->mem->read(ctx->mem->user, va, old, bytes))
         for (uint32_t i = 0; i < bytes; i++) texel[i] = (uint8_t)((texel[i] & keep[i]) | (old[i] & ~keep[i]));
@@ -10079,7 +10117,7 @@ static void env_surface_store(void *user, uint32_t handle, uint32_t target, cons
       compute_note_write(va, va + bytes);
     }
   }
-  workers_unlock(&ctx->r->workers);
+  if (locked) workers_unlock(&ctx->r->workers);
 }
 
 static void env_surface_load(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], uint32_t raw_bytes,

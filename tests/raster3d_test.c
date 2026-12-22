@@ -3789,6 +3789,68 @@ static void test_pixel_surfaces(Raster3d *r) {
   g_gpu_textured = false;
 }
 
+/* A pass whose every pixel stores to an image, on one worker and on
+ * several: its threads store without the workers' lock, each noting what
+ * it wrote. The image is the same, and a texture over it, cached before
+ * the pass, shows all of it afterwards. */
+#define PS_STORE_ALL_OFFSET 0x266800u /* SUST.D 64 y + x + 1 to texel (x, y) of image 1; generic 0 = the pixel's position */
+#define STORE_ALL_IMAGE RT_BL
+static uint64_t F2I_S32(uint32_t d, uint32_t b) {
+  return (0x5cb0ull << 48) | GUARD | (3ull << 39) | (1ull << 12) | (2ull << 10) | (2ull << 8) | ((uint64_t)b << 20) | d;
+}
+/* Two triangles over the target, generic 0 from (0, 0) to (`span`, `span`) in window order. */
+static void square_with_span(float span) {
+  static const float corner[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, -1}, {1, 1}, {-1, 1}};
+  for (uint32_t v = 0; v < 6u; v++)
+    vertex(v, corner[v][0], corner[v][1], (corner[v][0] + 1.0f) * 0.5f * span, (corner[v][1] + 1.0f) * 0.5f * span, 0, 1);
+}
+static void test_pixel_stores_on_workers(Raster3d *r) {
+  uint8_t sph[SM_SPH_BYTES];
+  memcpy(sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + PS_TEX_OFFSET, sizeof(sph)); /* generic 0 xy, RT0 */
+  const uint64_t code[] = {IPA(2, 0x80, 3), IPA(3, 0x84, 3), F2I_S32(4, 2), F2I_S32(5, 3), SHL_I(7, 5, 6), IADD_R(0, 7, 4, false),
+                           MOV32I(8, 1), IADD_R(0, 0, 8, false), MOV32I(6, 1),
+                           SURFACE(SUST_TOP | SURFACE_RAW, 0, 4, 6, SURFACE_B32), EXIT()};
+  write_program(PS_STORE_ALL_OFFSET, sph, code, sizeof(code) / sizeof(code[0]));
+  static uint8_t shown[2][RT_SIZE * RT_SIZE * 4u];
+  static const uint32_t counts[] = {1u, 4u, 3u};
+  const uint32_t image_bytes = RT_SIZE * RT_SIZE * 4u;
+  for (uint32_t c = 0; c < sizeof(counts) / sizeof(counts[0]); c++) {
+    raster3d_set_workers(r, counts[c]);
+    memset(g_gpu + (STORE_ALL_IMAGE - GPU_BASE), 0, image_bytes);
+    raster3d_sync_range(r, &k_mem, STORE_ALL_IMAGE, image_bytes, true); /* that write */
+    raster3d_begin_submission(r);
+    for (uint32_t pass = 0; pass < 3u; pass++) { /* sampled, stored to, sampled */
+      const bool stores = pass == 1u;
+      square_with_span(stores ? (float)RT_SIZE : 1.0f);
+      base_state(RT, false, stores ? PS_STORE_ALL_OFFSET : PS_TEX_OFFSET);
+      texture_state();
+      image_header(1, STORE_ALL_IMAGE);
+      uint32_t tic[8];
+      memcpy(tic, g_gpu + (TIC_POOL - GPU_BASE) + sizeof(tic), sizeof(tic));
+      tic[5] = (RT_SIZE - 1u) | (1u << 31);
+      memcpy(g_gpu + (TIC_POOL - GPU_BASE) + sizeof(tic), tic, sizeof(tic));
+      tic[0] = 0x08u | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) | (2u << 19) | (3u << 22) | (4u << 25) | (5u << 28); /* RGBA8 */
+      memcpy(g_gpu + (TIC_POOL - GPU_BASE), tic, sizeof(tic));
+      if (stores) g_regs[0x680] = 0; /* every channel masked */
+      draw_arrays(r, 4, 6);
+      if (pass == 0) {
+        raster3d_flush(r, &k_mem);
+        CHECK(*(const uint32_t *)(const void *)pixel(RT, false, 9, 5) == 0u, "the empty image is sampled first");
+      }
+    }
+    raster3d_flush(r, &k_mem);
+    uint32_t wrong = 0;
+    for (uint32_t y = 0; y < RT_SIZE; y++)
+      for (uint32_t x = 0; x < RT_SIZE; x++) wrong += image_word(STORE_ALL_IMAGE, x, y) != RT_SIZE * y + x + 1u;
+    CHECK(wrong == 0, "%u workers: every pixel's store lands (%u wrong)", counts[c], wrong);
+    memcpy(shown[c ? 1 : 0], g_gpu + (RT - GPU_BASE), image_bytes);
+    CHECK(!memcmp(shown[c ? 1 : 0], g_gpu + (STORE_ALL_IMAGE - GPU_BASE), image_bytes),
+          "%u workers: the texture over the image shows the stores", counts[c]);
+  }
+  CHECK(!memcmp(shown[0], shown[1], image_bytes), "one worker and several show the same");
+  raster3d_set_workers(r, workers_default_count());
+}
+
 /* Pixel programs that count their pixels, each pixel for itself: over a
  * 64x64 square of two triangles, 4096 on one worker and on four (where the
  * bands race for the word), with inputs that vary or not, and with quads
@@ -6346,6 +6408,7 @@ int main(void) {
   test_compute_surfaces(&r);
   test_compute_shared_atomics(&r);
   test_pixel_surfaces(&r);
+  test_pixel_stores_on_workers(&r);
   test_pixel_counts(&r);
   test_pixel_surface_reads_back(&r);
   test_compute_atomics_shared(&r);
