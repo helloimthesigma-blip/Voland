@@ -41,6 +41,7 @@
 #define OLD_WORD 0x11111111u
 #define NEW_WORD 0x22222222u
 #define RUNS 16u
+#define RUN_ATTEMPTS (4u * RUNS)
 #define REMAP_DELAY_NS 20000000l /* the guest spins this long first */
 #define RUN_BUDGET 4000000000u   /* the whole spin in one run */
 
@@ -89,7 +90,10 @@ static void *remapper(void *arg) {
   return NULL;
 }
 
-static void run_once(const CPU_Backend *cpu, CPU_State *s, uint64_t entry) {
+/* One round. False: the remap came before the guest's first load (a loaded
+ * machine ran this thread over REMAP_DELAY_NS late), so there was no old
+ * page to have cached and the round shows nothing. */
+static bool run_once(const CPU_Backend *cpu, CPU_State *s, uint64_t entry) {
   CHECK_OK(vmm_unmap(g_vmm, DATA_GVA, VMM_PAGE_SIZE));
   CHECK_OK(vmm_map(g_vmm, DATA_GVA, DATA_PA_OLD, VMM_PAGE_SIZE, VMM_PERM_RW));
   const uint32_t zero = 0;
@@ -108,11 +112,20 @@ static void run_once(const CPU_Backend *cpu, CPU_State *s, uint64_t entry) {
     CHECK(reason == CPU_EXIT_CYCLES_ELAPSED || reason == CPU_EXIT_SVC);
   }
   CHECK(pthread_join(other, NULL) == 0);
-  CHECK(cpu->get_reg(s, 1) == OLD_WORD);
+  const uint64_t first = cpu->get_reg(s, 1);
+  CHECK(first == OLD_WORD || first == NEW_WORD);
   if (cpu->get_reg(s, 2) != NEW_WORD)
     fprintf(stderr, "[jit_tlb_fence_test] program at 0x%llx: read 0x%llx after the flag (0x%x is the old page)\n",
             (unsigned long long)entry, (unsigned long long)cpu->get_reg(s, 2), OLD_WORD);
   CHECK(cpu->get_reg(s, 2) == NEW_WORD);
+  return first == OLD_WORD;
+}
+
+/* RUNS rounds that cached the old page, within RUN_ATTEMPTS. */
+static void run_rounds(const CPU_Backend *cpu, CPU_State *s, uint64_t entry) {
+  uint32_t shown = 0;
+  for (uint32_t i = 0; i < RUN_ATTEMPTS && shown < RUNS; i++) shown += run_once(cpu, s, entry) ? 1u : 0u;
+  CHECK(shown == RUNS);
 }
 
 int main(void) {
@@ -136,8 +149,8 @@ int main(void) {
   CPU_State *s = cpu->create(g_vmm, NULL);
   CHECK(s != NULL);
   cpu->set_svc_handler(s, on_svc);
-  for (uint32_t r = 0; r < RUNS; r++) run_once(cpu, s, CODE_GVA); /* compiled from the first runs on */
-  for (uint32_t r = 0; r < RUNS; r++) run_once(cpu, s, PLAIN_GVA);
+  run_rounds(cpu, s, CODE_GVA); /* compiled from the first runs on */
+  run_rounds(cpu, s, PLAIN_GVA);
   cpu->destroy(s);
   cpu_set_multicore(false);
   vmm_destroy(g_vmm);
