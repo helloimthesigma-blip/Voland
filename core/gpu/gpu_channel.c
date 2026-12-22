@@ -1243,7 +1243,12 @@ void gpu_channel_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t subchan
   if (ch->cb_pending_count && !(ch->subchannel_class[subchannel] == GPU_CLASS_3D && method >= M3D_CB_LOAD_FIRST &&
                                 method <= M3D_CB_LOAD_LAST))
     constant_buffer_flush(ch, mem); /* every other method sees the words written */
-  if (method < HOST_METHODS || ch->subchannel_class[subchannel] != GPU_CLASS_3D) held_flush(ch, mem);
+  if (method < HOST_METHODS || ch->subchannel_class[subchannel] != GPU_CLASS_3D) {
+    /* A macro's call has no end marker: this method, which is none of its
+     * data, comes after what it draws or writes. */
+    gpu_channel_flush_macro(ch, mem);
+    held_flush(ch, mem);
+  }
   if (method < HOST_METHODS) {
     host_method(ch, mem, subchannel, method, data);
     return;

@@ -432,6 +432,48 @@ static void test_mme(void) {
   submit();
   CHECK(g_channel.engine3d[0xD10] == 7 && g_channel.engine3d[0xD13] == 7 && g_channel.engine3d[0xD14] == 0);
 
+  /* A call ends at a method for the host or another engine too: a macro that
+   * releases a semaphore (address, payload, operation: its parameters) runs
+   * before the host's release to the same word and before a copy of it. */
+  const uint32_t release[] = {
+      mme_addi(2, 6, 0, 0x6C0 | (1 << 12), false),
+      mme_alu(4, 0, 1, 0, 0, false),
+      mme_alu(0, 2, 0, 0, 0, false),
+      mme_alu(4, 0, 2, 0, 0, false),
+      mme_alu(0, 2, 0, 0, 0, false),
+      mme_alu(4, 0, 2, 0, 0, false),
+      mme_alu(0, 2, 0, 0, 0, false),
+      mme_alu(4, 0, 2, 0, 0, true),
+      mme_alu(1, 0, 0, 0, 0, false),
+  };
+  one(2, 0x45, 64);
+  port(2, 0x46, release, sizeof(release) / 4);
+  one(2, 0x47, 4);
+  one(2, 0x48, 64);
+  submit();
+  const uint32_t call[4] = {0, (uint32_t)(MEM_BASE + 0x700), 0x1111, 1u << 28};
+  for (int copy = 0; copy < 2; copy++) {
+    memset(g_mem + 0x700, 0, 0x20);
+    if (copy) {
+      one(1, 0, 0xB0B5);
+      set_offsets(MEM_BASE + 0x700, MEM_BASE + 0x710);
+      one(1, R(0x418), 4);
+    }
+    g_pb[g_pb_len++] = header(5, 2, 0xE08, 4); /* CALL_MME_MACRO(4) + 3 data words */
+    for (int i = 0; i < 4; i++) g_pb[g_pb_len++] = call[i];
+    const uint32_t host[3] = {0, (uint32_t)(MEM_BASE + 0x700), 0x2222};
+    if (copy) {
+      one(1, LAUNCH, 2u | (1u << 7) | (1u << 8));
+    } else {
+      inc(0, 4, host, 3);
+      one(0, 7, 2u | (1u << 24));
+    }
+    submit();
+    uint32_t word;
+    memcpy(&word, g_mem + (copy ? 0x710 : 0x700), sizeof(word));
+    CHECK(word == (copy ? 0x1111u : 0x2222u));
+  }
+
   /* A runaway macro (branch to itself, no exit) is cut off and counted. */
   const uint32_t spin[] = {mme_branch(0, false, true, 0, false)};
   one(2, 0x45, 32);
