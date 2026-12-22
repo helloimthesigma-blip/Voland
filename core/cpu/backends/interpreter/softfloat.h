@@ -1,5 +1,8 @@
 /**
- * IEEE 754 arithmetic with ARM semantics, in integer arithmetic only.
+ * IEEE 754 arithmetic with ARM semantics, in integer arithmetic - or, for
+ * the sums, products and quotients whose bits and flags are provably the
+ * same, the host's (softfloat.c host_arith; tests/softfloat_test.c holds
+ * the two against each other).
  *
  * Why not host floats (§3 "Known leaks, pre-rejected: SIMD semantics"):
  * x86, ARM and WebAssembly disagree on NaN propagation, the default NaN,

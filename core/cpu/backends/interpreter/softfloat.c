@@ -346,7 +346,152 @@ static Exact exact_add(bool sign_x, int exp_x, U128 sig_x, bool sign_y, int exp_
 
 static const Fmt *fmt_of(FP_Format format) { return &k_formats[format]; }
 
+/* ------------------------------------------------------------------ */
+/* The host's arithmetic, where it is provably the architecture's.      */
+/* ------------------------------------------------------------------ */
+/*
+ * An IEEE host rounds to nearest as ARM does, so with FPCR.RMode RN, no NaN
+ * in or out, and FPSR.IXC set already (whether a result was rounded no
+ * longer matters) its bits are the architecture's. What is left is worked
+ * out here: FZ's flushed inputs and results, and the flags of an overflow,
+ * a division by zero and an underflow. Anything else is refused, before
+ * any state but IDC (which the integer path raises alike) has changed.
+ *
+ * Tininess is detected before rounding, so a result of exactly the
+ * smallest normal may have been tiny: refused, unless a sum (those are
+ * exact down there).
+ */
+typedef enum Host_Op { HOST_ADD, HOST_MUL, HOST_DIV } Host_Op;
+
+/* A format's encodings without the sign. */
+typedef struct Host_Limits {
+  uint64_t sign, infinity, min_normal;
+} Host_Limits;
+static const Host_Limits k_host_single = {0x80000000u, 0x7F800000u, 0x00800000u};
+static const Host_Limits k_host_double = {0x8000000000000000ull, 0x7FF0000000000000ull, 0x0010000000000000ull};
+
+/* fp_mul_add and the steps, single precision: the product of two singles is
+ * exact in a double, and a double's sum rounds to the same single as the
+ * exact one unless it lands on the midpoint of two singles. */
+#define HOST_F32_EXTRA_MASK ((1ull << 29) - 1u) /* a double's fraction bits below a single's */
+#define HOST_F32_MIDPOINT (1ull << 28)
+#define HOST_F32_MIN_NORMAL 0x1p-126
+
+static float host_f32(uint64_t bits) {
+  const uint32_t low = (uint32_t)bits;
+  float value;
+  memcpy(&value, &low, sizeof(value));
+  return value;
+}
+static uint64_t host_f32_bits(float value) {
+  uint32_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  return bits;
+}
+static double host_f64(uint64_t bits) {
+  double value;
+  memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+static uint64_t host_f64_bits(double value) {
+  uint64_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  return bits;
+}
+
+static bool host_env(const FP_Env *env) {
+  return (*env->fpsr & FPSR_IXC) && fp_env_rounding(env) == FP_ROUND_NEAREST_EVEN;
+}
+
+/* An operand as FZ leaves it; false for a NaN. */
+static bool host_operand(const Host_Limits *l, uint64_t *op, FP_Env *env) {
+  const uint64_t magnitude = *op & ~l->sign;
+  if (magnitude > l->infinity) return false;
+  if (magnitude && magnitude < l->min_normal && (env->fpcr & FPCR_FZ)) {
+    *op &= l->sign;
+    raise(env, FPSR_IDC);
+  }
+  return true;
+}
+
+/* A sum, product or quotient of `a` and `b` as the host computed it. */
+static bool host_result(const Host_Limits *l, Host_Op op, uint64_t a, uint64_t b, uint64_t *result, FP_Env *env) {
+  const uint64_t magnitude = *result & ~l->sign;
+  a &= ~l->sign;
+  b &= ~l->sign;
+  if (magnitude > l->min_normal && magnitude < l->infinity) return true;
+  if (magnitude > l->infinity) return false;
+  if (magnitude == l->infinity) {
+    if (a == l->infinity || b == l->infinity) return true;
+    raise(env, op == HOST_DIV && b == 0 ? FPSR_DZC : FPSR_OFC);
+    return true;
+  }
+  if (magnitude == 0) {
+    if (op == HOST_ADD || a == 0 || b == 0 || b == l->infinity) return true;
+    raise(env, FPSR_UFC); /* a product or quotient below half the smallest subnormal */
+    return true;
+  }
+  if (magnitude == l->min_normal) return op == HOST_ADD;
+  if (env->fpcr & FPCR_FZ) {
+    *result &= l->sign;
+    raise(env, FPSR_UFC);
+    return true;
+  }
+  return op == HOST_ADD || (*env->fpsr & FPSR_UFC); /* a subnormal: UFC if inexact */
+}
+
+static bool host_arith(FP_Format format, Host_Op op, uint64_t a, uint64_t b, uint64_t *result, FP_Env *env) {
+  if (format == FP_HALF || !host_env(env)) return false;
+  const Host_Limits *const l = format == FP_SINGLE ? &k_host_single : &k_host_double;
+  if (!host_operand(l, &a, env) || !host_operand(l, &b, env)) return false;
+  if (format == FP_SINGLE) {
+    const float x = host_f32(a), y = host_f32(b);
+    *result = host_f32_bits(op == HOST_ADD ? x + y : op == HOST_MUL ? x * y : x / y);
+  } else {
+    const double x = host_f64(a), y = host_f64(b);
+    *result = host_f64_bits(op == HOST_ADD ? x + y : op == HOST_MUL ? x * y : x / y);
+  }
+  return host_result(l, op, a, b, result, env);
+}
+
+/* A double that holds a fused operation's sum, rounded to single. `finite`:
+ * no operand was infinite. */
+static bool host_round_single(double sum, bool finite, uint64_t *result, FP_Env *env) {
+  const double magnitude = sum < 0 ? -sum : sum;
+  if (!(sum == sum) || (host_f64_bits(sum) & HOST_F32_EXTRA_MASK) == HOST_F32_MIDPOINT) return false;
+  if (magnitude <= HOST_F32_MIN_NORMAL && sum != 0) {
+    if (magnitude == HOST_F32_MIN_NORMAL || !(env->fpcr & FPCR_FZ)) return false;
+    *result = sum < 0 ? k_host_single.sign : 0;
+    raise(env, FPSR_UFC);
+    return true;
+  }
+  *result = host_f32_bits((float)sum);
+  if (finite && (*result & ~k_host_single.sign) == k_host_single.infinity) raise(env, FPSR_OFC);
+  return true;
+}
+
+static bool host_mul_add(uint64_t c, uint64_t a, uint64_t b, uint64_t *result, FP_Env *env) {
+  const Host_Limits *const l = &k_host_single;
+  if (!host_env(env) || !host_operand(l, &c, env) || !host_operand(l, &a, env) || !host_operand(l, &b, env)) return false;
+  const bool finite = (c & ~l->sign) != l->infinity && (a & ~l->sign) != l->infinity && (b & ~l->sign) != l->infinity;
+  const double product = (double)host_f32(a) * (double)host_f32(b);
+  return host_round_single((double)host_f32(c) + product, finite, result, env);
+}
+
+/* FRECPS, 2 - a * b, and FRSQRTS, (3 - a * b) / 2 (halving is exact: the
+ * sum is never tiny). An infinity times zero counts as zero. */
+static bool host_step(uint64_t a, uint64_t b, bool rsqrt, uint64_t *result, FP_Env *env) {
+  const Host_Limits *const l = &k_host_single;
+  if (!host_env(env) || !host_operand(l, &a, env) || !host_operand(l, &b, env)) return false;
+  const bool zero = (a & ~l->sign) == 0 || (b & ~l->sign) == 0;
+  const bool finite = (a & ~l->sign) != l->infinity && (b & ~l->sign) != l->infinity;
+  const double product = zero ? 0.0 : (double)host_f32(a) * (double)host_f32(b);
+  return host_round_single(rsqrt ? (3.0 - product) * 0.5 : 2.0 - product, finite, result, env);
+}
+
 static uint64_t add_impl(FP_Format format, uint64_t op1, uint64_t op2, FP_Env *env) {
+  uint64_t host;
+  if (host_arith(format, HOST_ADD, op1, op2, &host, env)) return host;
   const Fmt *f = fmt_of(format);
   const Unpacked a = unpack(f, format, op1, env), b = unpack(f, format, op2, env);
   uint64_t result;
@@ -374,6 +519,8 @@ uint64_t fp_add(FP_Format format, uint64_t a, uint64_t b, FP_Env *env) { return 
 uint64_t fp_sub(FP_Format format, uint64_t a, uint64_t b, FP_Env *env) {
   /* FPSub negates op2 only after NaN processing, so the NaN payload/sign
    * of op2 survives unnegated. */
+  uint64_t host;
+  if (host_arith(format, HOST_ADD, a, fp_neg(format, b), &host, env)) return host;
   const Fmt *f = fmt_of(format);
   const Unpacked ua = unpack(f, format, a, env), ub = unpack(f, format, b, env);
   uint64_t result;
@@ -384,6 +531,8 @@ uint64_t fp_sub(FP_Format format, uint64_t a, uint64_t b, FP_Env *env) {
 }
 
 static uint64_t mul_impl(FP_Format format, uint64_t op1, uint64_t op2, bool mulx, FP_Env *env) {
+  uint64_t host; /* never inf * 0, FMULX's difference: a NaN on the host */
+  if (host_arith(format, HOST_MUL, op1, op2, &host, env)) return host;
   const Fmt *f = fmt_of(format);
   const Unpacked a = unpack(f, format, op1, env), b = unpack(f, format, op2, env);
   uint64_t result;
@@ -423,6 +572,8 @@ static U128 divide_128_by_64(uint64_t num, uint64_t den, bool *remainder) {
 }
 
 uint64_t fp_div(FP_Format format, uint64_t op1, uint64_t op2, FP_Env *env) {
+  uint64_t host;
+  if (host_arith(format, HOST_DIV, op1, op2, &host, env)) return host;
   const Fmt *f = fmt_of(format);
   const Unpacked a = unpack(f, format, op1, env), b = unpack(f, format, op2, env);
   uint64_t result;
@@ -489,6 +640,8 @@ uint64_t fp_sqrt(FP_Format format, uint64_t op, FP_Env *env) {
 }
 
 uint64_t fp_mul_add(FP_Format format, uint64_t addend, uint64_t op1, uint64_t op2, FP_Env *env) {
+  uint64_t host;
+  if (format == FP_SINGLE && host_mul_add(addend, op1, op2, &host, env)) return host;
   const Fmt *f = fmt_of(format);
   const Unpacked c = unpack(f, format, addend, env);
   const Unpacked a = unpack(f, format, op1, env), b = unpack(f, format, op2, env);
@@ -913,6 +1066,8 @@ uint64_t fp_rsqrt_estimate(FP_Format format, uint64_t op, FP_Env *env) {
 }
 
 static uint64_t step_impl(FP_Format format, uint64_t op1, uint64_t op2, bool rsqrt, FP_Env *env) {
+  uint64_t host;
+  if (format == FP_SINGLE && host_step(op1, op2, rsqrt, &host, env)) return host;
   const Fmt *f = fmt_of(format);
   op1 = fp_neg(format, op1);
   const Unpacked a = unpack(f, format, op1, env), b = unpack(f, format, op2, env);

@@ -1468,6 +1468,27 @@ From V8's arm64 output (`node --no-liftoff --no-wasm-lazy-compilation
   G instructions), and each entry pays the prologue (~19 state loads on
   average), stack spills and the 4-way chain probe.
 
+
+## Host arithmetic inside softfloat (2026-12-22)
+
+What a fast arm refuses goes to the interpreter's softfloat, which worked
+in 128-bit integers: ~16 ns a product, ~290 ns a quotient. Pokemon Scarlet
+sent ~600,000 vector operations a second there, two thirds of them
+FMUL .4S: its geometry divides by lanes that are zero and masks the
+infinities out afterwards, and a fast arm takes finite results only.
+More arms in the generated code had cost Tears of the Kingdom more than
+the calls they saved (`JIT_FLUSH_RETRY`), so the cases live in the helper:
+`softfloat.c` answers a sum, product, quotient, fused multiply-add or
+reciprocal step with the host's operation (~4-6 ns) when FPSR.IXC is set,
+rounding is to nearest and no NaN is involved, and works out FZ, overflow,
+division by zero and underflow itself. A result that may have been tiny
+before rounding, or a fused single whose double sum lies on a midpoint,
+still takes the integers. `tests/softfloat_test.c` holds the two against
+each other, bits and FPSR.
+
+Beside Nemona on Poco Path (M1, three boots each way, alternating): 16.1,
+16.7 and 14.5 fps against 13.1, 14.0 and 13.5.
+
 ## Limits and next steps
 
 - Compiled modules are one function per region; batching several regions
