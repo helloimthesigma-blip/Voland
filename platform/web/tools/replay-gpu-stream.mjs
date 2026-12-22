@@ -69,17 +69,26 @@ const dumpDir = args.includes("--dump-targets") ? args[args.indexOf("--dump-targ
 const at = args.includes("--at") ? args[args.indexOf("--at") + 1].split(",").map(Number).filter((n) => n > 0) : [];
 const adapter = args.includes("--adapter") ? args[args.indexOf("--adapter") + 1] : "swiftshader";
 
-/* The executor and its record bindings as one classic script. */
-const here = dirname(fileURLToPath(import.meta.url));
-function transpile(path) {
-  const source = readFileSync(join(here, "..", path), "utf8");
-  const js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
-  return js.replace(/^import[\s\S]*?from\s+"[^"]+";\s*$/gm, "").replace(/^export\s+/gm, "");
+/* The executor and every module it imports as one classic script: each
+ * file once, after the files it imports. Type-only imports are gone after
+ * transpiling, so what is left to follow is what runs. */
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const IMPORT = /^import[\s\S]*?from\s+"([^"]+)";\s*$/gm;
+function modulePath(from, spec) {
+  const path = spec.startsWith("@bindings/") ? join("bindings", spec.slice("@bindings/".length)) : join(dirname(from), spec);
+  return path.endsWith(".ts") ? path : `${path}.ts`;
 }
-const bundle = `${transpile("bindings/gpu-records.ts")}\n${transpile("workers/shader-cache.ts")}\n` +
-  `${transpile("workers/gpu-pass-timer.ts")}\nwindow.PassTimer = PassTimer;\n` +
-  `${transpile("workers/pipeline-lru.ts")}\n${transpile("workers/skip-building.ts")}\n` +
-  `${transpile("workers/gpu-executor.ts")}\nwindow.GpuExecutor = GpuExecutor;`;
+function bundled(path, seen) {
+  if (seen.has(path)) return "";
+  seen.add(path);
+  const source = readFileSync(join(root, path), "utf8");
+  const js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
+  const imported = [...js.matchAll(IMPORT)].map((m) => bundled(modulePath(path, m[1]), seen)).join("");
+  return `${imported}${js.replace(IMPORT, "").replace(/^export\s+/gm, "")}\n`;
+}
+const loaded = new Set();
+const bundle = `${bundled("workers/gpu-pass-timer.ts", loaded)}window.PassTimer = PassTimer;\n` +
+  `${bundled("workers/gpu-executor.ts", loaded)}window.GpuExecutor = GpuExecutor;`;
 
 const streamBytes = statSync(file).size;
 const launchArgs = ["--enable-unsafe-webgpu", "--enable-features=Vulkan"];

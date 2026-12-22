@@ -1412,7 +1412,8 @@ static void exec_tlds(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mas
     case 5: tex_args(t, w, 3, args, l); req->dims = 2; req->icoords[0] = (int32_t)args[0]; req->icoords[1] = (int32_t)args[1]; req->ilod = (int32_t)args[2]; break;
     case 6: tex_args(t, w, 3, args, l); req->dims = 2; req->icoords[0] = (int32_t)args[0]; req->icoords[1] = (int32_t)args[1]; break;
     case 7: tex_args(t, w, 3, args, l); req->dims = 3; req->icoords[0] = (int32_t)args[0]; req->icoords[1] = (int32_t)args[1]; req->icoords[2] = (int32_t)args[2]; break;
-    case 8: tex_args(t, w, 3, args, l); req->dims = 2; req->array = true; req->layer = (float)args[0]; req->icoords[0] = (int32_t)args[1]; req->icoords[1] = (int32_t)args[2]; break;
+    case 8: tex_args_vec(t, w, 3, 1, args, l, 0); /* the layer alone in Ra, unlike TEXS: x and y in Rb.. */
+      req->dims = 2; req->array = true; req->layer = (float)args[0]; req->icoords[0] = (int32_t)args[1]; req->icoords[1] = (int32_t)args[2]; break;
     case 12: tex_args(t, w, 4, args, l); req->dims = 2; req->icoords[0] = (int32_t)args[0]; req->icoords[1] = (int32_t)args[1]; req->ilod = (int32_t)args[2];
       req->offset[0] = (int32_t)(args[3] << 28) >> 28; req->offset[1] = (int32_t)(args[3] << 24) >> 28; break;
     default: req->dims = 2; break;

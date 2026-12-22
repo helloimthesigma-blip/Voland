@@ -1228,7 +1228,11 @@ static void emit_tlds(Tr *t, const Sm_Insn *in, uint32_t pc) {
     y = ex("i32(%s)", a[1].s);
     layer = ex("i32(%s)", a[2].s);
     break;
-  case 8: tex_args(t, w, 3, a); layer = ex("i32(f32(%s))", a[0].s); x = ex("i32(%s)", a[1].s); y = ex("i32(%s)", a[2].s);
+  case 8: /* the layer alone in Ra, unlike TEXS: x and y in Rb.. */
+    tex_args_vec(t, w, 3, 1, a, 0);
+    layer = ex("i32(f32(%s))", a[0].s);
+    x = ex("i32(%s)", a[1].s);
+    y = ex("i32(%s)", a[2].s);
     break;
   default: break;
   }

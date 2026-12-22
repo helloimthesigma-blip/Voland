@@ -183,6 +183,7 @@ static uint8_t g_texels4[LEVEL_TEX * LEVEL_TEX * 4u];
 #define TEX_DEPTH 4u
 static uint8_t g_texels3d[TEX_W * TEX_H * 4u * TEX_DEPTH];
 static bool g_vector_3d;
+static bool g_vector_array; /* the 3D texels as an array of 2D layers */
 /* The cube vectors' texture: CUBE_COUNT cube maps of six 2x2 faces. */
 #define CUBE_FACES 6u
 #define CUBE_COUNT 2u
@@ -344,7 +345,7 @@ static void finish(const Builder *b, const char *name, bool float_compare) {
   for (uint32_t v = 0; v < desc.varying_count; v++)
     fprintf(f, "%s[%u,%u,%u,%u]", v ? "," : "", g_varying[v][0], g_varying[v][1], g_varying[v][2], g_varying[v][3]);
   const uint32_t width = g_image.width, height = g_image.height;
-  const uint32_t layers = g_vector_3d ? TEX_DEPTH : g_vector_cubes ? CUBE_FACES * g_vector_cubes : 1u;
+  const uint32_t layers = g_vector_3d || g_vector_array ? TEX_DEPTH : g_vector_cubes ? CUBE_FACES * g_vector_cubes : 1u;
   fprintf(f, "],\"texture\":{\"width\":%u,\"height\":%u,\"layers\":%u,\"is3d\":%s,\"rgba8\":[", width, height, layers,
           g_vector_3d ? "true" : "false");
   const uint8_t *texels = g_image.texels;
@@ -546,6 +547,16 @@ static void vector_fetches(void) {
   const uint32_t slice3[6] = {1, 0, 2, 0, aoffi(-1, 1, 1), 0}; /* (0, 1, 3) */
   vector_fetch("fetch_tld_3d_offset", TLD(0, 4, 8, 3, true, false, 0), slice3, &g_texels3d[4u * (3u * 4u + 2u)]);
   g_vector_3d = false;
+
+  /* TLDS of a 2D array: the layer alone in Ra, x and y in Rb and Rb+1 (TEXS
+   * has the layer and x in Ra, y in Rb). r5 is no operand. */
+  g_image.header.type = TEX_TYPE_2D_ARRAY;
+  g_vector_array = true;
+  const uint32_t layer2[6] = {2, 0, 1, 0, 0, 0}; /* layer 2, (1, 0) */
+  vector_fetch("fetch_tlds_array", TLDS(0, 2, 4, 6, 8, 4, 0), layer2, &g_texels3d[4u * (2u * 4u + 1u)]);
+  const uint32_t layer3[6] = {3, 0, 0, 1, 0, 0}; /* layer 3, (0, 1) */
+  vector_fetch("fetch_tlds_array_y", TLDS(0, 2, 4, 6, 8, 4, 0), layer3, &g_texels3d[4u * (3u * 4u + 2u)]);
+  g_vector_array = false;
   g_image.header.type = TEX_TYPE_2D;
   g_image.layers = 1;
   g_image.texels = g_texels;
