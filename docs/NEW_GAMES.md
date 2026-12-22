@@ -36,6 +36,7 @@ speed, CPU backend, GPU and browser. Usually it says what is missing:
 | `svcBreak reason=0x80000007`, then `reason=0x0` | the game's own code threw an exception and aborted |
 | `untranslatedGpuDraws` > 0 | shaders the WGSL translator could not handle (draws skipped) |
 | `textureMisses` > 0 | texture formats or sizes the decoder does not support |
+| Pokemon Scarlet | 2026-12-22: new game through the opening, the first battle and catch, menus, boxes and the Pokedex, to the Inlet Grotto; 17-19 fps outdoors on a quiet M1 at full game speed (measured while it drew at 832x467; at 1280x720, its own size since, it ran as fast in a comparison). Images its shaders write for screen-space reflections are not drawn (SURED). Untested past the grotto |
 
 Natively, `voland-cli run GAME.nca` prints the same lines. Two
 environment variables help: `VOLAND_BACKTRACE=1` adds per-thread

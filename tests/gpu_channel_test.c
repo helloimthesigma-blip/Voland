@@ -275,6 +275,8 @@ static void test_dma_dst_span(void) {
   CHECK(gpu_channel_dma_dst_span(&ch, 2u | (1u << 7) | (1u << 9)) == block_linear_size(64u, 8u, 0u));
 }
 
+#define FRAME_REPORTS 1000u    /* occlusion queries and fences in a busy frame */
+#define FRAME_GPU_NS 100000u   /* 0.1 ms */
 static void test_3d_sync(void) {
   /* deko3d's fence signal: SYNCPT_ACTION increment, then a one-word
    * REPORT_SEMAPHORE release; plus a four-word counter report. */
@@ -304,6 +306,9 @@ static void test_3d_sync(void) {
   memcpy(&end, g_mem + 0x330, 8);
   memcpy(&t_end, g_mem + 0x338, 8);
   CHECK(end > begin && t_end > t_begin);
+  /* GPU time as a game measures it: a frame of reports must stay far below
+   * a frame, or a title that scales its picture by it draws a small one. */
+  CHECK((t_end - t_begin) * FRAME_REPORTS < FRAME_GPU_NS);
   CHECK(g_channel.engine3d[0x35E] == 1 && g_channel.ignored_methods > ignored);
 }
 

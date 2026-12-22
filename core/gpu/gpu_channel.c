@@ -703,12 +703,18 @@ static void host_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t subchan
  * queries) grow by M3D_ZPASS_STEP with every report, so a query's
  * end - begin is always positive: everything tested is visible. Reading
  * 0 made MK8DX cull its track, stands and the player's kart. Other
- * counters read 0. The timestamp grows with every report. */
+ * counters read 0.
+ *
+ * The timestamp grows with every report, by the least it can: games time
+ * their GPU work with pairs of them, and one that scales its picture by
+ * that time must see a GPU with time to spare. At 1 us a report Pokemon
+ * Scarlet's ~500 a frame (occlusion queries) made it draw its world at
+ * 832x467 instead of 1280x720. */
 #define M3D_REPORT_TYPE(op) (((op) >> 23) & 0x1Fu)
 #define M3D_REPORT_ZPASS_PIXEL_CNT 0x02u
 #define M3D_REPORT_ZPASS_PIXEL_CNT64 0x15u
 #define M3D_ZPASS_STEP 0x10000u        /* "samples" per report: any visible amount */
-#define M3D_TIMESTAMP_STEP 1000u       /* ns per report */
+#define M3D_TIMESTAMP_STEP 1u          /* ns per report */
 /* Diagnostics: VOLAND_ZPASS_STEP=N reports N samples per query instead
  * (0: everything tested is hidden); VOLAND_LOG_ZPASS=N logs the first N
  * sample-count reports. */
