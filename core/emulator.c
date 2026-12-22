@@ -2014,6 +2014,29 @@ static const char *module_of(const Emulator *emulator, uint64_t pc, uint64_t *of
 #define DUMP_A32_LR 14u
 #define DUMP_A32_STACK_WORDS 256u
 
+/* The busiest SVCs since the last dump. */
+#define DUMP_SVCS 8u
+static void dump_svc_counts(const Emulator *emulator) {
+  static uint64_t last[HLE_SVC_COUNT];
+  uint64_t count[HLE_SVC_COUNT], total = 0;
+  for (uint32_t i = 0; i < HLE_SVC_COUNT; i++) {
+    count[i] = emulator->hle.svc_counts[i] - last[i];
+    last[i] = emulator->hle.svc_counts[i];
+    total += count[i];
+  }
+  char line[256];
+  int at = snprintf(line, sizeof(line), "[threads] %llu svcs since the last dump:", (unsigned long long)total);
+  for (uint32_t n = 0; n < DUMP_SVCS && at > 0 && at < (int)sizeof(line); n++) {
+    uint32_t most = 0;
+    for (uint32_t i = 1; i < HLE_SVC_COUNT; i++)
+      if (count[i] > count[most]) most = i;
+    if (!count[most]) break;
+    at += snprintf(line + at, sizeof(line) - (size_t)at, " 0x%02x x%llu", (unsigned)most, (unsigned long long)count[most]);
+    count[most] = 0;
+  }
+  log_warn("%s", line);
+}
+
 void emulator_dump_threads(Emulator *emulator, bool backtrace) {
   if (!emulator || !emulator->program_loaded) return;
   if (timeline_on()) {
@@ -2029,6 +2052,7 @@ void emulator_dump_threads(Emulator *emulator, bool backtrace) {
   log_warn("[threads] at tick %llu:", (unsigned long long)emulator->scheduler.ticks);
   log_warn("[threads] polling yields %llu (slept to the next event %llu)",
            (unsigned long long)emulator->scheduler.polling_yields, (unsigned long long)emulator->scheduler.lone_yields);
+  dump_svc_counts(emulator);
   /* Where each module sits, to name absolute addresses (JIT region names, fault dumps). */
   for (uint32_t m = 0; m < emulator->process.module_count; m++) {
     const Process_Module *mod = &emulator->process.modules[m];
