@@ -213,7 +213,7 @@ static void capture_texture(void *user, const Sm_Tex_Request *req, uint32_t out[
   if (!t) return;
   const Tex_Image *img = &t->image;
   switch (req->kind) {
-  case SM_TEX_FETCH: tex_fetch(img, req->icoords, (int32_t)req->layer, out); break;
+  case SM_TEX_FETCH: tex_fetch(img, req->icoords, req->offset, req->ilod, (int32_t)req->layer, out); break;
   case SM_TEX_GATHER:
     tex_gather(img, &t->sampler, req->coords, req->layer, req->gather_component, req->dref, req->shadow,
                req->has_offset ? req->offset : NULL, out);

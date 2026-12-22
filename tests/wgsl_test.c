@@ -96,6 +96,18 @@ static uint64_t TEXS(uint32_t d0, uint32_t d1, uint32_t a, uint32_t b, uint32_t 
   return op_top(0xd800) | GUARD | ((uint64_t)target << 53) | ((uint64_t)mask << 50) | ((uint64_t)tex << 36) |
          ((uint64_t)d1 << 28) | rb(b) | ra(a) | rd(d0);
 }
+/* TLDS: TEXS's fields under its own opcode; TLD: the vector form. */
+static uint64_t TLDS(uint32_t d0, uint32_t d1, uint32_t a, uint32_t b, uint32_t target, uint32_t mask, uint32_t tex) {
+  return (TEXS(d0, d1, a, b, target, mask, tex) & ~(0xfe00ull << 48)) | (op_top(0xda00) & (0xfe00ull << 48)) |
+         (((uint64_t)target << 53) & (0x01ull << 56));
+}
+#define TLD_OFFSET_BIT 35u
+#define TLD_LEVEL_BIT 55u
+#define TLD_ALL_COMPONENTS (0xfull << 31)
+static uint64_t TLD(uint32_t d, uint32_t a, uint32_t b, uint32_t dims, bool offset, bool level, uint32_t tex) {
+  return op_top(0xdc38) | GUARD | ((uint64_t)level << TLD_LEVEL_BIT) | ((uint64_t)tex << 36) |
+         ((uint64_t)offset << TLD_OFFSET_BIT) | TLD_ALL_COMPONENTS | ((uint64_t)(dims - 1u) << 29) | rb(b) | ra(a) | rd(d);
+}
 /* TEXS with bit 59 clear: the results as packed halves. */
 static uint64_t TEXS_HALF(uint32_t d0, uint32_t d1, uint32_t a, uint32_t b, uint32_t target, uint32_t mask, uint32_t tex) {
   return TEXS(d0, d1, a, b, target, mask, tex) & ~(1ull << SM_TEXS_F32_BIT);
@@ -173,6 +185,10 @@ static float g_inv_w = 0.5f;
 
 static void fake_texture(void *user, const Sm_Tex_Request *req, uint32_t out[4]) {
   (void)user;
+  if (req->kind == SM_TEX_FETCH) {
+    tex_fetch(&g_image, req->icoords, req->offset, req->ilod, (int32_t)req->layer, out);
+    return;
+  }
   tex_sample(&g_image, &g_sampler, req->coords, req->layer, req->dref, req->shadow, NULL, out);
 }
 
@@ -341,6 +357,58 @@ static void vector_texture_3d(void) {
   emit(&b, TEXS(0, 2, 4, 6, 10, 4, 0)); /* 3D: x, y in r4, r5; z in r6 */
   emit(&b, EXIT());
   finish(&b, "texture_3d", true);
+  g_vector_3d = false;
+  g_image.header.type = TEX_TYPE_2D;
+  g_image.layers = 1;
+  g_image.texels = g_texels;
+}
+
+/* A packed texel offset (AOFFI): signed nibbles, x lowest. */
+static uint32_t aoffi(int32_t x, int32_t y, int32_t z) {
+  return ((uint32_t)x & 15u) | ((uint32_t)y & 15u) << 4 | ((uint32_t)z & 15u) << 8;
+}
+
+/* Texel fetches (TLD, TLDS): the offset operand, a 3D texture's slice, an
+ * explicit level. `want` is the texel (x + y * 2 + slice * 4) that must
+ * come back, so a renderer that ignores an operand fails here on its own. */
+static void vector_fetch(const char *name, uint64_t op, const uint32_t args[6], const uint8_t *want) {
+  Builder b;
+  begin(&b);
+  put_varying(0, 0.0f, 0.0f, 0.0f, 0.0f);
+  emit(&b, IPA(3, SM_ATTR_GENERIC, 0, (uint32_t)RZ)); /* a varying, as every vector has */
+  for (uint32_t i = 0; i < 6u; i++) emit(&b, MOV32I(4u + i, args[i]));
+  emit(&b, op);
+  emit(&b, EXIT());
+  finish(&b, name, true);
+  uint32_t out[4];
+  CHECK(reference(out));
+  for (uint32_t c = 0; c < 4u && want; c++) CHECK(out[c] == (uint32_t)f_bits((float)want[c] / 255.0f));
+}
+
+static void vector_fetches(void) {
+  /* r4.. are Ra's arguments; Rb's start at r6 (r8 for a vector 3D fetch). */
+  const uint32_t up_right[6] = {0, 1, aoffi(1, -1, 0), 0, 0, 0}; /* (0, 1) + (1, -1) = (1, 0) */
+  vector_fetch("fetch_tlds_offset", TLDS(0, 2, 4, 6, 4, 4, 0), up_right, &g_texels[4u * 1u]);
+  vector_fetch("fetch_tld_offset", TLD(0, 4, 6, 2, true, false, 0), up_right, &g_texels[4u * 1u]);
+  const uint32_t outside[6] = {1, 1, aoffi(1, 0, 0), 0, 0, 0}; /* past the edge: zeros */
+  static const uint8_t zero[4] = {0};
+  vector_fetch("fetch_tlds_offset_outside", TLDS(0, 2, 4, 6, 4, 4, 0), outside, zero);
+  /* Level 1 of a texture with one level: the texel at the same place. */
+  const uint32_t level1[6] = {0, 0, 1, aoffi(0, 0, 0), 0, 0};
+  vector_fetch("fetch_tlds_level_offset", TLDS(0, 2, 4, 6, 12, 4, 0), level1, &g_texels[0]);
+  const uint32_t level1_past[6] = {0, 0, 1, aoffi(1, 0, 0), 0, 0}; /* x = 1 of a level one texel wide */
+  vector_fetch("fetch_tlds_level_past", TLDS(0, 2, 4, 6, 12, 4, 0), level1_past, zero);
+  g_mip_vector = true; /* and of one with two: its own texel */
+  vector_fetch("fetch_tld_level", TLD(0, 4, 6, 2, false, true, 0), level1, NULL);
+
+  g_image.header.type = TEX_TYPE_3D;
+  g_image.layers = TEX_DEPTH;
+  g_image.texels = g_texels3d;
+  g_vector_3d = true;
+  const uint32_t slice2[6] = {1, 0, 2, 0, 0, 0};
+  vector_fetch("fetch_tlds_3d", TLDS(0, 2, 4, 6, 7, 4, 0), slice2, &g_texels3d[4u * (2u * 4u + 1u)]);
+  const uint32_t slice3[6] = {1, 0, 2, 0, aoffi(-1, 1, 1), 0}; /* (0, 1, 3) */
+  vector_fetch("fetch_tld_3d_offset", TLD(0, 4, 8, 3, true, false, 0), slice3, &g_texels3d[4u * (3u * 4u + 2u)]);
   g_vector_3d = false;
   g_image.header.type = TEX_TYPE_2D;
   g_image.layers = 1;
@@ -1269,6 +1337,7 @@ int main(int argc, char **argv) {
   vector_texture_bad_coord(INFINITY, "texture_inf_coord");
   vector_pset();
   vector_texture_3d();
+  vector_fetches();
   vector_texture_hw();
   vector_texture_hw_shadow();
   vector_texture_lod();

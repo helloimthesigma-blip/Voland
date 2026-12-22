@@ -801,6 +801,17 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
           "  return swz(%s, D[%uu]);\n"
           "}\n",
           i, i, i, i, conv, pw + WGSL_TEXP_SWIZZLE);
+  /* Of an explicit level: one past the texture's own (a mip chain this
+   * renderer holds only the top of) reads the texel at the same place. */
+  out_add(o,
+          "fn t%u_fetchl(x: i32, y: i32, l: i32, d: u32) -> vec4<u32> {\n"
+          "  let lv = min(d, textureNumLevels(T%u) - 1u); let sh = vec2<u32>(d - lv);\n"
+          "  let p = vec2<i32>(x, y) << sh; let dm = t%u_size(lv);\n"
+          "  if (p.x < 0 || p.y < 0 || p.x >= dm.x || p.y >= dm.y) { return vec4<u32>(0u); }\n"
+          "  let v = textureLoad(T%u, p, min(u32(max(l, 0)), textureNumLayers(T%u) - 1u), lv);\n"
+          "  return swz(%s, D[%uu]);\n"
+          "}\n",
+          i, i, i, i, i, conv, pw + WGSL_TEXP_SWIZZLE);
   out_add(o,
           "fn t%u_dims() -> vec4<u32> {\n"
           "  let dm = vec2<u32>(t%u_size(0u)); return vec4<u32>(dm.x, dm.y, textureNumLayers(T%u), D[%uu]);\n"
@@ -947,29 +958,56 @@ static void emit_texs(Tr *t, const Sm_Insn *in, uint32_t pc) {
   write_scalar(t, w, comps, n, !BIT(w, SM_TEXS_F32_BIT));
 }
 
+/* Mip levels of a texture never go past this (16384 texels: level 14). */
+#define FETCH_LEVEL_MAX 14
+
+/* One axis of a packed texel offset (AOFFI): signed nibbles, x lowest. */
+static Ex packed_offset(Ex reg, uint32_t axis) { return ex("(i32(%s << %uu) >> 28u)", reg.s, 28u - 4u * axis); }
+
+/* An integer texel read (TLD, TLDS): `level` is empty for level 0. */
+static void emit_fetch(Tr *t, uint32_t b, Ex x, Ex y, Ex layer, const Ex *level) {
+  if (!level) EMIT("let tx = t%u_fetch(%s, %s, %s); ", b, x.s, y.s, layer.s);
+  else EMIT("let tx = t%u_fetchl(%s, %s, %s, u32(clamp(i32(%s), 0, %d))); ", b, x.s, y.s, layer.s, level->s, FETCH_LEVEL_MAX);
+}
+
 static void emit_tlds(Tr *t, const Sm_Insn *in, uint32_t pc) {
   const uint64_t w = in->raw;
   const uint32_t target = BITS(w, 53, 4), b = texture_binding(t, pc);
   uint32_t comps[4];
   const uint32_t n = scalar_components(BITS(w, 50, 3), BITS(w, 28, 8) != SM_RZ, comps);
   Ex a[8];
-  Ex x = ex("0"), y = ex("0"), layer = ex("0");
+  Ex x = ex("0"), y = ex("0"), layer = ex("0"), level;
+  bool has_level = false;
   switch (target) {
   case 0: tex_args(t, w, 1, a); x = ex("i32(%s)", a[0].s); break;
-  case 1: tex_args(t, w, 2, a); x = ex("i32(%s)", a[0].s); break;
+  case 1: tex_args(t, w, 2, a); x = ex("i32(%s)", a[0].s); level = a[1]; has_level = true; break;
   case 2: tex_args(t, w, 2, a); x = ex("i32(%s)", a[0].s); y = ex("i32(%s)", a[1].s); break;
   case 4: case 5: case 6: case 12:
     tex_args(t, w, target == 12u ? 4u : 3u, a);
     x = ex("i32(%s)", a[0].s);
     y = ex("i32(%s)", a[1].s);
+    if (target == 5u || target == 12u) {
+      level = a[2];
+      has_level = true;
+    }
+    if (target == 4u || target == 12u) { /* AOFFI */
+      const Ex off = a[target == 12u ? 3u : 2u];
+      x = ex("%s + %s", x.s, packed_offset(off, 0).s);
+      y = ex("%s + %s", y.s, packed_offset(off, 1).s);
+    }
     break;
-  case 7: tex_args(t, w, 3, a); x = ex("i32(%s)", a[0].s); y = ex("i32(%s)", a[1].s); break;
+  case 7: /* 3D: the slices are layers */
+    tex_args(t, w, 3, a);
+    x = ex("i32(%s)", a[0].s);
+    y = ex("i32(%s)", a[1].s);
+    layer = ex("i32(%s)", a[2].s);
+    break;
   case 8: tex_args(t, w, 3, a); layer = ex("i32(f32(%s))", a[0].s); x = ex("i32(%s)", a[1].s); y = ex("i32(%s)", a[2].s);
     break;
   default: break;
   }
   if (b == WGSL_NO_BINDING) EMIT("let tx = %s; ", k_unbound);
-  else EMIT("let tx = t%u_fetch(%s, %s, %s); ", b, x.s, y.s, layer.s);
+  else emit_fetch(t, b, x, y, layer, has_level ? &level : NULL);
   write_scalar(t, w, comps, n, !BIT(w, SM_TEXS_F32_BIT));
 }
 
@@ -1060,8 +1098,9 @@ static void emit_tex_vector(Tr *t, const Sm_Insn *in, uint32_t pc) {
     for (uint32_t i = 0; i < dims; i++) c[i] = a[k++];
     Ex lod_value = ex("0u");
     if (lod || bias) lod_value = a[k++];
-    Ex off = ex("vec2<i32>(0)");
+    Ex off = ex("vec2<i32>(0)"), off_reg = ex("0u");
     if (offset) {
+      off_reg = a[k];
       off = ex("vec2<i32>(i32(%s << 28u) >> 28u, i32(%s << 24u) >> 28u)", a[k].s, a[k].s);
       k++;
     }
@@ -1069,7 +1108,14 @@ static void emit_tex_vector(Tr *t, const Sm_Insn *in, uint32_t pc) {
     Ex dref = ex("0.0");
     if (dc) dref = fl(a[k]);
     if (kind == K_FETCH) {
-      EMIT("let tx = t%u_fetch(i32(%s), i32(%s), i32(f32(%s))); ", b, c[0].s, dims > 1u ? c[1].s : "0u", layer.s);
+      Ex x = ex("i32(%s)", c[0].s), y = ex("i32(%s)", dims > 1u ? c[1].s : "0u");
+      Ex slice = dims == 3u ? ex("i32(%s)", c[2].s) : ex("i32(f32(%s))", layer.s); /* 3D: the slices are layers */
+      if (offset) {
+        x = ex("%s + %s", x.s, packed_offset(off_reg, 0).s);
+        if (dims > 1u) y = ex("%s + %s", y.s, packed_offset(off_reg, 1).s);
+        if (dims == 3u) slice = ex("%s + %s", slice.s, packed_offset(off_reg, 2).s);
+      }
+      emit_fetch(t, b, x, y, slice, lod ? &lod_value : NULL);
     } else if (kind == K_GATHER) {
       EMIT("let tx = t%u_gather(vec3<f32>(F(%s), F(%s), F(%s)), f32(%s), %uu, %s, %s, %s); ", b, c[0].s, c[1].s, c[2].s,
            layer.s, gather_comp, dref.s, dc ? "true" : "false", off.s);

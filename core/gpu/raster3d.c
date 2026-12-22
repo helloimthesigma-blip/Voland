@@ -2084,7 +2084,7 @@ static void texture_request(const Raster3d_Texture *t, const Tex_Sampler *s, con
   const Tex_Image *img = &t->image;
   switch (req->kind) {
   case SM_TEX_FETCH:
-    tex_fetch(img, req->icoords, (int32_t)req->layer, out);
+    tex_fetch(img, req->icoords, req->offset, req->ilod, (int32_t)req->layer, out);
     break;
   case SM_TEX_GATHER:
     tex_gather(img, s, req->coords, req->layer, req->gather_component, req->dref, req->shadow,

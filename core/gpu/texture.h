@@ -164,7 +164,11 @@ void tex_sample(const Tex_Image *image, const Tex_Sampler *sampler, const float 
                 float dref, bool shadow, const int32_t offset[3], uint32_t out[4]);
 void tex_gather(const Tex_Image *image, const Tex_Sampler *sampler, const float coords[3], float layer,
                 uint32_t component, float dref, bool shadow, const int32_t offset[3], uint32_t out[4]);
-void tex_fetch(const Tex_Image *image, const int32_t coords[3], int32_t layer, uint32_t out[4]);
+/* One texel of mip level `level` by integer coordinates plus `offset`
+ * (TLD / TLDS; coords[2] is a 3D texture's slice). Level 0 is all a
+ * Tex_Image holds: a deeper level reads the texel its own would average. */
+void tex_fetch(const Tex_Image *image, const int32_t coords[3], const int32_t offset[3], int32_t level, int32_t layer,
+               uint32_t out[4]);
 
 /* The texel at (x, y, layer) of a valid image as sampling sees it before
  * the swizzle: floats (as bits) or raw integers (the WebGPU renderer's

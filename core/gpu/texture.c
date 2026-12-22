@@ -1249,13 +1249,18 @@ void tex_texel(const Tex_Image *img, uint32_t x, uint32_t y, uint32_t layer, uin
   texel_at(img, NULL, (int32_t)x, (int32_t)y, layer, out);
 }
 
-void tex_fetch(const Tex_Image *img, const int32_t coords[3], int32_t layer, uint32_t out[4]) {
-  if (!img || !img->valid || coords[0] < 0 || coords[1] < 0 || (uint32_t)coords[0] >= img->width ||
-      (uint32_t)coords[1] >= img->height) {
-    out[0] = out[1] = out[2] = out[3] = 0;
-    return;
-  }
+/* Mip levels of a texture never go past this (16384 texels: level 14). */
+#define FETCH_LEVEL_MAX 14
+void tex_fetch(const Tex_Image *img, const int32_t coords[3], const int32_t offset[3], int32_t level, int32_t layer,
+               uint32_t out[4]) {
+  out[0] = out[1] = out[2] = out[3] = 0;
+  if (!img || !img->valid) return;
+  const int32_t shift = level < 0 ? 0 : level > FETCH_LEVEL_MAX ? FETCH_LEVEL_MAX : level;
+  const int64_t x = ((int64_t)coords[0] + offset[0]) * ((int64_t)1 << shift);
+  const int64_t y = ((int64_t)coords[1] + offset[1]) * ((int64_t)1 << shift);
+  if (x < 0 || y < 0 || x >= (int64_t)img->width || y >= (int64_t)img->height) return;
+  const int32_t slice = img->header.type == TEX_TYPE_3D ? coords[2] + offset[2] : layer;
   uint32_t texel[4];
-  texel_at(img, NULL, coords[0], coords[1], layer < 0 ? 0u : (uint32_t)layer, texel);
+  texel_at(img, NULL, (int32_t)x, (int32_t)y, slice < 0 ? 0u : (uint32_t)slice, texel);
   apply_swizzle(img, texel, out);
 }
