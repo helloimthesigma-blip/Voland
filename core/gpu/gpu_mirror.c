@@ -33,6 +33,7 @@ typedef struct Mirror {
   uint8_t unchanged[PAGES];  /* syncs in a row that found the page the same (saturates) */
   bool known[PAGES];         /* hash is valid */
   bool gpu_owned[PAGES];
+  uint32_t writer[PAGES];    /* the program that wrote a GPU-owned page */
   bool stale; /* another mirror's dispatch wrote pages this one holds: destroyed at the next window */
 } Mirror;
 
@@ -163,7 +164,7 @@ uint32_t gpu_mirror_window(Gpu_Stream *stream, const Gpu_Memory *mem, uint64_t v
                            uint32_t submission, uint32_t *offset) {
   if (!stream || !bytes) return 0;
   const uint64_t lo = va & ~PAGE_MASK, hi = (va + bytes + PAGE_MASK) & ~PAGE_MASK;
-  if (hi - lo > GPU_MIRROR_MAX_BYTES) return 0;
+  if (bytes > GPU_MIRROR_WINDOW_BYTES) return 0;
   if (g_stale) {
     for (uint32_t i = 0; i < GPU_MIRROR_COUNT; i++)
       if (g_mirrors[i].stale) destroy(stream, &g_mirrors[i]);
@@ -174,13 +175,19 @@ uint32_t gpu_mirror_window(Gpu_Stream *stream, const Gpu_Memory *mem, uint64_t v
     /* A new mirror over the union with any it overlaps (their GPU-owned
      * pages are lost: the guest has never seen them). */
     uint64_t new_lo = lo, new_hi = hi;
-    for (uint32_t i = 0; i < GPU_MIRROR_COUNT; i++) {
-      Mirror *o = &g_mirrors[i];
-      const uint64_t o_hi = o->va + (uint64_t)o->pages * GPU_MIRROR_PAGE_BYTES;
-      if (!o->id || o->va >= new_hi || o_hi <= new_lo) continue;
-      if ((o->va < new_lo ? new_hi - o->va : o_hi - new_lo) > GPU_MIRROR_MAX_BYTES) continue;
-      if (o->va < new_lo) new_lo = o->va;
-      if (o_hi > new_hi) new_hi = o_hi;
+    for (bool grew = true; grew;) { /* a wider union may reach another */
+      grew = false;
+      for (uint32_t i = 0; i < GPU_MIRROR_COUNT; i++) {
+        const Mirror *o = &g_mirrors[i];
+        const uint64_t o_hi = o->va + (uint64_t)o->pages * GPU_MIRROR_PAGE_BYTES;
+        if (!o->id || o->va >= new_hi || o_hi <= new_lo || (o->va >= new_lo && o_hi <= new_hi)) continue;
+        const uint64_t u_lo = o->va < new_lo ? o->va : new_lo, u_hi = o_hi > new_hi ? o_hi : new_hi;
+        const uint32_t most = owned_within(o, new_lo, new_hi) ? GPU_MIRROR_MAX_BYTES : GPU_MIRROR_WINDOW_BYTES;
+        if (u_hi - u_lo > most) continue;
+        new_lo = u_lo;
+        new_hi = u_hi;
+        grew = true;
+      }
     }
     /* One too far away to merge stays beside the new mirror (both mirror
      * guest memory) unless it holds GPU-written pages the new one covers.
@@ -227,12 +234,13 @@ uint32_t gpu_mirror_window(Gpu_Stream *stream, const Gpu_Memory *mem, uint64_t v
   return m->id;
 }
 
-void gpu_mirror_take(const Gpu_Memory *mem, uint64_t va, uint32_t bytes) {
+void gpu_mirror_take(const Gpu_Memory *mem, uint64_t va, uint32_t bytes, uint32_t writer) {
   Mirror *m = find(va, bytes);
   if (!m || !bytes) return;
   const uint32_t first = (uint32_t)((va - m->va) / GPU_MIRROR_PAGE_BYTES);
   const uint32_t last = (uint32_t)((va + bytes - 1u - m->va) / GPU_MIRROR_PAGE_BYTES);
   for (uint32_t p = first; p <= last && p < m->pages; p++) {
+    m->writer[p] = writer;
     if (m->gpu_owned[p]) continue;
     /* The guest copy as it is now: if it changes, the guest rewrote it. */
     if (!m->known[p]) {
@@ -252,6 +260,22 @@ void gpu_mirror_take(const Gpu_Memory *mem, uint64_t va, uint32_t bytes) {
     o->stale = true;
     g_stale++;
   }
+}
+
+bool gpu_mirror_owned(uint64_t va, uint64_t bytes, uint32_t *writer) {
+  *writer = 0;
+  for (uint32_t i = 0; i < GPU_MIRROR_COUNT; i++) {
+    const Mirror *m = &g_mirrors[i];
+    const uint64_t m_hi = m->va + (uint64_t)m->pages * GPU_MIRROR_PAGE_BYTES;
+    if (!bytes || !m->id || m->stale || va >= m_hi || va + bytes <= m->va) continue;
+    const uint64_t lo = va > m->va ? va : m->va, hi = va + bytes < m_hi ? va + bytes : m_hi;
+    for (uint64_t p = (lo - m->va) / GPU_MIRROR_PAGE_BYTES; p <= (hi - 1u - m->va) / GPU_MIRROR_PAGE_BYTES; p++) {
+      if (!m->gpu_owned[p]) continue;
+      *writer = m->writer[p];
+      return true;
+    }
+  }
+  return false;
 }
 
 bool gpu_mirror_resident(uint64_t va, uint64_t bytes, uint32_t *id, uint32_t *offset) {

@@ -3058,7 +3058,7 @@ static void test_stores_only(Raster3d *r) {
         "a reader of the stored buffer binds its mirror read-only (binding %u flags %u, buffer %u)", reader.buffer_slot,
         reader.buffer_flags, reader.resident_binding);
   /* A buffer too large to mirror: shaded on the CPU instead. */
-  put32(CBUF + SSBO_DESC + 8u, GPU_MIRROR_MAX_BYTES + 4u);
+  put32(CBUF + SSBO_DESC + 8u, GPU_MIRROR_WINDOW_BYTES + 4u);
   const uint64_t cpu_before = r->gpu_stats.cpu_store_draws;
   const Seen_Draw cpu = gpu_draw_once(r, FRONT_CW_REG);
   CHECK(cpu.count == 0 && ssbo_word() == STORED_WORD && r->gpu_stats.cpu_store_draws == cpu_before + 1u,
@@ -3323,7 +3323,7 @@ static void test_gpu_mirror_cold_pages(void) {
   gpu_mirror_reset(&stream);
 }
 
-/* Mirrors too far apart to merge (their union is past GPU_MIRROR_MAX_BYTES)
+/* Mirrors too far apart to merge (their union is past GPU_MIRROR_WINDOW_BYTES)
  * live side by side: Tears of the Kingdom's Depths terrain reads 4 MB
  * windows from pointers a few MB apart, and each used to replace the
  * other, re-uploading it every draw. A dispatch's write into one makes
@@ -3357,13 +3357,52 @@ static void test_gpu_mirror_neighbours(void) {
   const uint64_t made = gpu_mirror_stats()->created - before.created;
   CHECK(stable && near != far && made == 2u, "neighbours side by side: %llu mirrors made, ids %u %u (stable %d)",
         (unsigned long long)made, near, far, stable);
-  gpu_mirror_take(&k_mem, MIRROR_TAKEN_VA, GPU_MIRROR_PAGE_BYTES);
+  gpu_mirror_take(&k_mem, MIRROR_TAKEN_VA, GPU_MIRROR_PAGE_BYTES, 0);
   uint32_t id = 0;
   CHECK(gpu_mirror_resident(MIRROR_TAKEN_VA, GPU_MIRROR_PAGE_BYTES, &id, &offset) && id == near,
         "the write landed in the older mirror (%u)", id);
   const uint32_t replaced = gpu_mirror_window(&stream, &k_mem, MIRROR_FAR_VA, MIRROR_WIDE_BYTES, submission++, &offset);
   stream_drain(&seen);
   CHECK(replaced && replaced != far, "the neighbour holding a stale copy is replaced (%u, was %u)", replaced, far);
+  gpu_mirror_reset(&stream);
+  stream_drain(&seen);
+}
+
+/* A full-size window off a page boundary, GPU-written, and a window on its
+ * last page: one mirror holds both, and stays (replacing each other's, as
+ * they once did, lost the written pages at every dispatch). A read by the
+ * CPU of written pages names the program that wrote them. */
+#define MIRROR_OFF_PAGE 0x180u
+#define MIRROR_WRITER 0xdfda7f73u
+static void test_gpu_mirror_shared_page(void) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  gpu_mirror_reset(&stream);
+  stream_drain(&seen);
+  const uint64_t wide = GPU_BASE + MIRROR_OFF_PAGE, after = wide + GPU_MIRROR_WINDOW_BYTES;
+  uint32_t offset = 0, submission = 0, writer = 0;
+  CHECK(gpu_mirror_window(&stream, &k_mem, wide, GPU_MIRROR_WINDOW_BYTES, submission, &offset) && offset == MIRROR_OFF_PAGE,
+        "a full window off a page boundary is mirrored (offset 0x%x)", offset);
+  stream_drain(&seen);
+  gpu_mirror_take(&k_mem, wide, GPU_MIRROR_WINDOW_BYTES, MIRROR_WRITER);
+  const uint32_t both = gpu_mirror_window(&stream, &k_mem, after, GPU_MIRROR_PAGE_BYTES, submission, &offset);
+  stream_drain(&seen);
+  gpu_mirror_take(&k_mem, wide, GPU_MIRROR_WINDOW_BYTES, MIRROR_WRITER);
+  const uint64_t made = gpu_mirror_stats()->created;
+  bool same = both != 0;
+  for (uint32_t i = 0; i < MIRROR_ALTERNATIONS; i++) {
+    submission++;
+    same = same && gpu_mirror_window(&stream, &k_mem, wide, GPU_MIRROR_WINDOW_BYTES, submission, &offset) == both;
+    same = same && gpu_mirror_window(&stream, &k_mem, after, GPU_MIRROR_PAGE_BYTES, submission, &offset) == both;
+    stream_drain(&seen);
+  }
+  CHECK(same && gpu_mirror_stats()->created == made, "one mirror holds both windows");
+  CHECK(gpu_mirror_owned(wide + 4u, 4u, &writer) && writer == MIRROR_WRITER, "written by %08x", writer);
+  CHECK(!gpu_mirror_owned(after + 2u * GPU_MIRROR_PAGE_BYTES, 4u, &writer), "nothing written past it");
+  gpu_mirror_cpu_wrote(wide, GPU_MIRROR_WINDOW_BYTES);
+  CHECK(!gpu_mirror_owned(wide, GPU_MIRROR_WINDOW_BYTES, &writer), "the guest's own writes take the pages back");
   gpu_mirror_reset(&stream);
   stream_drain(&seen);
 }
@@ -4094,6 +4133,7 @@ int main(void) {
   test_gpu_record_destroys(&r);
   test_gpu_mirror_cold_pages();
   test_gpu_mirror_neighbours();
+  test_gpu_mirror_shared_page();
   CHECK(r.stats.shader_faults == 0, "no shader faults");
   raster3d_shutdown(&r);
   free(storage);

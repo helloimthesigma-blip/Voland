@@ -6338,9 +6338,9 @@ static uint64_t g_vs_cpu_globals;
  * tile has its own pointer, and 4 MB windows from pointers a few MB apart
  * cannot share a mirror - the 32 filled and were evicted and re-uploaded
  * every frame. Half that merges pointers within 2 MB. */
-#define GPU_UNSIZED_GLOBAL_BYTES (GPU_MIRROR_MAX_BYTES / 2u)
+#define GPU_UNSIZED_GLOBAL_BYTES (GPU_MIRROR_WINDOW_BYTES / 2u)
 static uint32_t global_buffer_bytes(const Gpu_Memory *mem, uint64_t base, uint32_t size) {
-  if (!base || !mem->extent || size <= GPU_MIRROR_MAX_BYTES) return size;
+  if (!base || !mem->extent || size <= GPU_MIRROR_WINDOW_BYTES) return size;
   const uint64_t mapped = mem->extent(mem->user, base);
   if (size <= mapped) return size;
   return (uint32_t)(mapped < GPU_UNSIZED_GLOBAL_BYTES ? mapped : GPU_UNSIZED_GLOBAL_BYTES);
@@ -6377,7 +6377,7 @@ static bool gpu_plan_globals(Draw_Context *ctx, Gpu_Draw *g, uint64_t *words) {
   for (uint32_t k = 0; k < found->global_count; k++) {
     const uint32_t size = g->global_size[k];
     total += ((uint64_t)size + 7u) & ~(uint64_t)3u;
-    if (!g->global_base[k] || !size || (g->vs_windows ? size > GPU_MIRROR_MAX_BYTES : total > GPU_GLOBAL_BYTES)) {
+    if (!g->global_base[k] || !size || (g->vs_windows ? size > GPU_MIRROR_WINDOW_BYTES : total > GPU_GLOBAL_BYTES)) {
       g->vs_windows = false;
       if (!g_vs_cpu_globals++)
         log_warn("[gpu] vertices on the CPU: program %llx: global buffer of %u bytes at 0x%llx (c%u[0x%x])",
@@ -6419,7 +6419,7 @@ static bool gpu_plan_pixel_globals(Draw_Context *ctx, Gpu_Draw *g, bool stores) 
   for (uint32_t k = 0; k < found->global_count; k++) {
     const uint32_t size = g->ps_global_size[k];
     total += ((uint64_t)size + 7u) & ~(uint64_t)3u;
-    if (!g->ps_global_base[k] || !size || (windows ? size > GPU_MIRROR_MAX_BYTES : total > GPU_GLOBAL_BYTES)) {
+    if (!g->ps_global_base[k] || !size || (windows ? size > GPU_MIRROR_WINDOW_BYTES : total > GPU_GLOBAL_BYTES)) {
       if (!g_ps_globals_refused++)
         log_warn("[gpu] pixel program %llx not drawn: its global buffer of %u bytes at 0x%llx (c%u[0x%x]) does not fit",
                  (unsigned long long)ctx->ps->address, size, (unsigned long long)g->ps_global_base[k],
@@ -6486,7 +6486,7 @@ static bool gpu_stores_fit(Draw_Context *ctx) {
     const uint64_t at = ctx->cbuf_address[1][found->global_slot[k]];
     uint32_t desc[3] = {0, 0, 0};
     if (!at || !ctx->mem->read(ctx->mem->user, at + found->global_offset[k], desc, sizeof(desc))) return false;
-    if (!(desc[0] | desc[1]) || !desc[2] || desc[2] > GPU_MIRROR_MAX_BYTES) {
+    if (!(desc[0] | desc[1]) || !desc[2] || desc[2] > GPU_MIRROR_WINDOW_BYTES) {
       if (!g_stores_cpu_logged++)
         log_warn("[gpu] pixel program %llx cannot store on the GPU: buffer c%u[0x%x] of %u bytes at 0x%llx",
                  (unsigned long long)ctx->ps->address, found->global_slot[k], found->global_offset[k], desc[2],
@@ -7476,7 +7476,7 @@ static void gpu_emit_draw(Raster_State *rs) {
   g->records++;
   /* What the pixel program stored is the GPU's now: readers bind the mirrors. */
   for (uint32_t k = 0; g->ps_window_writes && k < ps_windows; k++)
-    gpu_mirror_take(rs->ctx->mem, g->ps_global_base[k], g->ps_global_size[k]);
+    gpu_mirror_take(rs->ctx->mem, g->ps_global_base[k], g->ps_global_size[k], 0);
   r->gpu_stats.draws++;
   r->gpu_stats.draw_data_bytes += (uint64_t)g->data_words * 4u;
   r->gpu_stats.pulled_bytes += pull_bytes;
@@ -9281,6 +9281,8 @@ typedef struct Compute_Profile {
   uint32_t hash, bytes;
   uint32_t cpu_runs;
   uint32_t written;  /* bit per window the CPU runs wrote */
+  Wgsl_Brx_Tables brx; /* its jump tables, once brx_ready */
+  bool brx_ready;
   bool gpu_failed;   /* does not translate, or cannot be bound */
   bool mirror_logged; /* a window could not be mirrored (said once) */
   bool textures_logged; /* its textures were described (once) */
@@ -9317,6 +9319,22 @@ static Compute_Profile *compute_profile(const Sm_Program *program) {
   oldest->bytes = program->byte_size;
   oldest->last_used = ++g_compute_profile_clock;
   return oldest;
+}
+
+/* The CPU is about to read [va, va + bytes) of guest memory. If a compute
+ * program's output there is only in a GPU buffer, the program runs on the
+ * CPU from now on: this read sees an old copy, the next ones do not. */
+void raster3d_cpu_reads(Raster3d *r, uint64_t va, uint64_t bytes) {
+  uint32_t writer = 0;
+  if (!r->gpu || !gpu_mirror_owned(va, bytes, &writer) || !writer) return;
+  for (uint32_t s = 0; s < COMPUTE_PROFILE_SETS; s++)
+    for (uint32_t i = 0; i < COMPUTE_PROFILE_WAYS; i++) {
+      Compute_Profile *p = &g_compute_profiles[s][i];
+      if (p->hash != writer || p->gpu_failed || !p->bytes) continue;
+      p->gpu_failed = true;
+      log_info("[gpu] compute program %08x goes back to the CPU: the CPU reads what it writes (0x%llx, %llu bytes)", writer,
+               (unsigned long long)va, (unsigned long long)bytes);
+    }
 }
 
 typedef struct Compute_Window {
@@ -9410,16 +9428,20 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   uint32_t mirror_bytes[WGSL_CS_MAX_WINDOWS];
   /* A later window may grow (replace) an earlier one's mirror: create
    * them all, then resolve each against the final set. */
-  for (uint32_t k = 0; k < n; k++) {
-    uint32_t offset = 0;
-    if (!gpu_mirror_window(r->gpu, mem, win[k].base, win[k].bytes, r->submission, &offset)) {
+  uint64_t made = gpu_mirror_stats()->created + 1u;
+  for (uint32_t pass = 0; made != gpu_mirror_stats()->created; pass++) {
+    if (pass > n) return false; /* the windows keep replacing each other's mirrors */
+    made = gpu_mirror_stats()->created;
+    for (uint32_t k = 0; k < n; k++) {
+      uint32_t offset = 0;
+      if (gpu_mirror_window(r->gpu, mem, win[k].base, win[k].bytes, r->submission, &offset)) continue;
       if (!prof->mirror_logged)
         log_info("[gpu] compute program %08x runs on the CPU: window %u (0x%llx, %u bytes) cannot be mirrored",
                  program->hash, k, (unsigned long long)win[k].base, win[k].bytes);
       prof->mirror_logged = true;
       return false;
     }
-  }
+  } /* until a pass makes none: the mirrors have settled */
   for (uint32_t k = 0; k < n; k++) {
     uint32_t offset = 0;
     const uint32_t id = gpu_mirror_window(r->gpu, mem, win[k].base, win[k].bytes, r->submission, &offset);
@@ -9440,6 +9462,11 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   desc.shared_bytes = launch->shared_bytes;
   desc.window_count = mirrors;
   desc.subgroups = (r->gpu_compression & GPU_DEVICE_SUBGROUPS) != 0;
+  if (!prof->brx_ready) {
+    wgsl_find_brx_tables(program, &prof->brx);
+    prof->brx_ready = true;
+  }
+  if (prof->brx.count) wgsl_resolve_brx(program, &prof->brx, env->cbuf, env->cbuf_size, &desc);
   /* The data: texture parameters, the window table (each window as its
    * whole mirror, so the WGSL's offsets index the bound buffer), then the
    * constant buffers. */
@@ -9541,7 +9568,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   }
   gpu_stream_end(r->gpu);
   for (uint32_t k = 0; k < n; k++)
-    if ((prof->written >> k) & 1u) gpu_mirror_take(mem, win[k].base, win[k].bytes);
+    if ((prof->written >> k) & 1u) gpu_mirror_take(mem, win[k].base, win[k].bytes, program->hash);
   r->gpu_stats.gpu_dispatches++;
   return true;
 }

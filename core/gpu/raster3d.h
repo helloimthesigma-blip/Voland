@@ -522,6 +522,11 @@ typedef struct Raster3d_Draw {
 } Raster3d_Draw;
 
 void raster3d_begin_submission(Raster3d *r);
+
+/* The CPU is about to read guest memory a compute program may have written
+ * on the GPU (an indirect draw's arguments): that program then runs on the
+ * CPU from its next dispatch on. */
+void raster3d_cpu_reads(Raster3d *r, uint64_t va, uint64_t bytes);
 /* GPU-side work (an inline upload, a copy, a report) wrote guest memory at
  * GPU address `va`: constant buffers held from it are read again. */
 void raster3d_note_gpu_write(Raster3d *r, uint64_t va, uint64_t size);

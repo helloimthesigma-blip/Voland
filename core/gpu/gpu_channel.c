@@ -1284,18 +1284,46 @@ bool gpu_channel_capture(const Gpu_Memory *mem, const uint64_t *entries, uint32_
   return true;
 }
 
+/* Whether an entry of `words` words is the data the method before it still
+ * lacks: an indirect draw's arguments, which stay where a compute program
+ * writes them (Pokemon Scarlet's scenery: a macro call's header, then an
+ * entry of exactly its 5 words). Otherwise the entry starts a fresh
+ * method: NVN abandons a method that does not fit at the end of a command
+ * memory chunk (its header and part of its data stay behind) and writes it
+ * again, whole - so longer than what was lacking - at the start of the
+ * next one. */
+static bool entry_is_arguments(const Decoder *d, uint32_t words) { return d->remaining && words == d->remaining; }
+
+/* Arguments are read when their turn comes, not when they were captured:
+ * a dispatch earlier in the same submission may have just written them. */
+static void submit_arguments(Gpu_Channel *ch, const Gpu_Memory *mem, Decoder *d, uint64_t va, uint32_t words) {
+  constant_buffer_flush(ch, mem);
+  if (mem->renderer) raster3d_cpu_reads(mem->renderer, va, (uint64_t)words * 4u);
+  for (uint32_t at = 0; at < words;) {
+    const uint32_t n = words - at < GPU_FETCH_WORDS ? words - at : GPU_FETCH_WORDS;
+    if (!mem->read(mem->user, va + (uint64_t)at * 4u, ch->fetch, (uint64_t)n * 4u)) {
+      ch->faults++;
+      return;
+    }
+    for (uint32_t w = 0; w < n; w++) (void)decode_word(ch, mem, d, ch->fetch[w]);
+    at += n;
+  }
+}
+
 void gpu_channel_submit_words(Gpu_Channel *ch, const Gpu_Memory *mem, const uint64_t *entries, uint32_t count,
                               const uint32_t *captured) {
   if (mem->renderer) raster3d_begin_submission(mem->renderer);
   const uint32_t *next = captured;
+  Decoder d;
+  memset(&d, 0, sizeof(d));
   for (uint32_t i = 0; i < count; i++) {
     const uint64_t va = entries[i] & GP_VA_MASK;
     const uint32_t words = gpu_channel_entry_words(entries[i]);
-    /* Each GPFIFO entry starts a fresh method: NVN abandons a method that
-     * does not fit at the end of a command memory chunk (its header and
-     * part of its data stay behind) and writes it again, whole, at the
-     * start of the next one. */
-    Decoder d;
+    if (entry_is_arguments(&d, words)) {
+      submit_arguments(ch, mem, &d, va, words);
+      if (captured) next += words;
+      continue;
+    }
     memset(&d, 0, sizeof(d));
     if (captured) {
       for (uint32_t w = 0; w < words && decode_word(ch, mem, &d, next[w]); w++) {}

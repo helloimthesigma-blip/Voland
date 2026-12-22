@@ -557,6 +557,83 @@ static void vector_subgroup(void) {
   CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok); /* @P0 BRA: divergent */
 }
 
+/* `atomicAdd(counter, 1)` as NVIDIA's compiler makes it: all lanes vote
+ * true, the elected one adds the count, SHFL shares its result. */
+static uint64_t VOTE_ALL_TRUE(uint32_t d) { return (0x50d8ull << 48) | (7ull << 45) | (7ull << 39) | GUARD | d; }
+static uint64_t FLO_U32(uint32_t d, uint32_t b) { return (0x5c30ull << 48) | GUARD | ((uint64_t)b << 20) | d; }
+static uint64_t POPC(uint32_t d, uint32_t b) { return (0x5c08ull << 48) | GUARD | ((uint64_t)b << 20) | d; }
+static uint64_t ISETP_EQ_P0(uint32_t a, uint32_t b) {
+  return (0x5b64ull << 48) | (7ull << 39) | GUARD | ((uint64_t)b << 20) | ((uint64_t)a << 8) | 7ull;
+}
+static uint64_t ATOM_ADD_P0(uint32_t d, uint32_t a, uint32_t b) { /* @P0 ATOM.ADD.U32 Rd, [Ra:Ra+1], Rb */
+  return (0xed01ull << 48) | ((uint64_t)b << 20) | ((uint64_t)a << 8) | d;
+}
+static uint64_t LOP_AND(uint32_t d, uint32_t a, uint32_t b) {
+  return (0x5c47ull << 48) | GUARD | ((uint64_t)b << 20) | ((uint64_t)a << 8) | d;
+}
+static uint64_t SHFL_IDX_R(uint32_t d, uint32_t a, uint32_t lane) {
+  return (0xef17ull << 48) | ((uint64_t)SHFL_WARP << 34) | (1ull << 29) | GUARD | ((uint64_t)lane << 20) | ((uint64_t)a << 8) | d;
+}
+#define SR_LANE_ID 0x00u
+#define SR_LANEMASK_LT 0x39u
+/* The words between instruction `from` and `to` of build()'s code (one
+ * scheduling word before each three): a BRA's offset. */
+static uint64_t code_word(uint32_t i) { return 1u + i + i / 3u; }
+static uint64_t BRA_NOT_P0(uint32_t from, uint32_t to) {
+  return (0xe240ull << 48) | (((code_word(to) - code_word(from) - 1u) * 8u) << 20) | (8ull << 16) | 0xfull;
+}
+
+/* Lanes whose in[g] is negative append to a list: out[0] counts them, and
+ * each adds 1 at its own slot, so a slot given twice or skipped shows. */
+static void vector_elected(void) {
+  reset_inputs(7);
+#define ELECTED_BRANCH 11u
+#define ELECTED_EXIT 27u
+  const uint64_t code[] = {
+      S2R(0, SR_TID_X), S2R(1, SR_CTAID_X), SHL_I(1, 1, 6), IADD_R(0, 0, 1), SHL_I(2, 0, 2),
+      IADD_C_CC(4, 2, 0, SSBO_DESC), IADD_C_X(5, 0, SSBO_DESC + 4u), LDG_E(LDST_32, 8, 4, 0),
+      IADD_C_CC(6, (uint32_t)RZ, 0, SSBO_DESC + SSBO_DESC_BYTES), IADD_C_X(7, 0, SSBO_DESC + SSBO_DESC_BYTES + 4u),
+      ISETP_LT0(8), BRA_NOT_P0(ELECTED_BRANCH, ELECTED_EXIT),
+      VOTE_ALL_TRUE(16), S2R(17, SR_LANE_ID), FLO_U32(18, 16), POPC(19, 16), ISETP_EQ_P0(18, 17),
+      ATOM_ADD_P0(20, 6, 19), S2R(21, SR_LANEMASK_LT), LOP_AND(21, 21, 16), POPC(21, 21),
+      SHFL_IDX_R(22, 20, 18), IADD_R(22, 22, 21),
+      SHL_I(22, 22, 2), IADD_R(6, 6, 22), MOV32I(9, 1), RED_E(SM_ATOM_ADD, SM_ATOM_U32, 9, 6, 4), EXIT()};
+  const uint32_t n = sizeof(code) / sizeof(code[0]);
+  CHECK(n == ELECTED_EXIT + 1u);
+  build(code, n);
+  const uint32_t block[3] = {64, 1, 1}, grid[3] = {2, 1, 1};
+  memset(g_window[1], 0, WINDOW_BYTES); /* the list is empty */
+  finish("cs_elected", block, grid, 0, 0); /* no subgroups */
+  uint32_t listed = 0, appended;
+  memcpy(&appended, g_window[1], 4);
+  for (uint32_t i = 1; i <= 128u; i++) {
+    uint32_t v;
+    memcpy(&v, g_window[1] + 4u * i, 4);
+    listed += v == 1u && i <= appended;
+  }
+  CHECK(appended > 0u && listed == appended);
+  CHECK(!strstr(g_text, "subgroup"));
+  Wgsl_Program_Desc desc;
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  desc.stage = SM_STAGE_COMPUTE;
+  desc.block[0] = 64;
+  desc.block[1] = desc.block[2] = 1;
+  desc.window_count = WINDOWS;
+  desc.subgroups = true;
+  /* No election: a shuffle from another lane, a vote on a condition, a lane
+   * or a count of another word, a value no atomic gave, a ballot besides. */
+  const struct { uint32_t at; uint64_t word; } other[] = {
+      {21u, SHFL_IDX_R(22, 20, 17)}, {12u, VOTE_ANY_P0(16)}, {14u, FLO_U32(18, 19)},
+      {15u, POPC(19, 17)}, {21u, SHFL_IDX_R(22, 16, 18)}, {26u, VOTE_ALL_TRUE(23)}};
+  for (uint32_t k = 0; k < sizeof(other) / sizeof(other[0]); k++) {
+    uint64_t changed[sizeof(code) / sizeof(code[0])];
+    memcpy(changed, code, sizeof(code));
+    changed[other[k].at] = other[k].word;
+    build(changed, n);
+    CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  }
+}
+
 static void structural(void) {
   reset_inputs(4);
   const uint64_t code[] = {S2R(0, SR_TID_X), EXIT()};
@@ -920,6 +997,7 @@ int main(int argc, char **argv) {
   vector_shared_barrier();
   vector_atomic();
   vector_subgroup();
+  vector_elected();
   for (int i = 2; i + 1 < argc && !strcmp(argv[i], "capture"); i += 2) capture_vector(argv[i + 1], (uint32_t)(i - 2) / 2u);
   for (int i = 2; i + 2 < argc && strcmp(argv[i], "capture"); i += 4) {
     const uint32_t shared_bytes = i + 3 < argc ? (uint32_t)atoi(argv[i + 3]) : 0u;

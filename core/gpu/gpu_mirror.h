@@ -27,7 +27,10 @@
 struct Gpu_Memory;
 
 #define GPU_MIRROR_PAGE_BYTES 4096u
-#define GPU_MIRROR_MAX_BYTES (4u << 20)
+#define GPU_MIRROR_WINDOW_BYTES (4u << 20) /* the largest window, wherever it starts */
+/* The largest mirror made by merging. Only one holding GPU-written pages
+ * merges past a window's size: replaced instead, it would lose them. */
+#define GPU_MIRROR_MAX_BYTES (8u << 20)
 #define GPU_MIRROR_COUNT 32u
 
 typedef struct Gpu_Mirror_Stats {
@@ -43,13 +46,18 @@ void gpu_mirror_reset(Gpu_Stream *stream);
 /* The mirror holding [va, va + bytes), created (and the overlapped ones
  * replaced) as needed, synced if it was not synced in `submission`: its
  * buffer id, and in *offset where va lies in it. 0 when it cannot be
- * mirrored (over GPU_MIRROR_MAX_BYTES, or no stream). */
+ * mirrored (over GPU_MIRROR_WINDOW_BYTES, or no stream). */
 uint32_t gpu_mirror_window(Gpu_Stream *stream, const struct Gpu_Memory *mem, uint64_t va, uint32_t bytes,
                            uint32_t submission, uint32_t *offset);
 
 /* A dispatch wrote [va, va + bytes) of a mirror: those pages become
- * GPU-owned (their guest copy is remembered by hash). */
-void gpu_mirror_take(const struct Gpu_Memory *mem, uint64_t va, uint32_t bytes);
+ * GPU-owned (their guest copy is remembered by hash). `writer`: the hash
+ * of the compute program that wrote them, 0 for a draw. */
+void gpu_mirror_take(const struct Gpu_Memory *mem, uint64_t va, uint32_t bytes, uint32_t writer);
+
+/* Whether any page of [va, va + bytes) is GPU-owned: guest memory holds an
+ * old copy. *writer: the program that wrote the first such page (or 0). */
+bool gpu_mirror_owned(uint64_t va, uint64_t bytes, uint32_t *writer);
 
 /* Whether [va, va + bytes) has GPU-owned pages, all inside one mirror:
  * readers must use the mirror (its id, and va's offset in it). */

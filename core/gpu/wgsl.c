@@ -87,6 +87,7 @@ typedef struct Tr {
   bool uses_shared;   /* compute: LDS/STS */
   bool uses_atomics;  /* compute: ATOM/RED - the windows are atomic<u32> */
   bool uses_subgroups; /* compute: SHFL/VOTE through WGSL subgroups (desc->subgroups) */
+  bool lone_lanes;     /* compute: SHFL/VOTE as a warp of one lane each (elects_lanes) */
   uint32_t cbt;       /* the draw-constant word of this stage's constant-buffer table */
   Wgsl_Globals globals; /* a vertex program's storage buffers (LDG) */
   bool uses_globals;
@@ -1367,6 +1368,11 @@ static void emit_atom(Tr *t, const Sm_Insn *in) {
 static void emit_shfl_subgroup(Tr *t, const Sm_Insn *in) {
   const uint64_t w = in->raw;
   const uint32_t mode = BITS(w, 30, 2), pd = BITS(w, 48, 3);
+  if (t->lone_lanes) { /* the elected lane is this one */
+    EMIT("%s = %s; ", reg_dst(t, REG_D(w)).s, reg(t, REG_A(w)).s);
+    if (pd < SM_PT) EMIT("p%u = true; ", pd);
+    return;
+  }
   t->uses_subgroups = true;
   char b[48], c[48], a[48];
   if (BIT(w, 28)) snprintf(b, sizeof(b), "%uu", BITS(w, 20, 5));
@@ -1391,6 +1397,11 @@ static void emit_shfl_subgroup(Tr *t, const Sm_Insn *in) {
 static void emit_vote_subgroup(Tr *t, const Sm_Insn *in) {
   const uint64_t w = in->raw;
   const uint32_t mode = BITS(w, 48, 2);
+  if (t->lone_lanes) { /* a true vote: this lane's bit, and ALL, ANY and EQ hold */
+    EMIT("%s = 1u << (lidx & 31u); ", reg_dst(t, REG_D(w)).s);
+    set_pred(t, BITS(w, 45, 3), "true");
+    return;
+  }
   t->uses_subgroups = true;
   const Ex v = pred(BITS(w, 39, 3), BIT(w, 42));
   EMIT("{ let v = %s; let al = subgroupAll(v); let an = subgroupAny(v); %s = subgroupBallot(v).x; ", v.s,
@@ -3818,6 +3829,88 @@ static size_t prune_unused_functions(char *text, size_t len) {
   return out;
 }
 
+/* Whether `program` uses its warp only to share out atomic adds: every
+ * lane votes true, the lane the ballot elects (its highest bit, FLO) adds
+ * the ballot's count to a counter, and SHFL hands each lane that lane's
+ * result, to which it adds its rank in the ballot. NVIDIA's compiler makes
+ * this of `atomicAdd(counter, 1)`. Which lanes run together at a vote is
+ * the hardware's business, so a warp whose lanes all came apart is a valid
+ * run: each lane then votes for, elects and reads itself, whatever the
+ * control flow around it, and no subgroup is needed. Pokemon Scarlet's
+ * per-frame culling (0xdfda7f73) appends to its lists this way in nested
+ * branches; untranslated it took the CPU 10 ms a frame. */
+#define VOTE_TRUE_MASK ((7ull << 39) | (1ull << 42))
+#define VOTE_TRUE (7ull << 39) /* the vote is PT, not negated */
+#define FLO_PLAIN_MASK ((0xffffull << 48) | (1ull << 41) | (1ull << 40))
+#define FLO_PLAIN (0x5c30ull << 48) /* FLO.U32 Rd, Rb: neither signed, .SH nor inverted */
+#define POPC_PLAIN_MASK ((0xffffull << 48) | (1ull << 40))
+#define POPC_PLAIN (0x5c08ull << 48) /* POPC Rd, Rb: not inverted */
+#define SHFL_ELECTED_MASK ((3ull << 30) | (1ull << 29) | (1ull << 28) | (0x1fffull << 34))
+#define SHFL_ELECTED ((1ull << 29) | (0x1full << 34)) /* SHFL.IDX, lane in a register, the whole warp */
+#define ANY_PREDICATE 16u /* guards: P0-PT, each plain or negated */
+
+/* The VOTE whose ballot `op` (a plain FLO or POPC) at `pc` reads, or -1. */
+static int32_t ballot_of(const Sm_Program *program, const bool *targeted, int32_t pc, uint16_t op, uint64_t mask, uint64_t plain) {
+  if (pc < 0 || program->insns[pc].op != op || (program->insns[pc].raw & mask) != plain) return -1;
+  const int32_t vote = last_def_pred(program, targeted, (uint32_t)pc, REG_B(program->insns[pc].raw), SM_PT);
+  return vote >= 0 && program->insns[vote].op == SM_OP_VOTE ? vote : -1;
+}
+
+/* The VOTE of the election the SHFL at `pc` ends, or -1: its lane is the
+ * ballot's highest, its value the result of an ATOM.ADD.U32 (guarded: the
+ * elected lane's) of the ballot's count. */
+static int32_t election_of(const Sm_Program *program, const bool *targeted, uint32_t pc) {
+  const Sm_Insn *in = &program->insns[pc];
+  if ((in->raw & SHFL_ELECTED_MASK) != SHFL_ELECTED) return -1;
+  const int32_t flo = last_def_pred(program, targeted, pc, REG_B(in->raw), SM_PT);
+  const int32_t vote = ballot_of(program, targeted, flo, SM_OP_FLO, FLO_PLAIN_MASK, FLO_PLAIN);
+  if (vote < 0) return -1;
+  int32_t atom = -1;
+  for (uint32_t guard = 0; guard < ANY_PREDICATE && atom < 0; guard++)
+    if (guard != SM_PT) atom = last_def_pred(program, targeted, pc, REG_A(in->raw), guard);
+  if (atom < 0) return -1;
+  const Sm_Insn *add = &program->insns[atom];
+  if (add->op != SM_OP_ATOM || add->pred == SM_PT || BITS(add->raw, 49, 3) != SM_ATOM_U32 || BITS(add->raw, 52, 4) != SM_ATOM_ADD) return -1;
+  const int32_t count = last_def_pred(program, targeted, (uint32_t)atom, REG_B(add->raw), SM_PT);
+  return ballot_of(program, targeted, count, SM_OP_POPC, POPC_PLAIN_MASK, POPC_PLAIN) == vote ? vote : -1;
+}
+
+static bool elects_lanes(const Sm_Program *program, const Wgsl_Program_Desc *desc) {
+  static _Thread_local bool targeted[SM_MAX_WORDS + 1u], elects[SM_MAX_WORDS + 1u];
+  bool indirect = false, any = false;
+  memset(targeted, 0, sizeof(targeted));
+  memset(elects, 0, sizeof(elects));
+  for (uint32_t pc = 0; pc < program->word_count; pc++) {
+    const Sm_Insn *in = &program->insns[pc];
+    if (in->target >= 0 && (uint32_t)in->target < SM_MAX_WORDS) targeted[in->target] = targeted[norm_pc((uint32_t)in->target)] = true;
+    indirect = indirect || in->op == SM_OP_BRX;
+  }
+  if (indirect && !desc->brx_known) return false; /* a jump may land anywhere */
+  for (uint32_t k = 0; indirect && k < desc->brx_target_count; k++) targeted[desc->brx_target[k]] = true;
+  for (uint32_t pc = 0; pc < program->word_count; pc++) {
+    const Sm_Insn *in = &program->insns[pc];
+    if (in->op != SM_OP_SHFL) continue;
+    const int32_t vote = in->pred == SM_PT ? election_of(program, targeted, pc) : -1;
+    if (vote < 0) return false;
+    elects[vote] = any = true;
+  }
+  /* A ballot used for anything else might be compared between lanes. */
+  for (uint32_t pc = 0; pc < program->word_count; pc++) {
+    const Sm_Insn *in = &program->insns[pc];
+    if (in->op == SM_OP_VOTE && (!elects[pc] || in->pred != SM_PT || (in->raw & VOTE_TRUE_MASK) != VOTE_TRUE)) return false;
+  }
+  return any;
+}
+
+/* A control transfer some lanes may take and others not. */
+static bool diverges(const Sm_Program *program) {
+  for (uint32_t pc = 0; pc < program->word_count; pc++) {
+    const Sm_Insn *in = &program->insns[pc];
+    if (in->op == SM_OP_BRX || (is_flow(in->op) && in->pred != SM_PT)) return true;
+  }
+  return false;
+}
+
 Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *desc, char *buffer, size_t capacity) {
   Wgsl_Result res;
   memset(&res, 0, sizeof(res));
@@ -3850,6 +3943,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
       fail(t, "workgroup %ux%ux%u", desc->block[0], desc->block[1], desc->block[2]);
     if (desc->window_count > WGSL_CS_MAX_WINDOWS) fail(t, "%u windows", desc->window_count);
     if (desc->shared_bytes > WGSL_CS_MAX_SHARED_BYTES) fail(t, "%u bytes of shared memory", desc->shared_bytes);
+    t->lone_lanes = (!desc->subgroups || diverges(program)) && elects_lanes(program, desc);
     for (uint32_t pc = 0; pc < program->word_count && t->ok; pc++) {
       const uint16_t op = program->insns[pc].op;
       if (op == SM_OP_KIL || op == SM_OP_IPA || op == SM_OP_FSWZADD || op == SM_OP_ALD || op == SM_OP_AST ||
@@ -3859,7 +3953,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
       /* Warp shuffles and votes: through subgroups, unpredicated, where no
        * control transfer is conditional - every lane then reaches each one
        * in the same dispatch-loop round, and the subgroup is the warp. */
-      if (op == SM_OP_SHFL || op == SM_OP_VOTE) {
+      if ((op == SM_OP_SHFL || op == SM_OP_VOTE) && !t->lone_lanes) {
         if (!desc->subgroups) fail(t, "%s without subgroups", sm_op_name((Sm_Op)op));
         else if ((program->insns[pc].pred & 7u) != SM_PT || (program->insns[pc].pred & 8u))
           fail(t, "predicated %s", sm_op_name((Sm_Op)op));
@@ -3916,7 +4010,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
   sc.why = !sc_enabled() ? "VOLAND_WGSL_DISPATCH" : (cs_bars ? "a compute program with a barrier" : "BRX with unknown targets");
   if (!t->straight && !cs_bars && (!t->indirect || desc->brx_known) && sc_enabled()) {
     t->structured = sc_build(t) && sc_loops(t) && sc_regions(t);
-    if (t->structured) t->structured = sc_emit(t); /* set while emitting: lod_expr reads it */
+    if (t->structured) t->structured = sc_emit(t) && !t->body.overflow; /* set while emitting: lod_expr reads it */
     if (!t->structured) { /* what it emitted goes: the dispatch loop instead */
       t->body.len = 0;
       t->body.overflow = false;

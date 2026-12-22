@@ -126,6 +126,41 @@ static void test_end_pb_segment(void) {
   CHECK(released == 0);
 }
 
+/* An indirect draw's shape: a method's header ends one entry, its data is
+ * the next, whole. The data is read when it is decoded, not when the
+ * submission was captured (a dispatch may write it in between). A method
+ * abandoned at the end of an entry and written again whole is one method. */
+#define ARGS_VA (PB_VA + 0x200u)
+#define ARGS_TARGET (MEM_BASE + 0x340u)
+static void test_arguments_entry(void) {
+  gpu_channel_init(&g_channel);
+  const uint32_t head = header(1, 0, 4, 4), release = 2u | (1u << 24); /* 4 bytes */
+  uint32_t args[4] = {0, (uint32_t)ARGS_TARGET, 0x1111, release};
+  memcpy(g_mem + (PB_VA - MEM_BASE), &head, sizeof(head));
+  memcpy(g_mem + (ARGS_VA - MEM_BASE), args, sizeof(args));
+  memset(g_mem + (ARGS_TARGET - MEM_BASE), 0, 4);
+  const uint64_t entries[2] = {PB_VA | (1ull << 42), ARGS_VA | (4ull << 42)};
+  uint32_t captured[5], released = 0;
+  CHECK(gpu_channel_capture(&k_mem, entries, 2, captured, 5));
+  args[2] = 0x2222;
+  memcpy(g_mem + (ARGS_VA - MEM_BASE), args, sizeof(args));
+  gpu_channel_submit_words(&g_channel, &k_mem, entries, 2, captured);
+  memcpy(&released, g_mem + (ARGS_TARGET - MEM_BASE), 4);
+  CHECK(released == 0x2222);
+  args[2] = 0x3333;
+  memcpy(g_mem + (ARGS_VA - MEM_BASE), args, sizeof(args));
+  gpu_channel_submit(&g_channel, &k_mem, entries, 2); /* uncaptured */
+  memcpy(&released, g_mem + (ARGS_TARGET - MEM_BASE), 4);
+  CHECK(released == 0x3333);
+  const uint32_t cut[2] = {head, 0}, whole[5] = {head, 0, (uint32_t)ARGS_TARGET, 0x4444, release};
+  memcpy(g_mem + (PB_VA - MEM_BASE), cut, sizeof(cut));
+  memcpy(g_mem + (ARGS_VA - MEM_BASE), whole, sizeof(whole));
+  const uint64_t again[2] = {PB_VA | (2ull << 42), ARGS_VA | (5ull << 42)};
+  gpu_channel_submit(&g_channel, &k_mem, again, 2);
+  memcpy(&released, g_mem + (ARGS_TARGET - MEM_BASE), 4);
+  CHECK(released == 0x4444);
+}
+
 /* The older header forms: secondary opcode 0 (tertiary 0, count at 28:18,
  * method word address at 12:2) increments, 2 does not. A host semaphore
  * release written with them lands; read as new-format words, the data
@@ -568,6 +603,7 @@ int main(void) {
   test_inline_to_memory();
   test_2d_blit();
   test_end_pb_segment();
+  test_arguments_entry();
   test_old_headers();
   printf("[gpu_channel_test] passed\n");
   return 0;
