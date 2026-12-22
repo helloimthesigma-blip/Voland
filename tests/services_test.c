@@ -1616,9 +1616,17 @@ static void test_software_keyboard(void) {
   memcpy(config + 0x1A8, guide, sizeof(guide));
   const uint32_t max_length = 8;
   memcpy(config + 0x3AC, &max_length, 4);
-  const uint32_t storages[2] = {dom_storage(oe, creator, common, sizeof(common)),
-                                dom_storage(oe, creator, config, sizeof(config))};
-  for (uint32_t i = 0; i < 2u; i++) {
+  /* The text to edit: 7 characters at byte 0x14 of the work buffer. */
+  const uint16_t initial[] = {'L', 'e', 'c', 'h', 'o', 'n', 'k', 'X'};
+  const uint32_t initial_at[2] = {0x14, 7};
+  memcpy(config + 0x3C0, initial_at, sizeof(initial_at));
+  uint8_t work[0x40];
+  memset(work, 0, sizeof(work));
+  memcpy(work + initial_at[0], initial, sizeof(initial));
+  const uint32_t storages[3] = {dom_storage(oe, creator, common, sizeof(common)),
+                                dom_storage(oe, creator, config, sizeof(config)),
+                                dom_storage(oe, creator, work, sizeof(work))};
+  for (uint32_t i = 0; i < 3u; i++) {
     Test_Ipc_Message push;
     memset(&push, 0, sizeof(push));
     push.in_objects[0] = storages[i];
@@ -1631,6 +1639,7 @@ static void test_software_keyboard(void) {
   Am_Text_Request request;
   CHECK(emulator_text_request(&g_emu, &request) && strcmp(request.header, "Name") == 0 && request.max_length == 8);
   CHECK(strcmp(request.sub, "Sub") == 0 && strcmp(request.guide, "Guide") == 0);
+  CHECK(strcmp(request.initial, "Lechonk") == 0);
   emulator_text_respond(&g_emu, "Voland in a browser", true);
   CHECK(!emulator_text_request(&g_emu, NULL));
   r = dom(oe, applet, 1, NULL, 0, NULL, 4);

@@ -591,7 +591,8 @@ static uint32_t utf8_to_utf16(const char *in, uint16_t *out, uint32_t max_units)
 
 /* Software keyboard argument (SwkbdArgCommon, the prefix of every
  * version): header/sub/guide text, length limits, password flag, and the
- * initial text's offset/size in the work buffer. The texts follow the type,
+ * initial text's offset (bytes) and size (characters) in the work buffer:
+ * read as bytes, half of "Lechonk" was left to edit. The texts follow the type,
  * the OK label (9 units), two symbol keys, the dictionary flag, the disabled
  * keys and the cursor position: the header at 0x24, each text right after
  * the last. Read from 0x3C, Pokemon Scarlet's "What is your name?" came out
@@ -643,10 +644,10 @@ static void start_swkbd(Am_State *s, HLE_Context *c, Am_Applet *applet, uint32_t
   t->password = password != 0;
   if (applet->in_count >= 3u && initial_size) {
     static uint16_t text[AM_TEXT_BYTES / 2u];
-    const uint32_t bytes = initial_size < sizeof(text) ? initial_size : (uint32_t)sizeof(text);
+    const uint32_t capacity = AM_TEXT_BYTES / 2u, units_used = initial_size < capacity ? initial_size : capacity;
     memset(text, 0, sizeof(text));
-    (void)storage_read(c, &s->storages[applet->in[2]], initial_offset, text, bytes);
-    utf16_to_utf8(text, bytes / 2u, t->initial, sizeof(t->initial));
+    (void)storage_read(c, &s->storages[applet->in[2]], initial_offset, text, units_used * 2ull);
+    utf16_to_utf8(text, units_used, t->initial, sizeof(t->initial));
   }
   t->applet = slot;
   t->pending = true;
