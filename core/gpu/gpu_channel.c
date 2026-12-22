@@ -1036,9 +1036,53 @@ static bool render_enabled(Gpu_Channel *ch, const Gpu_Memory *mem) {
   }
 }
 
+/* A draw held back while the next instances of it arrive: the guest makes
+ * an instanced draw one instance at a time (a macro's BEGIN, draw, END),
+ * thousands a frame outdoors in Pokemon Scarlet. Any method but those
+ * issues it first, and nothing is held between submissions, which run one
+ * at a time: one static is enough, and save states never see it. */
+static struct {
+  Raster3d_Draw draw;
+  uint32_t instances; /* 0: nothing held */
+} g_held;
+
+static void held_flush(Gpu_Channel *ch, const Gpu_Memory *mem) {
+  if (!g_held.instances) return;
+  Raster3d_Draw draw = g_held.draw;
+  draw.instances = g_held.instances;
+  g_held.instances = 0;
+  raster3d_draw(mem->renderer, ch->engine3d, &ch->bindings, mem, &draw);
+}
+
+/* The methods a held draw may wait through. */
+static bool held_through(uint32_t method) {
+  return method == M3D_BEGIN || method == M3D_END || method == M3D_DRAW_VERTEX_ARRAY || method == M3D_DRAW_VERTEX_ARRAY_FIRST ||
+         method == M3D_DRAW_VERTEX_ARRAY_SUBSEQUENT || (method >= M3D_DRAW_INDEX_BUFFER && method <= M3D_DRAW_INDEX8_SUBSEQUENT);
+}
+
+/* VOLAND_MERGE_INSTANCES=0: every instance its own draw (measurement). */
+static bool merge_instances(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *v = getenv("VOLAND_MERGE_INSTANCES");
+    on = v && !strcmp(v, "0") ? 0 : 1;
+  }
+  return on != 0;
+}
+
 static void run_draw(Gpu_Channel *ch, const Gpu_Memory *mem, Raster3d_Draw_Kind kind, uint32_t topology,
                      uint32_t first, uint32_t count, uint32_t index_size) {
   ch->draws++;
+  /* Under a condition each draw reads it for itself. */
+  const bool hold = kind != RASTER_DRAW_INLINE && (ch->engine3d[M3D_RENDER_ENABLE_C] & M3D_RENDER_ENABLE_MODE_MASK) == M3D_RENDER_ALWAYS &&
+                    merge_instances();
+  if (hold && g_held.instances && g_held.draw.kind == kind && g_held.draw.topology == topology && g_held.draw.first == first &&
+      g_held.draw.count == count && g_held.draw.index_size == index_size &&
+      ch->draw_instance == g_held.draw.instance + g_held.instances) {
+    g_held.instances++;
+    return;
+  }
+  held_flush(ch, mem);
   if (!render_enabled(ch, mem)) {
     ch->conditional_skips++;
     return;
@@ -1053,6 +1097,11 @@ static void run_draw(Gpu_Channel *ch, const Gpu_Memory *mem, Raster3d_Draw_Kind 
   draw.index_size = index_size;
   draw.instance = ch->draw_instance;
   draw.inline_indices = ch->inline_indices;
+  if (hold) {
+    g_held.draw = draw;
+    g_held.instances = 1;
+    return;
+  }
   raster3d_draw(mem->renderer, ch->engine3d, &ch->bindings, mem, &draw);
 }
 
@@ -1135,6 +1184,7 @@ static void engine3d_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t met
     macro_method(ch, mem, method, data);
     return;
   }
+  if (!held_through(method)) held_flush(ch, mem);
   if (method >= M3D_CB_LOAD_FIRST && method <= M3D_CB_LOAD_LAST) {
     constant_buffer_load(ch, mem, data);
     return;
@@ -1193,6 +1243,7 @@ void gpu_channel_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t subchan
   if (ch->cb_pending_count && !(ch->subchannel_class[subchannel] == GPU_CLASS_3D && method >= M3D_CB_LOAD_FIRST &&
                                 method <= M3D_CB_LOAD_LAST))
     constant_buffer_flush(ch, mem); /* every other method sees the words written */
+  if (method < HOST_METHODS || ch->subchannel_class[subchannel] != GPU_CLASS_3D) held_flush(ch, mem);
   if (method < HOST_METHODS) {
     host_method(ch, mem, subchannel, method, data);
     return;
@@ -1298,6 +1349,7 @@ static bool entry_is_arguments(const Decoder *d, uint32_t words) { return d->rem
  * a dispatch earlier in the same submission may have just written them. */
 static void submit_arguments(Gpu_Channel *ch, const Gpu_Memory *mem, Decoder *d, uint64_t va, uint32_t words) {
   constant_buffer_flush(ch, mem);
+  held_flush(ch, mem);
   if (mem->renderer) raster3d_cpu_reads(mem->renderer, va, (uint64_t)words * 4u);
   for (uint32_t at = 0; at < words;) {
     const uint32_t n = words - at < GPU_FETCH_WORDS ? words - at : GPU_FETCH_WORDS;
@@ -1332,6 +1384,7 @@ void gpu_channel_submit_words(Gpu_Channel *ch, const Gpu_Memory *mem, const uint
     }
     for (uint32_t at = 0; at < words;) {
       const uint32_t n = words - at < GPU_FETCH_WORDS ? words - at : GPU_FETCH_WORDS;
+      held_flush(ch, mem); /* its stream output may be these words */
       if (!mem->read(mem->user, va + (uint64_t)at * 4u, ch->fetch, (uint64_t)n * 4u)) {
         ch->faults++;
         break;
@@ -1344,6 +1397,7 @@ void gpu_channel_submit_words(Gpu_Channel *ch, const Gpu_Memory *mem, const uint
   }
   gpu_channel_flush_macro(ch, mem);
   constant_buffer_flush(ch, mem);
+  held_flush(ch, mem);
   if (mem->renderer) raster3d_flush(mem->renderer, mem);
 }
 

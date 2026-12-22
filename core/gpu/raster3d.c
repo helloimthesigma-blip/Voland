@@ -6037,6 +6037,8 @@ typedef struct Gpu_Draw {
   bool prepared;    /* the shader and bindings are known (first triangle) */
   bool prepared_shaded; /* ...from the first triangle shaded on the CPU (a bindless pixel program's probe) */
   bool dead;        /* the draw cannot be expressed: its triangles are dropped */
+  uint32_t instances;  /* the record's, set for the last one (gpu_draw_end); 0: one */
+  uint32_t start_tick; /* Raster3d.tick when it began */
   uint32_t width, height;
   uint32_t target_id[MAX_TARGETS];
   uint32_t target_format[MAX_TARGETS];
@@ -6710,6 +6712,7 @@ static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, uint32_t topolog
   Gpu_Draw *g = &g_gpu_draw;
   memset(g, 0, offsetof(Gpu_Draw, desc));
   g->ids_from = UINT32_MAX; /* every id the record holds is in g_gpu_indices */
+  g->start_tick = r->tick;
   const uint32_t *regs = ctx->regs;
   const uint32_t select = regs[REG_CT_SELECT];
   for (uint32_t i = 0; i < rs->target_count; i++) {
@@ -7409,6 +7412,7 @@ static void gpu_emit_draw(Raster_State *rs) {
    * differs for a pixel past it, at the far value, which seldom passes a
    * depth test against a buffer cleared to that value. */
   if (rs->clamp_near) d.flags |= GPU_DRAW_UNCLIPPED_DEPTH;
+  if (g->instances > 1u) d.flags |= (g->instances - 1u) << GPU_DRAW_INSTANCES_SHIFT;
   memcpy(p, &d, sizeof(d));
   p += sizeof(d);
   Gpu_Rec_Binding b = {GPU_BIND_DATA, WGSL_DATA_BINDING, (uint32_t)data_bytes, 0};
@@ -7917,10 +7921,67 @@ static void gpu_triangle(Raster_State *rs, const Vertex *a, const Vertex *b, con
   rs->ctx->r->gpu_stats.triangles++;
 }
 
-static void gpu_draw_end(Raster_State *rs) {
+/* Whether a texture the draw samples holds what the draw itself changes:
+ * each instance then samples what the ones before it drew. */
+static bool gpu_samples_own_target(const Raster_State *rs) {
+  const Raster3d *r = rs->ctx->r;
+  const Gpu_Draw *g = &g_gpu_draw;
+  for (uint32_t k = 0; k < g->texture_count; k++) {
+    const uint32_t id = g->texture_id[k];
+    if (!id) continue;
+    if (id == g->depth_id && (rs->depth_write || rs->stencil)) return true;
+    for (uint32_t i = 0; i < rs->target_count && i < MAX_TARGETS; i++)
+      if (id == g->target_id[i]) return true;
+    /* A volume, cube or array gathered anew since the draw began has one
+     * of its targets among its sources. */
+    for (uint32_t i = 0; i < RASTER_GPU_GATHERS; i++)
+      if (r->gpu_gathers[i].id == id && (int32_t)(r->gpu_gathers[i].gathered - g->start_tick) > 0) return true;
+  }
+  return false;
+}
+
+/* How many of the `wanted` instances the draw's record can make: more than
+ * one only when it is the draw's only record, its vertices are pulled, and
+ * nothing but the instance id differs between them. */
+static uint32_t gpu_merge_count(const Raster_State *rs, uint32_t wanted) {
+  const Gpu_Draw *g = &g_gpu_draw;
+  if (wanted < 2u) return 1;
+  Raster3d_Gpu_Stats *stats = &rs->ctx->r->gpu_stats;
+  if (!g->active || g->dead || !g->vs_mode || !g->pull || !g->index_count || g->records || g->prepared_shaded ||
+      rs->stores_only || g->ps_window_writes || gpu_samples_own_target(rs)) {
+    stats->merge_refused_other++;
+    return 1;
+  }
+  uint32_t n = wanted < GPU_DRAW_MAX_INSTANCES ? wanted : GPU_DRAW_MAX_INSTANCES;
+  /* An instanced vertex stream's element is the record's: the instances
+   * that share one. */
+  const uint32_t *regs = rs->ctx->regs;
+  for (uint32_t l = 0; l < g->vs_desc.input_count && l < WGSL_VSI_MAX; l++) {
+    const uint32_t a = regs[REG_VERTEX_ATTRIB + g->input_vector[l]], stream = a & 0x1fu;
+    const uint32_t *st = regs + REG_STREAM + 4u * stream;
+    if (((a >> 6) & 1u) || !((st[0] >> 12) & 1u) || !(st[0] & 0xfffu) || !(regs[REG_STREAM_INSTANCED + stream] & 1u)) continue;
+    const uint32_t divisor = st[3] ? st[3] : 1u, left = divisor - rs->ctx->instance % divisor;
+    if (left < n) n = left;
+  }
+  if (n < 2u) stats->merge_refused_stream++;
+  return n;
+}
+
+/* Ends the draw; how many instances (of `wanted`) its record made. */
+static uint32_t gpu_draw_end(Raster_State *rs, uint32_t wanted) {
   Gpu_Draw *g = &g_gpu_draw;
-  if (g->active && !g->dead) gpu_emit_draw(rs);
+  uint32_t made = 1;
+  if (g->active && !g->dead) {
+    g->instances = gpu_merge_count(rs, wanted);
+    gpu_emit_draw(rs);
+    if (g->instances > 1u && g->records == 1u) {
+      made = g->instances;
+      rs->ctx->r->gpu_stats.merged_draws++;
+      rs->ctx->r->gpu_stats.merged_instances += made - 1u;
+    }
+  }
   g->active = false;
+  return made;
 }
 
 /* ---- clears, presents, copies ---- */
@@ -8649,8 +8710,13 @@ static bool layer_targets(const uint32_t *regs, uint32_t layer, uint32_t *out) {
   return any;
 }
 
-void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
-                   const Raster3d_Draw *draw) {
+/* One pass over a draw: its instance draw->instance, and as many after it
+ * (of draw->instances) as one GPU record can make. Returns how many. */
+static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
+                          const Raster3d_Draw *draw) {
+  /* Stream output and the layer drawn to are each instance's own. */
+  uint32_t wanted = (regs[REG_STREAM_OUTPUT] & 1u) ? 1u : draw->instances;
+  uint32_t made = 1;
   if (g_find_repeat_cb == -2) {
     const char *v = getenv("VOLAND_FIND_REPEAT_CB");
     g_find_repeat_cb = v && (uint32_t)atoi(v) < SM_CBUF_SLOTS ? atoi(v) : -1;
@@ -8662,16 +8728,17 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
     uint32_t vs_group = 0;
     const Sm_Program *vs = draw_vertex_program(r, regs, mem, &vs_group);
     if (vs && vs->writes_layer) {
+      wanted = 1;
       const uint32_t layer = draw_layer(r, regs, bindings, mem, draw, vs, vs_group);
       if (layer) {
         static uint32_t layered[GPU_3D_REGISTER_WORDS];
-        if (!layer_targets(regs, layer, layered)) return;
+        if (!layer_targets(regs, layer, layered)) return 1;
         regs = layered;
         g_draw_layer = layer;
       }
     }
   }
-  if (!r || !r->ready || !draw->count || frame_skips(r, frame_target(regs, 0))) return;
+  if (!r || !r->ready || !draw->count || frame_skips(r, frame_target(regs, 0))) return 1;
   if (g_readback_all < 0) {
     const char *v = getenv("VOLAND_READBACK_ALL");
     g_readback_all = v ? (int64_t)strtoull(v, NULL, 0) : 0;
@@ -8679,7 +8746,7 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
   if (g_readback_all && g_readback_all_due && r->gpu) readback_all(r, mem);
   if (r->small_head != r->small_tail) small_targets_land(r, mem);
   if (r->rows_head != r->rows_tail) rows_targets_land(r, mem);
-  if (!(regs[REG_RASTER_ENABLE] & 1u) && regs[REG_RASTER_ENABLE] != 0) return;
+  if (!(regs[REG_RASTER_ENABLE] & 1u) && regs[REG_RASTER_ENABLE] != 0) return 1;
   r->stats.draws++;
   r->surface_view_count = 0; /* no worker holds last draw's views */
   r->draw_serial++;          /* textures this draw touches are not evicted during it */
@@ -8723,7 +8790,7 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
       }
     }
     r->stats.skipped_draws++;
-    return;
+    return 1;
   }
   env_setup(ctx, 0, ctx->vs, bindings, vs_group);
   env_setup(ctx, 1, ctx->ps, bindings, ps_group);
@@ -8758,7 +8825,7 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
                regs[REG_CT_WRITE], (regs[REG_ZT_SELECT] & 1u) ? "on" : "off", rs.clip.x0, rs.clip.y0, rs.clip.x1, rs.clip.y1);
     }
     r->stats.skipped_draws++;
-    return;
+    return 1;
   }
   if (rs.stores_only) r->stats.stores_only_draws++;
   /* GPU mode: a stores-only draw stores into its buffers' mirrors on the
@@ -8768,7 +8835,7 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
   if (r->gpu && !rs.stores_cpu && !gpu_draw_begin(ctx, &rs, draw->topology, draw->count)) {
     if (!rs.stores_only) {
       r->stats.skipped_draws++;
-      return;
+      return 1;
     }
     rs.stores_cpu = true;
   }
@@ -8875,7 +8942,8 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
   const uint64_t pixels_before = r->stats.pixels, triangles_before = r->stats.triangles;
   assemble_end(&rs, &cache, &as);
   flush_triangles(&rs);
-  if (r->gpu) gpu_draw_end(&rs);
+  if (r->gpu) made = gpu_draw_end(&rs, wanted);
+  r->stats.draws += made - 1u;
   if (r->trace_draws) {
     const Target *t0 = &rs.targets[0];
     log_info("[gpu] draw %llu: topo %u count %u vs %llx ps %llx | rt0 %llx fmt 0x%02x %ux%u targets %u mask %x | "
@@ -8915,6 +8983,18 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
       log_info("[gpu]   texture %08x: %ux%u fmt 0x%02x @%llx", res->handle[i], t ? t->image.width : 0u,
                t ? t->image.height : 0u, t ? t->image.header.format : 0u, (unsigned long long)(t ? t->address : 0));
     }
+  }
+  return made;
+}
+
+void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
+                   const Raster3d_Draw *draw) {
+  Raster3d_Draw pass = *draw;
+  const uint32_t instances = draw->instances ? draw->instances : 1u;
+  for (uint32_t i = 0; i < instances;) {
+    pass.instance = draw->instance + i;
+    pass.instances = instances - i;
+    i += draw_pass(r, regs, bindings, mem, &pass);
   }
 }
 

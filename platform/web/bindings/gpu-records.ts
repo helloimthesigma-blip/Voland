@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 23;
+export const GPU_STREAM_VERSION = 24;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -239,6 +239,8 @@ export const DRAW_INDEX16 = 16;
 /* Version 19: with DRAW_POOLED_INDICES, the indices are a triangle strip,
  * restarted at the index format's all-ones value (stripIndexFormat). */
 export const DRAW_STRIP = 32;
+/** Bits 16-31 of a draw's flags: the instances it makes, less one (version 24). */
+export const DRAW_INSTANCES_SHIFT = 16;
 export const CULL_NONE = 0;
 export const CULL_FRONT = 1;
 export const CULL_BACK = 2;
@@ -345,6 +347,8 @@ export interface Draw {
   readonly indexCount: number;
   /** DRAW_VERTEX_PULL, DRAW_UNCLIPPED_DEPTH, DRAW_POINTS. */
   readonly flags: number;
+  /** Version 24: the instances drawn (bits 16-31 of flags, plus one). */
+  readonly instances: number;
   /** Version 10: polygon offset (all 0: none) - constant in depth units, slope factor, clamp. */
   readonly depthBias: number;
   readonly depthBiasSlope: number;
@@ -452,7 +456,7 @@ export function parseDraw(v: DataView): Draw {
     scissor: i32s(v, at + 28, 4), varyingCount: u32(v, at + 44), flatMask: u32(v, at + 48),
     bindingCount: u32(v, at + 52), vertexCount: u32(v, at + 56),
     vsShaderId: u32(v, at + 60), vertexInputCount: u32(v, at + 64), cullMode: u32(v, at + 68), frontFace: u32(v, at + 72),
-    indexCount: u32(v, at + 76), flags: u32(v, at + 80),
+    indexCount: u32(v, at + 76), flags: u32(v, at + 80), instances: (u32(v, at + 80) >>> DRAW_INSTANCES_SHIFT) + 1,
     depthBias: v.getInt32(at + 84, true), depthBiasSlope: v.getFloat32(at + 88, true),
     depthBiasClamp: v.getFloat32(at + 92, true),
     indexBuffer: u32(v, at + 96), indexOffset: u32(v, at + 100), baseVertex: v.getInt32(at + 104, true),
@@ -485,7 +489,7 @@ export function createDrawScratch(): DrawScratch {
     shaderId: 0, targets: targetsByCount[0] ?? [], depthId: 0, depthTest: false, depthWrite: false, depthCompare: 0,
     stencil: false, stencilFront: face(), stencilBack: face(), stencilReadMask: 0, stencilWriteMask: 0, stencilRef: 0,
     blendConstant: [0, 0, 0, 0], scissor: [0, 0, 0, 0], varyingCount: 0, flatMask: 0, bindingCount: 0, vertexCount: 0,
-    vsShaderId: 0, vertexInputCount: 0, cullMode: 0, frontFace: 0, indexCount: 0, flags: 0, depthBias: 0,
+    vsShaderId: 0, vertexInputCount: 0, cullMode: 0, frontFace: 0, indexCount: 0, flags: 0, instances: 1, depthBias: 0,
     depthBiasSlope: 0, depthBiasClamp: 0, indexBuffer: 0, indexOffset: 0, baseVertex: 0,
   };
   return { draw, targetPool, targetsByCount };
@@ -545,6 +549,7 @@ export function parseDrawInto(v: DataView, scratch: DrawScratch): Draw {
   d.frontFace = u32(v, at + 72);
   d.indexCount = u32(v, at + 76);
   d.flags = u32(v, at + 80);
+  d.instances = (d.flags >>> DRAW_INSTANCES_SHIFT) + 1;
   d.depthBias = v.getInt32(at + 84, true);
   d.depthBiasSlope = v.getFloat32(at + 88, true);
   d.depthBiasClamp = v.getFloat32(at + 92, true);

@@ -44,6 +44,18 @@ test("a draw names its shaders where DRAW_SHADER_AT and DRAW_VS_SHADER_AT say", 
   assert.notEqual(d.shaderId, d.vsShaderId);
 });
 
+test("a draw's instances are the upper half of its flags, plus one", () => {
+  const v = record(1, 0);
+  const at = parseDraw(v).flags; /* find the flags word: every word is distinct */
+  const word = Array.from({ length: DRAW_BYTES / 4 }, (_, i) => i).find((i) => i !== 1 && v.getUint32(i * 4, true) === at);
+  assert.ok(word !== undefined);
+  for (const [flags, instances] of [[1, 1], [0x0003_0001, 4], [0xffff_0001, 65536]] as const) {
+    v.setUint32(word * 4, flags, true);
+    assert.equal(parseDraw(v).instances, instances);
+    assert.equal(parseDrawInto(v, createDrawScratch()).instances, instances);
+  }
+});
+
 /* The TS bindings were a version behind the C headers once (17 against
  * 18): the version and the draw flags are read from both and compared. */
 test("the stream version and draw flags match the C headers", async () => {
@@ -59,7 +71,7 @@ test("the stream version and draw flags match the C headers", async () => {
   assert.equal(records.GPU_STREAM_VERSION, define("GPU_STREAM_VERSION"));
   const flags = { DRAW_VERTEX_PULL: "GPU_DRAW_VERTEX_PULL", DRAW_UNCLIPPED_DEPTH: "GPU_DRAW_UNCLIPPED_DEPTH",
     DRAW_POINTS: "GPU_DRAW_POINTS", DRAW_POOLED_INDICES: "GPU_DRAW_POOLED_INDICES", DRAW_INDEX16: "GPU_DRAW_INDEX16",
-    DRAW_STRIP: "GPU_DRAW_STRIP" } as const;
+    DRAW_STRIP: "GPU_DRAW_STRIP", DRAW_INSTANCES_SHIFT: "GPU_DRAW_INSTANCES_SHIFT" } as const;
   const readbacks = { CONSUMER_READBACK: "GPU_CONSUMER_READBACK", CONSUMER_READBACK_LATER: "GPU_CONSUMER_READBACK_LATER",
     READBACK_PIXELS: "GPU_READBACK_PIXELS", READBACK_LATER: "GPU_READBACK_LATER", READBACK_SEQUENCE: "GPU_READBACK_SEQUENCE",
     DEVICE_NORM16: "GPU_DEVICE_NORM16" } as const;

@@ -1283,6 +1283,11 @@ static void report_stream(Emulator* emulator) {
   const Raster3d_Gpu_Stats *now = &emulator->renderer.gpu_stats;
   const Raster3d_Gpu_Stats *was = &emulator->stream_stats_reported;
   const double mib = EMULATOR_BYTES_PER_MIB;
+  log_info("[gpu] stream instances: %llu records made %llu more instances; one instance a record for a vertex stream %llu, otherwise %llu",
+           (unsigned long long)(now->merged_draws - was->merged_draws),
+           (unsigned long long)(now->merged_instances - was->merged_instances),
+           (unsigned long long)(now->merge_refused_stream - was->merge_refused_stream),
+           (unsigned long long)(now->merge_refused_other - was->merge_refused_other));
   log_info("[gpu] stream detail (MiB): textures %llu uploads %.1f (hashed new %llu unsampled %llu changed %llu "
            "periodic %llu forced %llu stripes %llu), surfaces %.1f; draw data %.1f pulled %.1f vertices %.1f indices %.1f (pooled %.1f); "
            "pool %.1f written %.1f reused; surfaces created %llu, draws %llu, vertices on the CPU: topology %llu bindless %llu globals %llu "

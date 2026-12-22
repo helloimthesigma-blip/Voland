@@ -281,6 +281,7 @@ static void build_programs(void) {
 #define REG_VIEWPORT_CLIP_TEST 0x300u  /* VIEWPORT_CLIP horizontal, then vertical */
 static uint32_t g_regs[GPU_3D_REGISTER_WORDS];
 #define REG_BASE_INSTANCE_TEST 0x50eu /* raster3d.c REG_BASE_INSTANCE */
+#define REG_STREAM_INSTANCED_TEST 0x620u /* raster3d.c REG_STREAM_INSTANCED */
 static uint32_t g_vs_offset = VS_OFFSET; /* base_state's vertex program */
 static uint64_t g_vertices = VERTICES;   /* base_state's vertex stream */
 static uint32_t g_vertex_stride = 32u;   /* ... its stride (vertex() writes the first 32 bytes) */
@@ -4031,6 +4032,264 @@ static void draw_instance(Raster3d *r, uint32_t instance) {
   raster3d_draw(r, g_regs, &g_bindings, &k_mem, &d);
 }
 
+/* Instanced draws, one draw method per instance (gpu_channel.c run_draw):
+ * consecutive instances with nothing in between are one GPU record that
+ * makes them all; anything in between, or anything the instances do not
+ * share, keeps them apart. */
+#define VS_INSTANCE_OFFSET 0x263000u /* generic 0 = the instance id */
+#define REG_BEGIN_TEST 0x586u
+#define REG_END_TEST 0x585u
+#define REG_ARRAY_START_TEST 0x35du
+#define REG_ARRAY_COUNT_TEST 0x35eu
+#define REG_BLEND_CONST_TEST 0x4c7u
+#define BEGIN_FIRST 4u                       /* triangles, instance 0 */
+#define BEGIN_SUBSEQUENT (4u | (1u << 26))   /* the next instance */
+#define CB_LOAD_TEST 0x8e4u
+#define INSTANCES 5u
+#define REG_COMPACT_FIRST_TEST 0x485u
+#define REG_COMPACT_NEXT_TEST 0x486u
+#define REG_DRAW_INDEXED_TEST 0x5f8u
+static Gpu_Channel g_instance_channel;
+static uint32_t g_instance_mode; /* the render condition, on SSBO (0: always) */
+static uint32_t g_instance_words[256], g_instance_count;
+
+static void method3d(uint32_t method, uint32_t data) {
+  g_instance_words[g_instance_count++] = (1u << 29) | (1u << 16) | method; /* one word, subchannel 0 */
+  g_instance_words[g_instance_count++] = data;
+}
+
+static void draw_methods(uint32_t instance, uint32_t vertices) {
+  method3d(REG_BEGIN_TEST, instance ? BEGIN_SUBSEQUENT : BEGIN_FIRST);
+  method3d(REG_ARRAY_COUNT_TEST, vertices);
+  method3d(REG_END_TEST, 0);
+}
+
+/* Runs the collected methods as one submission on a channel with the
+ * test's registers; the records it made. */
+static Seen_Draw submit_methods(Raster3d *r, Gpu_Stream *stream) {
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  stream->wait_user = &seen;
+  gpu_channel_init(&g_instance_channel);
+  const uint32_t enable = g_instance_channel.engine3d[0x556];
+  memcpy(g_instance_channel.engine3d, g_regs, sizeof(g_instance_channel.engine3d));
+  g_instance_channel.engine3d[0x554] = (uint32_t)(SSBO >> 32);
+  g_instance_channel.engine3d[0x555] = (uint32_t)SSBO;
+  g_instance_channel.engine3d[0x556] = g_instance_mode ? g_instance_mode : enable;
+  g_instance_channel.engine3d[REG_ARRAY_START_TEST] = 0;
+  g_instance_channel.bindings = g_bindings;
+  g_instance_channel.subchannel_class[0] = GPU_CLASS_3D;
+  g_instance_channel.subchannel_class[1] = GPU_CLASS_2D;
+  Gpu_Memory mem = k_mem;
+  mem.renderer = r;
+  const uint64_t entry = (uint64_t)g_instance_count << 42;
+  gpu_channel_submit_words(&g_instance_channel, &mem, &entry, 1, g_instance_words);
+  gpu_stream_publish(stream);
+  stream_drain(&seen);
+  g_instance_count = 0;
+  return seen;
+}
+
+static uint32_t record_instances(const Seen_Draw *seen) { return (seen->last.flags >> GPU_DRAW_INSTANCES_SHIFT) + 1u; }
+static uint32_t record_instance_id(void) {
+  uint32_t id;
+  memcpy(&id, g_seen_data + 4u * WGSL_DRAW_VS_INSTANCE, sizeof(id));
+  return id;
+}
+
+static void test_instances_merged(Raster3d *r) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  uint8_t sph[SM_SPH_BYTES];
+  memset(sph, 0, sizeof(sph));
+  const uint32_t sph0 = (1u << 10) | (3u << 5) | 1u;
+  memcpy(sph, &sph0, 4);
+  sph[0x18] = 0x0f; /* inputs: generic 0 */
+  sph[0x35] = 0xf0; /* outputs: position */
+  sph[0x36] = 0x0f; /* outputs: generic 0 */
+  const uint64_t code[] = {ALD(0, 0x80, 4), AST(0, 0x70, 4), ALD(8, 0x2f8, 1), AST(8, 0x80, 1), EXIT()};
+  write_program(VS_INSTANCE_OFFSET, sph, code, 5);
+  raster3d_set_gpu(r, &stream);
+  r->cpu_vertices = false;
+  r->no_vertex_pull = false;
+  g_vs_offset = VS_INSTANCE_OFFSET;
+  base_state(RT, false, PS_OFFSET);
+  g_vs_offset = VS_OFFSET;
+  vertex(0, -1.0f, -1.0f, 1, 0, 0, 1);
+  vertex(1, 1.0f, -1.0f, 1, 0, 0, 1);
+  vertex(2, -1.0f, 1.0f, 1, 0, 0, 1);
+  /* One record for them all, from the first instance's id. */
+  const uint64_t merged_before = r->gpu_stats.merged_instances;
+  for (uint32_t i = 0; i < INSTANCES; i++) draw_methods(i, 3);
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == 1u && record_instances(&seen) == INSTANCES && (seen.last.flags & GPU_DRAW_VERTEX_PULL) &&
+            record_instance_id() == 0u,
+        "%u instances in one record (%u records, %u instances, id %u)", INSTANCES, seen.count, record_instances(&seen),
+        record_instance_id());
+  CHECK(g_instance_channel.draws == INSTANCES && r->gpu_stats.merged_instances - merged_before == INSTANCES - 1u,
+        "each draw method counted (%llu)", (unsigned long long)g_instance_channel.draws);
+  /* The base instance is part of the id; one instance is as before. */
+  g_regs[REG_BASE_INSTANCE_TEST] = 7u;
+  draw_methods(0, 3);
+  seen = submit_methods(r, &stream);
+  g_regs[REG_BASE_INSTANCE_TEST] = 0u;
+  CHECK(seen.count == 1u && !(seen.last.flags >> GPU_DRAW_INSTANCES_SHIFT) && record_instance_id() == 7u,
+        "one instance: flags 0x%x, id %u", seen.last.flags, record_instance_id());
+  /* Another vertex count, an instance that starts over, a state change, a
+   * constant buffer load and a host method each end the run. */
+  for (uint32_t c = 0; c < 5u; c++) {
+    draw_methods(0, 3);
+    draw_methods(1, 3);
+    if (c == 2u) method3d(REG_BLEND_CONST_TEST, ONE_F32);
+    if (c == 3u) method3d(CB_LOAD_TEST, 0);
+    if (c == 4u) method3d(0x20u, 0); /* a host method */
+    draw_methods(c == 1u ? 0u : 1u, c == 0u ? 6u : 3u);
+    seen = submit_methods(r, &stream);
+    CHECK(seen.count == 2u && record_instances(&seen) == 1u && record_instance_id() == (c == 1u ? 0u : 2u),
+          "case %u: the run ends (%u records, the last %u instances from %u)", c, seen.count, record_instances(&seen),
+          record_instance_id());
+  }
+  /* A state change after a draw: the draw is issued with the state before. */
+  draw_methods(0, 3);
+  draw_methods(1, 3);
+  method3d(REG_BLEND_CONST_TEST, ONE_F32);
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == 1u && record_instances(&seen) == 2u && seen.last.blend_constant[0] == 0u,
+        "issued before the later state (blend constant %x)", seen.last.blend_constant[0]);
+  /* An instanced vertex stream: a record holds one element of it. */
+  g_regs[REG_STREAM_INSTANCED_TEST] = 1u;
+  g_regs[0x703] = 2u; /* a new element every 2 instances */
+  for (uint32_t i = 0; i < INSTANCES; i++) draw_methods(i, 3);
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == 3u && record_instances(&seen) == 1u && record_instance_id() == INSTANCES - 1u,
+        "divisor 2: %u records, the last of %u from %u", seen.count, record_instances(&seen), record_instance_id());
+  g_regs[0x703] = 1u;
+  for (uint32_t i = 0; i < INSTANCES; i++) draw_methods(i, 3);
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == INSTANCES && record_instances(&seen) == 1u, "divisor 1: a record each (%u)", seen.count);
+  g_regs[REG_STREAM_INSTANCED_TEST] = 0u;
+  g_regs[0x703] = 0u;
+  /* Vertices shaded on the CPU carry one instance's id: a record each. */
+  r->cpu_vertices = true;
+  for (uint32_t i = 0; i < INSTANCES; i++) draw_methods(i, 3);
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == INSTANCES && record_instances(&seen) == 1u, "CPU vertices: a record each (%u)", seen.count);
+  r->cpu_vertices = false;
+  /* So do vertices fetched on the CPU for the GPU's vertex stage. */
+  r->no_vertex_pull = true;
+  for (uint32_t i = 0; i < INSTANCES; i++) draw_methods(i, 3);
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == INSTANCES && seen.last.vs_shader_id && record_instances(&seen) == 1u,
+        "fetched vertices: a record each (%u, vertex stage %x)", seen.count, seen.last.vs_shader_id);
+  r->no_vertex_pull = false;
+  /* The compact methods name topology, first vertex and count in one word:
+   * the run goes on only while they stay. */
+  const uint32_t compact = (3u << 16) | (4u << 28); /* 3 vertices from 0, triangles */
+  method3d(REG_COMPACT_FIRST_TEST, compact);
+  method3d(REG_COMPACT_NEXT_TEST, compact);
+  method3d(REG_COMPACT_NEXT_TEST, compact);
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == 1u && record_instances(&seen) == 3u, "compact draws: one record (%u)", seen.count);
+  for (uint32_t c = 0; c < 2u; c++) {
+    method3d(REG_COMPACT_FIRST_TEST, compact);
+    method3d(REG_COMPACT_NEXT_TEST, c ? (3u << 16) | (5u << 28) : compact | 1u); /* a strip; from vertex 1 */
+    seen = submit_methods(r, &stream);
+    CHECK(seen.count == 2u && record_instances(&seen) == 1u, "compact draws that differ (%u): %u records", c, seen.count);
+  }
+  /* A method of another engine between two instances. */
+  draw_methods(0, 3);
+  g_instance_words[g_instance_count++] = (1u << 29) | (1u << 16) | (1u << 13) | 0x100u; /* subchannel 1 */
+  g_instance_words[g_instance_count++] = 0;
+  draw_methods(1, 3);
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == 2u && record_instances(&seen) == 1u, "another engine's method ends the run (%u)", seen.count);
+  /* A condition is read for each draw. */
+  g_instance_mode = 3u; /* render if equal: the two payloads are */
+  for (uint32_t i = 0; i < 8u; i++) put32(SSBO + 4u * i, 0);
+  for (uint32_t i = 0; i < INSTANCES; i++) draw_methods(i, 3);
+  seen = submit_methods(r, &stream);
+  g_instance_mode = 0;
+  CHECK(seen.count == INSTANCES && record_instances(&seen) == 1u, "under a condition: a record each (%u)", seen.count);
+  /* Indexed. */
+  for (uint32_t i = 0; i < 3u; i++) put32(INDICES + 4u * i, i);
+  g_regs[REG_INDEX_BUFFER_TEST] = (uint32_t)(INDICES >> 32);
+  g_regs[REG_INDEX_BUFFER_TEST + 1u] = (uint32_t)INDICES;
+  g_regs[REG_INDEX_BUFFER_TEST + 4u] = 2u; /* 32-bit */
+  for (uint32_t i = 0; i < INSTANCES; i++) {
+    method3d(REG_BEGIN_TEST, i ? BEGIN_SUBSEQUENT : BEGIN_FIRST);
+    method3d(REG_DRAW_INDEXED_TEST, 3u);
+    method3d(REG_END_TEST, 0);
+  }
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == 1u && record_instances(&seen) == INSTANCES && seen.last.index_count == 3u,
+        "indexed: one record (%u records, %u instances)", seen.count, record_instances(&seen));
+  /* Stream output happens for every instance (each pass writes it). */
+  {
+    const uint8_t colour_x[] = {0x20};
+    so_buffer(0, SO_BUF0, 0x100u, 0, 1, 4, colour_x);
+    g_regs[REG_SO_ENABLE] = 1u;
+    draw_methods(0, 3);
+    draw_methods(1, 3);
+    seen = submit_methods(r, &stream);
+    CHECK(seen.count == 2u && record_instances(&seen) == 1u && so_word(SO_BUF0) == 1u,
+          "stream output: a pass each (%u records, instance %u wrote last)", seen.count, so_word(SO_BUF0));
+    g_regs[REG_SO_ENABLE] = 0u;
+    g_regs[REG_SO_BUFFER] = 0u;
+  }
+  /* A texture alone does not stop the run; the draw's own target does. */
+  for (uint32_t own = 0; own < 2u; own++) {
+    g_vs_offset = VS_INSTANCE_OFFSET;
+    base_state(RT, false, PS_TEX_OFFSET);
+    g_vs_offset = VS_OFFSET;
+    texture_state();
+    if (own) {
+      uint32_t tic[8];
+      memcpy(tic, g_gpu + (TIC_POOL - GPU_BASE), sizeof(tic));
+      tic[1] = (uint32_t)RT;
+      tic[2] = (uint32_t)(RT >> 32) | (2u << 21); /* pitch */
+      tic[3] = (RT_SIZE * 4u) >> 5;
+      tic[4] = (RT_SIZE - 1u) | (1u << 23);
+      tic[5] = (RT_SIZE - 1u) | (1u << 31);
+      memcpy(g_gpu + (TIC_POOL - GPU_BASE), tic, sizeof(tic));
+    }
+    raster3d_begin_submission(r);
+    for (uint32_t i = 0; i < INSTANCES; i++) draw_methods(i, 3);
+    seen = submit_methods(r, &stream);
+    CHECK(seen.count == (own ? INSTANCES : 1u) && record_instances(&seen) == (own ? 1u : INSTANCES),
+          "%s: %u records", own ? "sampling its own target" : "textured", seen.count);
+  }
+  /* A pixel program that stores to guest memory. */
+  put32(CBUF + SSBO_DESC, (uint32_t)SSBO);
+  put32(CBUF + SSBO_DESC + 4u, (uint32_t)(SSBO >> 32));
+  put32(CBUF + SSBO_DESC + 8u, 16u);
+  g_vs_offset = VS_INSTANCE_OFFSET;
+  base_state(RT, false, PS_LDG_STG_OFFSET);
+  g_vs_offset = VS_OFFSET;
+  texture_state(); /* binds c[0] */
+  raster3d_begin_submission(r);
+  for (uint32_t i = 0; i < INSTANCES; i++) draw_methods(i, 3);
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == INSTANCES && record_instances(&seen) == 1u, "a storing pixel program: a record each (%u)", seen.count);
+  /* A program that writes the layer: each instance into its own target. */
+  g_vs_offset = VS_LAYER_OFFSET;
+  base_state(RT, false, PS_OFFSET);
+  g_vs_offset = VS_OFFSET;
+  g_regs[REG_RT_LAYERS_TEST] = 2u;
+  g_regs[REG_RT_ARRAY_PITCH_TEST] = RT_LAYER_BYTES / 4u;
+  raster3d_begin_submission(r);
+  draw_methods(0, 3);
+  seen = submit_methods(r, &stream);
+  const uint32_t layer0 = seen.last.targets[0].id;
+  draw_methods(0, 3);
+  draw_methods(1, 3);
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == 2u && record_instances(&seen) == 1u && seen.last.targets[0].id != layer0,
+        "layers: a record and a target each (%u records, target %x after %x)", seen.count, seen.last.targets[0].id, layer0);
+  raster3d_set_gpu(r, NULL);
+}
+
 static void test_layered(Raster3d *r) {
   uint8_t sph[SM_SPH_BYTES];
   memset(sph, 0, sizeof(sph));
@@ -4065,6 +4324,19 @@ static void test_layered(Raster3d *r) {
   raster3d_flush(r, &k_mem);
   CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 255, 0, 255), "layer 0: instance 0's triangle");
   CHECK(rgba_is(pixel(RT + RT_LAYER_BYTES, false, 10, 10), 255, 0, 0, 255), "layer 1: untouched by instance 0");
+  /* Both as one draw of two instances: each still picks its own layer. */
+  clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+  raster3d_clear(r, g_regs, &k_mem, 0x3cu | (1u << CLEAR_LAYER_SHIFT_TEST));
+  Raster3d_Draw both;
+  memset(&both, 0, sizeof(both));
+  both.kind = RASTER_DRAW_ARRAYS;
+  both.topology = 4;
+  both.count = 3;
+  both.instances = 2;
+  raster3d_draw(r, g_regs, &g_bindings, &k_mem, &both);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 255, 0, 255) && rgba_is(pixel(RT + RT_LAYER_BYTES, false, 10, 10), 0, 255, 0, 255),
+        "two instances in one draw: a layer each");
   /* The pixel program reads the layer it is drawn into (gl_Layer). */
   uint8_t ps_sph[SM_SPH_BYTES];
   memset(ps_sph, 0, sizeof(ps_sph));
@@ -4150,6 +4422,7 @@ int main(void) {
   test_stream_out(&r);
   test_stream_out_shared(&r);
   test_layered(&r);
+  test_instances_merged(&r);
   test_gpu_aliased_targets(&r);
   test_gpu_packed_upload(&r);
   test_gpu_compressed_upload(&r);

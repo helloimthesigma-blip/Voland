@@ -975,6 +975,24 @@ static void structural(void) {
   /* Its position is invariant: a depth pre-pass and the colour pass testing
    * against it compute the same depth in different programs. */
   CHECK(strstr(g_text, "@invariant @builtin(position) pos: vec4<f32>") != NULL);
+  /* A pulled record may make several instances: a program that reads the
+   * instance id adds WebGPU's instance_index to the record's. Any other
+   * keeps its text, and so does the form with fetched vertices. */
+  for (uint32_t c = 0; c < 6u; c++) {
+    const bool pulled = (c & 1u) != 0, reads = c >= 2u, indexed = c >= 4u; /* indexed: a[R1 + ...] */
+    Builder ib;
+    begin(&ib);
+    memcpy(ib.bytes, &sph0, 4);
+    const uint64_t word = reads ? 0x2f8u : 0x2fcu; /* a[instance id] or a[vertex id] */
+    emit(&ib, op_top(0xefd8) | GUARD | rd(0) | ((indexed ? 1ull : 0xffull) << 8) | (word << 20) | (0xffull << 39)); /* ALD R0 */
+    emit(&ib, EXIT());
+    sm_program_decode(ib.bytes, SM_SPH_BYTES + 8u * ib.words, 0, &g_prog);
+    wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+    desc.vertex_pull = pulled;
+    r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+    const bool counted = strstr(g_text, "@builtin(instance_index)") != NULL && strstr(g_text, "+ vin.ii") != NULL;
+    CHECK(r.ok && strstr(g_text, reads ? "= iid;" : "= vid;") != NULL && counted == (pulled && reads));
+  }
   /* A vertex program reading its lane id (S2R SR_LANEID: TOTK's outdoor
    * vertex programs) sees lane 0 of a one-lane warp - `ql` is declared. */
   begin(&b);

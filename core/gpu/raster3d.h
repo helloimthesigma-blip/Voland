@@ -320,6 +320,11 @@ typedef struct Raster3d_Gpu_Stats {
   /* Compute dispatches sent to the GPU (stream version 6), and pulled
    * streams read from GPU-written mirror pages. */
   uint64_t gpu_dispatches, resident_streams;
+  /* Instanced draws sent as one record: records, and the instances past
+   * each one's first; records of one instance while more followed, for an
+   * instanced vertex stream or for anything else gpu_merge_count refuses
+   * (stream output and layers are not counted). */
+  uint64_t merged_draws, merged_instances, merge_refused_stream, merge_refused_other;
   /* Draws whose vertices were shaded on the CPU, by reason: points or
    * lines, bindless textures in the vertex program, unplannable global
    * buffers, constants large for the vertex count, the data window. */
@@ -518,6 +523,7 @@ typedef struct Raster3d_Draw {
   uint32_t count;
   uint32_t index_size;       /* bytes: 1, 2, 4 */
   uint32_t instance;
+  uint32_t instances;        /* consecutive instances from `instance`, one draw each; 0 and 1: one */
   const uint32_t *inline_indices;
 } Raster3d_Draw;
 

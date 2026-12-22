@@ -2945,13 +2945,13 @@ export class GpuExecutor {
     if (pooledIndices) {
       pass.setIndexBuffer(pooledIndices, (d.flags & DRAW_INDEX16) !== 0 ? "uint16" : "uint32", d.indexOffset);
       st.indexBuffer = null; /* bound at an offset: the next draw binds its own */
-      pass.drawIndexed(d.indexCount, 1, 0, d.baseVertex);
+      pass.drawIndexed(d.indexCount, d.instances, 0, d.baseVertex);
     } else if (indices) {
       if (st.indexBuffer !== this.vertexBuffer) {
         pass.setIndexBuffer(this.vertexBuffer, "uint32");
         st.indexBuffer = this.vertexBuffer;
       }
-      pass.drawIndexed(d.indexCount, 1, indexOffset / 4, firstVertex);
+      pass.drawIndexed(d.indexCount, d.instances, indexOffset / 4, firstVertex);
     } else {
       pass.draw(d.vertexCount, 1, firstVertex);
     }

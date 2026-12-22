@@ -298,6 +298,11 @@ _Static_assert(sizeof(Gpu_Rec_Draw) % 8u == 0u, "a draw's tail data starts align
 #define GPU_DRAW_POINTS 4u
 /* Version 16: the indices are read from a buffer (index_buffer). */
 #define GPU_DRAW_POOLED_INDICES 8u
+/* Version 24: bits 16-31 of flags hold the instances the draw makes, less
+ * one; more than one only with GPU_DRAW_VERTEX_PULL. The vertex stage adds
+ * WebGPU's instance_index (from 0) to the instance id in its constants. */
+#define GPU_DRAW_INSTANCES_SHIFT 16u
+#define GPU_DRAW_MAX_INSTANCES 65536u
 #define GPU_DRAW_INDEX16 16u
 /* Version 19: with GPU_DRAW_POOLED_INDICES, the indices are a triangle
  * strip (WebGPU's triangle-strip), restarted at the index format's

@@ -1,4 +1,4 @@
-# GPU command stream (version 23)
+# GPU command stream (version 24)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -384,6 +384,36 @@ draw's DATA carries the constants only up to its last bound texture
 Whatever follows (pulled streams, compute's constant buffers) starts
 there. Tears of the Kingdom's draws had sent 1,568 bytes of constants
 each, most of them sampler state for textures no program bound.
+
+### Several instances in one draw (version 24)
+
+Bits 16-31 of a draw's `flags` (`GPU_DRAW_INSTANCES_SHIFT`) hold the
+instances it makes, less one; the consumer passes the count to WebGPU's
+draw. A record without them, as in older recordings, makes one. More than
+one comes only with `GPU_DRAW_VERTEX_PULL`: a vertex program that reads
+the instance id adds WebGPU's `instance_index`, which counts from 0, to
+`WGSL_DRAW_VS_INSTANCE`, the first instance's id.
+
+The guest issues an instanced draw one instance at a time (a macro's
+BEGIN, draw, END), so `gpu_channel.c` holds a draw back while the next
+methods only repeat it for the next instance; any other method issues it
+first, and a submission's end does too. Draws under a render condition and
+draws with inline indices are never held. The renderer then makes one
+record of the run only where nothing but the instance id differs, and
+otherwise draws one instance and carries on from the next:
+
+- the record is the draw's only one, and its vertices are pulled;
+- its textures were found without shading a vertex;
+- the draw samples none of its own colour targets, nor a depth target it
+  writes, nor a volume or array gathered from one of them;
+- its pixel program does not write guest memory;
+- the program writes no layer, and stream output is off;
+- instanced vertex streams keep their element: a stream that advances
+  every N instances gives records of up to N.
+
+Outdoors in Pokemon Scarlet this turns 5.1 million draws of a run into 0.9
+million records. `VOLAND_MERGE_INSTANCES=0` turns the holding off, for
+measurement.
 
 ### Triangle strips from the index pool (version 19)
 
