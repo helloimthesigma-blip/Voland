@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L /* clock_gettime under -std=c11 */
 /**
  * Maxwell 3D reference renderer. See raster3d.h.
  *
@@ -343,9 +344,23 @@ void raster3d_set_skip(Raster3d *r, bool skip) {
   r->skip_draws = skip;
 }
 
+/* A frame's textures are checked: the next one's watch budget is its time
+ * (RASTER_TEXTURE_WATCH_BYTES_PER_US). */
+static void end_texture_epoch(Raster3d *r) {
+  r->texture_epoch++;
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  const uint64_t us = (uint64_t)now.tv_sec * 1000000u + (uint64_t)now.tv_nsec / 1000u, length = us - r->frame_end_us;
+  r->frame_end_us = us;
+  r->frame_us = r->fixed_frame_us ? r->fixed_frame_us
+                                  : length < RASTER_TEXTURE_WATCH_US_MAX ? (uint32_t)length : RASTER_TEXTURE_WATCH_US_MAX;
+  r->watched_bytes_last = r->watched_bytes;
+  r->watched_bytes = 0;
+}
+
 uint32_t raster3d_end_frame(Raster3d *r) {
   if (r && r->ready && r->on_frame_end) r->on_frame_end(r->on_frame_end_user, r);
-  if (r && r->ready) r->texture_epoch++;
+  if (r && r->ready) end_texture_epoch(r);
   return r ? r->linear_asked : 0u;
 }
 
@@ -1791,6 +1806,26 @@ static bool periodic_room(Raster3d *r, uint64_t bytes) {
   return true;
 }
 
+/* Hashes this frame's stripes of a watched texture: whether they are what
+ * they were when it was decoded. */
+static bool watched_stripes_same(Raster3d *r, Raster3d_Texture *t, const Gpu_Memory *mem) {
+  const uint64_t budget = (uint64_t)r->frame_us * RASTER_TEXTURE_WATCH_BYTES_PER_US;
+  const uint64_t shared = r->watched_bytes_last > t->raw_bytes ? r->watched_bytes_last : t->raw_bytes;
+  uint64_t stripes = budget * RASTER_TEXTURE_STRIPES / shared;
+  if (stripes < 1u) stripes = 1u;
+  if (stripes > RASTER_TEXTURE_STRIPES) stripes = RASTER_TEXTURE_STRIPES;
+  r->watched_bytes += t->raw_bytes;
+  bool same = true;
+  for (uint64_t i = 0; i < stripes && same; i++) {
+    const uint32_t k = t->stripe_next;
+    uint64_t stripe = 0;
+    same = guest_stripe_hash(mem, t->address, t->raw_bytes, k, &stripe) && stripe == t->stripe_hash[k];
+    r->gpu_stats.hashed_stripes += t->raw_bytes / RASTER_TEXTURE_STRIPES;
+    t->stripe_next = (k + 1u) % RASTER_TEXTURE_STRIPES;
+  }
+  return same;
+}
+
 static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const Gpu_Memory *mem, bool texels) {
   Raster3d_Texture *view = surface_view(r, tic);
   if (view) return view;
@@ -1823,14 +1858,9 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
    * decides (most frames); a sample that differs, or none, falls through. */
   uint64_t sample = 0;
   const bool sampled = guest_sample_hash(mem, h.address, raw_bytes, &sample);
-  /* Watched: this frame's stripe too. */
-  bool stripe_changed = false;
-  if (usable && t->watched && sampled && t->raw_bytes == raw_bytes && t->sample_hash == sample) {
-    const uint32_t k = r->texture_epoch % RASTER_TEXTURE_STRIPES;
-    uint64_t stripe = 0;
-    stripe_changed = !guest_stripe_hash(mem, h.address, raw_bytes, k, &stripe) || stripe != t->stripe_hash[k];
-    r->gpu_stats.hashed_stripes += raw_bytes / RASTER_TEXTURE_STRIPES;
-  }
+  /* Watched: this frame's stripes too. */
+  const bool stripe_changed = usable && t->watched && sampled && t->raw_bytes == raw_bytes && t->sample_hash == sample &&
+                              !watched_stripes_same(r, t, mem);
   /* A whole hash overdue past the frame budget is taken anyway: a texture
    * drawn after the scene's (a font atlas) otherwise found the budget spent
    * every frame. */

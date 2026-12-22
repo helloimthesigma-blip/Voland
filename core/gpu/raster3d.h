@@ -89,8 +89,16 @@ struct Gpu_Stream;
  * font atlas the game writes glyphs into) is watched: each frame one of
  * RASTER_TEXTURE_STRIPES stripes is hashed too, so a change shows within
  * that many frames, not when the periodic budget comes round (Tears of the
- * Kingdom's 8 MB atlas, drawn after the scene: up to 141 frames). */
+ * Kingdom's 8 MB atlas, drawn after the scene: up to 141 frames). More of
+ * them when frames are long: RASTER_TEXTURE_WATCH_BYTES_PER_US of the last
+ * frame's time, shared by the watched textures. Sixteen frames of Pokemon
+ * Scarlet are over a second, in which a battle's messages missed the
+ * letters they used first ("ue  used ackle!"); its 4 MB atlas is now
+ * hashed whole every frame, while Super Smash Bros. Ultimate's 20 MB at 60
+ * fps still take one or two stripes. */
 #define RASTER_TEXTURE_STRIPES 16u
+#define RASTER_TEXTURE_WATCH_BYTES_PER_US 128u
+#define RASTER_TEXTURE_WATCH_US_MAX 100000u /* a longer frame was a stall */
 /* A whole hash this many frames late is taken past the periodic budget
  * (a texture drawn after the scene's found it spent every frame). */
 #define RASTER_TEXTURE_OVERDUE (4u * RASTER_TEXTURE_FULL_EVERY)
@@ -198,7 +206,8 @@ typedef struct Raster3d_Texture {
   uint32_t full_epoch;   /* epoch of its last whole-texture hash (between those, a sampled hash) */
   bool forced;           /* textures_invalidate asked for a whole hash */
   uint64_t sample_hash;  /* hash of RASTER_TEXTURE_SAMPLES spans of its guest bytes */
-  bool watched;          /* its samples once missed a change: a stripe is hashed each frame */
+  bool watched;          /* its samples once missed a change: stripes are hashed each frame */
+  uint32_t stripe_next;  /* watched: the stripe to hash next */
   uint64_t stripe_hash[RASTER_TEXTURE_STRIPES]; /* watched: each stripe's hash when it was decoded */
   uint64_t address;      /* guest bytes it was decoded from */
   uint64_t raw_bytes;
@@ -402,6 +411,10 @@ typedef struct Raster3d {
   uint32_t texture_epoch;    /* decoded textures re-validate against guest memory once per epoch (frame) */
   uint32_t periodic_epoch;   /* the epoch periodic_bytes counts in */
   uint64_t periodic_bytes;   /* whole periodic hashes this epoch (RASTER_TEXTURE_PERIODIC_BYTES) */
+  uint64_t frame_end_us;     /* host time of the last raster3d_end_frame */
+  uint32_t frame_us;         /* the last frame's length, at most RASTER_TEXTURE_WATCH_US_MAX */
+  uint32_t fixed_frame_us;   /* tests: taken for every frame's length (0: measured) */
+  uint64_t watched_bytes, watched_bytes_last; /* watched textures checked this frame, and in the last one */
   uint8_t *cbuf_data;       /* 2 stages x SM_CBUF_SLOTS x 64 KiB */
   Sm_Thread *thread;        /* one invocation's state (vertex work; band 0) */
   /* Pixel work runs in parallel over interleaved row bands (§13): one

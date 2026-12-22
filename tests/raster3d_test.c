@@ -804,6 +804,19 @@ static void test_texture_change(Raster3d *r) {
     seen = rgba_is(pixel(RT, false, 30, TEX_CHANGE_ROW2), 255, 0, 0, 255);
   }
   CHECK(seen, "texture change: watched, a second row between the samples shows within %u frames", RASTER_TEXTURE_STRIPES);
+  /* Frames long enough to hash all of it: every such change shows in the
+   * very next one (the letters a message uses for the first time). */
+  r->fixed_frame_us = RASTER_TEXTURE_WATCH_US_MAX;
+  raster3d_end_frame(r);
+  draw_textured_quad(r);
+  for (uint32_t i = 0; i < RASTER_TEXTURE_STRIPES; i++) {
+    fill_rows(TEX_CHANGE_ROW, 1, i & 1u ? red : blue);
+    raster3d_end_frame(r);
+    draw_textured_quad(r);
+    CHECK(rgba_is(pixel(RT, false, 30, TEX_CHANGE_ROW), i & 1u ? 255 : 0, 0, i & 1u ? 0 : 255, 255),
+          "texture change: long frames, change %u shows in the next frame", i);
+  }
+  r->fixed_frame_us = 0;
   CHECK(r->stats.texture_misses == 0, "texture change: no misses");
   texture_state(); /* the 2x2 texture again for later tests */
 }
