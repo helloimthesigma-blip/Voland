@@ -134,9 +134,11 @@ static float as_f(uint32_t v) {
 static uint8_t g_cbuf[2][256];
 static uint32_t g_last_handle;
 static float g_last_coords[2];
+static Sm_Tex_Request g_last_request;
 
 static void fake_texture(void *user, const Sm_Tex_Request *req, uint32_t out[4]) {
   (void)user;
+  g_last_request = *req;
   g_last_handle = req->handle;
   g_last_coords[0] = req->coords[0];
   g_last_coords[1] = req->coords[1];
@@ -344,6 +346,85 @@ static void test_pixel_ops(void) {
   CHECK(g_thread.r[8][0] == 0xabcdu, "LDC %x", g_thread.r[8][0]);
 }
 
+/* ---- texture operands (the vector forms' register layout) ---------- */
+
+/* Fields per envytools gm107 and NAK sm50.rs: array 28, dimension 29-30
+ * (3: cube), mask 31-34. */
+#define TEX_2D (1ull << 29)
+#define TEX_CUBE (3ull << 29)
+#define TEX_ARRAY (1ull << 28)
+#define TEX_RGBA (15ull << 31)
+#define TEX_DC (1ull << 50)
+#define TEX_REGS 8u
+#define TEX_HANDLE 0x00300004u
+/* Runs `op` with R4.. = regs (floats and integers as bits), Ra = R4. */
+static const Sm_Tex_Request *texture_request(uint64_t top, uint64_t fields, uint32_t b_reg, const uint32_t regs[TEX_REGS]) {
+  Builder b;
+  begin(&b, SM_STAGE_PIXEL);
+  emit(&b, op_top(top) | GUARD | fields | rb(b_reg) | ra(4) | rd(0));
+  emit(&b, EXIT());
+  load(&b);
+  put_cb(0, 0, TEX_HANDLE);
+  sm_thread_reset(&g_thread, 1);
+  for (uint32_t i = 0; i < TEX_REGS; i++) g_thread.r[4u + i][0] = regs[i];
+  memset(&g_last_request, 0xff, sizeof(g_last_request));
+  CHECK(run() && g_prog.unknown_ops == 0, "texture op %04x runs", (unsigned)top);
+  return &g_last_request;
+}
+static bool coords_are(const Sm_Tex_Request *q, float x, float y) { return q->coords[0] == x && q->coords[1] == y; }
+
+static void test_texture_operands(void) {
+  const uint32_t x = (uint32_t)f_bits(0.25f), y = (uint32_t)f_bits(0.75f), z = (uint32_t)f_bits(0.5f);
+  /* TLD4 AOFFI (54-55 = 1): one signed byte per axis (NAK packs a gather's
+   * offset 8,8, every other one 4,4), the depth reference after it. */
+  static const struct { uint32_t packed; int32_t x, y; } offsets[] = {
+      {0x0100u, 0, 1}, {0x0101u, 1, 1}, {0xffffu, -1, -1}, {0x1fe0u, -32, 31}};
+  for (uint32_t i = 0; i < 4u; i++) {
+    const uint32_t regs[TEX_REGS] = {x, y, offsets[i].packed, z};
+    const Sm_Tex_Request *q = texture_request(0xc838, (1ull << 54) | TEX_DC | TEX_2D | TEX_RGBA, 6, regs);
+    CHECK(q->kind == SM_TEX_GATHER && coords_are(q, 0.25f, 0.75f) && q->has_offset && !q->has_texel_offsets &&
+              q->offset[0] == offsets[i].x && q->offset[1] == offsets[i].y && q->shadow && q->dref == 0.5f,
+          "TLD4 offset %04x: (%d, %d), reference %f", offsets[i].packed, q->offset[0], q->offset[1], q->dref);
+  }
+  /* PTP (2): four (x, y) byte pairs in two registers, then the reference. */
+  static const int8_t pairs[4][2] = {{1, 2}, {3, -4}, {-32, 31}, {-1, 0}};
+  const uint32_t ptp[TEX_REGS] = {5, x, y, 0xfc030201u, 0x00ff1fe0u, z};
+  const Sm_Tex_Request *q = texture_request(0xc838, (2ull << 54) | (3ull << 56) | TEX_DC | TEX_ARRAY | TEX_2D | TEX_RGBA, 7, ptp);
+  CHECK(q->has_texel_offsets && !q->has_offset && memcmp(q->texel_offset, pairs, sizeof(pairs)) == 0, "TLD4 PTP offsets");
+  CHECK(q->layer == 5.0f && coords_are(q, 0.25f, 0.75f) && q->dref == 0.5f && q->gather_component == 3u,
+        "TLD4 PTP: the reference after both offset registers (%f)", q->dref);
+  /* TXD: coordinates, then the array index (low half) and the offset's
+   * nibbles (high half) in one register - not TEX's order. */
+  const uint32_t txd[TEX_REGS] = {x, y, 0x00f20007u, z};
+  q = texture_request(0xde38, (1ull << 35) | TEX_ARRAY | TEX_2D | TEX_RGBA, 7, txd);
+  CHECK(q->kind == SM_TEX_SAMPLE && q->array && q->layer == 7.0f && coords_are(q, 0.25f, 0.75f) && q->has_offset &&
+            q->offset[0] == 2 && q->offset[1] == -1,
+        "TXD: layer %f, offset (%d, %d)", q->layer, q->offset[0], q->offset[1]);
+  q = texture_request(0xde38, TEX_CUBE | TEX_RGBA, 7, (const uint32_t[TEX_REGS]){x, y, z, z});
+  CHECK(q->cube && coords_are(q, 0.25f, 0.75f) && q->coords[2] == 0.5f && !q->has_offset && q->layer == 0.0f, "TXD cube");
+  /* TXQ: the level in Ra. */
+  q = texture_request(0xdf48, (1ull << 22) | TEX_RGBA, 0, (const uint32_t[TEX_REGS]){3});
+  CHECK(q->kind == SM_TEX_QUERY_DIMS && q->ilod == 3 && q->handle == TEX_HANDLE, "TXQ level %d", q->ilod);
+  /* Bindless forms: the handle is Rb's first register, TXD.B's and TXQ.B's Ra's. */
+  q = texture_request(0xdd38, (1ull << 55) | (1ull << 35) | TEX_2D | TEX_RGBA, 6, (const uint32_t[TEX_REGS]){10, 11, 0x123u, 2, 0xf1u});
+  CHECK(q->kind == SM_TEX_FETCH && q->handle == 0x123u && q->icoords[0] == 10 && q->icoords[1] == 11 && q->ilod == 2 &&
+            q->offset[0] == 1 && q->offset[1] == -1,
+        "TLD.B: handle %x, level %d", q->handle, q->ilod);
+  q = texture_request(0xdef8, (2ull << 36) | (2ull << 38) | TEX_DC | TEX_2D | TEX_RGBA, 6,
+                      (const uint32_t[TEX_REGS]){x, y, 0x123u, 0xfc030201u, 0x00ff1fe0u, z});
+  CHECK(q->handle == 0x123u && q->gather_component == 2u && memcmp(q->texel_offset, pairs, sizeof(pairs)) == 0 && q->dref == 0.5f,
+        "TLD4.B: handle %x, component %u", q->handle, q->gather_component);
+  q = texture_request(0xde78, TEX_ARRAY | TEX_2D | TEX_RGBA, 8, (const uint32_t[TEX_REGS]){0x123u, x, y, 7});
+  CHECK(q->handle == 0x123u && q->layer == 7.0f && coords_are(q, 0.25f, 0.75f), "TXD.B: handle %x", q->handle);
+  q = texture_request(0xdf50, (1ull << 22) | TEX_RGBA, 0, (const uint32_t[TEX_REGS]){0x123u, 3});
+  CHECK(q->handle == 0x123u && q->ilod == 3 && q->kind == SM_TEX_QUERY_DIMS, "TXQ.B: handle %x, level %d", q->handle, q->ilod);
+  CHECK(g_prog.uses_bindless_textures && sm_is_bindless_texture_op(g_prog.insns[1].op), "TXQ.B is bindless");
+  /* TMML (no derivatives here): 0, whatever the texture unit says, but the
+   * texture is named - the GPU renderer's probe binds it. */
+  q = texture_request(0xdf60, TEX_2D | (3ull << 31), 6, (const uint32_t[TEX_REGS]){x, y, 0x123u});
+  CHECK(q->kind == SM_TEX_QUERY_LOD && q->handle == 0x123u && g_thread.r[0][0] == 0u && g_thread.r[1][0] == 0u, "TMML.B reads 0");
+}
+
 static void test_kill_and_header(void) {
   Builder b;
   begin(&b, SM_STAGE_PIXEL);
@@ -466,7 +547,8 @@ static void test_indirect_branch(void) {
 
 /* SHF: the high word of (c:a) << s, the low (or .HI high) word of
  * (c:a) >> s, for the 32-bit (clamped/wrapped) and 64-bit types, as
- * 64-bit shifts compile on NVN. */
+ * 64-bit shifts compile on NVN. Types: 0 = 32-bit, 2 = U64, 3 = S64 (this
+ * table once had the last two swapped). */
 static uint64_t SHF_I(bool left, uint32_t d, uint32_t a, uint32_t s, uint32_t c, uint32_t type, bool wrap, bool high) {
   return op_top(left ? 0x36f8 : 0x38f8) | GUARD | ((uint64_t)wrap << 50) | ((uint64_t)high << 48) | rc(c) |
          ((uint64_t)type << 37) | ((uint64_t)s << 20) | ra(a) | rd(d);
@@ -485,9 +567,11 @@ static void test_funnel_shift(void) {
       {true, 36, 0, true, false, 0x80000001u, 0x00000001u, 0x00000018u},  /* .W: 36 & 31 = 4 */
       {false, 4, 3, false, false, 0x80000001u, 0x00000001u, 0x18000000u},
       {false, 4, 3, false, true, 0x80000001u, 0x00000001u, 0x00000000u},
-      {false, 4, 2, false, true, 0x00000000u, 0x80000000u, 0xf8000000u},  /* s64 .HI: arithmetic */
-      {false, 36, 2, false, false, 0x00000000u, 0x80000000u, 0xf8000000u},
-      {false, 64, 3, false, false, 0xffffffffu, 0xffffffffu, 0x00000000u},
+      {false, 4, 3, false, true, 0x00000000u, 0x80000000u, 0xf8000000u},  /* s64 .HI: arithmetic */
+      {false, 36, 3, false, false, 0x00000000u, 0x80000000u, 0xf8000000u},
+      {false, 4, 2, false, true, 0x00000000u, 0x80000000u, 0x08000000u},  /* u64 .HI: logical */
+      {false, 64, 2, false, false, 0xffffffffu, 0xffffffffu, 0x00000000u},
+      {false, 64, 3, false, false, 0xffffffffu, 0xffffffffu, 0xffffffffu},
   };
   for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
     Builder b;
@@ -678,9 +762,365 @@ static void test_global_load_sizes(void) {
   }
 }
 
+/* LDC.IS (arrays of uniform blocks): the slot is the instruction's plus
+ * Ra[31:16], the offset Ra[15:0] plus the immediate; a slot past 17 reads
+ * 0. The decoder notes every slot it may reach. */
+#define LDC_IS (2ull << 44)
+static void test_ldc_segmented(void) {
+  for (uint32_t i = 0; i < 64u; i++) {
+    put_cb(0, i * 4u, 0x1000u + i);
+    put_cb(1, i * 4u, 0x2000u + i); /* slot 2 */
+  }
+  Builder b;
+  begin(&b, SM_STAGE_VERTEX);
+  emit(&b, MOV32I(4, (2u << 16) | 8u));
+  emit(&b, LDC(0, 4, 0, 4) | LDC_IS);                 /* c[2][12] */
+  emit(&b, MOV32I(5, 16));
+  emit(&b, LDC(1, 5, 2, 0x14) | LDC_IS);              /* c[2][36] */
+  emit(&b, MOV32I(6, 18u << 16));
+  emit(&b, MOV32I(2, 0xdeadbeefu));
+  emit(&b, LDC(2, 6, 0, 0) | LDC_IS);                 /* slot 18: 0 */
+  emit(&b, LDC(3, (uint32_t)RZ, 2, 8) | LDC_IS);      /* RZ: the instruction's own slot */
+  emit(&b, EXIT());
+  load(&b);
+  CHECK(g_prog.unknown_ops == 0, "LDC.IS decodes");
+  CHECK(g_prog.cbuf_used == (1u << SM_CBUF_SLOTS) - 1u, "every slot an LDC.IS may read is noted: %05x", g_prog.cbuf_used);
+  sm_thread_reset(&g_thread, 1);
+  CHECK(run(), "LDC.IS program runs");
+  CHECK(g_thread.r[0][0] == 0x2003u, "c[0 + 2][8 + 4]: %08x", g_thread.r[0][0]);
+  CHECK(g_thread.r[1][0] == 0x2009u, "c[2 + 0][16 + 20]: %08x", g_thread.r[1][0]);
+  CHECK(g_thread.r[2][0] == 0u, "past the last slot: %08x", g_thread.r[2][0]);
+  CHECK(g_thread.r[3][0] == 0x2002u, "c[2][8]: %08x", g_thread.r[3][0]);
+  begin(&b, SM_STAGE_VERTEX); /* the plain form notes its own slot only */
+  emit(&b, LDC(0, 4, 2, 0));
+  emit(&b, EXIT());
+  load(&b);
+  CHECK(g_prog.cbuf_used == 1u << 2, "plain LDC's slots: %05x", g_prog.cbuf_used);
+}
+
+/* ATOMS: op at 52, size at 28 (u32, s32, u64, s64), signed word offset at
+ * 30. ATOMS.CAS / ATOM.CAS: Rb the compared value, Rb + 1 the new one. */
+static uint64_t ATOMS(uint32_t d, uint32_t a, uint32_t b, uint32_t op, uint32_t size, int32_t bytes) {
+  return op_top(0xec00) | GUARD | ((uint64_t)op << 52) | ((uint64_t)((uint32_t)(bytes / 4) & 0x3fffffu) << 30) |
+         ((uint64_t)size << 28) | rb(b) | ra(a) | rd(d);
+}
+static uint64_t ATOMS_CAS(uint32_t d, uint32_t a, uint32_t b, bool wide, int32_t bytes) {
+  return op_top(wide ? 0xee50 : 0xee40) | GUARD | ((uint64_t)((uint32_t)(bytes / 4) & 0x3fffffu) << 30) | rb(b) | ra(a) | rd(d);
+}
+static uint64_t ATOM_CAS(uint32_t d, uint32_t a, uint32_t b, bool wide, int32_t bytes) {
+  return op_top(wide ? 0xeef2 : 0xeef0) | GUARD | ((uint64_t)((uint32_t)bytes & 0xfffffu) << 28) | rb(b) | ra(a) | rd(d);
+}
+
+static void test_shared_atomics(void) {
+  uint8_t shared[64];
+  const struct {
+    const char *name;
+    uint32_t op, size;
+    uint64_t before, operand, after;
+  } cases[] = {
+      {"ADD.U32", 0, 0, 0xffffffffu, 2, 1},
+      {"MIN.U32", 1, 0, 0xffffffffu, 5, 5},
+      {"MIN.S32", 1, 1, 0xffffffffu, 5, 0xffffffffu},
+      {"MAX.S32", 2, 1, 0xffffffffu, 5, 5},
+      {"INC", 3, 0, 7, 7, 0},           /* old >= operand wraps to 0 */
+      {"INC below", 3, 0, 6, 7, 7},
+      {"DEC", 4, 0, 0, 7, 7},           /* 0 wraps to the operand */
+      {"DEC above", 4, 0, 9, 7, 7},
+      {"AND", 5, 0, 0xf0f0u, 0xff00u, 0xf000u},
+      {"OR", 6, 0, 0xf0f0u, 0xff00u, 0xfff0u},
+      {"XOR", 7, 0, 0xf0f0u, 0xff00u, 0x0ff0u},
+      {"EXCH", 8, 0, 1, 2, 2},
+      {"ADD.U64", 0, 2, 0xffffffffull, 1, 0x100000000ull},
+      {"MAX.S64", 2, 3, 0xffffffffffffffffull, 3, 3},
+      {"MAX.U64", 2, 2, 0xffffffffffffffffull, 3, 0xffffffffffffffffull},
+  };
+  for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    const uint32_t n = cases[i].size >= 2u ? 8u : 4u;
+    Builder b;
+    begin(&b, SM_STAGE_COMPUTE);
+    emit(&b, MOV32I(2, 24));
+    emit(&b, MOV32I(4, (uint32_t)cases[i].operand));
+    emit(&b, MOV32I(5, (uint32_t)(cases[i].operand >> 32)));
+    emit(&b, ATOMS(6, 2, 4, cases[i].op, cases[i].size, -8)); /* shared[16] */
+    emit(&b, EXIT());
+    load(&b);
+    CHECK(g_prog.unknown_ops == 0 && !g_prog.stores_memory, "ATOMS.%s decodes", cases[i].name);
+    memset(shared, 0, sizeof(shared));
+    memcpy(shared + 16, &cases[i].before, n);
+    Sm_Env env = make_env();
+    env.shared = shared;
+    env.shared_bytes = sizeof(shared);
+    sm_thread_reset(&g_thread, 1);
+    CHECK(sm_run(&g_prog, &env, &g_thread), "ATOMS.%s runs", cases[i].name);
+    uint64_t after = 0, old = g_thread.r[6][0];
+    if (n == 8u) old |= (uint64_t)g_thread.r[7][0] << 32;
+    memcpy(&after, shared + 16, n);
+    CHECK(after == cases[i].after && old == cases[i].before, "ATOMS.%s: memory %llx, old %llx", cases[i].name,
+          (unsigned long long)after, (unsigned long long)old);
+  }
+  /* Lanes in turn; past the end reads 0 and writes nothing; CAS stores
+   * only where the old value is the compared one. */
+  Builder b;
+  begin(&b, SM_STAGE_COMPUTE);
+  emit(&b, MOV32I(2, 0));
+  emit(&b, MOV32I(4, 3));
+  emit(&b, ATOMS(6, 2, 4, 0, 0, 0));
+  emit(&b, MOV32I(3, 64));
+  emit(&b, MOV32I(7, 0xdeadbeefu));
+  emit(&b, ATOMS(7, 3, 4, 0, 0, 0));
+  emit(&b, MOV32I(10, 0));
+  emit(&b, MOV32I(11, 0x55));
+  emit(&b, ATOMS_CAS(8, 2, 10, false, 8)); /* 0 -> 0x55, once */
+  emit(&b, MOV32I(12, 1));
+  emit(&b, MOV32I(13, 2));
+  emit(&b, MOV32I(14, 9));
+  emit(&b, MOV32I(15, 10));
+  emit(&b, ATOMS_CAS(16, 2, 12, true, 16)); /* 0x200000001 -> 0xa00000009 */
+  emit(&b, EXIT());
+  load(&b);
+  CHECK(g_prog.unknown_ops == 0, "ATOMS.CAS decodes");
+  memset(shared, 0, sizeof(shared));
+  const uint64_t pair = 0x200000001ull;
+  memcpy(shared + 16, &pair, sizeof(pair));
+  Sm_Env env = make_env();
+  env.shared = shared;
+  env.shared_bytes = sizeof(shared);
+  sm_thread_reset(&g_thread, 4);
+  CHECK(sm_run(&g_prog, &env, &g_thread), "ATOMS.CAS program runs");
+  uint32_t sum = 0, swapped = 0;
+  uint64_t wide = 0;
+  memcpy(&sum, shared, 4);
+  memcpy(&swapped, shared + 8, 4);
+  memcpy(&wide, shared + 16, 8);
+  CHECK(sum == 12u && swapped == 0x55u && wide == 0xa00000009ull, "shared: %u %x %llx", sum, swapped, (unsigned long long)wide);
+  for (uint32_t l = 0; l < 4u; l++) {
+    CHECK(g_thread.r[6][l] == 3u * l, "ATOMS lane %u old %u", l, g_thread.r[6][l]);
+    CHECK(g_thread.r[7][l] == 0u, "ATOMS out of range lane %u: %x", l, g_thread.r[7][l]);
+    CHECK(g_thread.r[8][l] == (l ? 0x55u : 0u), "ATOMS.CAS lane %u old %x", l, g_thread.r[8][l]);
+    CHECK(g_thread.r[16][l] == (l ? 9u : 1u) && g_thread.r[17][l] == (l ? 10u : 2u), "ATOMS.CAS.U64 lane %u old", l);
+  }
+}
+
+static void test_global_cas(void) {
+  memset(g_global, 0, sizeof(g_global));
+  const uint32_t start[4] = {7, 0, 1, 2};
+  memcpy(g_global + 8, start, sizeof(start));
+  Builder b;
+  begin(&b, SM_STAGE_COMPUTE);
+  emit(&b, MOV32I(2, 16));
+  emit(&b, MOV32I(4, 7));
+  emit(&b, MOV32I(5, 8));
+  emit(&b, ATOM_CAS(6, 2, 4, false, -8)); /* [8]: 7 -> 8 by the first lane */
+  emit(&b, MOV32I(8, 1));
+  emit(&b, MOV32I(9, 2));
+  emit(&b, MOV32I(10, 3));
+  emit(&b, MOV32I(11, 4));
+  emit(&b, ATOM_CAS(12, 2, 8, true, 0)); /* [16]: {1, 2} -> {3, 4} */
+  emit(&b, EXIT());
+  load(&b);
+  CHECK(g_prog.unknown_ops == 0 && g_prog.stores_memory, "ATOM.CAS decodes");
+  Sm_Env env = make_env();
+  env.global_read = global_read;
+  env.global_write = global_write;
+  sm_thread_reset(&g_thread, 2);
+  CHECK(sm_run(&g_prog, &env, &g_thread), "ATOM.CAS program runs");
+  uint32_t after[4];
+  memcpy(after, g_global + 8, sizeof(after));
+  CHECK(after[0] == 8u && after[1] == 0u && after[2] == 3u && after[3] == 4u, "ATOM.CAS: %u %u %u %u", after[0], after[1],
+        after[2], after[3]);
+  CHECK(g_thread.r[6][0] == 7u && g_thread.r[6][1] == 8u, "ATOM.CAS old values %u %u", g_thread.r[6][0], g_thread.r[6][1]);
+  CHECK(g_thread.r[12][0] == 1u && g_thread.r[13][0] == 2u && g_thread.r[12][1] == 3u && g_thread.r[13][1] == 4u,
+        "ATOM.CAS.U64 old values");
+}
+
+/* SUST, SULD and SUATOM against a surface that records what it is asked. */
+typedef struct Surface_Seen {
+  uint32_t calls, handle, target, coords[3], data[4], mask, raw_bytes, op, size;
+  uint64_t src, compare;
+} Surface_Seen;
+static Surface_Seen g_surface;
+static void seen_surface(uint32_t handle, uint32_t target, const uint32_t coords[3]) {
+  const uint32_t calls = g_surface.calls;
+  memset(&g_surface, 0, sizeof(g_surface));
+  g_surface.calls = calls + 1u;
+  g_surface.handle = handle;
+  g_surface.target = target;
+  memcpy(g_surface.coords, coords, sizeof(g_surface.coords));
+}
+static void fake_surface_store(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], const uint32_t data[4],
+                               uint32_t mask, uint32_t raw_bytes) {
+  (void)user;
+  seen_surface(handle, target, coords);
+  memcpy(g_surface.data, data, sizeof(g_surface.data));
+  g_surface.mask = mask;
+  g_surface.raw_bytes = raw_bytes;
+}
+static void fake_surface_load(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], uint32_t raw_bytes,
+                              uint32_t out[4]) {
+  (void)user;
+  seen_surface(handle, target, coords);
+  g_surface.raw_bytes = raw_bytes;
+  for (uint32_t c = 0; c < 4u; c++) out[c] = 0x80f0f080u + c;
+}
+static uint64_t fake_surface_atomic(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], uint32_t op,
+                                    uint32_t size, uint64_t src, uint64_t compare) {
+  (void)user;
+  seen_surface(handle, target, coords);
+  g_surface.op = op;
+  g_surface.size = size;
+  g_surface.src = src;
+  g_surface.compare = compare;
+  return 0x1122334455667788ull;
+}
+
+#define SURF_2D (3ull << 33)
+#define SURF_1D_ARRAY (2ull << 33)
+#define SURF_BUFFER (1ull << 33)
+#define SURF_RAW (1ull << 52)
+#define SURF_BYTE_X (1ull << 23)
+#define SURF_BOUND(index) ((1ull << 51) | ((uint64_t)(index) << 36))
+static uint32_t surface_run(uint64_t insn) {
+  Builder b;
+  begin(&b, SM_STAGE_COMPUTE);
+  for (uint32_t i = 0; i < 3u; i++) emit(&b, MOV32I(4 + i, 0x40u + i)); /* coordinates R4.. */
+  for (uint32_t i = 0; i < 4u; i++) emit(&b, MOV32I(8 + i, 0xa0u + i)); /* data R8.. */
+  for (uint32_t i = 0; i < 5u; i++) emit(&b, MOV32I(20 + i, 0xeeeeeeeeu)); /* result R20.. */
+  emit(&b, MOV32I(3, 0x777));                                              /* handle in a register */
+  emit(&b, insn);
+  emit(&b, EXIT());
+  load(&b);
+  Sm_Env env = make_env();
+  put_cb(0, 5u * 4u, 0x555);
+  env.surface_store = fake_surface_store;
+  env.surface_load = fake_surface_load;
+  env.surface_atomic = fake_surface_atomic;
+  memset(&g_surface, 0, sizeof(g_surface));
+  sm_thread_reset(&g_thread, 1);
+  CHECK(sm_run(&g_prog, &env, &g_thread), "surface program runs");
+  CHECK(g_prog.uses_surfaces && g_prog.unknown_ops == 0 && g_surface.calls == 1u, "surface instruction %016llx",
+        (unsigned long long)insn);
+  return g_thread.r[20][0];
+}
+
+static void test_surfaces(void) {
+  const uint64_t sust = op_top(0xeb20) | GUARD | ra(4) | rd(8), suld = op_top(0xeb00) | GUARD | ra(4) | rd(20);
+  /* SUST.P 2D, mask RA (packed data), handle in R3. */
+  (void)surface_run(sust | SURF_2D | (9ull << 20) | rc(3));
+  CHECK(g_surface.handle == 0x777u && g_surface.target == 6u && g_surface.coords[0] == 0x40u && g_surface.coords[1] == 0x41u &&
+            g_surface.coords[2] == 0u && g_surface.mask == 9u && !g_surface.raw_bytes && g_surface.data[0] == 0xa0u &&
+            g_surface.data[3] == 0xa1u,
+        "SUST.P");
+  CHECK(!g_prog.loads_surfaces && g_prog.stores_memory, "a store is no load");
+  /* SUST.D: bit 52 set (it matched no pattern before), sizes at 20. */
+  static const uint32_t bytes[7] = {1, 1, 2, 2, 4, 8, 16};
+  for (uint32_t size = 0; size < 7u; size++) {
+    (void)surface_run(sust | SURF_2D | SURF_RAW | ((uint64_t)size << 20) | SURF_BOUND(5));
+    CHECK(g_surface.handle == 0x555u && g_surface.target == 6u && g_surface.raw_bytes == bytes[size] && !g_surface.mask &&
+              g_surface.data[0] == 0xa0u && g_surface.data[1] == (size >= 5u ? 0xa1u : 0u) &&
+              g_surface.data[3] == (size == 6u ? 0xa3u : 0u),
+          "SUST.D size %u: %u bytes", size, g_surface.raw_bytes);
+  }
+  /* .BA: x in bytes; a 1D array's second coordinate is the layer. */
+  (void)surface_run(sust | SURF_BUFFER | SURF_RAW | SURF_BYTE_X | (4ull << 20) | rc(3));
+  CHECK(g_surface.target == (2u | SM_SURFACE_BYTE_X) && g_surface.coords[0] == 0x40u && g_surface.coords[1] == 0u, "SUST.D.BA");
+  (void)surface_run(sust | SURF_1D_ARRAY | (0xfull << 20) | rc(3));
+  CHECK(g_surface.target == 4u && g_surface.coords[1] == 0u && g_surface.coords[2] == 0x41u, "SUST.P 1D array");
+  /* SULD.P: the components of the mask (GA), packed. */
+  CHECK(surface_run(suld | SURF_2D | (0xaull << 20) | rc(3)) == 0x80f0f081u, "SULD.P");
+  CHECK(g_thread.r[21][0] == 0x80f0f083u && g_thread.r[22][0] == 0xeeeeeeeeu && g_prog.loads_surfaces, "SULD.P packs");
+  /* SULD.D: u8, s8, u16, s16, b32, b64, b128. */
+  static const uint32_t first[7] = {0x80u, 0xffffff80u, 0xf080u, 0xfffff080u, 0x80f0f080u, 0x80f0f080u, 0x80f0f080u};
+  for (uint32_t size = 0; size < 7u; size++) {
+    const uint32_t r = surface_run(suld | SURF_2D | SURF_RAW | ((uint64_t)size << 20) | rc(3));
+    CHECK(r == first[size] && g_surface.raw_bytes == bytes[size], "SULD.D size %u: %08x", size, r);
+    CHECK(g_thread.r[21][0] == (size >= 5u ? 0x80f0f081u : 0xeeeeeeeeu) &&
+              g_thread.r[23][0] == (size == 6u ? 0x80f0f083u : 0xeeeeeeeeu),
+          "SULD.D size %u writes only its registers", size);
+  }
+  /* SUATOM.MAX.SD32 with the handle in R3; ADD.U64 bound; CAS. */
+  CHECK(surface_run(op_top(0xea60) | GUARD | SURF_2D | (2ull << 29) | (6ull << 36) | rc(3) | rb(8) | ra(4) | rd(20)) ==
+            0x55667788u, "SUATOM's old value");
+  CHECK(g_surface.handle == 0x777u && g_surface.op == SM_ATOM_MAX && g_surface.size == SM_ATOM_SD32 && g_surface.src == 0xa0u &&
+            g_surface.target == 6u && g_surface.coords[1] == 0x41u && g_thread.r[21][0] == 0xeeeeeeeeu,
+        "SUATOM.MAX.SD32");
+  (void)surface_run(op_top(0xea00) | GUARD | SURF_2D | (2ull << 51) | (5ull << 36) | rb(8) | ra(4) | rd(20));
+  CHECK(g_surface.handle == 0x555u && g_surface.op == SM_ATOM_ADD && g_surface.size == SM_ATOM_U64 &&
+            g_surface.src == 0xa1000000a0ull && g_thread.r[21][0] == 0x11223344u,
+        "SUATOM.ADD.U64 bound");
+  (void)surface_run(op_top(0xeac0) | GUARD | SURF_2D | rc(3) | rb(8) | ra(4) | rd(20));
+  CHECK(g_surface.op == SM_ATOM_CAS && g_surface.compare == 0xa0u && g_surface.src == 0xa1u, "SUATOM.CAS");
+}
+
+/* Quad helper lanes (Sm_Thread.helpers) store nothing: STG, ATOM, RED,
+ * ATOM.CAS, SUST and SUATOM run for the covered lanes only. A helper's
+ * atomic answers 0, its compare-and-swap the compared value. Lanes 1 and 2
+ * of four are covered. */
+#define HELPER_LANES 0x9u
+#define HELPER_VALUE 3u
+#define HELPER_COMPARE 5u
+static void test_helper_lanes(void) {
+  const uint64_t value = op_top(0xeed8) | GUARD | (4ull << 48) | ra(2) | rd(4); /* STG.32 [r2] = r4 */
+  Builder b;
+  begin(&b, SM_STAGE_PIXEL);
+  emit(&b, ALD(2, SM_ATTR_GENERIC, 1)); /* r2: the lane's word */
+  emit(&b, MOV32I(4, HELPER_VALUE));
+  emit(&b, value);
+  emit(&b, MOV32I(3, 32));
+  emit(&b, op_top(0xebf8) | GUARD | ra(3) | rd(4));          /* RED.ADD.U32 [r3], r4 */
+  emit(&b, op_top(0xed00) | GUARD | rb(4) | ra(3) | rd(10)); /* ATOM.ADD.U32 r10 = [r3], r4 */
+  emit(&b, MOV32I(5, 40));
+  emit(&b, MOV32I(6, HELPER_COMPARE));
+  emit(&b, MOV32I(7, HELPER_VALUE));
+  emit(&b, ATOM_CAS(11, 5, 6, false, 0));
+  emit(&b, EXIT());
+  load(&b);
+  CHECK(g_prog.global_atomics && g_prog.stores_memory && g_prog.unknown_ops == 0, "the store program decodes");
+  memset(g_global, 0, sizeof(g_global));
+  Sm_Env env = make_env();
+  env.global_read = global_read;
+  env.global_write = global_write;
+  sm_thread_reset(&g_thread, 4);
+  g_thread.helpers = HELPER_LANES;
+  for (uint32_t l = 0; l < 4u; l++) g_thread.attr_in[SM_ATTR_GENERIC / 4u][l] = 4u * l;
+  CHECK(sm_run(&g_prog, &env, &g_thread), "the store program runs");
+  uint32_t word[11];
+  memcpy(word, g_global, sizeof(word));
+  CHECK(word[0] == 0u && word[1] == HELPER_VALUE && word[2] == HELPER_VALUE && word[3] == 0u, "STG: %u %u %u %u", word[0],
+        word[1], word[2], word[3]);
+  CHECK(word[8] == 4u * HELPER_VALUE, "RED and ATOM by two lanes: %u", word[8]);
+  CHECK(word[10] == 0u && g_thread.r[11][1] == 0u && g_thread.r[11][0] == HELPER_COMPARE && g_thread.r[11][3] == HELPER_COMPARE,
+        "ATOM.CAS: %u, helpers' answers %u %u", word[10], g_thread.r[11][0], g_thread.r[11][3]);
+  CHECK(g_thread.r[10][0] == 0u && g_thread.r[10][1] == 2u * HELPER_VALUE && g_thread.r[10][2] == 3u * HELPER_VALUE &&
+            g_thread.r[10][3] == 0u,
+        "ATOM's old values: %u %u %u %u", g_thread.r[10][0], g_thread.r[10][1], g_thread.r[10][2], g_thread.r[10][3]);
+  const uint64_t surface[4] = {op_top(0xeb20) | GUARD | ra(4) | rd(8) | SURF_2D | (0xfull << 20) | rc(3),
+                               op_top(0xeb00) | GUARD | ra(4) | rd(20) | SURF_2D | (1ull << 20) | rc(3),
+                               op_top(0xea60) | GUARD | SURF_2D | rc(3) | rb(8) | ra(4) | rd(20),
+                               op_top(0xeac0) | GUARD | SURF_2D | rc(3) | rb(8) | ra(4) | rd(20)};
+  const uint32_t calls[4] = {2u, 4u, 2u, 2u}, answer[4] = {0u, 0x80f0f080u, 0u, HELPER_COMPARE};
+  for (uint32_t i = 0; i < 4u; i++) { /* SUST, SULD (it stores nothing: every lane), SUATOM.ADD, SUATOM.CAS */
+    begin(&b, SM_STAGE_PIXEL);
+    emit(&b, MOV32I(8, HELPER_COMPARE));
+    emit(&b, surface[i]);
+    emit(&b, EXIT());
+    load(&b);
+    env = make_env();
+    env.surface_store = fake_surface_store;
+    env.surface_load = fake_surface_load;
+    env.surface_atomic = fake_surface_atomic;
+    memset(&g_surface, 0, sizeof(g_surface));
+    sm_thread_reset(&g_thread, 4);
+    g_thread.helpers = HELPER_LANES;
+    CHECK(sm_run(&g_prog, &env, &g_thread), "surface program %u runs", i);
+    CHECK(g_surface.calls == calls[i] && g_thread.r[20][0] == answer[i] && g_thread.r[20][3] == answer[i],
+          "surface program %u: %u calls, a helper's answer %x", i, g_surface.calls, g_thread.r[20][0]);
+  }
+}
+
 /* Screen-space derivatives the way nouveau builds them: SHFL.BFLY to the
- * quad neighbour, then FSWZADD with QUADOP(SUB, SUBR, SUB, SUBR) for
- * dFdx and QUADOP(SUB, SUB, SUBR, SUBR) for dFdy; SHFL.IDX broadcasts a
+ * quad neighbour, then FSWZADD (Ra = the neighbour, Rb = the lane's own
+ * value; this test once had them, and operations 1 and 2, swapped) with
+ * QUADOP(SUB, SUBR, SUB, SUBR) for dFdx and (SUB, SUB, SUBR, SUBR) for dFdy; SHFL.IDX broadcasts a
  * quad's first lane. Lanes 4q..4q+3 hold f(x, y) = 3x + 5y + 100q. */
 #define SHFL_QUAD 0x1c03u /* segment mask 0x1c, clamp 3 */
 static uint64_t SHFL_I(uint32_t d, uint32_t a, uint32_t mode, uint32_t lane) {
@@ -696,9 +1136,9 @@ static void test_derivatives(void) {
   begin(&b, SM_STAGE_PIXEL);
   emit(&b, ALD(0, SM_ATTR_GENERIC, 1));
   emit(&b, SHFL_I(1, 0, 3, 1)); /* BFLY ^1: horizontal neighbour */
-  emit(&b, FSWZADD(2, 0, 1, 0x99));
+  emit(&b, FSWZADD(2, 1, 0, 0x99));
   emit(&b, SHFL_I(3, 0, 3, 2)); /* BFLY ^2: vertical neighbour */
-  emit(&b, FSWZADD(4, 0, 3, 0xA5));
+  emit(&b, FSWZADD(4, 3, 0, 0xA5));
   emit(&b, SHFL_I(5, 0, 0, 0)); /* IDX 0 within the quad */
   emit(&b, EXIT());
   load(&b);
@@ -938,6 +1378,351 @@ static void test_ffma_fused(void) {
   }
 }
 
+/* What the renderer asks of a program's attributes: the point size and the
+ * clip distances it writes, the point coordinate it reads. */
+static void test_state_attributes(void) {
+  Builder b;
+  begin(&b, SM_STAGE_VERTEX);
+  emit(&b, AST(0, SM_ATTR_POSITION, 4));
+  emit(&b, AST(4, 0x6c, 1));
+  emit(&b, AST(4, 0x2c4, 2)); /* clip distances 1 and 2 */
+  emit(&b, EXIT());
+  load(&b);
+  CHECK(g_prog.writes_point_size && g_prog.clip_distances == 6u, "writes: point size %d, clip distances 0x%x",
+        g_prog.writes_point_size, g_prog.clip_distances);
+  begin(&b, SM_STAGE_VERTEX);
+  emit(&b, AST(0, SM_ATTR_POSITION, 4));
+  emit(&b, EXIT());
+  load(&b);
+  CHECK(!g_prog.writes_point_size && g_prog.clip_distances == 0, "a program that writes neither");
+  for (uint32_t multiplied = 0; multiplied < 2u; multiplied++) {
+    begin(&b, SM_STAGE_PIXEL);
+    emit(&b, IPA(0, 0x2e4, multiplied, multiplied ? 4u : (uint32_t)RZ));
+    emit(&b, EXIT());
+    load(&b);
+    CHECK(g_prog.reads_point_coord && g_prog.point_coord_multiplied == (multiplied != 0), "reads the point coordinate (%u)",
+          multiplied);
+  }
+  begin(&b, SM_STAGE_PIXEL);
+  emit(&b, IPA(0, SM_ATTR_GENERIC, 0, (uint32_t)RZ));
+  emit(&b, EXIT());
+  load(&b);
+  CHECK(!g_prog.reads_point_coord, "a program that does not");
+}
+
+/* ---- integer forms ------------------------------------------------ */
+
+#define FLAG_C 1u
+#define FLAG_V 2u
+#define FLAG_Z 4u
+#define FLAG_S 8u
+#define CC_BIT (1ull << 47)
+#define PRED_ANY 8u
+
+/* One instruction: R1 = a, R2 = b, R3 = c, the flags before; R0, a
+ * predicate and the flags after. Expected values are worked out from the
+ * definitions (Mesa NAK's folding code, envytools' int.rst), by hand. */
+typedef struct Alu_Case {
+  const char *name;
+  uint64_t word;
+  uint32_t a, b, c, flags;
+  uint32_t want, want_flags;
+  uint32_t pred; /* checked against want_pred unless PRED_ANY */
+  bool want_pred;
+} Alu_Case;
+
+static void run_alu_case(const Alu_Case *k) {
+  Builder b;
+  begin(&b, SM_STAGE_VERTEX);
+  emit(&b, k->word);
+  emit(&b, EXIT());
+  load(&b);
+  CHECK(g_prog.unknown_ops == 0, "%s decodes", k->name);
+  sm_thread_reset(&g_thread, SM_LANES);
+  for (uint32_t l = 0; l < SM_LANES; l++) {
+    g_thread.r[1][l] = k->a;
+    g_thread.r[2][l] = k->b;
+    g_thread.r[3][l] = k->c;
+  }
+  g_thread.cc_carry = k->flags & FLAG_C ? SM_ALL_LANES : 0u;
+  g_thread.cc_overflow = k->flags & FLAG_V ? SM_ALL_LANES : 0u;
+  g_thread.cc_zero = k->flags & FLAG_Z ? SM_ALL_LANES : 0u;
+  g_thread.cc_sign = k->flags & FLAG_S ? SM_ALL_LANES : 0u;
+  CHECK(run(), "%s runs", k->name);
+  for (uint32_t l = 0; l < SM_LANES; l += SM_LANES - 1u) {
+    const uint32_t flags = (((uint32_t)g_thread.cc_carry >> l) & 1u ? FLAG_C : 0u) |
+                           (((uint32_t)g_thread.cc_overflow >> l) & 1u ? FLAG_V : 0u) |
+                           (((uint32_t)g_thread.cc_zero >> l) & 1u ? FLAG_Z : 0u) |
+                           (((uint32_t)g_thread.cc_sign >> l) & 1u ? FLAG_S : 0u);
+    CHECK(g_thread.r[0][l] == k->want, "%s lane %u: %08x, want %08x", k->name, l, g_thread.r[0][l], k->want);
+    CHECK(flags == k->want_flags, "%s lane %u: flags %x, want %x", k->name, l, flags, k->want_flags);
+    if (k->pred != PRED_ANY)
+      CHECK((((uint32_t)g_thread.p[k->pred] >> l) & 1u) == (k->want_pred ? 1u : 0u), "%s lane %u: predicate", k->name, l);
+  }
+}
+
+static void test_alu_cases(void) {
+  const uint64_t r012 = GUARD | rb(2) | ra(1) | rd(0), r0123 = r012 | rc(3);
+  const uint64_t iadd = op_top(0x5c10) | r012, iadd32i = op_top(0x1c00) | GUARD | (10ull << 20) | ra(1) | rd(0);
+  const uint64_t iadd_na = 1ull << 49, iadd_nb = 1ull << 48, iadd_x = 1ull << 43, iadd_sat = 1ull << 50;
+  const uint64_t i32_na = 1ull << 56, i32_nb = 1ull << 55, i32_x = 1ull << 53, i32_cc = 1ull << 52, i32_sat = 1ull << 54;
+  const uint64_t iadd3 = op_top(0x5cc0) | r0123;
+  const uint64_t i3_na = 1ull << IADD3_NEG_A_BIT, i3_nb = 1ull << IADD3_NEG_B_BIT, i3_nc = 1ull << IADD3_NEG_C_BIT,
+                 i3_x = 1ull << IADD3_X_BIT, i3_rs = (uint64_t)IADD3_MODE_RIGHT_SHIFT << IADD3_MODE_BIT;
+  const uint64_t xmad = op_top(0x5b00) | r0123, xm_sa = 1ull << XMAD_SIGNED_A_BIT, xm_sb = 1ull << XMAD_SIGNED_B_BIT,
+                 xm_csfu = (uint64_t)XMAD_CSFU << 50, xm_x = 1ull << XMAD_X_BIT, xm_mrg = 1ull << 37;
+  /* LOP.AND into P2, and LOP3 (a & b & c: LUT 0x80) into P2, by test mode. */
+  const uint64_t lop = op_top(0x5c40) | r012 | (2ull << 48), lop3 = op_top(0x5be0) | r0123 | (0x80ull << 28);
+  const uint64_t lea = op_top(0x5bd0) | r012 | (4ull << 39), lea_neg = 1ull << 45, lea_x = 1ull << 46;
+  const uint64_t leahi = op_top(0x5bd8) | r0123 | (4ull << 28), hi_neg = 1ull << 37, hi_x = 1ull << 38;
+  const uint64_t pt48 = PT << 48, p1 = 1ull << 48;
+  const uint64_t f2i_half = op_top(0x5cb0) | GUARD | (3ull << 39) | (1ull << 12) | (1ull << 10) | (2ull << 8) | rb(2) | rd(0);
+  const uint64_t iscadd32i = op_top(0x1400) | GUARD | ra(1) | rd(0);
+  const uint64_t iscadd = op_top(0x5c18) | r012 | (2ull << 39) | CC_BIT; /* (a << 2) + b */
+  const uint64_t vmad = op_top(0x5f04) | r0123, va_h1 = 5ull << 36, va_h0 = 4ull << 36, vb_h0 = 4ull << 28, vb_b2 = 2ull << 28,
+                 v_sa = 1ull << 48, v_sb = 1ull << 49, shr7 = 1ull << 51, shr15 = 2ull << 51, v_sat = 1ull << 55;
+  const Alu_Case cases[] = {
+      /* IADD: a - b is a + ~b + 1, so 0 - 0 carries out (no borrow). */
+      {"IADD.CC 5-5", iadd | iadd_nb | CC_BIT, 5, 5, 0, 0, 0, FLAG_C | FLAG_Z, PRED_ANY, false},
+      {"IADD.CC 0-0", iadd | iadd_nb | CC_BIT, 0, 0, 0, 0, 0, FLAG_C | FLAG_Z, PRED_ANY, false},
+      {"IADD.CC 3-5", iadd | iadd_nb | CC_BIT, 3, 5, 0, 0, 0xfffffffeu, FLAG_S, PRED_ANY, false},
+      {"IADD.CC INT_MIN-1", iadd | iadd_nb | CC_BIT, 0x80000000u, 1, 0, 0, 0x7fffffffu, FLAG_C | FLAG_V, PRED_ANY, false},
+      {"IADD -a+b", iadd | iadd_na, 3, 10, 0, 0, 7, 0, PRED_ANY, false},
+      /* .X: the high half of a 64-bit subtraction, borrowing without the carry. */
+      {"IADD.X 7-2, carry", iadd | iadd_nb | iadd_x, 7, 2, 0, FLAG_C, 5, FLAG_C, PRED_ANY, false},
+      {"IADD.X 7-2, borrow", iadd | iadd_nb | iadd_x, 7, 2, 0, 0, 4, 0, PRED_ANY, false},
+      {"IADD.X.CC ~0+0, carry", iadd | iadd_x | CC_BIT, 0xffffffffu, 0, 0, FLAG_C, 0, FLAG_C | FLAG_Z, PRED_ANY, false},
+      {"IADD.PO", iadd | iadd_na | iadd_nb, 3, 4, 0, 0, 8, 0, PRED_ANY, false},
+      {"IADD.X.SAT, carry", iadd | iadd_x | iadd_sat, 0x7fffffffu, 0, 0, FLAG_C, 0x7fffffffu, FLAG_C, PRED_ANY, false},
+      {"IADD.SAT 0-INT_MIN", iadd | iadd_nb | iadd_sat, 0, 0x80000000u, 0, 0, 0x7fffffffu, 0, PRED_ANY, false},
+      {"IADD.SAT INT_MIN-1", iadd | iadd_nb | iadd_sat, 0x80000000u, 1, 0, 0, 0x80000000u, 0, PRED_ANY, false},
+      {"IADD32I 10-a", iadd32i | i32_na, 3, 0, 0, 0, 7, 0, PRED_ANY, false},
+      {"IADD32I.CC 10-0", iadd32i | i32_na | i32_cc, 0, 0, 0, 0, 10, FLAG_C, PRED_ANY, false},
+      {"IADD32I.X 10-a, carry", iadd32i | i32_na | i32_x, 3, 0, 0, FLAG_C, 7, FLAG_C, PRED_ANY, false},
+      {"IADD32I.X 10-a, borrow", iadd32i | i32_na | i32_x, 3, 0, 0, 0, 6, 0, PRED_ANY, false},
+      {"IADD32I.PO", iadd32i | i32_na | i32_nb, 3, 0, 0, 0, 14, 0, PRED_ANY, false},
+      {"IADD32I.X.SAT", iadd32i | i32_x | i32_sat, 0x7ffffff5u, 0, 0, FLAG_C, 0x7fffffffu, FLAG_C, PRED_ANY, false},
+      {"IADD3.CC 0+0-0", iadd3 | i3_nc | CC_BIT, 0, 0, 0, 0, 0, FLAG_C | FLAG_Z, PRED_ANY, false},
+      {"IADD3.CC 1-3+0", iadd3 | i3_nb | CC_BIT, 1, 3, 0, 0, 0xfffffffeu, FLAG_S, PRED_ANY, false},
+      {"IADD3.X 7-2+1, carry", iadd3 | i3_nb | i3_x, 7, 2, 1, FLAG_C, 6, FLAG_C, PRED_ANY, false},
+      {"IADD3.X 7-2+1, borrow", iadd3 | i3_nb | i3_x, 7, 2, 1, 0, 5, 0, PRED_ANY, false},
+      {"IADD3 -a-b+c", iadd3 | i3_na | i3_nb, 1, 2, 10, 0, 7, 0, PRED_ANY, false},
+      {"IADD3.RS", iadd3 | i3_rs, 0xffffffffu, 0xffffffffu, 1, 0, 0x20000u, 0, PRED_ANY, false}, /* bit 32 stays: 0x1ffff + 1 */
+      /* XMAD */
+      {"XMAD.S16.S16", xmad | xm_sa | xm_sb, 0xffffu, 3, 10, 0, 7, 0, PRED_ANY, false},
+      {"XMAD.S16.U16", xmad | xm_sa, 0xffffu, 0xfffeu, 0, 0, 0xffff0002u, 0, PRED_ANY, false}, /* -65534 */
+      {"XMAD.CSFU -1*-1", xmad | xm_sa | xm_sb | xm_csfu, 0xffffu, 0xffffu, 0x30000u, 0, 0x10001u, 0, PRED_ANY, false},
+      {"XMAD.CSFU -1*2", xmad | xm_sa | xm_sb | xm_csfu, 0xffffu, 2, 0x30000u, 0, 0x1fffeu, 0, PRED_ANY, false},
+      {"XMAD.CSFU -1*0", xmad | xm_sa | xm_sb | xm_csfu, 0xffffu, 0, 0x30000u, 0, 0x30000u, 0, PRED_ANY, false},
+      {"XMAD.CC", xmad | CC_BIT, 0xffffu, 0xffffu, 0x1ffffu, 0, 0, FLAG_C | FLAG_Z, PRED_ANY, false}, /* 0xfffe0001 + 0x1ffff */
+      {"XMAD.X, carry", xmad | xm_x, 2, 3, 1, FLAG_C, 8, FLAG_C, PRED_ANY, false},
+      {"XMAD.MRG.CC", xmad | xm_mrg | CC_BIT, 2, 3, 0, 0, 0x30006u, 0, PRED_ANY, false}, /* the flags of 6 */
+      /* LOP / LOP3 tests: F, T, Z, NZ */
+      {"LOP P2=F", lop, 3, 1, 0, 0, 1, 0, 2, false},
+      {"LOP P2=T", lop | (1ull << LOP_TEST_BIT), 2, 1, 0, 0, 0, 0, 2, true},
+      {"LOP P2=Z (0)", lop | (2ull << LOP_TEST_BIT), 2, 1, 0, 0, 0, 0, 2, true},
+      {"LOP P2=Z (1)", lop | (2ull << LOP_TEST_BIT), 3, 1, 0, 0, 1, 0, 2, false},
+      {"LOP P2=NZ (1)", lop | (3ull << LOP_TEST_BIT), 3, 1, 0, 0, 1, 0, 2, true},
+      {"LOP3 P2=Z", lop3 | (2ull << 48) | (2ull << LOP3_TEST_BIT), 3, 5, 2, 0, 0, 0, 2, true},
+      {"LOP3 P2=NZ", lop3 | (2ull << 48) | (3ull << LOP3_TEST_BIT), 3, 5, 1, 0, 1, 0, 2, true},
+      {"LOP3 P2=F", lop3 | (2ull << 48), 3, 5, 1, 0, 1, 0, 2, false},
+      {"LOP3 P2=T", lop3 | (2ull << 48) | (1ull << LOP3_TEST_BIT), 0, 0, 0, 0, 0, 0, 2, true},
+      {"LOP3.CC", lop3 | pt48 | CC_BIT, 0x80000001u, 0x80000000u, 0xffffffffu, FLAG_Z, 0x80000000u, FLAG_S, PRED_ANY, false},
+      /* LOP3 immediate: a | (0xff & c) as MK8 has it, and a & -16 & ~0. */
+      {"LOP3 imm", op_top(0x3cf8) | GUARD | rc(3) | (0xffull << 20) | ra(1) | rd(0), 0x100u, 0, 0x1234u, 0, 0x134u, 0, PRED_ANY, false},
+      {"LOP3 imm -16", op_top(0x3d80) | GUARD | rc(3) | (0x7fff0ull << 20) | ra(1) | rd(0), 0x123456ffu, 0, 0xffffffffu, 0,
+       0x123456f0u, 0, PRED_ANY, false},
+      /* LEA: (a << 4) + b */
+      {"LEA.CC", lea | pt48 | CC_BIT, 0x10000000u, 0, 0, FLAG_C, 0, FLAG_Z, PRED_ANY, false},
+      {"LEA.NEG P1 0", lea | p1 | lea_neg, 0, 0, 0, 0, 0, 0, 1, true}, /* ~0 + 0 + 1 carries */
+      {"LEA.NEG.CC", lea | pt48 | lea_neg | CC_BIT, 1, 0x20u, 0, 0, 0x10u, FLAG_C, PRED_ANY, false},
+      {"LEA.X, carry", lea | pt48 | lea_x, 1, 3, 0, FLAG_C, 0x14u, FLAG_C, PRED_ANY, false},
+      {"LEA.NEG.X, borrow", lea | pt48 | lea_neg | lea_x, 1, 0x20u, 0, 0, 0xfu, 0, PRED_ANY, false},
+      /* LEA.HI: the high word of (c:a) << 4, + b */
+      {"LEA.HI", leahi | pt48, 0x80000000u, 0x100u, 1, 0, 0x118u, 0, PRED_ANY, false},
+      {"LEA.HI.X, carry", leahi | pt48 | hi_x, 0x80000000u, 0x100u, 1, FLAG_C, 0x119u, FLAG_C, PRED_ANY, false},
+      {"LEA.HI.NEG P1", leahi | p1 | hi_neg, 0x80000000u, 0x100u, 1, 0, 0xe8u, 0, 1, true},
+      {"LEA.HI.CC", leahi | pt48 | CC_BIT, 0, 0xfffffff0u, 1, 0, 0, FLAG_C | FLAG_Z, PRED_ANY, false},
+      {"LEA.HI << 0", op_top(0x5bd8) | r0123 | pt48, 0xffffffffu, 1, 7, 0, 8, 0, PRED_ANY, false},
+      /* The rest */
+      {"SHR.BREV", op_top(0x5c28) | r012 | (1ull << SHR_BREV_BIT), 1, 4, 0, 0, 0x08000000u, 0, PRED_ANY, false},
+      {"SHR.S32.BREV", op_top(0x5c29) | r012 | (1ull << SHR_BREV_BIT), 1, 4, 0, 0, 0xf8000000u, 0, PRED_ANY, false},
+      {"F2I.F16.H0", f2i_half, 0, 0x40003c00u, 0, 0, 1, 0, PRED_ANY, false},
+      {"F2I.F16.H1", f2i_half | (1ull << F2I_H1_BIT), 0, 0x40003c00u, 0, 0, 2, 0, PRED_ANY, false},
+      {"I2I.CC 0", op_top(0x5ce0) | GUARD | (2ull << 10) | (2ull << 8) | CC_BIT | rb(2) | rd(0), 0, 0, 0, FLAG_C | FLAG_V | FLAG_S, 0,
+       FLAG_Z, PRED_ANY, false},
+      {"I2I.CC -1", op_top(0x5ce0) | GUARD | (2ull << 10) | (2ull << 8) | CC_BIT | rb(2) | rd(0), 0, 0xffffffffu, 0, FLAG_Z,
+       0xffffffffu, FLAG_S, PRED_ANY, false},
+      {"PSET.CC false", op_top(0x5088) | GUARD | CC_BIT | (PT << 39) | (PT << 29) | (PT << 12) | (1ull << 15) | rd(0), 0, 0, 0,
+       FLAG_C | FLAG_S, 0, FLAG_Z, PRED_ANY, false},
+      {"PSET.CC true", op_top(0x5088) | GUARD | CC_BIT | (PT << 39) | (PT << 29) | (PT << 12) | rd(0), 0, 0, 0, FLAG_Z, 0xffffffffu,
+       FLAG_S, PRED_ANY, false},
+      {"AL2P", op_top(0xefa0) | GUARD | (PT << 44) | (0x80ull << AL2P_ADDRESS_BIT) | ra(1) | rd(0), 0x10u, 0, 0, 0, 0x90u, 0, PRED_ANY,
+       false},
+      {"AL2P -16", op_top(0xefa0) | GUARD | (PT << 44) | (0x7f0ull << AL2P_ADDRESS_BIT) | ra(1) | rd(0), 0x90u, 0, 0, 0, 0x80u, 0,
+       PRED_ANY, false},
+      /* A negated zero carries out (no borrow), as IADD's; 1 does not from 0. */
+      {"ISCADD.CC -b 0", iscadd | (1ull << 48), 3, 0, 0, 0, 12, FLAG_C, PRED_ANY, false},
+      {"ISCADD.CC -b", iscadd | (1ull << 48), 0, 1, 0, 0, 0xffffffffu, FLAG_S, PRED_ANY, false},
+      {"ISCADD.CC -a 0", iscadd | (1ull << 49), 0, 5, 0, 0, 5, FLAG_C, PRED_ANY, false},
+      {"ISCADD.CC 0", iscadd, 0, 5, 0, FLAG_C, 5, 0, PRED_ANY, false},
+      {"ISCADD32I", iscadd32i | (4ull << ISCADD32I_SHIFT_BIT) | (0x100000ull << 20), 3, 0, 0, 0, 0x100030u, 0, PRED_ANY, false},
+      {"ISCADD32I.CC", iscadd32i | (1ull << ISCADD32I_CC_BIT) | (0x80000000ull << 20), 0x80000000u, 0, 0, 0, 0, FLAG_C | FLAG_V | FLAG_Z,
+       PRED_ANY, false},
+      /* VMAD: parts of a and b, + c, then the shift */
+      {"VMAD.S16H1.U16", vmad | va_h1 | vb_h0 | v_sa, 0xfffe1234u, 3, 10, 0, 4, 0, PRED_ANY, false},
+      {"VMAD.U16.U8B2", vmad | va_h0 | vb_b2, 100, 0x00070000u, 1, 0, 701, 0, PRED_ANY, false},
+      {"VMAD.SHR_7", vmad | va_h0 | vb_h0 | shr7, 128, 64, 128, 0, 65, 0, PRED_ANY, false},
+      {"VMAD.SHR_15 -1", vmad | va_h0 | vb_h0 | v_sa | v_sb | shr15, 0x8000u, 1, 0, 0, 0xffffffffu, 0, PRED_ANY, false},
+      {"VMAD.S.SAT", vmad | va_h0 | vb_h0 | v_sa | v_sb | v_sat, 0x7fffu, 0x7fffu, 0x7fffffffu, 0, 0x7fffffffu, 0, PRED_ANY, false},
+      {"VMAD.S.SAT low", vmad | va_h0 | vb_h0 | v_sa | v_sb | v_sat, 0x8000u, 0x7fffu, 0x80000000u, 0, 0x80000000u, 0, PRED_ANY, false},
+      {"VMAD.U.SAT", vmad | va_h0 | vb_h0 | v_sat, 0xffffu, 0xffffu, 0xffffffffu, 0, 0xffffffffu, 0, PRED_ANY, false},
+      {"VMAD.U wraps", vmad | va_h0 | vb_h0, 0xffffu, 0xffffu, 0xffffffffu, 0, 0xfffe0000u, 0, PRED_ANY, false},
+  };
+  for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) run_alu_case(&cases[i]);
+}
+
+/* The other forms of the rows above: LEA.HI's shift, .NEG and .X, and
+ * XMAD's .X, sit elsewhere in the constant-buffer encodings. */
+static void test_alu_cbuf_forms(void) {
+  put_cb(0, 0x10, 0x100u);
+  Builder b;
+  begin(&b, SM_STAGE_VERTEX);
+  const uint64_t leahi_c = op_top(0x1800) | GUARD | (PT << 48) | (4ull << 51) | rc(3) | cbuf(0, 0x10) | ra(1);
+  emit(&b, leahi_c | rd(4));                /* LEA.HI R4 = hi((R3:R1) << 4) + 0x100 */
+  emit(&b, leahi_c | (1ull << 57) | rd(5)); /* .X */
+  emit(&b, leahi_c | (1ull << 56) | rd(6)); /* .NEG */
+  emit(&b, op_top(0x4e00) | GUARD | (1ull << XMAD_CBUF_X_BIT) | rc(3) | cbuf(0, 0x10) | ra(3) | rd(7)); /* XMAD.X: 1 * 0x100 + 1 + C */
+  emit(&b, EXIT());
+  load(&b);
+  CHECK(g_prog.unknown_ops == 0, "constant-buffer forms decode");
+  sm_thread_reset(&g_thread, 1);
+  g_thread.r[1][0] = 0x80000000u;
+  g_thread.r[3][0] = 1u;
+  g_thread.cc_carry = SM_ALL_LANES;
+  CHECK(run(), "constant-buffer forms run");
+  CHECK(g_thread.r[4][0] == 0x118u, "LEA.HI c[]: %08x", g_thread.r[4][0]);
+  CHECK(g_thread.r[5][0] == 0x119u, "LEA.HI.X c[]: %08x", g_thread.r[5][0]);
+  CHECK(g_thread.r[6][0] == 0xe8u, "LEA.HI.NEG c[]: %08x", g_thread.r[6][0]);
+  CHECK(g_thread.r[7][0] == 0x102u, "XMAD.X c[]: %08x", g_thread.r[7][0]);
+}
+
+/* CSETP P1, P2 and CSET evaluate every condition a branch can (each was
+ * only F, LT-as-sign, EQ and NE; the rest read as true). The words are
+ * the real pair I2I.CC RZ, R2 ; CSETP.NEU.AND P2, PT, PT of NVN's
+ * compiler, then one CSETP per flag state worked out by hand. */
+#define NVN_I2I_CC 0x5ce0800000273affull
+#define NVN_CSETP_NEU 0x50a0038000070d17ull
+static uint64_t CSETP(uint32_t pd, uint32_t pd2, uint32_t cond) {
+  return op_top(0x50a0) | GUARD | (PT << 39) | ((uint64_t)cond << 8) | ((uint64_t)pd << 3) | pd2;
+}
+static void test_condition_codes(void) {
+  for (uint32_t value = 0; value < 2u; value++) {
+    Builder b;
+    begin(&b, SM_STAGE_VERTEX);
+    emit(&b, MOV32I(2, value));
+    emit(&b, NVN_I2I_CC);
+    emit(&b, NVN_CSETP_NEU);
+    emit(&b, EXIT());
+    load(&b);
+    sm_thread_reset(&g_thread, 1);
+    CHECK(run(), "I2I.CC + CSETP program runs");
+    CHECK((g_thread.p[2] & 1u) == value, "CSETP.NEU after I2I.CC of %u: %u", value, g_thread.p[2] & 1u);
+  }
+  static const struct {
+    uint32_t cond, flags;
+    bool want;
+  } cases[] = {
+      {0, FLAG_Z, false},          {1, FLAG_S, true}, /* LT = S != V */
+      {1, FLAG_S | FLAG_V, false}, {1, FLAG_V, true},
+      {3, FLAG_Z, true},           {3, 0, false},
+      {4, 0, true},                {4, FLAG_Z, false},
+      {4, FLAG_S, false},          {6, FLAG_S, false},
+      {6, FLAG_S | FLAG_V, true},  {13, FLAG_Z, false},
+      {13, 0, true},               {15, 0, true},
+      {17, FLAG_C, false},         {17, 0, true}, /* LO = no carry (a borrow) */
+      {20, FLAG_C, true},          {20, FLAG_C | FLAG_Z, false},
+      {22, FLAG_C, true},          {22, 0, false},
+  };
+  for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    Builder b;
+    begin(&b, SM_STAGE_VERTEX);
+    emit(&b, CSETP(1, 2, cases[i].cond));
+    emit(&b, op_top(0x5098) | GUARD | (PT << 39) | ((uint64_t)cases[i].cond << 8) | rd(4));                 /* CSET */
+    emit(&b, op_top(0x5098) | GUARD | (1ull << 44) | (PT << 39) | ((uint64_t)cases[i].cond << 8) | rd(5)); /* CSET.BF */
+    emit(&b, EXIT());
+    load(&b);
+    CHECK(g_prog.unknown_ops == 0, "CSETP and CSET decode");
+    sm_thread_reset(&g_thread, 1);
+    g_thread.cc_carry = cases[i].flags & FLAG_C ? 1u : 0u;
+    g_thread.cc_overflow = cases[i].flags & FLAG_V ? 1u : 0u;
+    g_thread.cc_zero = cases[i].flags & FLAG_Z ? 1u : 0u;
+    g_thread.cc_sign = cases[i].flags & FLAG_S ? 1u : 0u;
+    CHECK(run(), "CSETP program runs");
+    const uint32_t cond = cases[i].cond, flags = cases[i].flags;
+    const bool want = cases[i].want;
+    CHECK((g_thread.p[1] & 1u) == (want ? 1u : 0u), "CSETP cc %u flags %x", cond, flags);
+    CHECK((g_thread.p[2] & 1u) == (want ? 0u : 1u), "CSETP's second predicate, cc %u flags %x", cond, flags);
+    CHECK(g_thread.r[4][0] == (want ? 0xffffffffu : 0u), "CSET cc %u flags %x", cond, flags);
+    CHECK(g_thread.r[5][0] == (want ? 0x3f800000u : 0u), "CSET.BF cc %u flags %x", cond, flags);
+  }
+}
+
+/* SYNC tests the condition code: with a false one it falls through. */
+static void test_sync_condition(void) {
+  static const struct {
+    uint32_t value, want;
+  } cases[] = {{0, 1}, {1, 2}}; /* SYNC.EQ after I2I.CC of the value */
+  for (uint32_t i = 0; i < 2u; i++) {
+    Builder b;
+    begin(&b, SM_STAGE_VERTEX);
+    emit(&b, MOV32I(2, cases[i].value));
+    emit(&b, NVN_I2I_CC);
+    const uint32_t ssy = next_index(&b);
+    emit(&b, SSY(0));
+    emit(&b, MOV32I(0, 1));
+    emit(&b, op_top(0xf0f8) | GUARD | 2ull); /* SYNC.EQ */
+    emit(&b, MOV32I(0, 2));
+    emit(&b, SYNC());
+    const uint32_t join = next_index(&b);
+    emit(&b, EXIT());
+    const uint64_t target = SSY(offset_to(ssy, join));
+    memcpy(b.bytes + SM_SPH_BYTES + 8u * ssy, &target, 8);
+    load(&b);
+    sm_thread_reset(&g_thread, 1);
+    CHECK(run(), "SYNC.EQ program runs");
+    CHECK(g_thread.r[0][0] == cases[i].want, "SYNC.EQ with %u: r0 %u", cases[i].value, g_thread.r[0][0]);
+  }
+}
+
+/* Every FSWZADD operation: a + b, a - b, b - a, b. */
+static void test_fswzadd_operations(void) {
+  static const float want[4] = {8.0f, 2.0f, -2.0f, 3.0f};
+  for (uint32_t op = 0; op < 4u; op++) {
+    Builder b;
+    begin(&b, SM_STAGE_PIXEL);
+    emit(&b, MOV32I(1, (uint32_t)f_bits(5.0f)));
+    emit(&b, MOV32I(2, (uint32_t)f_bits(3.0f)));
+    emit(&b, FSWZADD(0, 1, 2, op * 0x55u));
+    emit(&b, EXIT());
+    load(&b);
+    sm_thread_reset(&g_thread, 4);
+    CHECK(run(), "FSWZADD program runs");
+    for (uint32_t l = 0; l < 4u; l++)
+      CHECK(as_f(g_thread.r[0][l]) == want[op], "FSWZADD op %u lane %u: %f", op, l, (double)as_f(g_thread.r[0][l]));
+  }
+}
+
+/* VMNMX parts B2 and B3 (3-bit selectors): max(max(a.B2, b.B3), c). */
+static void test_vmnmx_bytes(void) {
+  const uint64_t part_mask = (7ull << 36) | (7ull << 28);
+  const Sm_Vmnmx f = sm_vmnmx_fields((0x3b3405e060670805ull & ~part_mask) | (2ull << 36) | (3ull << 28));
+  CHECK(f.a_bits == 8u && f.a_shift == 16u && f.b_bits == 8u && f.b_shift == 24u, "VMNMX B2 / B3 fields");
+  CHECK(sm_vmnmx(f, 0x00450000u, 0x12ffffffu, 0) == 0x45u, "VMNMX of byte 2 and byte 3");
+  const Sm_Vmnmx h = sm_vmnmx_fields((0x3b3405e060670805ull & ~part_mask) | (5ull << 36) | (4ull << 28));
+  CHECK(h.a_bits == 16u && h.a_shift == 16u && h.b_bits == 16u && h.b_shift == 0u, "VMNMX H1 / H0 fields");
+}
+
 int main(void) {
   test_float_arith();
   test_integer_arith();
@@ -946,6 +1731,7 @@ int main(void) {
   test_attributes_and_select();
   test_pset();
   test_pixel_ops();
+  test_texture_operands();
   test_kill_and_header();
   test_extent();
   test_divergence();
@@ -957,12 +1743,24 @@ int main(void) {
   test_iscadd_carry();
   test_atomics();
   test_global_load_sizes();
+  test_ldc_segmented();
+  test_shared_atomics();
+  test_global_cas();
+  test_surfaces();
+  test_helper_lanes();
   test_derivatives();
   test_conditional_exit();
   test_fset_cc_branch();
   test_half_precision();
   test_fmz();
   test_ffma_fused();
+  test_state_attributes();
+  test_alu_cases();
+  test_alu_cbuf_forms();
+  test_condition_codes();
+  test_sync_condition();
+  test_fswzadd_operations();
+  test_vmnmx_bytes();
   if (g_failures) {
     fprintf(stderr, "maxwell_shader_test: %d failure(s)\n", g_failures);
     return 1;

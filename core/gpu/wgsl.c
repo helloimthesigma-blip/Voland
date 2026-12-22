@@ -40,6 +40,10 @@
 #define PC_FAULT 0xfffffffdu
 #define FLOW_DEPTH (SM_STACK_DEPTH * 3u)
 #define MAX_BLOCK_STEPS 1048576u
+/* A pixel program's compare-exchange loops (emit_window_updates): the
+ * rounds a word may refuse the exchange without changing, and all rounds. */
+#define ATOM_STILL_ROUNDS 64u
+#define ATOM_MAX_ROUNDS 65536u
 #define STACK_SSY 1u
 #define STACK_PBK 2u
 #define STACK_PCNT 3u
@@ -73,6 +77,8 @@ typedef struct Tr {
   uint32_t cbuf_slots;
   uint32_t textures_used;
   uint32_t textures_shadow; /* ... sampled against a depth reference somewhere */
+  /* Textures needing a helper few programs do (Tex_Extra): */
+  uint32_t textures_offset, textures_gather_offsets, textures_grad, textures_dims_level;
   bool uses_local;
   bool indirect;    /* a reachable BRX: every bundle start is a block (find_indirect_blocks) */
   bool straight;    /* no branches or flow stacks: blocks run in order, no dispatch loop */
@@ -86,6 +92,11 @@ typedef struct Tr {
   bool compute;       /* a compute program (desc->stage == SM_STAGE_COMPUTE) */
   bool uses_shared;   /* compute: LDS/STS */
   bool uses_atomics;  /* compute: ATOM/RED - the windows are atomic<u32> */
+  bool uses_cas;      /* ATOM.CAS: gcas / wcas */
+  uint32_t window_native; /* pixel ATOM/RED through WGSL's own atomics: a bit per SM_ATOM_* */
+  bool uses_window_loop;  /* ... with operations WGSL has no atomic for: watomic */
+  bool shared_atomics; /* compute: ATOMS - the shared memory is atomic<u32> (set before the body) */
+  bool uses_shared_loop; /* ... with operations WGSL has no atomic for: satomic */
   bool uses_subgroups; /* compute: SHFL/VOTE through WGSL subgroups (desc->subgroups) */
   bool lone_lanes;     /* compute: SHFL/VOTE as a warp of one lane each (elects_lanes) */
   uint32_t cbt;       /* the draw-constant word of this stage's constant-buffer table */
@@ -103,6 +114,7 @@ static void emit_ldg(Tr *t, const Sm_Insn *in, uint32_t pc);
 static void emit_gmem(Tr *t, const Sm_Insn *in);
 static void emit_atom(Tr *t, const Sm_Insn *in);
 static void emit_window_atom(Tr *t, const Sm_Insn *in);
+static void emit_atom_cas(Tr *t, const Sm_Insn *in);
 static void emit_shfl_subgroup(Tr *t, const Sm_Insn *in);
 static void emit_vote_subgroup(Tr *t, const Sm_Insn *in);
 
@@ -207,7 +219,7 @@ static void set_pred(Tr *t, uint32_t p, const char *value) {
   if (p < SM_PT) EMIT("p%u = %s; ", p, value);
 }
 
-/* FSET / ISET with .CC (bit 47) write the condition code from their
+/* FSET / ISET / PSET / I2I with .CC (bit 47) write the condition code from their
  * result `r` (in scope): zero and sign, no carry or overflow. Compilers
  * emit FSET RZ.CC purely to feed a following BRA CC test (Breath of the
  * Wild's sky scattering LUT took its ground-hit path for rays looking up
@@ -217,7 +229,24 @@ static void set_cc_from_set(Tr *t, uint64_t w) {
   if (BIT(w, SET_CC_BIT)) EMIT("ccz = r == 0u; ccs = (r >> 31u) != 0u; ccc = false; cco = false; ");
 }
 
-/* Condition-code test for control instructions (maxwell_shader.c cc_test). */
+/* LOP / LOP3: their result's (`r`) test into a predicate. */
+static const char *lop_test(uint32_t test) {
+  switch (test) {
+  case LOP_TEST_FALSE: return "false";
+  case LOP_TEST_TRUE: return "true";
+  case LOP_TEST_ZERO: return "r == 0u";
+  default: return "r != 0u";
+  }
+}
+
+/* The condition code of r = `a` + `b` + a carry in, by way of s1 = a + b
+ * and s = the sum before any saturation: carry, overflow, zero, sign. */
+static void set_cc_from_add(Tr *t, const char *a, const char *b) {
+  EMIT("ccc = s1 < %s || s < s1; cco = ((~(%s ^ %s) & (%s ^ r)) >> 31u) != 0u; ", a, a, b, a);
+  EMIT("ccz = r == 0u; ccs = (r >> 31u) != 0u; ");
+}
+
+/* Condition-code test for control instructions, CSETP and CSET (maxwell_shader.c cc_test). */
 static Ex cc_test(uint32_t cond) {
   switch (cond) {
   case 0: return ex("false");
@@ -558,6 +587,7 @@ static const char *const k_prelude[] = {
     "    case 3u: { return log2(x); } case 4u: { return 1.0 / x; } case 5u: { return inverseSqrt(x); }\n"
     "    case 8u: { return sqrt(x); } default: { return x; } }\n"
     "}\n"
+    /* Codes 1 and 2 are the other way round here than FSWZADD's (its case swaps them). */
     "fn swz_ka(s: u32) -> f32 { return select(select(1.0, 0.0, s == 3u), -1.0, s == 1u); }\n"
     "fn swz_kb(s: u32) -> f32 { return select(1.0, -1.0, s == 2u); }\n"
     "fn cb(s: u32, i: u32) -> u32 {\n"
@@ -612,7 +642,42 @@ static const char *const k_prelude[] = {
     "  if (ma == 0.0) { ma = 1.0; }\n"
     "  return vec3<f32>(0.5 * (sc / ma + 1.0), 0.5 * (tc / ma + 1.0), face);\n"
     "}\n",
+    /* maxwell_shader.c sm_vmad: x * y fits 32 bits (signed when sg); the
+     * sum with c is (rh, rl). */
+    "fn vmad_(x: u32, y: u32, c: u32, sg: bool, sh: u32, st: bool) -> u32 {\n"
+    "  let p = x * y; var rl = p + c; var rh = select(0u, 1u, rl < p);\n"
+    "  if (sg) { rh = rh + u32(i32(p) >> 31u) + u32(i32(c) >> 31u); }\n"
+    "  if (sh != 0u) { rl = (rl >> sh) | (rh << (32u - sh)); rh = select(rh >> sh, u32(i32(rh) >> sh), sg); }\n"
+    "  if (st && !sg && rh != 0u) { return 0xffffffffu; }\n"
+    "  if (st && sg && rh != u32(i32(rl) >> 31u)) { return select(0x7fffffffu, 0x80000000u, i32(rh) < 0); }\n"
+    "  return rl;\n"
+    "}\n",
 };
+
+#define SM_TEXS_CUBE 12u    /* TEXS targets that are a cube map: at the automatic level, */
+#define SM_TEXS_CUBE_LL 13u /* ... at a level */
+#define SM_TEX_DIM_CUBE 3u  /* TEX's dimension field */
+
+Wgsl_Cube_Use wgsl_cube_use(const Sm_Insn *in) {
+  const uint64_t w = in->raw;
+  switch (in->op) {
+  case SM_OP_TEXS: return BITS(w, 53, 4) == SM_TEXS_CUBE || BITS(w, 53, 4) == SM_TEXS_CUBE_LL ? WGSL_CUBE_ONE : WGSL_CUBE_NONE;
+  case SM_OP_TEX: /* no texel offset, no depth compare */
+    if (BIT(w, 54) || BIT(w, 50)) return WGSL_CUBE_NONE;
+    break;
+  case SM_OP_TEX_B:
+    if (BIT(w, 36) || BIT(w, 50)) return WGSL_CUBE_NONE;
+    break;
+  case SM_OP_TXD: case SM_OP_TXD_B:
+    if (BIT(w, 35)) return WGSL_CUBE_NONE;
+    break;
+  case SM_OP_TMML: case SM_OP_TMML_B: break;
+  case SM_OP_TXQ: case SM_OP_TXQ_B: return WGSL_CUBE_ANY;
+  default: return WGSL_CUBE_NONE;
+  }
+  if (BITS(w, 29, 2) != SM_TEX_DIM_CUBE) return WGSL_CUBE_NONE;
+  return BIT(w, 28) ? WGSL_CUBE_ARRAY : WGSL_CUBE_ONE;
+}
 
 /* Per-texture helpers (texture.c's texel_at / tex_sample / tex_gather /
  * tex_fetch); %1$u = index, %2$s = the WGSL sample type, %3$s = the texel
@@ -632,16 +697,37 @@ static const char *const k_prelude[] = {
  * 0-1%, nearest-only shader filtering 7%, all three 5%. Stubbing every
  * sample (--stub-textures) saved 45%, but by folding away the game's own
  * math on the texels, not the helpers. */
-static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool hw, bool planar, bool shadowed) {
+/* What only some programs' textures need; the text of the others stays as
+ * it is without them (the players' shader caches are keyed by it). */
+typedef struct Tex_Extra {
+  bool folded;         /* a wide buffer texture in rows (Wgsl_Program_Desc.folded_mask) */
+  bool offset;         /* sampled with a texel offset at a level that may not be 0 */
+  bool gather_offsets; /* TLD4 PTP */
+  bool grad;           /* TXD */
+  bool dims_level;     /* TXQ of a level */
+} Tex_Extra;
+
+static void emit_texture_extras(Out *o, uint32_t i, bool planar, const Tex_Extra *extra);
+
+static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool hw, bool planar, bool shadowed,
+                                 const Tex_Extra *extra) {
   const char *type = sample_type == WGSL_SAMPLE_UINT ? "u32" : (sample_type == WGSL_SAMPLE_SINT ? "i32" : "f32");
   const char *conv = sample_type == WGSL_SAMPLE_UINT ? "v" : "bitcast<vec4<u32>>(v)";
   const bool filterable = sample_type == WGSL_SAMPLE_FLOAT;
   const uint32_t pw = WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * i;
   out_add(o, "@group(0) @binding(%u) var T%u: texture_2d_array<%s>;\n", WGSL_TEXTURE_BINDING_BASE + i, i, type);
   if (hw) out_add(o, "@group(0) @binding(%u) var S%u: sampler;\n", WGSL_SAMPLER_BINDING_BASE + i, i);
+  /* A folded buffer's texel x is at (x % row, x / row). */
+  char fold[3][64] = {"vec2<i32>(wx, wy)", "vec2<i32>(x, y)", "p"};
+  static const char *const fold_x[3] = {"wx", "x", "p.x"};
+  for (uint32_t k = 0; k < 3u && extra->folded; k++)
+    snprintf(fold[k], sizeof(fold[k]), "vec2<i32>(%s & %d, %s >> %uu)", fold_x[k], (int)WGSL_BUFFER_ROW - 1, fold_x[k],
+             WGSL_BUFFER_ROW_SHIFT);
   /* The texture's own size at a level: a GOB-padded render target is
    * sampled as the smaller texture the guest describes (WGSL_TEXP_SIZE). */
-  out_add(o,
+  if (extra->folded)
+    out_add(o, "fn t%u_size(lv: u32) -> vec2<i32> { return vec2<i32>(i32(D[%uu]), 1); }\n", i, pw + WGSL_TEXP_SIZE);
+  else out_add(o,
           "fn t%u_size(lv: u32) -> vec2<i32> {\n"
           "  let s = D[%uu]; if (s == 0u) { return vec2<i32>(textureDimensions(T%u, lv)); }\n"
           "  return max(vec2<i32>(i32(s & 0xffffu) >> lv, i32(s >> 16u) >> lv), vec2<i32>(1));\n"
@@ -651,7 +737,7 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
   out_add(o,
           "fn t%u_raw(wx: i32, wy: i32, l: u32, lv: u32) -> vec4<u32> {\n"
           "  if (wx < 0 || wy < 0) { return vec4<u32>(D[%uu], D[%uu], D[%uu], D[%uu]); }\n"
-          "  let v = textureLoad(T%u, vec2<i32>(wx, wy), min(l, textureNumLayers(T%u) - 1u), lv);\n"
+          "  let v = textureLoad(T%u, %s, min(l, textureNumLayers(T%u) - 1u), lv);\n"
           "  return %s;\n"
           "}\n"
           "fn t%u_texel(x: i32, y: i32, l: u32, lv: u32) -> vec4<u32> {\n"
@@ -659,7 +745,7 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
           "  return t%u_raw(wrapi(x, dm.x, wr & 15u), wrapi(y, dm.y, (wr >> 4u) & 15u), l, lv);\n"
           "}\n",
           i, pw + WGSL_TEXP_BORDER, pw + WGSL_TEXP_BORDER + 1u, pw + WGSL_TEXP_BORDER + 2u, pw + WGSL_TEXP_BORDER + 3u, i,
-          i, conv, i, i, pw + WGSL_TEXP_WRAP, i);
+          fold[0], i, conv, i, i, pw + WGSL_TEXP_WRAP, i);
   /* Coordinates -> texel space (resolve_coords): (u, v, layer). */
   out_add(o,
           "fn t%u_coords(c: vec3<f32>, layer: f32) -> vec3<f32> {\n"
@@ -671,8 +757,16 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
           "  return vec3<f32>(scoord(s), scoord(t), l);\n"
           "}\n",
           i, pw + WGSL_TEXP_FLAGS, i, WGSL_TEXP_CUBE, WGSL_TEXP_SCALE | WGSL_TEXP_CUBE);
-  char hw_tap[256] = "";
-  if (hw)
+  char hw_tap[384] = "";
+  /* An offset counts texels of the level sampled (the nearest one, where
+   * two are blended): 2^n of level 0's. */
+  if (hw && extra->offset)
+    snprintf(hw_tap, sizeof(hw_tap),
+             "  if (!shadow) { let dt = vec2<f32>(textureDimensions(T%u));\n"
+             "    let uv = (q0.xy + vec2<f32>(off) * dt / vec2<f32>(textureDimensions(T%u, lv))) / dt;\n"
+             "    o = bitcast<vec4<u32>>(textureSampleLevel(T%u, S%u, uv, l, lf)); } else\n",
+             i, i, i, i);
+  else if (hw)
     snprintf(hw_tap, sizeof(hw_tap),
              "  if (!shadow) { let uv = (q0.xy + vec2<f32>(off)) / vec2<f32>(textureDimensions(T%u));\n"
              "    o = bitcast<vec4<u32>>(textureSampleLevel(T%u, S%u, uv, l, lf)); } else\n",
@@ -689,15 +783,23 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
           "}\n",
           i, i, pw + WGSL_TEXP_LOD_BIAS);
   if (hw && !shadowed) {
+    char uv[256];
+    if (extra->offset)
+      snprintf(uv, sizeof(uv),
+               "  let dt = vec2<f32>(textureDimensions(T%u));\n"
+               "  let uv = (q0.xy + vec2<f32>(off) * dt / vec2<f32>(textureDimensions(T%u, u32(floor(lf + 0.5))))) / dt;\n",
+               i, i);
+    else
+      snprintf(uv, sizeof(uv), "  let uv = (q0.xy + vec2<f32>(off)) / vec2<f32>(textureDimensions(T%u));\n", i);
     out_add(o,
             "fn t%u_sample2(c: vec3<f32>, layer: f32, dref: f32, shadow: bool, off: vec2<i32>, lod: f32) -> vec4<u32> {\n"
             "  let q0 = t%u_coords(c, layer); let l = u32(q0.z);\n"
             "  let nl = textureNumLevels(T%u); var lf = 0.0;\n"
             "  if (nl > 1u) { lf = clamp(clamp(lod, F(D[%uu]), F(D[%uu])), 0.0, f32(nl - 1u)); }\n"
-            "  let uv = (q0.xy + vec2<f32>(off)) / vec2<f32>(textureDimensions(T%u));\n"
+            "%s"
             "  return swz(bitcast<vec4<u32>>(textureSampleLevel(T%u, S%u, uv, l, lf)), D[%uu]);\n"
             "}\n",
-            i, i, i, pw + WGSL_TEXP_MIN_LOD, pw + WGSL_TEXP_MAX_LOD, i, i, i, pw + WGSL_TEXP_SWIZZLE);
+            i, i, i, pw + WGSL_TEXP_MIN_LOD, pw + WGSL_TEXP_MAX_LOD, uv, i, i, pw + WGSL_TEXP_SWIZZLE);
   } else {
     out_add(o,
             "fn t%u_sample2(c: vec3<f32>, layer: f32, dref: f32, shadow: bool, off: vec2<i32>, lod: f32) -> vec4<u32> {\n"
@@ -797,10 +899,10 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
           "fn t%u_fetch(x: i32, y: i32, l: i32) -> vec4<u32> {\n"
           "  let dm = t%u_size(0u);\n"
           "  if (x < 0 || y < 0 || x >= dm.x || y >= dm.y) { return vec4<u32>(0u); }\n"
-          "  let v = textureLoad(T%u, vec2<i32>(x, y), min(u32(max(l, 0)), textureNumLayers(T%u) - 1u), 0);\n"
+          "  let v = textureLoad(T%u, %s, min(u32(max(l, 0)), textureNumLayers(T%u) - 1u), 0);\n"
           "  return swz(%s, D[%uu]);\n"
           "}\n",
-          i, i, i, i, conv, pw + WGSL_TEXP_SWIZZLE);
+          i, i, i, fold[1], i, conv, pw + WGSL_TEXP_SWIZZLE);
   /* Of an explicit level: one past the texture's own (a mip chain this
    * renderer holds only the top of) reads the texel at the same place. */
   out_add(o,
@@ -808,15 +910,120 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
           "  let lv = min(d, textureNumLevels(T%u) - 1u); let sh = vec2<u32>(d - lv);\n"
           "  let p = vec2<i32>(x, y) << sh; let dm = t%u_size(lv);\n"
           "  if (p.x < 0 || p.y < 0 || p.x >= dm.x || p.y >= dm.y) { return vec4<u32>(0u); }\n"
-          "  let v = textureLoad(T%u, p, min(u32(max(l, 0)), textureNumLayers(T%u) - 1u), lv);\n"
+          "  let v = textureLoad(T%u, %s, min(u32(max(l, 0)), textureNumLayers(T%u) - 1u), lv);\n"
           "  return swz(%s, D[%uu]);\n"
           "}\n",
-          i, i, i, i, i, conv, pw + WGSL_TEXP_SWIZZLE);
+          i, i, i, i, fold[2], i, conv, pw + WGSL_TEXP_SWIZZLE);
   out_add(o,
           "fn t%u_dims() -> vec4<u32> {\n"
           "  let dm = vec2<u32>(t%u_size(0u)); return vec4<u32>(dm.x, dm.y, textureNumLayers(T%u), D[%uu]);\n"
           "}\n",
           i, i, i, pw + WGSL_TEXP_LEVELS);
+  emit_texture_extras(o, i, planar, extra);
+}
+
+/* A cube map the device samples (Wgsl_Program_Desc.hw_cube_mask) takes a
+ * direction: finite (its squares too), and not zero, which it would divide
+ * by. A NaN component reads as 0, and no direction as +x, as in cubeface. */
+static const char k_cubev[] =
+    "fn cubev(c: vec3<f32>) -> vec3<f32> {\n"
+    "  let nan = (bitcast<vec3<u32>>(c) & vec3<u32>(0x7fffffffu)) > vec3<u32>(0x7f800000u);\n"
+    "  let v = select(clamp(c, vec3<f32>(-1e18), vec3<f32>(1e18)), vec3<f32>(0.0), nan);\n"
+    "  return select(v, vec3<f32>(1.0, 0.0, 0.0), all(v == vec3<f32>(0.0)));\n"
+    "}\n";
+
+static bool hw_cube(const Wgsl_Program_Desc *d, uint32_t i) {
+  return ((d->hw_cube_mask & d->hw_sample_mask) >> i & 1u) && d->sample_type[i] == WGSL_SAMPLE_FLOAT;
+}
+
+/* emit_texture_helpers' for such a cube map: only what the instructions
+ * wgsl_cube_use allows call. Its automatic level of detail comes from the
+ * direction's derivatives, projected on the pixel's face as t_glod's are:
+ * the coordinates on a face jump where a quad straddles an edge, and drew a
+ * line of the smallest level there. Its faces' order and axes are WebGPU's. */
+static void emit_cube_helpers(Out *o, uint32_t i, bool array, const Tex_Extra *extra) {
+  const uint32_t pw = WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * i;
+  out_add(o, "@group(0) @binding(%u) var T%u: texture_cube%s<f32>;\n", WGSL_TEXTURE_BINDING_BASE + i, i, array ? "_array" : "");
+  out_add(o, "@group(0) @binding(%u) var S%u: sampler;\n", WGSL_SAMPLER_BINDING_BASE + i, i);
+  out_add(o, "fn t%u_size(lv: u32) -> vec2<i32> { return vec2<i32>(textureDimensions(T%u, lv)); }\n", i, i);
+  out_add(o,
+          "fn t%u_lod(c: vec3<f32>, layer: f32) -> f32 {\n"
+          "  let gx = dpdxFine(c); let gy = dpdyFine(c);\n"
+          "  let a = abs(c); let m = max(a.x, max(a.y, a.z)); let p = c / m;\n"
+          "  let s = sign(c) * select(select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), a.y >= a.z),\n"
+          "    vec3<f32>(1.0, 0.0, 0.0), a.x >= a.y && a.x >= a.z);\n"
+          "  let sc = 0.5 * f32(t%u_size(0u).x) / m;\n"
+          "  let dx = (gx - p * dot(gx, s)) * sc; let dy = (gy - p * dot(gy, s)) * sc;\n"
+          "  let r = max(dot(dx, dx), dot(dy, dy)); if (!(r > 0.0)) { return -32.0; }\n"
+          "  return 0.5 * log2(r) + F(D[%uu]);\n"
+          "}\n",
+          i, i, pw + WGSL_TEXP_LOD_BIAS);
+  out_add(o,
+          "fn t%u_sample(c: vec3<f32>, layer: f32, dref: f32, shadow: bool, off: vec2<i32>, lod: f32) -> vec4<u32> {\n"
+          "  let nl = textureNumLevels(T%u); var lf = 0.0;\n"
+          "  if (nl > 1u) { lf = clamp(clamp(lod, F(D[%uu]), F(D[%uu])), 0.0, f32(nl - 1u)); }\n"
+          "%s"
+          "  return swz(bitcast<vec4<u32>>(textureSampleLevel(T%u, S%u, cubev(c), %slf)), D[%uu]);\n"
+          "}\n",
+          i, i, pw + WGSL_TEXP_MIN_LOD, pw + WGSL_TEXP_MAX_LOD,
+          array ? "  let ly = scoord(layer); let l = u32(select(floor(ly + 0.5), 0.0, ly < 0.0));\n" : "", i, i,
+          array ? "l, " : "", pw + WGSL_TEXP_SWIZZLE);
+  /* The layers a query counts are faces. */
+  char layers[48] = "6u";
+  if (array) snprintf(layers, sizeof(layers), "6u * textureNumLayers(T%u)", i);
+  out_add(o, "fn t%u_dims() -> vec4<u32> {\n  let dm = vec2<u32>(t%u_size(0u)); return vec4<u32>(dm.x, dm.y, %s, D[%uu]);\n}\n", i,
+          i, layers, pw + WGSL_TEXP_LEVELS);
+  emit_texture_extras(o, i, true, extra);
+}
+
+/* The helpers of Tex_Extra. */
+static void emit_texture_extras(Out *o, uint32_t i, bool planar, const Tex_Extra *extra) {
+  const uint32_t pw = WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * i;
+  /* tex_gather_offsets: four texels, each the footprint's first moved by
+   * its own (x, y) bytes - `oa` holds the first two pairs, `ob` the rest. */
+  if (extra->gather_offsets)
+    out_add(o,
+            "fn t%u_gathero(c: vec3<f32>, layer: f32, comp: u32, dref: f32, shadow: bool, oa: u32, ob: u32) -> vec4<u32> {\n"
+            "  let fl = D[%uu]; let sw = D[%uu]; let cf = D[%uu];\n"
+            "  let q = t%u_coords(c, layer); let l = u32(q.z);\n"
+            "  let g = vec2<i32>(floor((floor(q.xy * 256.0 + 0.5) - 128.0) / 256.0));\n"
+            "  let dr = select(dref, clamp(dref, 0.0, 1.0), (fl & %uu) != 0u);\n"
+            "  var o = vec4<u32>(0u);\n"
+            "  for (var k = 0u; k < 4u; k = k + 1u) {\n"
+            "    let xy = select(oa, ob, k >= 2u) >> ((k & 1u) * 16u);\n"
+            "    let tx = t%u_texel(g.x + (i32(xy << 24u) >> 24u), g.y + (i32(xy << 16u) >> 24u), l, 0u);\n"
+            "    o[k] = swz(tx, sw)[comp & 3u];\n"
+            "    if (shadow && (fl & %uu) != 0u) { o[k] = select(0u, 0x3f800000u, tcmp(cf, dr, F(tx.x))); }\n"
+            "  }\n"
+            "  return o;\n"
+            "}\n",
+            i, pw + WGSL_TEXP_FLAGS, pw + WGSL_TEXP_SWIZZLE, pw + WGSL_TEXP_COMPARE, i, WGSL_TEXP_DREF_CLAMP, i,
+            WGSL_TEXP_DEPTH_COMPARE);
+  /* The level explicit gradients ask for, as t_lod's from derivatives. A
+   * cube's are of its direction: on the face, d(c / m) with m the major
+   * axis' length (its own component drops out), in [-1, 1]. */
+  if (extra->grad)
+    out_add(o,
+            "fn t%u_glod(c: vec3<f32>, gx: vec3<f32>, gy: vec3<f32>) -> f32 {\n"
+            "  let fl = D[%uu]; var dx = gx; var dy = gy; var sc = vec3<f32>(1.0);\n"
+            "  if ((fl & %uu) != 0u) { sc = vec3<f32>(vec2<f32>(t%u_size(0u)), 0.0); }\n"
+            "  if ((fl & %uu) != 0u) {\n"
+            "    let a = abs(c); let m = max(a.x, max(a.y, a.z)); let p = c / m;\n"
+            "    let s = sign(c) * select(select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), a.y >= a.z),\n"
+            "      vec3<f32>(1.0, 0.0, 0.0), a.x >= a.y && a.x >= a.z);\n"
+            "    dx = (gx - p * dot(gx, s)) / m; dy = (gy - p * dot(gy, s)) / m; sc = vec3<f32>(0.5 * sc.x);\n"
+            "  }\n"
+            "  dx = dx * sc; dy = dy * sc;\n"
+            "  let r = max(dot(dx, dx), dot(dy, dy)); if (!(r > 0.0)) { return -32.0; }\n"
+            "  return 0.5 * log2(r) + F(D[%uu]);\n"
+            "}\n",
+            i, pw + WGSL_TEXP_FLAGS, WGSL_TEXP_SCALE | WGSL_TEXP_CUBE, i, WGSL_TEXP_CUBE, pw + WGSL_TEXP_LOD_BIAS);
+  /* tex_query_dims: from level 0's size, as the GPU texture may lack the level. */
+  if (extra->dims_level) {
+    out_add(o, "fn t%u_dimsl(lv: u32) -> vec4<u32> {\n  let d = t%u_dims(); let s = min(lv, 15u); var z = d.z;\n", i, i);
+    if (!planar) out_add(o, "  if ((D[%uu] & %uu) != 0u) { z = max(z >> s, 1u); }\n", pw + WGSL_TEXP_FLAGS, WGSL_TEXP_3D);
+    out_add(o, "  return vec4<u32>(max(d.xy >> vec2<u32>(s), vec2<u32>(1u)), z, d.w);\n}\n");
+  }
 }
 
 /* ---- textures ----------------------------------------------------- */
@@ -826,6 +1033,11 @@ static uint32_t texture_binding(Tr *t, uint32_t pc) {
   const uint32_t b = t->d->binding_of[pc];
   if (b == WGSL_NO_BINDING || b >= t->d->texture_count || b >= WGSL_MAX_TEXTURES) return WGSL_NO_BINDING;
   t->textures_used |= 1u << b;
+  if (hw_cube(t->d, b)) { /* the descriptor's promise: nothing texture_cube has no function for */
+    const Wgsl_Cube_Use use = wgsl_cube_use(&t->p->insns[pc]);
+    if (use == WGSL_CUBE_NONE || (use == WGSL_CUBE_ARRAY && !((t->d->cube_array_mask >> b) & 1u)))
+      fail(t, "%s of a hardware cube map", sm_op_name((Sm_Op)t->p->insns[pc].op));
+  }
   return b;
 }
 
@@ -910,11 +1122,16 @@ static const char k_unbound[] = "vec4<u32>(0u, 0u, 0u, 0x3f800000u)";
  * quad run different blocks in each round. */
 typedef enum Lod_Mode { LOD_ZERO, LOD_EXPLICIT, LOD_AUTO, LOD_BIAS } Lod_Mode;
 
+/* Whether derivatives are defined where the next instruction goes. */
+static bool has_derivatives(const Tr *t) {
+  return !t->vertex && !t->compute && (t->uniform_flow || t->structured) && !t->guarded;
+}
+
 static Ex lod_expr(Tr *t, uint32_t b, Lod_Mode mode, Ex value, Ex c, Ex layer) {
   if (mode == LOD_EXPLICIT) return ex("F(%s)", value.s);
   if (t->vertex || t->compute) /* no derivatives: level 0 */
     return mode == LOD_BIAS ? ex("F(%s)", value.s) : ex("0.0");
-  if (mode == LOD_ZERO || !(t->uniform_flow || t->structured) || t->guarded) return ex("0.0");
+  if (mode == LOD_ZERO || !has_derivatives(t)) return ex("0.0");
   if (mode == LOD_BIAS) return ex("(t%u_lod(%s, %s) + F(%s))", b, c.s, layer.s, value.s);
   return ex("t%u_lod(%s, %s)", b, c.s, layer.s);
 }
@@ -943,7 +1160,11 @@ static void emit_texs(Tr *t, const Sm_Insn *in, uint32_t pc) {
     mode = target == 7u ? LOD_AUTO : LOD_ZERO; break;
   case 9: tex_args(t, w, 4, a); layer = ex("f32(%s)", a[0].s); x = fl(a[1]); y = fl(a[2]); dref = fl(a[3]); shadow = true;
     break;
-  case 10: case 11: case 12: tex_args(t, w, 3, a); x = fl(a[0]); y = fl(a[1]); z = fl(a[2]); break;
+  case 10: case 11: case 12: tex_args(t, w, 3, a); x = fl(a[0]); y = fl(a[1]); z = fl(a[2]);
+    /* A cube map filtered in the shader stays at level 0: its level comes
+     * from coordinates on a face, which jump at the edges. */
+    if (target == SM_TEXS_CUBE && b != WGSL_NO_BINDING && hw_cube(t->d, b)) mode = LOD_AUTO;
+    break;
   case 13: tex_args(t, w, 4, a); x = fl(a[0]); y = fl(a[1]); z = fl(a[2]); lod = a[3]; mode = LOD_EXPLICIT; break;
   default: break;
   }
@@ -963,6 +1184,11 @@ static void emit_texs(Tr *t, const Sm_Insn *in, uint32_t pc) {
 
 /* One axis of a packed texel offset (AOFFI): signed nibbles, x lowest. */
 static Ex packed_offset(Ex reg, uint32_t axis) { return ex("(i32(%s << %uu) >> 28u)", reg.s, 28u - 4u * axis); }
+
+/* TLD4's offset mode; its offsets are signed bytes. */
+#define TLD4_OFFSET_NONE 0u
+#define TLD4_OFFSET_AOFFI 1u
+#define TLD4_OFFSET_PTP 2u
 
 /* An integer texel read (TLD, TLDS): `level` is empty for level 0. */
 static void emit_fetch(Tr *t, uint32_t b, Ex x, Ex y, Ex layer, const Ex *level) {
@@ -1033,15 +1259,60 @@ static void emit_tld4s(Tr *t, const Sm_Insn *in, uint32_t pc) {
   write_scalar(t, w, all, 4, false);
 }
 
+/* TMML (textureQueryLod): the level an automatic sample would take, 8.8
+ * fixed point in the low halves - x as computed (signed), y clamped by
+ * the sampler and to the texture's levels. */
+static void emit_tmml(Tr *t, uint64_t w, uint32_t b, uint32_t dims, bool array) {
+  const uint32_t pw = WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * b, first = array ? 1u : 0u;
+  Ex a[8];
+  tex_args_vec(t, w, first + dims, first + dims, a, 0u);
+  EMIT("let lr = t%u_lod(vec3<f32>(F(%s), F(%s), F(%s)), 0.0); ", b, a[first].s, a[first + 1u].s, a[first + 2u].s);
+  EMIT("let la = clamp(clamp(lr, F(D[%uu]), F(D[%uu])), 0.0, f32(D[%uu]) - 1.0); ", pw + WGSL_TEXP_MIN_LOD,
+       pw + WGSL_TEXP_MAX_LOD, pw + WGSL_TEXP_LEVELS);
+  EMIT("let tx = vec4<u32>(bitcast<u32>(i32(clamp(lr, -128.0, 127.0) * 256.0)) & 0xffffu, u32(la * 256.0), 0u, 0u); ");
+}
+
+/* TXD (textureGrad): Ra.. the coordinates, then the array index (low half)
+ * and the offset's nibbles (high half) in one register; Rb.. (d/dx, d/dy)
+ * per axis. A 3D texture has level 0 alone (`dim` 2). */
+#define TXD_OFFSET_SHIFT 16u
+#define TEX_DIM_3D 2u
+static void emit_txd(Tr *t, uint64_t w, uint32_t b, uint32_t dim, bool array, bool offset, bool bindless) {
+  const uint32_t dims = dim == 3u ? 3u : dim + 1u, first = bindless ? 1u : 0u;
+  Ex a[8], g[8];
+  const uint32_t n = first + dims + (array || offset ? 1u : 0u);
+  tex_args_vec(t, w, n, n, a, 0u);
+  const Ex packed = a[first + dims];
+  Ex c[3] = {ex("0u"), ex("0u"), ex("0u")};
+  for (uint32_t i = 0; i < dims; i++) c[i] = a[first + i];
+  const Ex layer = array ? ex("f32(%s & 0xffffu)", packed.s) : ex("0.0");
+  EMIT("let tc = vec3<f32>(F(%s), F(%s), F(%s)); let tl = %s; ", c[0].s, c[1].s, c[2].s, layer.s);
+  Ex lod = ex("0.0"), off = ex("vec2<i32>(0)");
+  if (dim != TEX_DIM_3D) {
+    t->textures_grad |= 1u << b;
+    tex_args_vec(t, w, 2u * dims, 0u, g, 0u);
+    EMIT("let gx = vec3<f32>(F(%s), F(%s), F(%s)); let gy = vec3<f32>(F(%s), F(%s), F(%s)); ", g[0].s, g[2].s, g[4].s, g[1].s,
+         g[3].s, g[5].s);
+    lod = ex("t%u_glod(tc, gx, gy)", b);
+  }
+  if (offset) {
+    off = ex("vec2<i32>(i32(%s << %uu) >> 28u, i32(%s << %uu) >> 28u)", packed.s, 28u - TXD_OFFSET_SHIFT, packed.s,
+             24u - TXD_OFFSET_SHIFT);
+    if (dim != TEX_DIM_3D) t->textures_offset |= 1u << b;
+  }
+  EMIT("let tx = t%u_sample(tc, tl, 0.0, false, %s, %s); ", b, off.s, lod.s);
+}
+
 static void emit_tex_vector(Tr *t, const Sm_Insn *in, uint32_t pc) {
   const uint64_t w = in->raw;
   const uint32_t mask = BITS(w, 31, 4);
   const uint32_t dim = BITS(w, 29, 2);
   const uint32_t dims = dim == 3u ? 3u : dim + 1u;
   const bool array = BIT(w, 28) != 0;
-  enum { K_SAMPLE, K_FETCH, K_GATHER, K_DIMS, K_ZERO } kind;
+  const bool bindless = sm_is_bindless_texture_op(in->op); /* the handle comes first: Rb's, TXD.B's and TXQ.B's Ra */
+  enum { K_SAMPLE, K_GRAD, K_FETCH, K_GATHER, K_DIMS, K_LOD, K_ZERO } kind;
   bool lod = false, bias = false, offset = false, dc = false, ms = false, lod_zero = false;
-  uint32_t gather_comp = 0;
+  uint32_t gather_comp = 0, tld4_offset = TLD4_OFFSET_NONE;
   switch (in->op) {
   case SM_OP_TEX: {
     const uint32_t lodm = BITS(w, 55, 2);
@@ -1064,33 +1335,50 @@ static void emit_tex_vector(Tr *t, const Sm_Insn *in, uint32_t pc) {
     break;
   }
   case SM_OP_TLD:
+  case SM_OP_TLD_B:
     kind = K_FETCH;
     lod = BIT(w, 55) != 0;
     ms = BIT(w, 50) != 0;
     offset = BIT(w, 35) != 0;
     break;
   case SM_OP_TLD4:
+  case SM_OP_TLD4_B:
     kind = K_GATHER;
-    gather_comp = BITS(w, 56, 2);
-    offset = BITS(w, 54, 2) != 0;
+    gather_comp = bindless ? BITS(w, 38, 2) : BITS(w, 56, 2);
+    tld4_offset = bindless ? BITS(w, 36, 2) : BITS(w, 54, 2);
     dc = BIT(w, 50) != 0;
     break;
-  case SM_OP_TXD: kind = K_SAMPLE; break;
-  case SM_OP_TXQ: kind = BITS(w, 22, 6) == 1u ? K_DIMS : K_ZERO; break;
-  default: kind = K_ZERO; break;
+  case SM_OP_TXD:
+  case SM_OP_TXD_B:
+    kind = K_GRAD;
+    offset = BIT(w, 35) != 0;
+    break;
+  case SM_OP_TXQ:
+  case SM_OP_TXQ_B: kind = BITS(w, 22, 6) == 1u ? K_DIMS : K_ZERO; break;
+  default: kind = has_derivatives(t) ? K_LOD : K_ZERO; break; /* TMML: 0 without them, as the reference */
   }
   const uint32_t b = kind == K_ZERO ? WGSL_NO_BINDING : texture_binding(t, pc);
   if (kind == K_ZERO) {
     EMIT("let tx = vec4<u32>(0u); ");
   } else if (b == WGSL_NO_BINDING) {
-    EMIT("let tx = %s; ", k_unbound);
+    EMIT("let tx = %s; ", kind == K_LOD ? "vec4<u32>(0u)" : k_unbound);
   } else if (kind == K_DIMS) {
-    EMIT("let tx = t%u_dims(); ", b);
+    const uint32_t level = REG_A(w) == SM_RZ ? SM_RZ : (REG_A(w) + (bindless ? 1u : 0u)) & 0xffu;
+    if (level == SM_RZ) {
+      EMIT("let tx = t%u_dims(); ", b);
+    } else {
+      t->textures_dims_level |= 1u << b;
+      EMIT("let tx = t%u_dimsl(%s); ", b, reg(t, level).s);
+    }
+  } else if (kind == K_LOD) {
+    emit_tmml(t, w, b, dims, array);
+  } else if (kind == K_GRAD) {
+    emit_txd(t, w, b, dim, array, offset, bindless);
   } else {
     const uint32_t in_a = (array ? 1u : 0u) + dims;
-    uint32_t n = in_a + ((lod || bias) ? 1u : 0u) + (offset ? 1u : 0u) + (ms ? 1u : 0u) + (dc ? 1u : 0u);
+    uint32_t n = in_a + ((lod || bias) ? 1u : 0u) + (offset ? 1u : 0u) + tld4_offset + (ms ? 1u : 0u) + (dc ? 1u : 0u);
     Ex a[8];
-    tex_args_vec(t, w, n, in_a, a, in->op == SM_OP_TEX_B ? 1u : 0u);
+    tex_args_vec(t, w, n, in_a, a, bindless ? 1u : 0u);
     uint32_t k = 0;
     Ex layer = ex("0u");
     if (array) layer = ex("(%s & 0xffffu)", a[k++].s);
@@ -1104,6 +1392,14 @@ static void emit_tex_vector(Tr *t, const Sm_Insn *in, uint32_t pc) {
       off = ex("vec2<i32>(i32(%s << 28u) >> 28u, i32(%s << 24u) >> 28u)", a[k].s, a[k].s);
       k++;
     }
+    Ex pairs[2] = {ex("0u"), ex("0u")}; /* PTP's */
+    if (tld4_offset == TLD4_OFFSET_AOFFI) {
+      off = ex("vec2<i32>(i32(%s << 24u) >> 24u, i32(%s << 16u) >> 24u)", a[k].s, a[k].s);
+      k++;
+    } else if (tld4_offset == TLD4_OFFSET_PTP) {
+      pairs[0] = a[k++];
+      pairs[1] = a[k++];
+    }
     if (ms) k++;
     Ex dref = ex("0.0");
     if (dc) dref = fl(a[k]);
@@ -1116,18 +1412,19 @@ static void emit_tex_vector(Tr *t, const Sm_Insn *in, uint32_t pc) {
         if (dims == 3u) slice = ex("%s + %s", slice.s, packed_offset(off_reg, 2).s);
       }
       emit_fetch(t, b, x, y, slice, lod ? &lod_value : NULL);
+    } else if (kind == K_GATHER && tld4_offset == TLD4_OFFSET_PTP) {
+      t->textures_gather_offsets |= 1u << b;
+      EMIT("let tx = t%u_gathero(vec3<f32>(F(%s), F(%s), F(%s)), f32(%s), %uu, %s, %s, %s, %s); ", b, c[0].s, c[1].s,
+           c[2].s, layer.s, gather_comp, dref.s, dc ? "true" : "false", pairs[0].s, pairs[1].s);
     } else if (kind == K_GATHER) {
       EMIT("let tx = t%u_gather(vec3<f32>(F(%s), F(%s), F(%s)), f32(%s), %uu, %s, %s, %s); ", b, c[0].s, c[1].s, c[2].s,
            layer.s, gather_comp, dref.s, dc ? "true" : "false", off.s);
     } else {
       EMIT("let tc = vec3<f32>(F(%s), F(%s), F(%s)); let tl = f32(%s); ", c[0].s, c[1].s, c[2].s, layer.s);
-      const Lod_Mode mode = in->op == SM_OP_TXD ? LOD_ZERO
-                            : lod               ? LOD_EXPLICIT
-                            : bias              ? LOD_BIAS
-                            : lod_zero          ? LOD_ZERO
-                                                : LOD_AUTO;
+      const Lod_Mode mode = lod ? LOD_EXPLICIT : bias ? LOD_BIAS : lod_zero ? LOD_ZERO : LOD_AUTO;
       const Ex l = lod_expr(t, b, mode, lod_value, ex("tc"), ex("tl"));
       if (dc) t->textures_shadow |= 1u << b;
+      if (offset && strcmp(l.s, "0.0") != 0) t->textures_offset |= 1u << b;
       EMIT("let tx = t%u_sample(tc, tl, %s, %s, %s, %s); ", b, dref.s, dc ? "true" : "false", off.s, l.s);
     }
   }
@@ -1152,6 +1449,15 @@ static Ex attribute(Tr *t, uint32_t addr) {
   case SM_ATTR_POSITION + 12u: return ex("U(fin.pos.w)");
   case SM_ATTR_FRONT_FACING: return ex("select(0u, 0xffffffffu, ff)");
   case SM_ATTR_LAYER: return ex("D[%uu]", WGSL_DRAW_LAYER);
+  case SM_ATTR_POINT_COORD:
+  case SM_ATTR_POINT_COORD + 4u: {
+    /* As the interpreter's input: divided by w where the program multiplies. */
+    const uint32_t c = (addr - SM_ATTR_POINT_COORD) / 4u;
+    if (!t->d->point_coord) return ex("0u");
+    if (t->d->point_coord == WGSL_POINT_COORD_CENTRE)
+      return ex(t->p->point_coord_multiplied ? "U(0.5 * fin.pos.w)" : "0x3f000000u");
+    return ex("U(fin.v%u[%u] * fin.pos.w)", t->d->point_coord - 1u, c);
+  }
   default: break;
   }
   if (addr >= SM_ATTR_GENERIC && addr < SM_ATTR_GENERIC + 16u * SM_ATTR_GENERIC_COUNT) {
@@ -1278,6 +1584,23 @@ static void emit_ldc(Tr *t, const Sm_Insn *in) {
       if (((dr + i) & 0xffu) != SM_RZ && dr != SM_RZ) EMIT("%s = 0u; ", reg_dst(t, dr + i).s);
     return;
   }
+  if (sm_ldc_segmented(w)) { /* the slot from Ra's high half: chosen at run time, past the last one 0 */
+    for (uint32_t s = slot; s < SM_CBUF_SLOTS; s++) t->cbuf_slots |= 1u << s;
+    EMIT("let lx = %s; let la = (lx & 0xffffu) + 0x%xu; let lv = %uu + (lx >> 16u); let ls = min(lv, %uu); ",
+         reg(t, REG_A(w)).s, (uint32_t)off, slot, SM_CBUF_SLOTS - 1u);
+    if (n < 4u) {
+      const Ex d = reg_dst(t, dr);
+      EMIT("%s = select(0u, cbyte(ls, la, %uu), ls == lv); ", d.s, n);
+      sign_extend_small(t, size, &d);
+      return;
+    }
+    EMIT("let lok = ls == lv && la + %uu >= la && la + %uu <= D[%uu + 2u * ls] * 4u; ", n, n, t->cbt + 1u);
+    for (uint32_t i = 0; i < n / 4u; i++) {
+      if (dr == SM_RZ || ((dr + i) & 0xffu) == SM_RZ) continue;
+      EMIT("%s = select(0u, cbyte(ls, la + %uu, 4u), lok); ", reg_dst(t, dr + i).s, 4u * i);
+    }
+    return;
+  }
   t->cbuf_slots |= 1u << slot;
   EMIT("let la = %s + 0x%xu; ", reg(t, REG_A(w)).s, (uint32_t)off);
   if (n < 4u) {
@@ -1341,6 +1664,21 @@ static void emit_local(Tr *t, const Sm_Insn *in) {
   EMIT("} ");
 }
 
+/* The registers SULD writes: one per mask bit (.P), or the raw size's. */
+static uint32_t surface_load_words(uint64_t w) {
+  return BIT(w, 52) ? (access_bytes(BITS(w, 20, 3)) + 3u) / 4u : (uint32_t)__builtin_popcount(BITS(w, 20, 4));
+}
+
+/* A pixel program's SULD / SUATOM (its size at 36, or 51 when the handle
+ * is bound: bit 54 clear): no image, as an unbound one, 0. */
+static void emit_surface_zero(Tr *t, const Sm_Insn *in) {
+  const uint32_t d = REG_D(in->raw), size = BIT(in->raw, 54) ? BITS(in->raw, 36, 3) : BITS(in->raw, 51, 3);
+  const bool wide = size == SM_ATOM_U64 || size == SM_ATOM_S64 || size == SM_ATOM_SD64;
+  const uint32_t n = in->op == SM_OP_SULD ? surface_load_words(in->raw) : wide ? 2u : 1u;
+  for (uint32_t i = 0; i < n && d != SM_RZ; i++)
+    if (((d + i) & 0xffu) != SM_RZ) EMIT("%s = 0u; ", reg_dst(t, d + i).s);
+}
+
 /* LDS/STS: the block's shared memory, `sh` (desc->shared_bytes): out of
  * range reads 0 and writes nothing, as the interpreter. Words only - a
  * sub-word store would race with its neighbours' lanes. */
@@ -1363,7 +1701,8 @@ static void emit_shared(Tr *t, const Sm_Insn *in) {
     }
     for (uint32_t i = 0; i < n / 4u; i++) {
       if (dr == SM_RZ || ((dr + i) & 0xffu) == SM_RZ) continue;
-      EMIT("%s = select(0u, sh[min((sa >> 2u) + %uu, %uu)], sok); ", reg_dst(t, dr + i).s, i, bytes / 4u - 1u);
+      EMIT(t->shared_atomics ? "%s = select(0u, atomicLoad(&sh[min((sa >> 2u) + %uu, %uu)]), sok); "
+                             : "%s = select(0u, sh[min((sa >> 2u) + %uu, %uu)], sok); ", reg_dst(t, dr + i).s, i, bytes / 4u - 1u);
     }
     return;
   }
@@ -1373,8 +1712,55 @@ static void emit_shared(Tr *t, const Sm_Insn *in) {
   }
   EMIT("if (sok) { ");
   for (uint32_t i = 0; i < n / 4u; i++)
-    EMIT("sh[min((sa >> 2u) + %uu, %uu)] = %s; ", i, bytes / 4u - 1u, dr == SM_RZ ? "0u" : reg(t, dr + i).s);
+    EMIT(t->shared_atomics ? "atomicStore(&sh[min((sa >> 2u) + %uu, %uu)], %s); " : "sh[min((sa >> 2u) + %uu, %uu)] = %s; ", i,
+         bytes / 4u - 1u, dr == SM_RZ ? "0u" : reg(t, dr + i).s);
   EMIT("} ");
+}
+
+/* WGSL's own atomic for `op` on an atomic<u32> of `size`, or NULL. */
+static const char *native_atomic(uint32_t op, uint32_t size) {
+  if (size != SM_ATOM_U32 && size != SM_ATOM_S32) return NULL;
+  switch (op) {
+  case SM_ATOM_ADD: return "atomicAdd";
+  case SM_ATOM_MIN: return size == SM_ATOM_U32 ? "atomicMin" : NULL;
+  case SM_ATOM_MAX: return size == SM_ATOM_U32 ? "atomicMax" : NULL;
+  case SM_ATOM_AND: return "atomicAnd";
+  case SM_ATOM_OR: return "atomicOr";
+  case SM_ATOM_XOR: return "atomicXor";
+  case SM_ATOM_EXCH: return "atomicExchange";
+  default: return NULL;
+  }
+}
+
+/* ATOMS / ATOMS.CAS on 32-bit words: Rd takes the old value, 0 out of
+ * range (nothing is written then), as the interpreter. WGSL's own atomics
+ * where it has the operation, else a compare-exchange loop (satomic). */
+static void emit_shared_atomic(Tr *t, const Sm_Insn *in) {
+  const Sm_Shared_Atomic f = sm_shared_atomic_fields(in);
+  const uint32_t bytes = t->d->shared_bytes & ~3u, rb = REG_B(in->raw);
+  if ((f.size != SM_ATOM_U32 && f.size != SM_ATOM_S32) || (f.op > SM_ATOM_EXCH && f.op != SM_ATOM_CAS)) {
+    fail(t, "%s size %u op %u", sm_op_name((Sm_Op)in->op), f.size, f.op);
+    return;
+  }
+  if (!bytes) {
+    fail(t, "shared memory with none allocated");
+    return;
+  }
+  t->uses_shared = true;
+  EMIT("{ let sa = %s + 0x%xu; let sok = sa <= %uu && (sa & 3u) == 0u; let si = min(sa >> 2u, %uu); var old = 0u; ",
+       reg(t, REG_A(in->raw)).s, (uint32_t)f.offset, bytes - 4u, bytes / 4u - 1u);
+  const Ex v = reg(t, rb);
+  const char *native = native_atomic(f.op, f.size);
+  if (f.op == SM_ATOM_CAS) { /* the weak form may fail on an equal word: again, then */
+    EMIT("if (sok) { let sv = %s; loop { let x = atomicCompareExchangeWeak(&sh[si], sv, %s); old = x.old_value; "
+         "if (x.exchanged || old != sv) { break; } } } ", v.s, rb == SM_RZ ? "0u" : reg(t, rb + 1u).s);
+  } else if (native) {
+    EMIT("if (sok) { old = %s(&sh[si], %s); } ", native, v.s);
+  } else {
+    t->uses_shared_loop = true;
+    EMIT("if (sok) { old = satomic(si, %uu, %uu, %s); } ", f.op, f.size, v.s);
+  }
+  EMIT("%s = old; } ", reg_dst(t, REG_D(in->raw)).s);
 }
 
 /* LDG/STG in a compute program: the 64-bit address (32-bit without .E)
@@ -1705,7 +2091,14 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
     return;
   }
   case SM_OP_FSWZADD: {
-    EMIT("{ let s = (0x%xu >> (2u * ql)) & 3u; %s = U(F(%s) * swz_ka(s) + F(%s) * swz_kb(s)); } ", BITS(w, 28, 8),
+    /* swz_ka / swz_kb have codes 1 (a - b) and 2 (b - a) swapped, and stay
+     * as they are: the shader caches are keyed by this text. */
+    uint32_t mask = 0;
+    for (uint32_t q = 0; q < 4u; q++) {
+      const uint32_t code = BITS(w, 28u + 2u * q, 2);
+      mask |= (code == 1u || code == 2u ? 3u - code : code) << (2u * q);
+    }
+    EMIT("{ let s = (0x%xu >> (2u * ql)) & 3u; %s = U(F(%s) * swz_ka(s) + F(%s) * swz_kb(s)); } ", mask,
          reg_dst(t, REG_D(w)).s, reg(t, REG_A(w)).s, reg(t, REG_B(w)).s);
     return;
   }
@@ -1721,7 +2114,7 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
   }
   case SM_OP_F2I: {
     const Ex b = op_b(t, in);
-    Ex v = BITS(w, 10, 2) == 1u ? ex("h2f(%s)", b.s) : fl(b);
+    Ex v = BITS(w, 10, 2) == 1u ? ex(BIT(w, F2I_H1_BIT) ? "h2f(%s >> 16u)" : "h2f(%s)", b.s) : fl(b);
     v = ex("rnd(%s, %uu)", fmod_an(v, BIT(w, 49), BIT(w, 45)).s, BITS(w, 39, 2));
     EMIT("%s = f2i(%s, %s, %uu); ", reg_dst(t, REG_D(w)).s, v.s, BIT(w, 12) ? "true" : "false", BITS(w, 8, 2));
     return;
@@ -1733,24 +2126,34 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
     return;
   }
   case SM_OP_I2I: {
-    EMIT("%s = i2i(%s, %uu, %uu, %s, %s, %s, %uu, %s, %s); ", reg_dst(t, REG_D(w)).s, op_b(t, in).s, BITS(w, 10, 2),
+    const bool cc = BIT(w, SET_CC_BIT) != 0;
+    if (cc) EMIT("{ let r = ");
+    else EMIT("%s = ", reg_dst(t, REG_D(w)).s);
+    EMIT("i2i(%s, %uu, %uu, %s, %s, %s, %uu, %s, %s); ", op_b(t, in).s, BITS(w, 10, 2),
          BITS(w, 41, 2), BIT(w, 13) ? "true" : "false", BIT(w, 49) ? "true" : "false", BIT(w, 45) ? "true" : "false",
          BITS(w, 8, 2), BIT(w, 12) ? "true" : "false", BIT(w, 50) ? "true" : "false");
+    if (cc) {
+      EMIT("%s = r; ", reg_dst(t, REG_D(w)).s);
+      set_cc_from_set(t, w);
+      EMIT("} ");
+    }
     return;
   }
   case SM_OP_IADD:
   case SM_OP_IADD32I: {
-    const bool is32i = in->op == SM_OP_IADD32I;
-    const uint32_t na = is32i ? BIT(w, 56) : BIT(w, 49), nb = is32i ? 0u : BIT(w, 48);
-    const bool x = is32i ? BIT(w, 53) != 0 : BIT(w, 43) != 0;
-    const bool sat = is32i ? BIT(w, 54) != 0 : BIT(w, 50) != 0;
-    const bool cc = is32i ? BIT(w, 52) != 0 : BIT(w, 47) != 0;
+    const Sm_Iadd f = sm_iadd_fields(in);
+    /* A negation as NOT + 1; where nothing sees the carry, a plain one. */
+    const bool plain = (f.not_a || f.not_b) && !f.x && !f.cc && !f.sat;
+    const char *neg = plain ? "0u - " : "~";
+    const bool one = f.one && !plain;
     const Ex a = reg(t, REG_A(w)), b = op_b(t, in);
-    EMIT("{ let av = %s%s; let bv = %s%s; let s1 = av + bv; let s = s1 + %s; ", na ? "0u - " : "", a.s, nb ? "0u - " : "",
-         b.s, x ? "select(0u, 1u, ccc)" : "0u");
-    EMIT("let r = %s; ", sat ? "iaddsat(av, bv)" : "s");
-    if (cc)
-      EMIT("ccc = s1 < av || s < s1; cco = ((~(av ^ bv) & (av ^ r)) >> 31u) != 0u; ccz = r == 0u; ccs = (r >> 31u) != 0u; ");
+    EMIT("{ let av = %s%s; let bv = %s%s; let s1 = av + bv; let s = s1 + %s; ", f.not_a ? neg : "", a.s,
+         f.not_b ? neg : "", b.s, f.x ? "select(0u, 1u, ccc)" : one ? "1u" : "0u");
+    if (f.sat && (f.x || one)) /* iaddsat has no carry in */
+      EMIT("let r = select(s, select(0x7fffffffu, 0x80000000u, (av >> 31u) != 0u), "
+           "((~(av ^ bv) & (av ^ s)) >> 31u) != 0u); ");
+    else EMIT("let r = %s; ", f.sat ? "iaddsat(av, bv)" : "s");
+    if (f.cc) set_cc_from_add(t, "av", "bv");
     EMIT("%s = r; } ", reg_dst(t, REG_D(w)).s);
     return;
   }
@@ -1764,15 +2167,29 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
     for (uint32_t k = 0; k < 3u; k++) {
       const uint32_t h = reg_form ? BITS(w, height_bits[k], 2) : 0u;
       const char *sel = h == IADD3_HEIGHT_LOWER ? " & 0xffffu" : h == IADD3_HEIGHT_UPPER ? " >> 16u" : "";
-      EMIT("let v%u = %s(%s%s); ", k, BIT(w, neg_bits[k]) ? "0u - " : "", srcs[k].s, sel);
+      EMIT("let v%u = %s(%s%s); ", k, !BIT(w, neg_bits[k]) ? "" : BIT(w, IADD3_X_BIT) ? "~" : "0u - ", srcs[k].s, sel);
     }
     const uint32_t mode = reg_form ? BITS(w, IADD3_MODE_BIT, 2) : 0u;
     EMIT("let ab = v0 + v1; let abc = ab < v0; let s = %s; let s1 = s + v2; let r = s1 + %s; ",
-         mode == IADD3_MODE_RIGHT_SHIFT ? "ab >> 16u" : mode == IADD3_MODE_LEFT_SHIFT ? "ab << 16u" : "ab",
+         mode == IADD3_MODE_RIGHT_SHIFT  ? "(ab >> 16u) | select(0u, 0x10000u, abc)" /* a 33-bit sum */
+         : mode == IADD3_MODE_LEFT_SHIFT ? "ab << 16u"
+                                         : "ab",
          BIT(w, IADD3_X_BIT) ? "select(0u, 1u, ccc)" : "0u");
     if (BIT(w, IADD3_CC_BIT))
       EMIT("ccc = %s s1 < s || r < s1; cco = false; ccz = r == 0u; ccs = (r >> 31u) != 0u; ",
            mode == 0u ? "abc ||" : "");
+    /* A negated zero (NOT + 1) carries out by itself. */
+    for (uint32_t k = 0; k < 3u && BIT(w, IADD3_CC_BIT) && !BIT(w, IADD3_X_BIT); k++)
+      if (BIT(w, neg_bits[k]) && (mode == 0u || k == 2u)) EMIT("ccc = ccc || v%u == 0u; ", k);
+    EMIT("%s = r; } ", reg_dst(t, REG_D(w)).s);
+    return;
+  }
+  case SM_OP_ISCADD32I: {
+    EMIT("{ let sv = %s << %uu; let r = sv + 0x%xu; ", reg(t, REG_A(w)).s, BITS(w, ISCADD32I_SHIFT_BIT, 5), in->imm);
+    if (BIT(w, ISCADD32I_CC_BIT)) {
+      EMIT("let s = r; let s1 = r; ");
+      set_cc_from_add(t, "sv", ex("0x%xu", in->imm).s);
+    }
     EMIT("%s = r; } ", reg_dst(t, REG_D(w)).s);
     return;
   }
@@ -1781,8 +2198,12 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
     EMIT("{ let sv = (%s%s) << %uu; let bv = %s%s; let r = sv + bv; ", BIT(w, 49) ? "0u - " : "", a.s, BITS(w, 39, 5),
          BIT(w, 48) ? "0u - " : "", b.s);
     /* .CC carries like IADD's (ISCADD.CC + IADD.X: a 64-bit pointer plus a scaled index). */
-    if (BIT(w, 47))
+    if (BIT(w, SM_CC_BIT)) {
       EMIT("ccc = r < sv; cco = ((~(sv ^ bv) & (sv ^ r)) >> 31u) != 0u; ccz = r == 0u; ccs = (r >> 31u) != 0u; ");
+      /* A negated zero (NOT + 1) carries out by itself. */
+      if (BIT(w, 49)) EMIT("ccc = ccc || sv == 0u; ");
+      if (BIT(w, 48)) EMIT("ccc = ccc || bv == 0u; ");
+    }
     EMIT("%s = r; } ", reg_dst(t, REG_D(w)).s);
     return;
   }
@@ -1830,37 +2251,55 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
   }
   case SM_OP_XMAD: {
     Ex b, c;
-    bool psl, mrg, b_hi;
+    bool psl, mrg, b_hi, x;
     uint32_t cmode;
     switch (in->form) {
     case SM_FORM_REG:
       b = reg(t, REG_B(w)); c = reg(t, REG_C(w));
       psl = BIT(w, 36) != 0; mrg = BIT(w, 37) != 0; b_hi = BIT(w, 35) != 0; cmode = BITS(w, 50, 3);
+      x = BIT(w, XMAD_X_BIT) != 0;
       break;
     case SM_FORM_CBUF:
       b = cbuf(t, in->cbuf, in->imm); c = reg(t, REG_C(w));
       psl = BIT(w, 55) != 0; mrg = BIT(w, 56) != 0; b_hi = BIT(w, 52) != 0; cmode = BITS(w, 50, 2);
+      x = BIT(w, XMAD_CBUF_X_BIT) != 0;
       break;
     case SM_FORM_IMM:
       b = ex("0x%xu", in->imm); c = reg(t, REG_C(w));
       psl = BIT(w, 36) != 0; mrg = BIT(w, 37) != 0; b_hi = false; cmode = BITS(w, 50, 3);
+      x = BIT(w, XMAD_X_BIT) != 0;
       break;
     default:
       b = reg(t, REG_C(w)); c = cbuf(t, in->cbuf, in->imm);
       psl = false; mrg = false; b_hi = BIT(w, 52) != 0; cmode = BITS(w, 50, 2);
+      x = BIT(w, XMAD_CBUF_X_BIT) != 0;
       break;
     }
     const bool a_hi = BIT(w, 53) != 0;
     EMIT("{ let a = %s; let b = %s; let c = %s; ", reg(t, REG_A(w)).s, b.s, c.s);
-    EMIT("var pr = %s * %s; ", a_hi ? "(a >> 16u)" : "(a & 0xffffu)", b_hi ? "(b >> 16u)" : "(b & 0xffffu)");
+    const char *pa = BIT(w, XMAD_SIGNED_A_BIT) ? (a_hi ? "u32(i32(a) >> 16u)" : "u32(i32(a << 16u) >> 16u)")
+                                               : (a_hi ? "(a >> 16u)" : "(a & 0xffffu)");
+    const char *pb = BIT(w, XMAD_SIGNED_B_BIT) ? (b_hi ? "u32(i32(b) >> 16u)" : "u32(i32(b << 16u) >> 16u)")
+                                               : (b_hi ? "(b >> 16u)" : "(b & 0xffffu)");
+    EMIT("var pr = %s * %s; ", pa, pb);
     if (psl) EMIT("pr = pr << 16u; ");
     switch (cmode) {
-    case 1: EMIT("let cv = c & 0xffffu; "); break;
-    case 2: EMIT("let cv = c >> 16u; "); break;
-    case 4: EMIT("let cv = c + (b << 16u); "); break;
+    case XMAD_CLO: EMIT("let cv = c & 0xffffu; "); break;
+    case XMAD_CHI: EMIT("let cv = c >> 16u; "); break;
+    case XMAD_CSFU:
+      EMIT("let pa = %s; let pb = %s; "
+           "let cv = c - select(0u, ((pa >> 31u) + (pb >> 31u)) << 16u, pa != 0u && pb != 0u); ", pa, pb);
+      break;
+    case XMAD_CBCC: EMIT("let cv = c + (b << 16u); "); break;
     default: EMIT("let cv = c; "); break;
     }
-    EMIT("var r = pr + cv; ");
+    const bool cc = BIT(w, SM_CC_BIT) != 0;
+    if (x || cc) {
+      EMIT("let s1 = pr + cv; let s = s1 + %s; var r = s; ", x ? "select(0u, 1u, ccc)" : "0u");
+      if (cc) set_cc_from_add(t, "pr", "cv"); /* of the addition, before .MRG */
+    } else {
+      EMIT("var r = pr + cv; ");
+    }
     if (mrg) EMIT("r = (r & 0xffffu) | (b << 16u); ");
     EMIT("%s = r; } ", reg_dst(t, REG_D(w)).s);
     return;
@@ -1868,7 +2307,7 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
   case SM_OP_LOP: {
     EMIT("{ let r = lop(%uu, %s ^ 0x%xu, %s ^ 0x%xu); ", BITS(w, 41, 2), reg(t, REG_A(w)).s,
          BIT(w, 39) ? 0xffffffffu : 0u, op_b(t, in).s, BIT(w, 40) ? 0xffffffffu : 0u);
-    set_pred(t, BITS(w, 48, 3), "r != 0u");
+    set_pred(t, BITS(w, 48, 3), lop_test(BITS(w, LOP_TEST_BIT, 2)));
     if (BIT(w, 47)) EMIT("ccz = r == 0u; ccs = (r >> 31u) != 0u; ");
     EMIT("%s = r; } ", reg_dst(t, REG_D(w)).s);
     return;
@@ -1882,8 +2321,16 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
   }
   case SM_OP_LOP3: {
     const uint32_t lut = in->form == SM_FORM_REG ? BITS(w, 28, 8) : BITS(w, 48, 8);
-    const Ex b = in->form == SM_FORM_IMM ? ex("0x%xu", in->imm) : op_b(t, in);
-    EMIT("%s = lop3(%uu, %s, %s, %s); ", reg_dst(t, REG_D(w)).s, lut, reg(t, REG_A(w)).s, b.s, reg(t, REG_C(w)).s);
+    const uint32_t pd = in->form == SM_FORM_REG ? BITS(w, 48, 3) : SM_PT; /* the LUT is there in the others */
+    const bool cc = BIT(w, SM_CC_BIT) != 0, plain = pd == SM_PT && !cc;
+    const Ex b = op_b(t, in);
+    if (plain) EMIT("%s = ", reg_dst(t, REG_D(w)).s);
+    else EMIT("{ let r = ");
+    EMIT("lop3(%uu, %s, %s, %s); ", lut, reg(t, REG_A(w)).s, b.s, reg(t, REG_C(w)).s);
+    if (plain) return;
+    set_pred(t, pd, lop_test(BITS(w, LOP3_TEST_BIT, 2)));
+    if (cc) EMIT("ccz = r == 0u; ccs = (r >> 31u) != 0u; ");
+    EMIT("%s = r; } ", reg_dst(t, REG_D(w)).s);
     return;
   }
   case SM_OP_SHL: {
@@ -1891,16 +2338,41 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
     return;
   }
   case SM_OP_SHR: {
-    EMIT("%s = shr_(%s, %s%s, %s); ", reg_dst(t, REG_D(w)).s, reg(t, REG_A(w)).s, op_b(t, in).s,
+    const Ex a = reg(t, REG_A(w)), v = BIT(w, SHR_BREV_BIT) ? ex("reverseBits(%s)", a.s) : a;
+    EMIT("%s = shr_(%s, %s%s, %s); ", reg_dst(t, REG_D(w)).s, v.s, op_b(t, in).s,
          BIT(w, 39) ? " & 31u" : "", BIT(w, 48) ? "true" : "false");
     return;
   }
-  case SM_OP_LEA: {
-    const uint32_t shift = BITS(w, 39, 5), pd = BITS(w, 48, 3);
-    EMIT("{ var x = %s << %uu; %s let s = x + %s; ", reg(t, REG_A(w)).s, shift, BIT(w, 45) ? "x = 0u - x;" : "",
-         op_b(t, in).s);
-    set_pred(t, pd, "s < x");
-    EMIT("%s = s; } ", reg_dst(t, REG_D(w)).s);
+  case SM_OP_LEA:
+  case SM_OP_LEA_HI: {
+    const Sm_Lea f = sm_lea_fields(in);
+    const Ex a = reg(t, REG_A(w)), b = op_b(t, in);
+    if (in->op == SM_OP_LEA && !f.cc && !f.x && !(f.neg && f.pd != SM_PT)) {
+      EMIT("{ var x = %s << %uu; %s let s = x + %s; ", a.s, f.shift, f.neg ? "x = 0u - x;" : "", b.s);
+      set_pred(t, f.pd, "s < x");
+      EMIT("%s = s; } ", reg_dst(t, REG_D(w)).s);
+      return;
+    }
+    const Ex c = in->op == SM_OP_LEA_HI ? reg(t, REG_C(w)) : a;
+    if (in->op == SM_OP_LEA) EMIT("{ let v = %s << %uu; ", a.s, f.shift);
+    else if (f.shift) EMIT("{ let v = (%s << %uu) | (%s >> %uu); ", c.s, f.shift, a.s, 32u - f.shift);
+    else EMIT("{ let v = %s; ", c.s);
+    EMIT("let xv = %sv; let bv = %s; let s1 = xv + bv; let s = s1 + %s; let r = s; ", f.neg ? "~" : "", b.s,
+         f.x ? "select(0u, 1u, ccc)" : f.neg ? "1u" : "0u");
+    set_pred(t, f.pd, "s1 < xv || s < s1");
+    if (f.cc) set_cc_from_add(t, "xv", "bv");
+    EMIT("%s = r; } ", reg_dst(t, REG_D(w)).s);
+    return;
+  }
+  case SM_OP_VMAD: {
+    const Sm_Vmad f = sm_vmad_fields(w);
+    const Sm_Vmnmx p = f.parts;
+    const Ex x = ex("vpart_(%s, %uu, %uu, %s)", reg(t, REG_A(w)).s, p.a_bits, p.a_shift, p.a_signed ? "true" : "false");
+    const char *b_signed = p.b_signed ? "true" : "false";
+    const Ex y = p.b_reg ? ex("vpart_(%s, %uu, %uu, %s)", reg(t, REG_B(w)).s, p.b_bits, p.b_shift, b_signed)
+                         : ex("vpart_(%uu, 16u, 0u, %s)", BITS(w, 20, 16), b_signed);
+    EMIT("%s = vmad_(%s, %s, %s, %s, %uu, %s); ", reg_dst(t, REG_D(w)).s, x.s, y.s, reg(t, REG_C(w)).s,
+         p.a_signed || p.b_signed ? "true" : "false", f.shift, f.sat ? "true" : "false");
     return;
   }
   case SM_OP_VMNMX: {
@@ -1963,9 +2435,20 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
     return;
   }
   case SM_OP_PSET:
-    EMIT("%s = select(0u, 0x%xu, bop(%uu, bop(%uu, %s, %s), %s)); ", reg_dst(t, REG_D(w)).s,
+    if (BIT(w, SET_CC_BIT)) EMIT("{ let r = ");
+    else EMIT("%s = ", reg_dst(t, REG_D(w)).s);
+    EMIT("select(0u, 0x%xu, bop(%uu, bop(%uu, %s, %s), %s)); ",
          BIT(w, 44) ? F32_ONE : 0xffffffffu, BITS(w, 45, 2), BITS(w, 24, 2), pred(BITS(w, 12, 3), BIT(w, 15)).s,
          pred(BITS(w, 29, 3), BIT(w, 32)).s, pred(BITS(w, 39, 3), BIT(w, 42)).s);
+    if (BIT(w, SET_CC_BIT)) {
+      EMIT("%s = r; ", reg_dst(t, REG_D(w)).s);
+      set_cc_from_set(t, w);
+      EMIT("} ");
+    }
+    return;
+  case SM_OP_CSET:
+    EMIT("%s = select(0u, 0x%xu, bop(%uu, %s, %s)); ", reg_dst(t, REG_D(w)).s, BIT(w, 44) ? F32_ONE : 0xffffffffu,
+         BITS(w, 45, 2), cc_test(BITS(w, 8, 5)).s, pred(BITS(w, 39, 3), BIT(w, 42)).s);
     return;
   case SM_OP_P2R: {
     const uint32_t shift = BITS(w, 41, 2) * 8u;
@@ -1983,15 +2466,7 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
     return;
   }
   case SM_OP_CSETP: {
-    const char *cond;
-    switch (BITS(w, 8, 5)) {
-    case 0x00: cond = "false"; break;
-    case 0x01: cond = "ccs"; break;
-    case 0x02: cond = "ccz"; break;
-    case 0x05: cond = "(!ccz)"; break;
-    default: cond = "true"; break;
-    }
-    EMIT("{ let cm = %s; let pc_ = %s; ", cond, pred(BITS(w, 39, 3), BIT(w, 42)).s);
+    EMIT("{ let cm = %s; let pc_ = %s; ", cc_test(BITS(w, 8, 5)).s, pred(BITS(w, 39, 3), BIT(w, 42)).s);
     set_pred(t, BITS(w, 3, 3), ex("bop(%uu, cm, pc_)", BITS(w, 45, 2)).s);
     set_pred(t, BITS(w, 0, 3), ex("bop(%uu, !cm, pc_)", BITS(w, 45, 2)).s);
     EMIT("} ");
@@ -2062,7 +2537,13 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
   case SM_OP_TLD4:
   case SM_OP_TXD:
   case SM_OP_TXQ:
-  case SM_OP_TMML: EMIT("{ "); emit_tex_vector(t, in, pc); EMIT("} "); return;
+  case SM_OP_TMML:
+  case SM_OP_TLD_B:
+  case SM_OP_TLD4_B:
+  case SM_OP_TXD_B:
+  case SM_OP_TXQ_B:
+  case SM_OP_TMML_B: EMIT("{ "); emit_tex_vector(t, in, pc); EMIT("} "); return;
+  case SM_OP_AL2P: EMIT("%s = %s + 0x%xu; ", reg_dst(t, REG_D(w)).s, reg(t, REG_A(w)).s, sm_al2p_offset(w)); return;
   case SM_OP_ALD:
     if (t->vertex) emit_ald(t, in);
     else fail(t, "ALD in a pixel program");
@@ -2073,7 +2554,24 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
     return;
   case SM_OP_LDG: if (t->compute) emit_gmem(t, in); else emit_ldg(t, in, pc); return;
   case SM_OP_SUST:
-    fail(t, "surface store (SUST)"); /* the CPU path stores through texture headers */
+  case SM_OP_SULD:
+  case SM_OP_SUATOM:
+    /* The CPU path goes through texture headers. A pixel program still
+     * draws, without its images: stores are dropped, as untraced global
+     * ones, and loads read 0. */
+    if (t->compute || t->vertex) {
+      fail(t, "surface access (%s)", sm_op_name((Sm_Op)in->op));
+      return;
+    }
+    if (in->op != SM_OP_SUST) emit_surface_zero(t, in);
+    return;
+  case SM_OP_ATOMS:
+  case SM_OP_ATOMS_CAS:
+    if (t->compute) emit_shared_atomic(t, in);
+    else fail(t, "shared memory outside a compute program");
+    return;
+  case SM_OP_ATOM_CAS:
+    if (t->compute || (t->windows && !t->vertex)) emit_atom_cas(t, in); /* else dropped, as ATOM below */
     return;
   case SM_OP_ATOM:
   case SM_OP_RED:
@@ -2121,6 +2619,23 @@ static bool is_bar_sync(const Sm_Insn *in) {
   return in->op == SM_OP_BARRIER && ((uint32_t)(in->raw >> 48) & SM_LDST_SPACE_MASK) == SM_BAR_OPCODE;
 }
 
+static bool is_flow(uint16_t op) {
+  switch ((Sm_Op)op) {
+  case SM_OP_BRA: case SM_OP_BRX: case SM_OP_SSY: case SM_OP_SYNC: case SM_OP_PBK: case SM_OP_BRK: case SM_OP_PCNT:
+  case SM_OP_CONT: case SM_OP_CAL: case SM_OP_RET:
+    return true;
+  default:
+    return false;
+  }
+}
+
+/* A control transfer some lanes may take and others not: predicated, on a
+ * condition code (control_guard's), or to an address in a register. */
+static bool is_conditional_flow(const Sm_Insn *in) {
+  return is_flow(in->op) && (in->op == SM_OP_BRX || in->pred != SM_PT ||
+                             (sm_tests_cc(in->op) && (in->raw & SM_CC_TEST_MASK) != SM_CC_TRUE));
+}
+
 /* Marks reachable words and basic-block leaders. Flow-stack targets
  * (SSY/PBK/PCNT) and return addresses are reached through SYNC/BRK/CONT/
  * RET, so they are leaders too. */
@@ -2166,7 +2681,7 @@ static void find_blocks(Tr *t) {
         }
       }
       if (in->op == SM_OP_EXIT && in->pred == SM_PT) break; /* unconditional: nothing falls through */
-      if (in->op == SM_OP_BRA && in->pred == SM_PT && (in->raw & 0x1fu) == 15u) break;
+      if (in->op == SM_OP_BRA && !is_conditional_flow(in)) break;
       pc = next;
       if (pc < p->word_count && t->leader[pc]) break;
     }
@@ -2192,14 +2707,9 @@ static void find_indirect_blocks(Tr *t) {
 /* The guard of a control instruction (predicate and, where tested, CC). */
 static Ex control_guard(const Sm_Insn *in) {
   const Ex p = pred(in->pred & 7u, in->pred & 8u);
-  switch ((Sm_Op)in->op) {
-  case SM_OP_BRA: case SM_OP_BRX: case SM_OP_EXIT: case SM_OP_KIL: case SM_OP_BRK: case SM_OP_CONT: case SM_OP_RET: {
-    const uint32_t cond = (uint32_t)(in->raw & 0x1fu);
-    if (cond == 15u) return p;
-    return ex("(%s && %s)", p.s, cc_test(cond).s);
-  }
-  default: return p;
-  }
+  const uint32_t cond = (uint32_t)(in->raw & SM_CC_TEST_MASK);
+  if (!sm_tests_cc(in->op) || cond == SM_CC_TRUE) return p;
+  return ex("(%s && %s)", p.s, cc_test(cond).s);
 }
 
 static void emit_pop(Tr *t, uint32_t kind, bool keep) {
@@ -2271,16 +2781,6 @@ static void emit_flow_push(Tr *t, const Sm_Insn *in) {
   }
   EMIT("if (fsd < %uu) { fsk[fsd] = %uu; fst[fsd] = %uu; fsd = fsd + 1u; } else { pc = %uu; break; } ", FLOW_DEPTH, kind,
        norm_pc((uint32_t)in->target), PC_FAULT);
-}
-
-static bool is_flow(uint16_t op) {
-  switch ((Sm_Op)op) {
-  case SM_OP_BRA: case SM_OP_BRX: case SM_OP_SSY: case SM_OP_SYNC: case SM_OP_PBK: case SM_OP_BRK: case SM_OP_PCNT:
-  case SM_OP_CONT: case SM_OP_CAL: case SM_OP_RET:
-    return true;
-  default:
-    return false;
-  }
 }
 
 /* Straight-line programs: each block's ending EXIT / KIL leaves the
@@ -3060,6 +3560,10 @@ static void emit_vout(Out *o, const Wgsl_Program_Desc *d) {
     if ((d->flat_mask >> i) & 1u) out_add(o, "  @location(%u) @interpolate(flat) v%u: vec4<u32>,\n", i + 1u, i);
     else out_add(o, "  @location(%u) @interpolate(perspective) v%u: vec4<f32>,\n", i + 1u, i);
   }
+  if (d->clip_planes && !d->clip_varyings)
+    out_add(o, "  @builtin(clip_distances) cd: array<f32, %u>,\n", (uint32_t)__builtin_popcount(d->clip_planes));
+  for (uint32_t k = 0; d->clip_varyings && k < WGSL_CLIP_VECTORS(d->clip_planes); k++)
+    out_add(o, "  @location(%u) @interpolate(perspective) cd%u: vec4<f32>,\n", d->varying_count + 1u + k, k);
   out_add(o, "}\n");
 }
 
@@ -3079,7 +3583,10 @@ static void emit_io(Out *o, const Wgsl_Program_Desc *d, bool depth) {
   out_add(o, "  return o;\n}\n");
   if (d->target_count || depth) {
     out_add(o, "struct FOut {\n");
-    for (uint32_t i = 0; i < d->target_count; i++) out_add(o, "  @location(%u) c%u: %s,\n", i, i, target_type(d, i));
+    if (d->dual_source)
+      out_add(o, "  @location(0) @blend_src(0) c0: vec4<f32>,\n  @location(0) @blend_src(1) c1: vec4<f32>,\n");
+    else
+      for (uint32_t i = 0; i < d->target_count; i++) out_add(o, "  @location(%u) c%u: %s,\n", i, i, target_type(d, i));
     if (depth) out_add(o, "  @builtin(frag_depth) depth: f32,\n");
     out_add(o, "}\n");
   }
@@ -3173,8 +3680,11 @@ static const char k_vertex_pull[] =
 #define GLOBAL_DEF_SEARCH 64u
 
 /* Instructions that may write a predicate register. */
-static bool writes_predicate(uint16_t op) {
-  return op == SM_OP_ISETP || op == SM_OP_FSETP || op == SM_OP_HSETP2 || op == SM_OP_PSETP ||
+static bool writes_predicate(const Sm_Insn *in) {
+  const uint16_t op = in->op;
+  if (op == SM_OP_LOP3) return in->form == SM_FORM_REG && BITS(in->raw, 48, 3) != SM_PT;
+  if (op == SM_OP_LOP) return BITS(in->raw, 48, 3) != SM_PT;
+  return op == SM_OP_LEA_HI || op == SM_OP_ISETP || op == SM_OP_FSETP || op == SM_OP_HSETP2 || op == SM_OP_PSETP ||
          op == SM_OP_CSETP || op == SM_OP_R2P || op == SM_OP_LEA || op == SM_OP_SHFL || op == SM_OP_VOTE;
 }
 
@@ -3214,6 +3724,10 @@ static uint32_t reg_write(const Sm_Insn *in, uint32_t r) {
     span = (access_bytes(BITS(in->raw, 48, 3)) + 3u) / 4u;
   else if (in->op == SM_OP_ALD)
     span = BITS(in->raw, 47, 2) + 1u;
+  else if (in->op == SM_OP_ATOM_CAS || in->op == SM_OP_SUATOM || sm_is_shared_atomic(in->op))
+    span = 2u; /* at most (64-bit) */
+  else if (in->op == SM_OP_SULD)
+    span = surface_load_words(in->raw);
   else if (is_texture_op(in->op)) {
     if (d == SM_RZ) return REG_WRITE_NONE;
     span = (uint32_t)__builtin_popcount(BITS(in->raw, 31, 4));
@@ -3242,7 +3756,7 @@ static int32_t last_def_pred(const Sm_Program *p, const bool *targeted, uint32_t
     const uint32_t write = reg_write(in, r);
     if (write == REG_WRITE_GROUP) return -1; /* written by a multi-register load */
     if (write == REG_WRITE_NONE) {
-      if (writes_predicate(in->op)) predicate_written = true;
+      if (writes_predicate(in)) predicate_written = true;
       continue;
     }
     if ((in->pred & 7u) == SM_PT && !(in->pred & 8u)) return (int32_t)at;
@@ -3308,11 +3822,10 @@ static int32_t sole_def(const Sm_Program *p, uint32_t r) {
     if (write == REG_WRITE_NONE) continue;
     if (write == REG_WRITE_GROUP || (in->pred & 7u) != SM_PT || (in->pred & 8u)) return -1;
     /* Several writes are as good as one when they are the same
-     * instruction (a branch's two arms loading the same address). */
-    if (found >= 0 && (p->insns[found].op != in->op || p->insns[found].form != in->form ||
-                       p->insns[found].cbuf != in->cbuf || p->insns[found].imm != in->imm ||
-                       REG_A(p->insns[found].raw) != REG_A(in->raw)))
-      return -1;
+     * instruction word (a branch's two arms loading the same address; an
+     * LDC's place is only in the word). Not a copy of a register: that one
+     * may hold another value in each arm. */
+    if (found >= 0 && (p->insns[found].raw != in->raw || (in->op == SM_OP_MOV && in->form == SM_FORM_REG))) return -1;
     if (found < 0) found = (int32_t)at;
   }
   return found;
@@ -3321,8 +3834,7 @@ static int32_t sole_def(const Sm_Program *p, uint32_t r) {
 bool wgsl_window_writes(const Sm_Program *program, const Wgsl_Program_Desc *desc) {
   if (!desc->global_windows || desc->stage != SM_STAGE_PIXEL) return false;
   for (uint32_t pc = 0; pc < program->word_count; pc++)
-    if (program->insns[pc].op == SM_OP_STG || program->insns[pc].op == SM_OP_ATOM || program->insns[pc].op == SM_OP_RED)
-      return true;
+    if (program->insns[pc].op == SM_OP_STG || sm_is_global_atomic(program->insns[pc].op)) return true;
   return false;
 }
 
@@ -3386,12 +3898,81 @@ static bool candidate_buffers(const Sm_Program *p, uint32_t pc, uint32_t lo, Wgs
 }
 
 /* The write that register r holds at `pc` (under `pred`): the block's last
- * write, else the program's only one, else one every path runs; -1 none. */
+ * write, else the program's only one, else one every path runs; -1 none.
+ * `targeted` NULL: where blocks begin is not known (a BRX). */
 static int32_t traced_def(const Sm_Program *program, const bool *targeted, uint32_t pc, uint32_t r, uint32_t pred) {
-  int32_t at = last_def_pred(program, targeted, pc, r, pred);
+  int32_t at = targeted ? last_def_pred(program, targeted, pc, r, pred) : -1;
   if (at < 0) at = sole_def(program, r);
   if (at < 0) at = dominating_def(program, pc, r);
   return at;
+}
+
+/* The constant load among the writes of r that covers it: LDC.64's second
+ * register too (reg_write calls a wide load a group, which the finders
+ * above refuse). -1 unless it is r's only write in the program, runs
+ * unpredicated and lies before `pc`. */
+static int32_t sole_wide_load(const Sm_Program *p, uint32_t pc, uint32_t r) {
+  int32_t found = -1;
+  for (uint32_t at = 0; at < p->word_count; at++) {
+    const Sm_Insn *in = &p->insns[at];
+    if (in->op == SM_OP_SCHED || in->op == SM_OP_NOP || is_flow(in->op) || reg_write(in, r) == REG_WRITE_NONE) continue;
+    if (found >= 0 || in->op != SM_OP_LDC || in->pred != SM_PT) return -1;
+    found = (int32_t)at;
+  }
+  return found >= 0 && (uint32_t)found < pc ? found : -1;
+}
+
+/* As sole_wide_load, inside the block that ends at `pc`: r's last write. */
+static int32_t block_wide_load(const Sm_Program *p, const bool *targeted, uint32_t pc, uint32_t r) {
+  for (uint32_t back = 1; back <= GLOBAL_DEF_SEARCH && back <= pc; back++) {
+    const uint32_t at = pc - back;
+    const Sm_Insn *in = &p->insns[at];
+    if (targeted[at + 1u]) return -1;
+    if (in->op == SM_OP_SCHED || in->op == SM_OP_NOP || in->op == SM_OP_SSY || in->op == SM_OP_PBK || in->op == SM_OP_PCNT) continue;
+    if (is_flow(in->op)) return -1;
+    if (reg_write(in, r) == REG_WRITE_NONE) continue;
+    return in->op == SM_OP_LDC && in->pred == SM_PT ? (int32_t)at : -1;
+  }
+  return -1;
+}
+
+#define HANDLE_MOV_HOPS 4u
+
+bool wgsl_trace_handle(const Sm_Program *program, uint32_t pc, uint32_t *slot, uint32_t *offset) {
+  static _Thread_local bool targets[SM_MAX_WORDS + 1u];
+  const bool *targeted = targets;
+  memset(targets, 0, sizeof(targets));
+  for (uint32_t at = 0; at < program->word_count; at++) {
+    const int32_t target = program->insns[at].target;
+    if (target >= 0 && (uint32_t)target < SM_MAX_WORDS) targets[target] = true;
+    if (program->insns[at].op == SM_OP_BRX) targeted = NULL; /* its arms begin where a table says */
+  }
+  uint32_t r = sm_bindless_handle_reg(&program->insns[pc]);
+  uint32_t pred = program->insns[pc].pred;
+  for (uint32_t hop = 0; hop <= HANDLE_MOV_HOPS && r != SM_RZ; hop++) {
+    int32_t at = traced_def(program, targeted, pc, r, pred);
+    if (at < 0 && targeted) at = block_wide_load(program, targeted, pc, r);
+    if (at < 0) at = sole_wide_load(program, pc, r);
+    if (at < 0) return false;
+    const Sm_Insn *in = &program->insns[at];
+    if (in->op == SM_OP_MOV && in->form == SM_FORM_CBUF) {
+      *slot = in->cbuf;
+      *offset = in->imm;
+      return true;
+    }
+    if (in->op == SM_OP_LDC) {
+      const int32_t first = (int32_t)(BITS(in->raw, 20, 16) << 16) >> 16;
+      if (REG_A(in->raw) != SM_RZ || first < 0 || access_bytes(BITS(in->raw, 48, 3)) < sizeof(uint32_t)) return false;
+      *slot = BITS(in->raw, 36, 5);
+      *offset = (uint32_t)first + ((r - REG_D(in->raw)) & 0xffu) * (uint32_t)sizeof(uint32_t);
+      return true;
+    }
+    if (in->op != SM_OP_MOV || in->form != SM_FORM_REG) return false;
+    r = REG_B(in->raw);
+    pc = (uint32_t)at;
+    pred = in->pred;
+  }
+  return false;
 }
 
 /* Register copies an address may pass through before its LDG: MOV Rlo = Rx,
@@ -3423,7 +4004,7 @@ static bool find_globals(const Sm_Program *program, bool allow_stg, Wgsl_Globals
     if ((in->op == SM_OP_STG && !allow_stg) || in->op == SM_OP_LD || in->op == SM_OP_ST)
       GLOBALS_FAIL("%s at %u", sm_op_name((Sm_Op)in->op), pc);
     /* A pixel program's ATOM / RED are stores too (window mode). */
-    const bool atomic = allow_stg && (in->op == SM_OP_ATOM || in->op == SM_OP_RED);
+    const bool atomic = allow_stg && sm_is_global_atomic(in->op);
     store = in->op == SM_OP_STG || atomic;
     if (in->op != SM_OP_LDG && !store) continue;
     const uint64_t w = in->raw;
@@ -3523,8 +4104,9 @@ static void emit_atom_new(Out *o) {
 }
 
 /* ATOM / RED in a pixel program's window mode: the address looked up in
- * its windows at run time (wfind), the word updated by a compare-exchange
- * loop (watomic); outside every window nothing happens. */
+ * its windows at run time (wfind), the word updated by WGSL's own atomic
+ * where it has the operation (watomicAdd, ...), else by watomic's bounded
+ * compare-exchange loop; outside every window nothing happens. */
 static void emit_window_atom(Tr *t, const Sm_Insn *in) {
   const uint64_t w = in->raw;
   const bool red = in->op == SM_OP_RED;
@@ -3540,9 +4122,95 @@ static void emit_window_atom(Tr *t, const Sm_Insn *in) {
   EMIT("{ let a0 = %s; let ga = a0 + 0x%xu; let gh = %s %s; ", ra == SM_RZ ? "0u" : reg(t, ra).s, (uint32_t)off,
        BIT(w, 48) && ra != SM_RZ ? reg(t, (ra + 1u) & 0xffu).s : "0u",
        off >= 0 ? "+ select(0u, 1u, ga < a0)" : "- select(0u, 1u, ga > a0)");
-  EMIT("let gw = wfind(ga, gh); let old = watomic(gw, %uu, %uu, %s); ", op, size, rv == SM_RZ ? "0u" : reg(t, rv).s);
+  const Ex v = reg(t, rv);
+  const char *native = native_atomic(op, size);
+  if (native) {
+    t->window_native |= 1u << op;
+    EMIT("let gw = wfind(ga, gh); let old = w%s(gw, %s); ", native, v.s);
+  } else {
+    t->uses_window_loop = true;
+    EMIT("let gw = wfind(ga, gh); let old = watomic(gw, %uu, %uu, %s); ", op, size, v.s);
+  }
   if (!red && rd != SM_RZ) EMIT("if (gw.x != 0xffffffffu) { %s = old; } ", reg_dst(t, rd).s);
   EMIT("} ");
+}
+
+/* ATOM.CAS on a 32-bit word, in a compute program (gfind, gcas) or a pixel
+ * program's window mode (wfind, wcas): fields and misses as emit_atom's. */
+static void emit_atom_cas(Tr *t, const Sm_Insn *in) {
+  const uint64_t w = in->raw;
+  const uint32_t ra = REG_A(w), rb = REG_B(w), rd = REG_D(w);
+  const int32_t off = (int32_t)(BITS(w, 28, 20) << 12) >> 12;
+  if (BIT(w, SM_ATOM_CAS_WIDE_BIT)) {
+    fail(t, "ATOM.CAS of 64 bits");
+    return;
+  }
+  t->uses_globals = true;
+  t->uses_atomics = true;
+  t->uses_cas = true;
+  EMIT("{ let a0 = %s; let ga = a0 + 0x%xu; let gh = %s %s; ", reg(t, ra).s, (uint32_t)off,
+       BIT(w, ATOM_WIDE_BIT) && ra != SM_RZ ? reg(t, ra + 1u).s : "0u",
+       off >= 0 ? "+ select(0u, 1u, ga < a0)" : "- select(0u, 1u, ga > a0)");
+  EMIT(t->compute ? "let gw = gfind(ga, gh, 4u); let old = gcas(gw, %s, %s); " : "let gw = wfind(ga, gh); let old = wcas(gw, %s, %s); ",
+       reg(t, rb).s, rb == SM_RZ ? "0u" : reg(t, rb + 1u).s);
+  if (rd != SM_RZ) EMIT("if (gw.x != 0xffffffffu) { %s = old; } ", reg_dst(t, rd).s);
+  EMIT("} ");
+}
+
+/* gcas(window and byte offset, compared, new): the old word. Compute has
+ * no helper invocations, so the loop ends: an exchange is refused with an
+ * equal word only by the weak form's chance failures. */
+static void emit_compute_cas(Out *o, uint32_t count) {
+  out_add(o, "fn gcas(a: vec2<u32>, c: u32, v: u32) -> u32 {\n  let i = a.y >> 2u;\n  switch (a.x) {\n");
+  for (uint32_t k = 0; k < count; k++)
+    out_add(o, "    case %uu: { if (i < arrayLength(&G%u)) { loop { let x = atomicCompareExchangeWeak(&G%u[i], c, v); "
+               "if (x.exchanged || x.old_value != c) { return x.old_value; } } } }\n", k, k, k);
+  out_add(o, "    default: {}\n  }\n  return 0u;\n}\n");
+}
+
+/* A pixel program's updates of a word in its windows. In a helper
+ * invocation, or past a discard, an atomic changes nothing and WGSL leaves
+ * its result open: an exchange may never succeed there, and a loop waiting
+ * for it would hang the GPU. So no loop here is without a bound:
+ * - w<native>: WGSL's own atomic, no loop.
+ * - watomic: the exchange may only fail ATOM_STILL_ROUNDS times in a row on
+ *   a word that reads the same. A real pixel loses a round because another
+ *   one changed the word, so it keeps its update however many compete
+ *   (ATOM_MAX_ROUNDS stops a word that never rests).
+ * - wcas: a refused exchange answers the word read after it, never the
+ *   exchange's own result; where that is still the compared value it tries
+ *   again, and in the end answers the compared value, as the interpreter
+ *   does for helper lanes. A program's own retry loop then ends too. */
+static void emit_window_updates(const Tr *t, Out *o) {
+  const uint32_t count = t->globals.count;
+  for (uint32_t op = SM_ATOM_ADD; op <= SM_ATOM_EXCH; op++) {
+    if (!((t->window_native >> op) & 1u)) continue;
+    const char *native = native_atomic(op, SM_ATOM_U32);
+    out_add(o, "fn w%s(a: vec2<u32>, v: u32) -> u32 {\n  let i = a.y >> 2u;\n  switch (a.x) {\n", native);
+    for (uint32_t k = 0; k < count; k++)
+      out_add(o, "    case %uu: { if (i < arrayLength(&W%u)) { return %s(&W%u[i], v); } }\n", k, k, native, k);
+    out_add(o, "    default: {}\n  }\n  return 0u;\n}\n");
+  }
+  if (t->uses_window_loop) {
+    emit_atom_new(o);
+    out_add(o, "fn watomic(a: vec2<u32>, op: u32, size: u32, v: u32) -> u32 {\n  let i = a.y >> 2u;\n"
+               "  var o = 0u; var still = 0u;\n  switch (a.x) {\n");
+    for (uint32_t k = 0; k < count; k++)
+      out_add(o, "    case %uu: { if (i < arrayLength(&W%u)) { o = atomicLoad(&W%u[i]);\n"
+                 "      for (var n = 0u; n < %uu && still < %uu; n = n + 1u) {\n"
+                 "        if (atomicCompareExchangeWeak(&W%u[i], o, atom_new(op, size, o, v)).exchanged) { break; }\n"
+                 "        let l = atomicLoad(&W%u[i]); still = select(0u, still + 1u, l == o); o = l;\n      } } }\n",
+              k, k, k, ATOM_MAX_ROUNDS, ATOM_STILL_ROUNDS, k, k);
+    out_add(o, "    default: {}\n  }\n  return o;\n}\n");
+  }
+  if (!t->uses_cas) return;
+  out_add(o, "fn wcas(a: vec2<u32>, c: u32, v: u32) -> u32 {\n  let i = a.y >> 2u;\n  switch (a.x) {\n");
+  for (uint32_t k = 0; k < count; k++)
+    out_add(o, "    case %uu: { if (i < arrayLength(&W%u)) {\n      for (var n = 0u; n < %uu; n = n + 1u) {\n"
+               "        if (atomicCompareExchangeWeak(&W%u[i], c, v).exchanged) { break; }\n"
+               "        let l = atomicLoad(&W%u[i]); if (l != c) { return l; }\n      }\n      return c; } }\n",
+            k, k, ATOM_STILL_ROUNDS, k, k);
+  out_add(o, "    default: {}\n  }\n  return 0u;\n}\n");
 }
 
 /* LDG from buffer k: the 64-bit address relative to its base, in range,
@@ -3633,13 +4301,7 @@ static void emit_window_head(const Tr *t, Out *o) {
             b, b + 1u, b, b + 2u, b + 2u, k, b + 3u);
   }
   out_add(o, "  return vec2<u32>(0xffffffffu, 0u);\n}\n");
-  emit_atom_new(o);
-  out_add(o, "fn watomic(a: vec2<u32>, op: u32, size: u32, v: u32) -> u32 {\n  let i = a.y >> 2u;\n  switch (a.x) {\n");
-  for (uint32_t k = 0; k < t->globals.count; k++)
-    out_add(o, "    case %uu: { if (i < arrayLength(&W%u)) { loop { let o = atomicLoad(&W%u[i]); "
-               "if (atomicCompareExchangeWeak(&W%u[i], o, atom_new(op, size, o, v)).exchanged) { return o; } } } }\n",
-            k, k, k, k);
-  out_add(o, "    default: {}\n  }\n  return 0u;\n}\n");
+  emit_window_updates(t, o);
 }
 
 static const char k_gword[] =
@@ -3697,6 +4359,13 @@ static void emit_vertex_epilogue(Out *o, const Wgsl_Program_Desc *d) {
     }
     out_add(o, "  o.v%u = vec4<%s>(%s, %s, %s, %s);\n", l, flat ? "u32" : "f32", comp[0], comp[1], comp[2], comp[3]);
   }
+  for (uint32_t k = 0, n = 0; k < SM_CLIP_PLANES; k++) { /* the enabled planes, packed */
+    if (!((d->clip_planes >> k) & 1u)) continue;
+    const uint32_t word = SM_ATTR_CLIP_DISTANCE / 4u + k;
+    if (d->clip_varyings) out_add(o, "  o.cd%u[%u] = F(aout[%uu]);\n", n / 4u, n % 4u, word);
+    else out_add(o, "  o.cd[%u] = F(aout[%uu]);\n", n, word);
+    n++;
+  }
   out_add(o, "  return o;\n");
 }
 
@@ -3734,8 +4403,9 @@ static void emit_outputs(Tr *t, Out *o) {
   const bool depth = h->omap_depth && !t->d->drop_depth;
   if (!t->d->target_count && !depth) return;
   out_add(o, "  var fo: FOut;\n");
-  for (uint32_t tg = 0; tg < t->d->target_count && tg < WGSL_MAX_TARGETS; tg++) {
-    const uint32_t src = t->d->mrt ? tg : 0u;
+  const uint32_t outputs = t->d->dual_source ? 2u : t->d->target_count; /* dual source: target 1's colour is the second */
+  for (uint32_t tg = 0; tg < outputs && tg < WGSL_MAX_TARGETS; tg++) {
+    const uint32_t src = t->d->mrt || t->d->dual_source ? tg : 0u;
     Ex comp[4];
     for (uint32_t c = 0; c < 4; c++) {
       const uint8_t cr = color_reg[src][c];
@@ -3777,16 +4447,24 @@ static void emit_compute_head(const Tr *t, Out *o) {
     out_add(o, "    default: {}\n  }\n}\n");
     if (t->uses_atomics) {
       emit_atom_new(o);
-      /* The old word; a compare-exchange loop (each round one lane wins). */
+      /* The old word; a compare-exchange loop: each round one lane wins, and
+       * compute has no helper invocations, so it ends (satomic's as well). */
       out_add(o, "fn gatomic(a: vec2<u32>, op: u32, size: u32, v: u32) -> u32 {\n  let i = a.y >> 2u;\n  switch (a.x) {\n");
       for (uint32_t k = 0; k < d->window_count; k++)
         out_add(o, "    case %uu: { if (i < arrayLength(&G%u)) { loop { let o = atomicLoad(&G%u[i]); "
                    "if (atomicCompareExchangeWeak(&G%u[i], o, atom_new(op, size, o, v)).exchanged) { return o; } } } }\n",
                 k, k, k, k);
       out_add(o, "    default: {}\n  }\n  return 0u;\n}\n");
+      if (t->uses_cas) emit_compute_cas(o, d->window_count);
     }
   }
-  if (t->uses_shared) out_add(o, "var<workgroup> sh: array<u32, %u>;\n", d->shared_bytes / 4u);
+  if (t->uses_shared)
+    out_add(o, "var<workgroup> sh: array<%s, %u>;\n", t->shared_atomics ? "atomic<u32>" : "u32", d->shared_bytes / 4u);
+  if (t->uses_shared_loop) {
+    if (!t->uses_atomics) emit_atom_new(o); /* else written with the windows' */
+    out_add(o, "fn satomic(i: u32, op: u32, size: u32, v: u32) -> u32 {\n  var o = 0u;\n  loop {\n    o = atomicLoad(&sh[i]);\n"
+               "    if (atomicCompareExchangeWeak(&sh[i], o, atom_new(op, size, o, v)).exchanged) { break; }\n  }\n  return o;\n}\n");
+  }
   out_add(o, "var<workgroup> cs_wait: atomic<u32>;\nvar<workgroup> cs_count: u32;\n");
   out_add(o, "@compute @workgroup_size(%u, %u, %u)\nfn cs(@builtin(local_invocation_id) lid: vec3<u32>, "
              "@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) lidx: u32%s) {\n",
@@ -3950,12 +4628,9 @@ static bool elects_lanes(const Sm_Program *program, const Wgsl_Program_Desc *des
   return any;
 }
 
-/* A control transfer some lanes may take and others not. */
 static bool diverges(const Sm_Program *program) {
-  for (uint32_t pc = 0; pc < program->word_count; pc++) {
-    const Sm_Insn *in = &program->insns[pc];
-    if (in->op == SM_OP_BRX || (is_flow(in->op) && in->pred != SM_PT)) return true;
-  }
+  for (uint32_t pc = 0; pc < program->word_count; pc++)
+    if (is_conditional_flow(&program->insns[pc])) return true;
   return false;
 }
 
@@ -3977,7 +4652,9 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
   memset(t->globals.buffer_of, 0xff, sizeof(t->globals.buffer_of));
   if (t->vertex && wgsl_reads_globals(program) && !wgsl_find_globals(program, &t->globals))
     memset(t->globals.buffer_of, 0xff, sizeof(t->globals.buffer_of)); /* its LDGs stay untranslated */
-  if (!t->vertex && !t->compute && wgsl_reads_globals(program) && !wgsl_find_pixel_globals(program, &t->globals))
+  /* A pixel program with atomics alone binds buffers in window mode only. */
+  if (!t->vertex && !t->compute && (wgsl_reads_globals(program) || (t->windows && program->global_atomics)) &&
+      !wgsl_find_pixel_globals(program, &t->globals))
     memset(t->globals.buffer_of, 0xff, sizeof(t->globals.buffer_of));
   const uint8_t want_stage = t->compute ? SM_STAGE_COMPUTE : t->vertex ? SM_STAGE_VERTEX : SM_STAGE_PIXEL;
   if (program->header.stage != want_stage)
@@ -3994,8 +4671,9 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
     t->lone_lanes = (!desc->subgroups || diverges(program)) && elects_lanes(program, desc);
     for (uint32_t pc = 0; pc < program->word_count && t->ok; pc++) {
       const uint16_t op = program->insns[pc].op;
+      if (sm_is_shared_atomic(op)) t->shared_atomics = true;
       if (op == SM_OP_KIL || op == SM_OP_IPA || op == SM_OP_FSWZADD || op == SM_OP_ALD || op == SM_OP_AST ||
-          op == SM_OP_OUT || op == SM_OP_LD || op == SM_OP_ST || op == SM_OP_TEX_B ||
+          op == SM_OP_OUT || op == SM_OP_LD || op == SM_OP_ST || sm_is_bindless_texture_op(op) ||
           op == SM_OP_TMML) /* textures sample level 0, as a vertex stage's */
         fail(t, "%s in a compute program", sm_op_name((Sm_Op)op));
       /* Warp shuffles and votes: through subgroups, unpredicated, where no
@@ -4007,7 +4685,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
           fail(t, "predicated %s", sm_op_name((Sm_Op)op));
         for (uint32_t f = 0; f < program->word_count && t->ok; f++) {
           const Sm_Insn *fi = &program->insns[f];
-          if (fi->op == SM_OP_BRX || (is_flow(fi->op) && ((fi->pred & 7u) != SM_PT || (fi->pred & 8u))))
+          if (is_conditional_flow(fi))
             fail(t, "%s with divergent control flow (%s at %u)", sm_op_name((Sm_Op)op), sm_op_name((Sm_Op)fi->op), f);
         }
       }
@@ -4016,15 +4694,16 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
   if (t->vertex && desc->input_count + 1u > (desc->vertex_pull ? WGSL_VSI_MAX : 16u))
     fail(t, "%u vertex inputs", desc->input_count);
   /* A vertex stage has no quads (derivatives, discard) or pixel inputs;
-   * its texture reads take level 0 (TEX.B and TMML stay on the CPU path:
+   * its texture reads take level 0 (TEX.B, ... and TMML stay on the CPU path:
    * a bindless handle needs a shaded probe, and TMML derivatives). */
   for (uint32_t pc = 0; t->vertex && pc < program->word_count && t->ok; pc++) {
     const uint16_t op = program->insns[pc].op;
-    if (op == SM_OP_KIL || op == SM_OP_IPA || op == SM_OP_SHFL || op == SM_OP_FSWZADD || op == SM_OP_TEX_B ||
-        op == SM_OP_TMML)
+    if (op == SM_OP_KIL || op == SM_OP_IPA || op == SM_OP_SHFL || op == SM_OP_FSWZADD ||
+        sm_is_bindless_texture_op(op) || op == SM_OP_TMML)
       fail(t, "%s in a vertex program", sm_op_name((Sm_Op)op));
   }
   if (desc->varying_count > WGSL_MAX_VARYINGS) fail(t, "%u varyings", desc->varying_count);
+  if (desc->dual_source && (desc->target_count != 1u || desc->target_int_mask)) fail(t, "dual-source blending of %u targets", desc->target_count);
   if (desc->target_count > WGSL_MAX_TARGETS) fail(t, "%u targets", desc->target_count);
   if (capacity < 4096u) fail(t, "buffer too small");
   if (!t->ok) {
@@ -4085,17 +4764,31 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
    * follows the same path (the compute check) - beyond what WGSL's
    * uniformity analysis can see through the dispatch loop. */
   if (t->uses_subgroups) out_add(&head, "enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n");
+  if (desc->dual_source) out_add(&head, "enable dual_source_blending;\n");
+  if (t->vertex && desc->clip_planes && !desc->clip_varyings) out_add(&head, "enable clip_distances;\n");
   for (size_t i = 0; i < sizeof(k_prelude) / sizeof(k_prelude[0]); i++)
     out_add(&head, k_prelude[i], t->cbt, t->cbt, cbuf_array(t), t->cbt);
   if (!t->compute) out_add(&head, "@group(0) @binding(%u) var<storage, read> P: array<u32>;\n", WGSL_POOL_BINDING);
   if (!t->vertex && !t->compute) out_add(&head, "%s", k_quad);
   if (t->uses_globals && !t->compute && !t->windows) out_add(&head, "%s", k_gword);
   if (t->uses_globals && t->windows) emit_window_head(t, &head);
+  bool cubes = false;
   for (uint32_t i = 0; i < desc->texture_count && i < WGSL_MAX_TEXTURES; i++)
-    if ((t->textures_used >> i) & 1u)
-      emit_texture_helpers(&head, i, desc->sample_type[i],
-                           ((desc->hw_sample_mask >> i) & 1u) && desc->sample_type[i] == WGSL_SAMPLE_FLOAT,
-                           (desc->planar_mask >> i) & 1u, (t->textures_shadow >> i) & 1u);
+    cubes |= ((t->textures_used >> i) & 1u) && hw_cube(desc, i);
+  if (cubes) out_add(&head, "%s", k_cubev);
+  for (uint32_t i = 0; i < desc->texture_count && i < WGSL_MAX_TEXTURES; i++) {
+    if (!((t->textures_used >> i) & 1u)) continue;
+    const Tex_Extra extra = {(desc->folded_mask >> i) & 1u, (t->textures_offset >> i) & 1u,
+                             (t->textures_gather_offsets >> i) & 1u, (t->textures_grad >> i) & 1u,
+                             (t->textures_dims_level >> i) & 1u};
+    if (hw_cube(desc, i)) {
+      emit_cube_helpers(&head, i, (desc->cube_array_mask >> i) & 1u, &extra);
+      continue;
+    }
+    emit_texture_helpers(&head, i, desc->sample_type[i],
+                         ((desc->hw_sample_mask >> i) & 1u) && desc->sample_type[i] == WGSL_SAMPLE_FLOAT && !extra.folded,
+                         (desc->planar_mask >> i) & 1u, (t->textures_shadow >> i) & 1u, &extra);
+  }
   if (t->compute) {
     emit_compute_head(t, &head);
   } else if (t->vertex) {
@@ -4137,6 +4830,8 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
     emit_io(&head, desc, depth);
     const bool has_out = desc->target_count || depth;
     out_add(&head, "@fragment fn fs(fin: VOut, @builtin(front_facing) ff: bool)%s {\n", has_out ? " -> FOut" : "");
+    for (uint32_t k = 0; desc->clip_varyings && k < WGSL_CLIP_VECTORS(desc->clip_planes); k++)
+      out_add(&head, "  if (any(fin.cd%u < vec4<f32>(0.0))) { discard; }\n", k); /* behind a user clip plane */
     out_add(&head, "  let ql = (u32(fin.pos.x) & 1u) | ((u32(fin.pos.y) & 1u) << 1u);\n");
     out_add(&head, "  let fy = select(fin.pos.y, F(D[%uu]) - fin.pos.y, (D[%uu] & %uu) != 0u);\n",
             WGSL_DRAW_SURFACE_HEIGHT, WGSL_DRAW_FLAGS, WGSL_DRAW_LOWER_LEFT);
@@ -4206,13 +4901,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
 }
 
 static bool is_texture_op(uint16_t op) {
-  switch ((Sm_Op)op) {
-  case SM_OP_TEX: case SM_OP_TEX_B: case SM_OP_TEXS: case SM_OP_TLD: case SM_OP_TLDS: case SM_OP_TLD4:
-  case SM_OP_TLD4S: case SM_OP_TXQ: case SM_OP_TMML: case SM_OP_TXD:
-    return true;
-  default:
-    return false;
-  }
+  return sm_is_texture_op(op);
 }
 
 _Static_assert(offsetof(Wgsl_Program_Desc, binding_of) == 0 &&
@@ -4328,7 +5017,8 @@ static bool brx_clobbers(const Sm_Insn *in, uint32_t r) {
   const uint32_t d = REG_D(in->raw);
   if (d == r) return true;
   const bool wide = sm_is_texture_op(in->op) || in->op == SM_OP_LDC || in->op == SM_OP_LD || in->op == SM_OP_LDG ||
-                    in->op == SM_OP_ALD || in->op == SM_OP_LDL || in->op == SM_OP_SHFL;
+                    in->op == SM_OP_ALD || in->op == SM_OP_LDL || in->op == SM_OP_SHFL || in->op == SM_OP_SULD ||
+                    in->op == SM_OP_SUATOM || in->op == SM_OP_ATOM_CAS || sm_is_shared_atomic(in->op);
   return wide && d != SM_RZ && d < r && r - d < 4u;
 }
 
@@ -4362,7 +5052,8 @@ void wgsl_find_brx_tables(const Sm_Program *program, Wgsl_Brx_Tables *out) {
     /* LDC Rt = c[slot][Ri + first] (32 bits) defines the BRX register. */
     const int32_t ldc = brx_def(program, pc, REG_A(in->raw));
     const Sm_Insn *l = ldc >= 0 ? &program->insns[ldc] : NULL;
-    if (!l || l->op != SM_OP_LDC || BITS(l->raw, 48, 3) != LDC_SIZE_32 || BITS(l->raw, 36, 5) >= SM_CBUF_SLOTS) {
+    if (!l || l->op != SM_OP_LDC || BITS(l->raw, 48, 3) != LDC_SIZE_32 || BITS(l->raw, 36, 5) >= SM_CBUF_SLOTS ||
+        sm_ldc_segmented(l->raw)) {
       out->resolvable = false;
       return;
     }
@@ -4446,8 +5137,18 @@ uint64_t wgsl_desc_hash(const Wgsl_Program_Desc *desc, const Sm_Program *program
   MIX(&desc->target_sint_mask, sizeof(desc->target_sint_mask));
   MIX(&desc->mrt, sizeof(desc->mrt));
   if (desc->drop_depth) MIX(&desc->drop_depth, sizeof(desc->drop_depth));
+  /* Mixed only where one is set: other descriptors keep their hash. */
+  if (desc->dual_source || desc->point_coord || desc->clip_planes) {
+    const uint8_t rare[4] = {desc->dual_source, desc->point_coord, desc->clip_planes, desc->clip_varyings};
+    MIX(rare, sizeof(rare));
+  }
   MIX(&desc->hw_sample_mask, sizeof(desc->hw_sample_mask));
   MIX(&desc->planar_mask, sizeof(desc->planar_mask));
+  if (desc->folded_mask) MIX(&desc->folded_mask, sizeof(desc->folded_mask));
+  if (desc->hw_cube_mask) {
+    MIX(&desc->hw_cube_mask, sizeof(desc->hw_cube_mask));
+    MIX(&desc->cube_array_mask, sizeof(desc->cube_array_mask));
+  }
   MIX(&desc->stage, sizeof(desc->stage));
   if (desc->stage == SM_STAGE_VERTEX) {
     MIX(&desc->vertex_pull, sizeof(desc->vertex_pull));

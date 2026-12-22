@@ -288,7 +288,7 @@ export interface DebugTargetImage {
 
 export type GPUToMainMessage =
   /* textureCompression: the block-compressed formats the device samples
-   * (GPU_COMPRESSION_* bits of core/gpu/gpu_records.h). */
+   * (GPU_COMPRESSION_* bits of core/gpu/gpu_records.h), and its GPU_DEVICE_* bits. */
   | { readonly type: "ready"; readonly adapterName: string | null; readonly streamRenderer: boolean;
       readonly textureCompression: number }
   | { readonly type: "log"; readonly level: LogLevel; readonly message: string }

@@ -143,6 +143,7 @@ struct Gpu_Stream;
  * Deluxe's later courses use more than 32 a frame: a 32-slot ring rebuilt
  * one GPU texture per miss, ~26000 in under a minute. */
 #define RASTER_GPU_GATHERS 128u
+#define RASTER_GPU_GATHER_LEVELS 16u /* mip levels of a gathered texture at most */
 /* Pool chunk keys: each stage's constant-buffer slots, then each stage's
  * global buffers (at least WGSL_MAX_GLOBALS; raster3d.c checks). */
 #define RASTER_GPU_POOL_GLOBALS 8u
@@ -172,6 +173,7 @@ typedef struct Raster3d_Surface {
 } Raster3d_Surface;
 
 #define RASTER_PROGRAM_GLOBALS 4u /* = WGSL_MAX_GLOBALS */
+#define RASTER_PROGRAM_HANDLES 32u /* twice a draw's bindings (WGSL_MAX_TEXTURES) */
 
 typedef struct Raster3d_Program {
   bool valid;
@@ -184,6 +186,14 @@ typedef struct Raster3d_Program {
   uint8_t global_count;
   uint8_t global_slot[RASTER_PROGRAM_GLOBALS];
   uint16_t global_offset[RASTER_PROGRAM_GLOBALS];
+  /* Its bindless texture instructions' handles (wgsl_trace_handle), once
+   * per decode: RASTER_HANDLES_* state, then each one's word index and
+   * the constant-buffer word the handle is read from. */
+  uint8_t handles_state;
+  uint8_t handle_count;
+  uint8_t handle_slot[RASTER_PROGRAM_HANDLES];
+  uint16_t handle_pc[RASTER_PROGRAM_HANDLES];
+  uint32_t handle_offset[RASTER_PROGRAM_HANDLES];
   bool stores_traced; /* a pixel program's every STG address traced to a buffer (window mode can store) */
   /* Its bytes' fast content hash (program_get): a later submission
    * re-reads program.byte_size bytes once and compares this instead of
@@ -244,7 +254,8 @@ typedef struct Raster3d_Gpu_Surface {
   uint32_t pitch;
   uint64_t guest_bytes;
   uint32_t last_used;
-  uint32_t written;     /* tick when last bound as a target or uploaded (gpu_gather copies again after) */
+  uint32_t written;     /* tick when last bound as a target or uploaded */
+  uint32_t changed;     /* the same, but not when bound for a depth test alone (gpu_gather copies again after) */
   uint32_t read_back;   /* `written` when its texels were last read back into guest memory */
   uint32_t small_sent;  /* `written` when last asked for by small_targets_send */
   uint32_t compute_sent; /* `written` when last asked for by compute_read_back */
@@ -299,8 +310,8 @@ typedef struct Raster3d_Gpu_Stats {
   uint64_t small_waited;                                 /* answers the GPU thread waited for */
   uint64_t globals_held_bytes; /* storage-buffer bytes likewise (gpu_copy_globals) */
   /* Texture bindings by how they are filtered: the device's sampler, or the
-   * shader's taps because the sample is integer, a cube, padded, the
-   * format unfilterable, or a wrap mode beyond the sampler's. */
+   * shader's taps because the sample is integer, a cube (one with seams
+   * may go to the sampler), padded, the format unfilterable, or a wrap mode beyond the sampler's. */
   uint64_t tex_hw, tex_sw_int, tex_sw_cube, tex_sw_padded, tex_sw_format, tex_sw_wrap;
   uint64_t shaders_dispatch; /* ... of them with the dispatch loop (wgsl.c's structured flow could not apply) */ /* render targets re-uploaded from guest memory (gpu_surface_upload*) */
   uint64_t texture_budget_drops; /* GPU copies dropped for RASTER_GPU_TEXTURE_BUDGET_BYTES */
@@ -469,15 +480,19 @@ typedef struct Raster3d {
   uint32_t gpu_surface_end;
   /* A 3D texture whose slices, or a cube map whose faces and levels, the
    * guest drew as separate render targets (raster3d.c gpu_gather): copied
-   * into one layered GPU texture before a draw samples it, again when a
-   * source was written (`gathered`: the tick then; `sources`: their ids). */
+   * into one layered GPU texture before a draw samples it, and each source
+   * again once it changed (`gathered`: the tick then; `sources`: their
+   * ids, both per level; `epoch` and `draw`: the frame and the draw_serial
+   * it was last sampled in; `own`: that draw draws to one of the
+   * sources). Views of fewer levels share the texture of the deepest. */
   struct {
     uint64_t address;
     uint32_t id, width, height, layers, levels, gpu_format;
-    uint32_t gathered;
-    uint64_t sources;
+    uint32_t epoch, draw;
+    uint32_t gathered[RASTER_GPU_GATHER_LEVELS];
+    uint64_t sources[RASTER_GPU_GATHER_LEVELS];
+    bool own;
   } gpu_gathers[RASTER_GPU_GATHERS];
-  uint32_t gpu_gather_next;
   Raster3d_Gpu_Shader *gpu_shaders;  /* RASTER_GPU_SHADERS, open addressing */
   char *gpu_wgsl;                    /* translation buffer */
   uint8_t *gpu_vertices;             /* the current draw's vertices */

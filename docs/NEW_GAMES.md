@@ -67,9 +67,14 @@ titles).
   headers are rebuilt from the picture setup and NVDEC's probability
   tables). The native CLI has no VP9 decoder: VOLAND_VIDEO_PATTERN=1
   stands in a test picture there.
-- **Shader instructions not decoded:** LEA.HI, surface loads (SULD); the warning lists every distinct opcode a program
-  lacks. Global atomics in graphics stages are dropped on the GPU (compute
-  runs them on the CPU).
+- **Shader instructions not decoded:** SURED; the warning lists
+  every distinct opcode a program lacks.
+- **Images in shaders** (SUST, SULD, SUATOM) run on the CPU. A pixel
+  program that also draws keeps drawing on the GPU without them: its
+  stores are dropped and its loads read 0 (a warning names it). One
+  without colour or depth output runs on the CPU; images it loads from by
+  a bound handle are read back from the GPU first, by a handle in a
+  register they are read as guest memory has them.
 - **Updates and DLC are not loaded.** Only the base program NCA runs.
   `OpenPatchDataStorageByCurrentProcess` serves the base RomFS.
 - **System archives are not shipped** (§1.6). A game that mounts one

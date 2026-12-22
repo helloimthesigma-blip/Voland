@@ -28,9 +28,10 @@ import type { PassTimer } from "./gpu-pass-timer";
 import { type CacheContents, type PipelineSpec, type ShaderCacheStore, roundBiasSlope, specKey, wgslHash } from "./shader-cache";
 import { lruVictims } from "./pipeline-lru";
 import { SKIP_HISTORY_MASK, skipAllowed } from "./skip-building";
+import { FILTER_KEYS, type Filter, filterOf, hwFiltered, textureLayout } from "./texture-binding";
+import { buildsMips, textureLevels } from "./texture-levels";
 import {
   BIND_DATA,
-  BIND_FILTERED,
   BIND_STENCIL,
   BIND_BUFFER,
   BIND_WRITABLE,
@@ -62,6 +63,7 @@ import {
   COMPARES,
   type Clear,
   type Copy,
+  CUBE_FACES,
   CULL_FRONT,
   CULL_NONE,
   DRAW_POINTS,
@@ -229,7 +231,6 @@ interface LaterBatch {
 }
 /* Debug readback skips small targets (probes, LUTs): later scenes have thousands. */
 const DEBUG_MIN_TEXELS = 256 * 256;
-const CUBE_FACES = 6;
 /* A pass end or texture creation slower than this is logged (SLOW_PASS_LOGS
  * of them), with the last RECENT_CREATES textures made. */
 const SLOW_PASS_END_MS = 50;
@@ -282,7 +283,7 @@ interface Tex {
   readonly layers: number;
   readonly levels: number;
   readonly sampleType: GPUTextureSampleType;
-  readonly sampleView: GPUTextureView; /* 2d-array, depth aspect for depth formats */
+  readonly sampleView: GPUTextureView; /* 2d-array (cube: cubeOf), depth aspect for depth formats */
   readonly renderView: GPUTextureView | null;
   readonly fallback: boolean;          /* not the format the producer asked for: its uploads do not fit */
 }
@@ -710,11 +711,14 @@ export class GpuExecutor {
   private readonly drawScratch = createDrawScratch();
   private readonly dynamicOffset = new Uint32Array(1);
   private readonly scratchTextureIds: number[] = [];
-  private readonly scratchFiltered: boolean[] = [];
+  private readonly scratchFiltered: Filter[] = [];
   private readonly scratchStencils: boolean[] = [];
   /* Depth-stencil textures' stencil-only views, as textures of their own
    * (BIND_STENCIL). */
   private readonly stencilViews = new WeakMap<Tex, Tex>();
+  /* Textures as cube maps and as arrays of them (BIND_CUBE), likewise. */
+  private readonly cubeViews = new WeakMap<Tex, Tex>();
+  private readonly cubeArrayViews = new WeakMap<Tex, Tex>();
   private readonly scratchSamplers: number[] = []; /* binding, sampler state pairs */
   private readonly scratchWindows: ScratchWindow[] = [];
   private readonly windowPool: ScratchWindow[] = [];
@@ -1210,10 +1214,9 @@ export class GpuExecutor {
       return;
     }
     /* Mip chains: float formats the box filter can render (the producer
-     * asks for them on sampled float textures, and on cube maps gathered
-     * from targets - their levels arrive by copies, version 12). */
-    const full = Math.floor(Math.log2(Math.max(width, height))) + 1;
-    const levels = shaderType(format) === "f32" && !isDepthFormat(format) ? Math.min(c.levels, full) : 1;
+     * asks for them on sampled float textures), and any format gathered
+     * from targets - those levels arrive by copies, version 12. */
+    const levels = textureLevels(format, c.levels, width, height, (c.usage & USAGE_RENDER) !== 0);
     if (isCompressedFormat(format) && !this.device.features.has(format.startsWith("bc") ? "texture-compression-bc"
       : "texture-compression-astc")) {
       this.warnOnce(`format ${format}`, `GPU texture format ${format} needs a device feature this one lacks`);
@@ -1301,7 +1304,7 @@ export class GpuExecutor {
     let data: Uint8Array | null = null;
     const windows: { binding: number; buffer: GPUBuffer }[] = [];
     const textureIds: number[] = [];
-    const filtered: boolean[] = [];
+    const filtered: Filter[] = [];
     const stencils: boolean[] = [];
     const samplerStates = new Map<number, number>();
     for (let i = 0; i < c.bindingCount; i++) {
@@ -1322,7 +1325,7 @@ export class GpuExecutor {
         windows.push({ binding, buffer });
       } else if (kind === BIND_TEXTURE) {
         textureIds.push(id);
-        filtered.push((bytes & BIND_FILTERED) !== 0);
+        filtered.push(filterOf(bytes));
         stencils.push((bytes & BIND_STENCIL) !== 0);
       } else if (kind === BIND_SAMPLER) {
         samplerStates.set(binding, id);
@@ -1339,9 +1342,11 @@ export class GpuExecutor {
       if (this.mipsStale.has(t.texture)) this.buildMips(t);
       this.materialize(id);
       this.touched.add(t.texture);
-      textures.push(stencils[textures.length] ? this.stencilOf(t) : t);
+      const bound = this.boundAs(t, filtered[textures.length] ?? "", stencils[textures.length] ?? false);
+      if (!bound) return;
+      textures.push(bound);
     }
-    const kinds = textures.map((t, i) => (filtered[i] ? "F" : t.sampleType));
+    const kinds = textures.map((t, i) => filtered[i] || t.sampleType);
     /* A window the shader declares but the dispatch does not bind would
      * fail the pipeline - and with it every command buffer using it (a
      * whole frame, black). Bind an empty stand-in and say so once. */
@@ -1364,12 +1369,8 @@ export class GpuExecutor {
         ...windows.map((w) => ({ binding: w.binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" as const } })),
       ];
       kinds.forEach((kind, i) => {
-        const hw = kind === "F";
-        entries.push({
-          binding: 1 + i, visibility: GPUShaderStage.COMPUTE,
-          texture: { sampleType: hw ? "float" : kind as GPUTextureSampleType, viewDimension: "2d-array" },
-        });
-        if (hw) entries.push({ binding: 1 + MAX_TEXTURES + i, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } });
+        entries.push({ binding: 1 + i, visibility: GPUShaderStage.COMPUTE, texture: textureLayout(kind) });
+        if (hwFiltered(kind)) entries.push({ binding: 1 + MAX_TEXTURES + i, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } });
       });
       const layout = this.device.createBindGroupLayout({ entries });
       const pipeline = this.watched(`compute program ${hash.slice(0, 8)}`, () => this.device.createComputePipeline({
@@ -1464,7 +1465,7 @@ export class GpuExecutor {
       { width: w.width, height: w.height, depthOrArrayLayers: 1 },
     );
     this.uploadedBytes += w.dataBytes;
-    if (t.levels > 1) this.mipsStale.add(t.texture);
+    if (t.levels > 1 && buildsMips(t.format)) this.mipsStale.add(t.texture); /* others' levels are copies */
   }
 
   /** One mip level of a block-compressed texture, as it is (no mips are
@@ -1730,6 +1731,32 @@ export class GpuExecutor {
     return s;
   }
 
+  /** `t` as a cube map, or an array of them (a BIND_CUBE binding); null
+   * where it has no such view (the producer binds only textures that do:
+   * the view would be an error, and the frame's commands lost with it). */
+  private cubeOf(t: Tex, array: boolean): Tex | null {
+    const views = array ? this.cubeArrayViews : this.cubeViews;
+    let c = views.get(t);
+    if (!c) {
+      if (t.layers < CUBE_FACES || t.width !== t.height) return null;
+      c = { ...t, sampleView: t.texture.createView(array
+        ? { dimension: "cube-array", arrayLayerCount: t.layers - t.layers % CUBE_FACES }
+        : { dimension: "cube", arrayLayerCount: CUBE_FACES }) };
+      views.set(t, c);
+    }
+    return c;
+  }
+
+  /** The view of `t` that `filter` and `stencil` (a binding's flags) ask
+   * for; null: none, said once. */
+  private boundAs(t: Tex, filter: Filter, stencil: boolean): Tex | null {
+    if (filter !== "C" && filter !== "A") return stencil ? this.stencilOf(t) : t;
+    const c = this.cubeOf(t, filter === "A");
+    if (!c) this.warnOnce(`cube ${t.format} ${t.width}x${t.height}x${t.layers}`,
+      `[gpu] skipped: samples a ${t.format} ${t.width}x${t.height} texture of ${t.layers} layers as a cube map`);
+    return c;
+  }
+
   /** Texture `id` as the scan knows it (undefined: no such texture). */
   private aheadKind(id: number): TexKind | undefined {
     const ahead = this.aheadTextures.get(id);
@@ -1746,7 +1773,7 @@ export class GpuExecutor {
     const wgsl = fs?.hash ?? this.shaderHashes.get(d.shaderId);
     const vsWgsl = d.vsShaderId ? vs?.hash ?? this.shaderHashes.get(d.vsShaderId) : "";
     if (wgsl === undefined || vsWgsl === undefined) return;
-    const textures: TexKind[] = [], filtered: boolean[] = [];
+    const textures: TexKind[] = [], filtered: Filter[] = [];
     const windows: { readonly binding: number; readonly writable: boolean }[] = [];
     let at = DRAW_BYTES;
     for (let i = 0; i < d.bindingCount && at + BINDING_BYTES <= payload.byteLength; i++) {
@@ -1761,7 +1788,7 @@ export class GpuExecutor {
         const t = this.aheadKind(texture);
         if (!t) return;
         textures.push((bytes & BIND_STENCIL) !== 0 && hasStencil(t.format) ? { ...t, sampleType: "uint" } : t);
-        filtered.push((bytes & BIND_FILTERED) !== 0);
+        filtered.push(filterOf(bytes));
       } else if (kind === BIND_BUFFER && binding !== VS_RESIDENT_BINDING) {
         windows.push({ binding, writable: (bytes & BIND_WRITABLE) !== 0 });
       }
@@ -1816,7 +1843,7 @@ export class GpuExecutor {
     if (!types) {
       const found: string[] = [];
       const code = this.codeByHash.get(hash) ?? "";
-      for (const m of code.matchAll(/var T(\d+): texture_2d_array<(u32|i32|f32)>/g)) found[Number(m[1])] = m[2] as string;
+      for (const m of code.matchAll(/var T(\d+): texture_(?:2d_array|cube|cube_array)<(u32|i32|f32)>/g)) found[Number(m[1])] = m[2] as string;
       types = found;
       this.declaredTextures.set(hash, types);
     }
@@ -2299,7 +2326,7 @@ export class GpuExecutor {
   }
 
   /** The spec (cache identity) of draw `d`'s pipeline. */
-  private drawSpec(d: Draw, textures: readonly Tex[], filtered: readonly boolean[],
+  private drawSpec(d: Draw, textures: readonly Tex[], filtered: readonly Filter[],
                    colorFormats: readonly (GPUTextureFormat | null)[], depth: Tex | undefined,
                    windows: readonly DrawWindow[]): PipelineSpec {
     return this.specOf(d, this.shaderHashes.get(d.shaderId) ?? `id${d.shaderId}`,
@@ -2307,7 +2334,7 @@ export class GpuExecutor {
   }
 
   /** ... of a draw with these shaders (their WGSL hashes), textures and attachment formats. */
-  private specOf(d: Draw, wgsl: string, vsWgsl: string, textures: readonly Pick<Tex, "sampleType">[], filtered: readonly boolean[],
+  private specOf(d: Draw, wgsl: string, vsWgsl: string, textures: readonly Pick<Tex, "sampleType">[], filtered: readonly Filter[],
                  colorFormats: readonly (GPUTextureFormat | null)[], depthFormat: GPUTextureFormat | undefined,
                  windows: readonly Pick<DrawWindow, "binding" | "writable">[]): PipelineSpec {
     return {
@@ -2318,7 +2345,7 @@ export class GpuExecutor {
         ...((d.flags & DRAW_VERTEX_PULL) !== 0 ? { pull: true } : {}),
       } : null,
       varyings: d.varyingCount,
-      textures: textures.map((t, i) => (filtered[i] ? "F" : t.sampleType)),
+      textures: textures.map((t, i) => filtered[i] || t.sampleType),
       targets: d.targets.map((t, i) => ({
         format: colorFormats[i] ?? null,
         writeMask: t.writeMask,
@@ -2345,7 +2372,7 @@ export class GpuExecutor {
 
   /** What drawSpec would describe, as a number (null: debug overrides are
    * on, or a shader has no serial - take the slow path). */
-  private drawPipelineKey(d: Draw, textures: readonly Tex[], filtered: readonly boolean[],
+  private drawPipelineKey(d: Draw, textures: readonly Tex[], filtered: readonly Filter[],
                           colorFormats: readonly (GPUTextureFormat | null)[], depth: Tex | undefined,
                           windows: readonly DrawWindow[]): number | null {
     const g = globalThis as { DEPTH_CMP?: unknown; DEPTH_OFF_SHADERS?: unknown };
@@ -2364,7 +2391,10 @@ export class GpuExecutor {
     }
     this.keyMix(d.varyingCount);
     this.keyMix(textures.length);
-    for (let i = 0; i < textures.length; i++) this.keyMix(filtered[i] ? -1 : this.stringCode(textures[i]?.sampleType ?? null));
+    for (let i = 0; i < textures.length; i++) {
+      const f = filtered[i];
+      this.keyMix(f ? FILTER_KEYS[f] : this.stringCode(textures[i]?.sampleType ?? null));
+    }
     this.keyMix(d.targets.length);
     for (let i = 0; i < d.targets.length; i++) {
       const t = d.targets[i];
@@ -2408,7 +2438,7 @@ export class GpuExecutor {
     return this.keyEnd();
   }
 
-  private drawPipeline(d: Draw, textures: readonly Tex[], filtered: readonly boolean[],
+  private drawPipeline(d: Draw, textures: readonly Tex[], filtered: readonly Filter[],
                        colorFormats: readonly (GPUTextureFormat | null)[], depth: Tex | undefined,
                        windows: readonly DrawWindow[]): CachedPipeline | null {
     const fast = this.drawPipelineKey(d, textures, filtered, colorFormats, depth, windows);
@@ -2482,12 +2512,9 @@ export class GpuExecutor {
       { binding: 0, visibility: dataVisibility, buffer: { type: "read-only-storage", hasDynamicOffset: true } },
     ];
     spec.textures.forEach((kind, i) => {
-      const filtered = kind === "F";
-      entries.push({
-        binding: 1 + i, visibility: dataVisibility, /* a GPU vertex stage may sample them too */
-        texture: { sampleType: filtered ? "float" : kind as GPUTextureSampleType, viewDimension: "2d-array" },
-      });
-      if (filtered) entries.push({ binding: 1 + MAX_TEXTURES + i, visibility: dataVisibility, sampler: { type: "filtering" } });
+      /* A GPU vertex stage may sample them too. */
+      entries.push({ binding: 1 + i, visibility: dataVisibility, texture: textureLayout(kind) });
+      if (hwFiltered(kind)) entries.push({ binding: 1 + MAX_TEXTURES + i, visibility: dataVisibility, sampler: { type: "filtering" } });
     });
     /* A pulled vertex stage's second source (stream version 6). */
     if (spec.vs?.pull) entries.push({ binding: VS_RESIDENT_BINDING, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } });
@@ -2690,7 +2717,7 @@ export class GpuExecutor {
         at += bytes;
       } else if (kind === BIND_TEXTURE) {
         textureIds.push(texture);
-        filtered.push((bytes & BIND_FILTERED) !== 0);
+        filtered.push(filterOf(bytes));
         stencils.push((bytes & BIND_STENCIL) !== 0);
       } else if (kind === BIND_SAMPLER) {
         let k = 0;
@@ -2803,7 +2830,9 @@ export class GpuExecutor {
       if (!attached) this.materialize(id);
       this.touched.add(t.texture);
       const sampled = attached ? this.shadowOf(id, t, d.shaderId) : t;
-      textures.push(stencils[i] ? this.stencilOf(sampled) : sampled);
+      const bound = this.boundAs(sampled, filtered[i] ?? "", stencils[i] ?? false);
+      if (!bound) return;
+      textures.push(bound);
     }
     /* A texture whose sample type is not the one its program declares: the
      * device refuses the pipeline, but only later (asynchronously), after
@@ -3117,21 +3146,23 @@ export class GpuExecutor {
   }
 
   /** A depth copy: WebGPU copies depth only whole (every texel of a
-   * subresource) and into depth16unorm only - which is what gathering
-   * Tears of the Kingdom's four 1024x1024 shadow cascades into one array
-   * is. Dropped before, the array its lighting samples never filled. */
+   * subresource) and between textures of one format - which is what
+   * gathering Tears of the Kingdom's four 1024x1024 shadow cascades into
+   * one array is, or a depth pyramid's levels into one mip chain. Any
+   * other goes through a pass, which reaches layer 0, level 0 only. */
   private copyDepth(c: Copy, src: Tex, dst: Tex): void {
     const [sx, sy, sw, sh] = [c.srcRect[0] ?? 0, c.srcRect[1] ?? 0, c.srcRect[2] ?? 0, c.srcRect[3] ?? 0];
     const [dx, dy, dw, dh] = [c.dstRect[0] ?? 0, c.dstRect[1] ?? 0, c.dstRect[2] ?? 0, c.dstRect[3] ?? 0];
     const lw = Math.max(1, dst.width >> c.dstLevel), lh = Math.max(1, dst.height >> c.dstLevel);
     const whole = sx === 0 && sy === 0 && dx === 0 && dy === 0 && sw === src.width && sh === src.height &&
       dw === sw && dh === sh && lw === sw && lh === sh;
+    const gathers = dst.texture.depthOrArrayLayers > 1 || dst.texture.mipLevelCount > 1;
     if (c.srcId !== c.dstId && isDepthFormat(dst.format) && dst.renderView && c.dstLevel === 0 && c.dstLayer === 0 &&
-        (dst.format !== "depth16unorm" || !whole || src.format !== dst.format)) {
+        ((dst.format !== "depth16unorm" && !gathers) || !whole || src.format !== dst.format)) {
       this.blitDepthRect(c, src, dst);
       return;
     }
-    if (c.srcId === c.dstId || src.format !== dst.format || dst.format !== "depth16unorm" || !whole ||
+    if (c.srcId === c.dstId || src.format !== dst.format || !whole ||
         c.dstLevel >= dst.texture.mipLevelCount) {
       this.warnOnce(`copy ${src.format}->${dst.format}`,
         `GPU copy ${src.format} ${sw}x${sh} -> ${dst.format} ${dw}x${dh} (level ${c.dstLevel}) not supported`);

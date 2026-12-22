@@ -27,7 +27,9 @@
  *     in the shader from the draw constants, exactly as texture.c does,
  *     so sampler state never changes the WGSL (level 0, as the reference).
  *     Where the descriptor allows (hw_sample_mask), plain samples use a
- *     hardware sampler instead - one tap rather than four loads.
+ *     hardware sampler instead - one tap rather than four loads. A cube map
+ *     whose sampler filters across its faces' edges is then a texture_cube
+ *     (hw_cube_mask), sampled by its direction.
  *
  * Bindings (group 0): 0 = the draw's data (one read-only storage buffer of
  * u32: the draw constants below, then the constant buffers the program
@@ -61,6 +63,8 @@
 #define WGSL_TEXTURE_BINDING_BASE 1u
 #define WGSL_SAMPLER_BINDING_BASE (WGSL_TEXTURE_BINDING_BASE + WGSL_MAX_TEXTURES) /* + i: texture i's sampler */
 #define WGSL_NO_BINDING 0xffu
+#define WGSL_POINT_COORD_CENTRE 0xffu
+#define WGSL_CLIP_VECTORS(planes) (((uint32_t)__builtin_popcount(planes) + 3u) / 4u) /* inter-stage vectors clip distances take */
 #define WGSL_MAX_TARGETS 8u
 #define WGSL_DRAW_SURFACE_HEIGHT 0u /* draw-constant words */
 #define WGSL_DRAW_FLAGS 1u
@@ -170,6 +174,10 @@
 #define WGSL_TEXP_BORDER 8u
 #define WGSL_TEXP_SIZE 12u   /* u32: the texture's width | height << 16 inside a larger GPU texture (a
                               * GOB-padded render target); 0: the GPU texture's own size */
+/* Buffer textures past this width are folded into rows of it: the 2D size
+ * every WebGPU device has (maxTextureDimension2D's default). */
+#define WGSL_BUFFER_ROW_SHIFT 13u
+#define WGSL_BUFFER_ROW (1u << WGSL_BUFFER_ROW_SHIFT)
 #define WGSL_TEXP_SCALE 1u   /* coordinates are normalized (scale by the size) */
 #define WGSL_TEXP_LINEAR 2u  /* bilinear (float formats only) */
 #define WGSL_TEXP_CUBE 4u    /* cube map: direction -> face layer */
@@ -197,6 +205,12 @@ typedef struct Wgsl_Program_Desc {
    * filterable and its wrap modes are WebGPU's (repeat, mirror, clamp to
    * edge), so the result is the reference's (filtering weights aside). */
   uint32_t hw_sample_mask;
+  /* Bit per texture, of hw_sample_mask's: a cube map the device samples as
+   * one (GPU_BIND_CUBE), across its faces' edges; every instruction on it
+   * is one wgsl_cube_use allows. cube_array_mask, of those: an array of
+   * cube maps (GPU_BIND_CUBE_ARRAY). */
+  uint32_t hw_cube_mask;
+  uint32_t cube_array_mask;
   /* Textures bound as their stencil (GPU_BIND_STENCIL): not part of the
    * program, which sees them as uint textures (sample_type). */
   uint32_t stencil_mask;
@@ -204,6 +218,9 @@ typedef struct Wgsl_Program_Desc {
    * its samples carry no slice blend - a third of the code otherwise, and
    * of the time the GPU's compiler takes over the pipeline. */
   uint32_t planar_mask;
+  /* Bit per texture: a buffer texture wider than a 2D texture may be, in
+   * rows of WGSL_BUFFER_ROW texels (its width whole in WGSL_TEXP_SIZE). */
+  uint32_t folded_mask;
   /* Varyings: generic input vector v arrives at location varying_location[v]
    * (0xff: not passed); flat_mask bit per location (not interpolated). */
   uint8_t varying_location[SM_ATTR_GENERIC_COUNT];
@@ -216,6 +233,21 @@ typedef struct Wgsl_Program_Desc {
   uint32_t target_sint_mask;
   bool mrt;               /* each target gets its own colour (else target 0's) */
   bool drop_depth;        /* no depth target: a depth output is dropped (WebGPU rejects frag_depth without one) */
+  /* Dual-source blending (WebGPU "dual-source-blending", one float target):
+   * the colour outputs of target 1 are the second source of target 0. */
+  bool dual_source;
+  /* A pixel program's point coordinates: 1 + the location (counted in
+   * varying_count) whose x, y are s, t; WGSL_POINT_COORD_CENTRE: a
+   * one-pixel point's, its centre; 0: they read 0. */
+  uint8_t point_coord;
+  /* User clip distances of a vertex stage: bit per plane its program
+   * writes and the draw enables. clip_varyings false: WebGPU's
+   * clip_distances built-in ("clip-distances"), in the vertex module only.
+   * True: vec4 varyings after the last one, in both stages' modules, and
+   * the pixel program drops what lies behind a plane (its clip_planes: as
+   * many low bits as the vertex stage has planes). */
+  uint8_t clip_planes;
+  bool clip_varyings;
   /* The stage: SM_STAGE_PIXEL, or SM_STAGE_VERTEX for a vertex program run
    * on the GPU. A vertex program's outputs must match its pixel program's
    * inputs: varying_count and flat_mask are the pixel program's, and
@@ -301,6 +333,12 @@ typedef struct Wgsl_Globals {
   char why[80]; /* when false: which LDG did not follow the pattern, and how */
 } Wgsl_Globals;
 bool wgsl_find_globals(const Sm_Program *program, Wgsl_Globals *out);
+/* Where the handle of the bindless texture instruction at `pc` comes from:
+ * a word of constant buffer `slot` at byte `offset`, when its register
+ * holds that word on every path (loaded by MOV or LDC at a fixed place,
+ * perhaps copied). False when it is computed, indexed or depends on the
+ * path: only running the program tells it then. */
+bool wgsl_trace_handle(const Sm_Program *program, uint32_t pc, uint32_t *slot, uint32_t *offset);
 /* Pixel programs: as wgsl_find_globals, but STG is allowed - its address
  * traced like an LDG's where it can be (buffer_of; stores to an untraced
  * address keep a window-mode translation on the CPU), dropped in pool mode
@@ -350,6 +388,16 @@ typedef struct Wgsl_Desc_Defaults {
 void wgsl_desc_defaults(const Sm_Program *program, Wgsl_Desc_Defaults *defaults, uint32_t max_varyings);
 void wgsl_default_desc_from(const Sm_Program *program, const Wgsl_Desc_Defaults *defaults, Wgsl_Program_Desc *desc,
                             uint32_t max_varyings);
+/* What a texture instruction asks of a cube map the device samples
+ * (Wgsl_Program_Desc.hw_cube_mask). */
+typedef enum Wgsl_Cube_Use {
+  WGSL_CUBE_NONE,  /* not possible: another dimension, a depth compare, a gather, a fetch, a texel offset */
+  WGSL_CUBE_ANY,   /* a query of the texture itself: either form */
+  WGSL_CUBE_ONE,   /* sampled as one cube map */
+  WGSL_CUBE_ARRAY, /* sampled as an array of them */
+} Wgsl_Cube_Use;
+Wgsl_Cube_Use wgsl_cube_use(const Sm_Insn *in);
+
 /* desc->binding_of over `program`'s words (all a translation or hash of it
  * reads) to WGSL_NO_BINDING: the whole 4 KB array, cleared several times
  * per draw, was ~240 MB of memset per frame in Tears of the Kingdom. With

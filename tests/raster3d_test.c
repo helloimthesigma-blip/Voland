@@ -7,6 +7,7 @@
  */
 #define _POSIX_C_SOURCE 200809L /* setenv under -std=c11 */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +40,10 @@ static int g_failures;
 #define VS_OFFSET 0x0u
 #define PS_OFFSET 0x800u
 #define PS_TEX_OFFSET 0x1000u
+#define PS_CUBE_OFFSET 0x269000u /* colour = the cube map along (generic0.xy, 1) */
+#define PS_CUBE_ARRAY_OFFSET 0x269400u /* ... of layer 0 of an array of them */
+#define PS_CUBE_MIXED_OFFSET 0x269800u /* ... and then the same texture as a 2D one */
+#define VS_CUBE_OFFSET 0x269c00u /* position = attr0, generic0 = the cube map along attr1.xyz */
 #define PS_DERIV_OFFSET 0x1800u
 #define VS_TEX_OFFSET 0x3000u /* a vertex program that samples a texture */
 #define VS_LDG_OFFSET 0x3800u /* a vertex program that reads a storage buffer */
@@ -48,8 +53,14 @@ static int g_failures;
 #define PS_LDG_TWO_OFFSET 0x3400u /* its address from one of two descriptors (predicated MOVs) */
 #define PS_LDG_BRANCH_OFFSET 0x3c00u /* its address loaded before a branch over other code */
 #define PS_LDG_ENTRY_OFFSET 0x3e00u  /* ... but a branch from before the load reaches the LDG */
+#define PS_BUFFER_OFFSET 0x2e00u /* a pixel program that fetches one texel of a buffer texture */
+#define BUFFER_TEXELS (GPU_BASE + 0x200000u)
+#define BUFFER_WIDTH 70000u /* past 16 bits, and past a 2D texture's width */
+#define BUFFER_TEXEL 66000u /* the one it reads */
 #define PS_STORE_OFFSET 0x1c00u /* a pixel program whose only output is a store to the storage buffer */
 #define PS_DEPTH_OUT_OFFSET 0x1d00u
+#define PS_SUST_OFFSET 0x2600u /* stores STORED_WORD to the texel (3, 2) of image 1, and nothing else */
+#define PS_SULD_OFFSET 0x2700u /* colour = the texel (1, 0) of image 0 */
 #define PS_RT1_OFFSET 0x1e00u     /* colour = generic0 into RT1 only: RT0 is in no output */
 #define PS_RT1_TEX_OFFSET 0x1f00u /* ... colour = texture(generic0.xy) */
 #define PS_LDC_OFFSET 0x2400u /* a pixel program whose colour is c[1][0..12], indexed */ /* a pixel program writing depth only: 0.75 in R1 (0.25 in R0) */
@@ -129,6 +140,13 @@ static uint64_t TEXS_RGBA(uint32_t d0, uint32_t d1, uint32_t a, uint32_t b) {
   return (0xd800ull << 48) | GUARD | (1ull << 53) | (4ull << 50) | ((uint64_t)d1 << 28) | ((uint64_t)b << 20) |
          ((uint64_t)a << 8) | d0;
 }
+/* MOV Rd = c[0][offset]; TEX.B.2D Rd (rgba) = Ra, Ra + 1 of the handle in Rb. */
+static uint64_t MOV_C0(uint32_t d, uint32_t offset) {
+  return (0x4c98ull << 48) | GUARD | (0xfull << 39) | ((uint64_t)(offset / 4u) << 20) | d;
+}
+static uint64_t TEX_B_RGBA(uint32_t d, uint32_t a, uint32_t b) {
+  return (0xdeb8ull << 48) | GUARD | (0xfull << 31) | (1ull << 29) | ((uint64_t)b << 20) | ((uint64_t)a << 8) | d;
+}
 /* IADD Rd = Ra + c[0][offset]: the low half (carry out) and the high half
  * (RZ + carry in) of a storage buffer address; LDG.E.128 Rd, [Ra]. */
 static uint64_t IADD_C_CC(uint32_t d, uint32_t a, uint32_t offset) {
@@ -152,7 +170,9 @@ static uint64_t BRA_P0(uint32_t words) {
 /* The word write_program puts code[i] at (a scheduling word before each three). */
 static uint32_t code_word(uint32_t i) { return i + i / 3u + 1u; }
 static uint64_t MOV32I(uint32_t d, uint32_t imm) { return (0x0100ull << 48) | GUARD | ((uint64_t)imm << 20) | (0xfull << 12) | d; }
-/* SHFL.BFLY within a quad (segment mask 0x1c, clamp 3), and FSWZADD. */
+/* SHFL.BFLY within a quad (segment mask 0x1c, clamp 3), and FSWZADD:
+ * Ra is the neighbour and Rb the lane's own value, as nouveau emits
+ * dFdx / dFdy (this test once had them, and operations 1 and 2, swapped). */
 static uint64_t SHFL_BFLY(uint32_t d, uint32_t a, uint32_t lane) {
   return (0xef10ull << 48) | (7ull << 48) | GUARD | (3ull << 30) | (3ull << 28) | (0x1c03ull << 34) |
          ((uint64_t)lane << 20) | ((uint64_t)a << 8) | d;
@@ -162,6 +182,18 @@ static uint64_t FSWZADD(uint32_t d, uint32_t a, uint32_t b, uint32_t mask) {
 }
 #define QUAD_DFDX 0x99u /* nouveau's QUADOP(SUB, SUBR, SUB, SUBR) */
 #define QUAD_DFDY 0xA5u /* QUADOP(SUB, SUB, SUBR, SUBR) */
+
+/* SUST / SULD on a 2D surface, coordinates in Ra, Ra + 1, the handle in
+ * Rh; `field` is the .P mask or (SURFACE_RAW) the .D size. */
+#define SUST_TOP 0xeb20ull
+#define SULD_TOP 0xeb00ull
+#define SURFACE_RAW 0x10ull /* bit 52 */
+#define SURFACE_B32 4u
+#define SURFACE_RGBA 0xfu
+#define SURFACE_2D (3ull << 33)
+static uint64_t SURFACE(uint64_t top, uint32_t d, uint32_t a, uint32_t h, uint32_t field) {
+  return (top << 48) | SURFACE_2D | GUARD | ((uint64_t)h << 39) | ((uint64_t)field << 20) | ((uint64_t)a << 8) | d;
+}
 
 static void write_program(uint32_t offset, const uint8_t sph[SM_SPH_BYTES], const uint64_t *code, uint32_t count) {
   uint8_t *p = g_gpu + (PROGRAM_REGION - GPU_BASE) + offset;
@@ -214,9 +246,9 @@ static void build_programs(void) {
   write_program(PS_TEX_OFFSET, ps_sph, pst, 4);
   /* PS: colour = (dFdx(u), dFdy(u), dFdy(v), 1) of generic0.xy. */
   const uint32_t one = 0x3f800000u;
-  const uint64_t psd[] = {IPA(4, 0x80, 3), IPA(5, 0x84, 3), SHFL_BFLY(6, 4, 1), FSWZADD(0, 4, 6, QUAD_DFDX),
-                          SHFL_BFLY(7, 4, 2), FSWZADD(1, 4, 7, QUAD_DFDY), SHFL_BFLY(8, 5, 2),
-                          FSWZADD(2, 5, 8, QUAD_DFDY), MOV32I(3, one), EXIT()};
+  const uint64_t psd[] = {IPA(4, 0x80, 3), IPA(5, 0x84, 3), SHFL_BFLY(6, 4, 1), FSWZADD(0, 6, 4, QUAD_DFDX),
+                          SHFL_BFLY(7, 4, 2), FSWZADD(1, 7, 4, QUAD_DFDY), SHFL_BFLY(8, 5, 2),
+                          FSWZADD(2, 8, 5, QUAD_DFDY), MOV32I(3, one), EXIT()};
   write_program(PS_DERIV_OFFSET, ps_sph, psd, 10);
   /* PS: colour = the storage buffer's first four words; the second one
    * then also stores R0 back to it (STG.E.32). */
@@ -256,6 +288,11 @@ static void build_programs(void) {
   const uint64_t pss[] = {MOV32I(12, 0), IADD_C_CC(4, 12, SSBO_DESC), IADD_C_X(5, SSBO_DESC + 4u), MOV32I(0, STORED_WORD),
                           stg_e32, EXIT()};
   write_program(PS_STORE_OFFSET, ps_sph, pss, 6);
+  const uint64_t psu[] = {MOV32I(4, 3), MOV32I(5, 2), MOV32I(6, 1), MOV32I(0, STORED_WORD),
+                          SURFACE(SUST_TOP | SURFACE_RAW, 0, 4, 6, SURFACE_B32), EXIT()};
+  write_program(PS_SUST_OFFSET, ps_sph, psu, 6);
+  const uint64_t psl[] = {MOV32I(4, 1), MOV32I(5, 0), MOV32I(6, 0), SURFACE(SULD_TOP, 0, 4, 6, SURFACE_RGBA), EXIT()};
+  write_program(PS_SULD_OFFSET, ps_sph, psl, 5);
   /* Depth only: no colour output; depth follows the sample mask's
    * reserved register, so R1 - R0 holds a decoy. */
   uint8_t pd_sph[SM_SPH_BYTES];
@@ -556,9 +593,13 @@ static uint32_t g_tic_rt_bl_width; /* texture_state: sample RT_BL's target at th
 static uint32_t g_tic_rt_bl_height = RT_SIZE;
 static uint32_t g_tic_rt_bl_depth; /* ... as a 3D texture this deep (0: 2D) */
 static uint32_t g_tic_rt_bl_cube_levels; /* ... as a cube map with this many levels (0: not a cube) */
+static uint32_t g_tic_rt_bl_levels, g_tic_rt_bl_base; /* ... as a 2D mip chain, from this level (0 levels: no chain) */
+static uint32_t g_tic_min_lod;           /* ... that cube or chain with this MIN_LOD_CLAMP (4.8 fixed point) */
+static uint32_t g_tsc_cube_interface;    /* texture_state: CUBEMAP_INTERFACE_FILTERING */
 static bool g_tic_rt_bl_pitch;           /* ... through a pitch header (RT_SIZE * 4-byte rows) */
 static uint32_t g_tic_word0; /* texture_state: this format, data types and swizzle (0: A8B8G8R8 UNORM) */
 static bool g_tic_srgb;      /* texture_state: the sRGB bit */
+static bool g_tic_buffer;    /* texture_state: a buffer texture of BUFFER_WIDTH texels at BUFFER_TEXELS */
 static void texture_state(void) {
   uint32_t tic[8];
   memset(tic, 0, sizeof(tic));
@@ -584,7 +625,21 @@ static void texture_state(void) {
     if (g_tic_rt_bl_cube_levels) {
       tic[4] = (tic[4] & ~(15u << 23)) | (3u << 23); /* cube */
       tic[3] |= (g_tic_rt_bl_cube_levels - 1u) << 28; /* levels - 1 */
+      /* The view's last level (RES_VIEW_MAX_MIP_LEVEL), which says how many
+       * of the chain's a shader sees: left 0, that is level 0 alone. */
+      tic[7] = ((g_tic_rt_bl_cube_levels - 1u) << 4) | (g_tic_min_lod << 12);
     }
+    if (g_tic_rt_bl_levels) { /* a 2D mip chain, viewed whole or from its level g_tic_rt_bl_base on */
+      tic[3] = (1u << 3) | ((g_tic_rt_bl_levels - 1u) << 28);
+      tic[7] = g_tic_rt_bl_base | ((g_tic_rt_bl_levels - 1u) << 4) | (g_tic_min_lod << 12);
+    }
+  }
+  if (g_tic_buffer) { /* header version 0 (TEXHEAD_1D): the width - 1 in halves */
+    tic[1] = (uint32_t)BUFFER_TEXELS;
+    tic[2] = (uint32_t)(BUFFER_TEXELS >> 32);
+    tic[3] = (BUFFER_WIDTH - 1u) >> 16;
+    tic[4] = ((BUFFER_WIDTH - 1u) & 0xffffu) | (6u << 23); /* ONE_D_BUFFER */
+    tic[5] = 0;
   }
   memcpy(g_gpu + (TIC_POOL - GPU_BASE), tic, sizeof(tic));
   const uint32_t rows[2][8] = {{0xff0000ffu, 0xff00ff00u}, {0xffff0000u, 0xffffffffu}};
@@ -593,7 +648,7 @@ static void texture_state(void) {
   uint32_t tsc[8];
   memset(tsc, 0, sizeof(tsc));
   tsc[0] = 2u | (2u << 3); /* clamp to edge */
-  tsc[1] = 1u;             /* nearest */
+  tsc[1] = 1u | (g_tsc_cube_interface << 8); /* nearest */
   memcpy(g_gpu + (TSC_POOL - GPU_BASE), tsc, sizeof(tsc));
   g_regs[0x55d] = (uint32_t)(TIC_POOL >> 32);
   g_regs[0x55e] = (uint32_t)TIC_POOL;
@@ -1153,11 +1208,14 @@ static void test_worker_count_invariance(Raster3d *r) {
 #define REG_PRIMITIVE_RESTART_TEST 0x591u /* ... and the restart index after it */
 #define RESTART_TEST_INDEX 0xFFFFu
 /* An indexed strip with a restart, and its triangles as the assembler
- * gives them (every other one flipped). */
+ * gives them, the provoking (first) vertex first. Every other one is
+ * flipped by swapping its last two: triangle i's provoking vertex is i
+ * under PROVOKING_VERTEX FIRST (Vulkan's {i, i + 2, i + 1}). This list held
+ * {2, 1, 3}, the winding right but vertex 2 provoking. */
 #define STRIP_RESTART_IDS 9u
 #define STRIP_RESTART_LIST 12u
 static const uint32_t g_strip_restart_ids[STRIP_RESTART_IDS] = {0, 1, 2, 3, RESTART_TEST_INDEX, 2, 3, 4, 5};
-static const uint32_t g_strip_restart_list[STRIP_RESTART_LIST] = {0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5};
+static const uint32_t g_strip_restart_list[STRIP_RESTART_LIST] = {0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4};
 #define TOPOLOGY_POINTS_TEST 0u
 #define REG_BLEND_ENABLE_TEST 0x4d8u /* raster3d.c REG_BLEND_ENABLE, one word per target */
 #define REG_POINT_SIZE_TEST 0x546u /* raster3d.c REG_POINT_SIZE (f32) */
@@ -1191,9 +1249,13 @@ typedef struct Seen_Draw {
   /* Stream version 11: render targets re-described over the same bytes. */
   uint32_t reinterprets, reinterpret_src, reinterpret_dst;
   uint32_t texture_writes, last_texture_id, destroyed_id;
+  uint32_t gathers_created, destroys; /* TEXTURE_CREATEs of more than one level or layer; TEXTURE_DESTROYs */
+  Gpu_Rec_Texture_Write last_write;
   uint32_t write_layers;         /* bit per TEXTURE_WRITE destination layer */
   uint8_t first_write_bytes[16]; /* the first TEXTURE_WRITE's first texels */
   uint32_t samplers; /* the last draw's hardware samplers (GPU_BIND_SAMPLER) */
+  uint32_t compute_samplers, compute_texture_flags; /* the dispatches', the last one's */
+  uint32_t sampler_state, texture_flags; /* ... the last one's state, its last texture binding's GPU_BIND_* flags */
   /* Stream version 12: copies into layers and levels (gathered cube maps). */
   uint32_t copies, copy_layers, copy_levels; /* bit per destination layer / level */
   uint32_t last_texture_levels;
@@ -1215,6 +1277,7 @@ static void stream_drain(Seen_Draw *seen) {
       seen->last_texture_height = c.height;
       seen->last_texture_id = c.id;
       seen->last_texture_levels = c.levels;
+      seen->gathers_created += c.levels > 1u || c.layers > 1u;
     }
     if (rec.type == GPU_REC_COPY && rec.payload_bytes >= sizeof(Gpu_Rec_Copy)) {
       Gpu_Rec_Copy c;
@@ -1230,9 +1293,13 @@ static void stream_drain(Seen_Draw *seen) {
       seen->texture_writes++;
       Gpu_Rec_Texture_Write w;
       memcpy(&w, rec.payload, sizeof(w));
+      seen->last_write = w;
       seen->write_layers |= 1u << (w.layer & 31u);
     }
-    if (rec.type == GPU_REC_TEXTURE_DESTROY) memcpy(&seen->destroyed_id, rec.payload, sizeof(uint32_t));
+    if (rec.type == GPU_REC_TEXTURE_DESTROY) {
+      memcpy(&seen->destroyed_id, rec.payload, sizeof(uint32_t));
+      seen->destroys++;
+    }
     if (rec.type == GPU_REC_TEXTURE_REINTERPRET) {
       seen->reinterprets++;
       memcpy(&seen->reinterpret_src, rec.payload, sizeof(uint32_t));
@@ -1275,7 +1342,19 @@ static void stream_drain(Seen_Draw *seen) {
       if (w.flags & GPU_POOL_WRAP) seen->pool_wraps++;
       g_pool_writes_since_draw++;
     }
-    if (rec.type == GPU_REC_COMPUTE) seen->computes++;
+    if (rec.type == GPU_REC_COMPUTE) {
+      seen->computes++;
+      Gpu_Rec_Compute compute;
+      memcpy(&compute, rec.payload, sizeof(compute));
+      const uint8_t *b = rec.payload + sizeof(compute);
+      for (uint32_t i = 0; i < compute.binding_count; i++) {
+        Gpu_Rec_Binding binding;
+        memcpy(&binding, b, sizeof(binding));
+        b += sizeof(binding) + (binding.kind == GPU_BIND_DATA ? binding.bytes : 0u);
+        if (binding.kind == GPU_BIND_TEXTURE) seen->compute_texture_flags = binding.bytes;
+        if (binding.kind == GPU_BIND_SAMPLER) seen->compute_samplers++;
+      }
+    }
     if (rec.type == GPU_REC_BUFFER_CREATE) seen->buffer_creates++;
     if (rec.type == GPU_REC_BUFFER_WRITE) seen->buffer_writes++;
     if (rec.type == GPU_REC_DRAW) {
@@ -1289,7 +1368,7 @@ static void stream_drain(Seen_Draw *seen) {
       seen->data_bytes = data.bytes < SEEN_DATA_BYTES ? data.bytes : SEEN_DATA_BYTES;
       memcpy(g_seen_data, rec.payload + sizeof(Gpu_Rec_Draw) + sizeof(data), seen->data_bytes);
       seen->resident_binding = 0;
-      seen->samplers = 0;
+      seen->samplers = seen->sampler_state = seen->texture_flags = 0;
       const uint8_t *b = rec.payload + sizeof(Gpu_Rec_Draw) + sizeof(data) + data.bytes;
       for (uint32_t i = 1; i < seen->last.binding_count; i++, b += sizeof(Gpu_Rec_Binding)) {
         Gpu_Rec_Binding other;
@@ -1299,7 +1378,11 @@ static void stream_drain(Seen_Draw *seen) {
           seen->buffer_slot = other.binding;
           seen->buffer_flags = other.bytes;
         }
-        if (other.kind == GPU_BIND_SAMPLER) seen->samplers++;
+        if (other.kind == GPU_BIND_TEXTURE) seen->texture_flags = other.bytes;
+        if (other.kind == GPU_BIND_SAMPLER) {
+          seen->samplers++;
+          seen->sampler_state = other.texture_id;
+        }
       }
       /* Bindings: the data binding's bytes follow it; vertices come last. */
       const uint32_t vertex_bytes = seen->last.vs_shader_id ? 16u * (1u + seen->last.vertex_input_count) : 0u;
@@ -2425,6 +2508,78 @@ static void test_gpu_padded_target(Raster3d *r) {
  * source is drawn again. */
 #define CUBE_LAYER_STRIDE 2048u
 #define CUBE_LEVEL1_OFFSET 1024u
+
+/* TEXS of a cube map at the automatic level (target 12): (a, a + 1, b), RGBA to d0.. and d1... */
+static uint64_t TEXS_CUBE(uint32_t d0, uint32_t d1, uint32_t a, uint32_t b) {
+  return (TEXS_RGBA(d0, d1, a, b) & ~(15ull << 53)) | (12ull << 53);
+}
+/* TEX.LZ of an array of cube maps: the layer in a, the direction after it. */
+static uint64_t TEX_CUBE_ARRAY(uint32_t d, uint32_t a) {
+  return (0xc038ull << 48) | GUARD | (1ull << 55) | (15ull << 31) | (3ull << 29) | (1ull << 28) | (RZ << 20) |
+         ((uint64_t)a << 8) | d;
+}
+/* The sampler clamps at a face's edge, where a device does not cross it. */
+#define CUBE_SAMPLER_WRAPS \
+  ((2u << GPU_SAMPLER_WRAP_SHIFT(0)) | (2u << GPU_SAMPLER_WRAP_SHIFT(1)) | (2u << GPU_SAMPLER_WRAP_SHIFT(2)))
+
+/* Which cube maps the device samples as such, and what their record says:
+ * the gathered one of test_gpu_gathered_cube. */
+static void test_cube_samplers(Raster3d *r) {
+  uint8_t sph[SM_SPH_BYTES];
+  const uint32_t one = 0x3f800000u;
+  memcpy(sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + PS_TEX_OFFSET, sizeof(sph)); /* generic 0 xy, RT0 */
+  const uint64_t cube[] = {IPA(4, 0x80, 3), IPA(5, 0x84, 3), MOV32I(6, one), TEXS_CUBE(0, 2, 4, 6), EXIT()};
+  write_program(PS_CUBE_OFFSET, sph, cube, 5);
+  const uint64_t array[] = {MOV32I(4, 0), IPA(5, 0x80, 3), IPA(6, 0x84, 3), MOV32I(7, one), TEX_CUBE_ARRAY(0, 4), EXIT()};
+  write_program(PS_CUBE_ARRAY_OFFSET, sph, array, 6);
+  const uint64_t mixed[] = {IPA(4, 0x80, 3), IPA(5, 0x84, 3),        MOV32I(6, one), TEXS_CUBE(8, 10, 4, 6),
+                            TEXS_RGBA(0, 2, 4, 5), EXIT()};
+  write_program(PS_CUBE_MIXED_OFFSET, sph, mixed, 6);
+  uint8_t vs_sph[SM_SPH_BYTES];
+  memcpy(vs_sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + VS_TEX_OFFSET, sizeof(vs_sph));
+  const uint64_t vs[] = {ALD(0, 0x80, 4), ALD(4, 0x90, 4), TEXS_CUBE(8, 10, 4, 6), AST(0, 0x70, 4), AST(8, 0x80, 4), EXIT()};
+  write_program(VS_CUBE_OFFSET, vs_sph, vs, 6);
+  const uint32_t one_cube = GPU_BIND_FILTERED | GPU_BIND_CUBE;
+  const struct {
+    const char *name;
+    uint32_t ps, vs, interface, min_lod, flags;
+  } cases[] = {
+      {"across its seams", PS_CUBE_OFFSET, VS_OFFSET, TEX_CUBE_CROSS_SEAM, 0, one_cube},
+      {"across its seams, spanning", PS_CUBE_OFFSET, VS_OFFSET, TEX_CUBE_SPAN_SEAM, 0, one_cube},
+      {"from level 1.5 on", PS_CUBE_OFFSET, VS_OFFSET, TEX_CUBE_CROSS_SEAM, 0x180u, one_cube},
+      {"of an array", PS_CUBE_ARRAY_OFFSET, VS_OFFSET, TEX_CUBE_CROSS_SEAM, 0, one_cube | GPU_BIND_CUBE_ARRAY},
+      {"in the vertex stage too", PS_CUBE_OFFSET, VS_CUBE_OFFSET, TEX_CUBE_CROSS_SEAM, 0, one_cube},
+      {"with the sampler's wraps", PS_CUBE_OFFSET, VS_OFFSET, TEX_CUBE_USE_WRAP, 0, 0},
+      {"face by face", PS_CUBE_OFFSET, VS_OFFSET, TEX_CUBE_OVERRIDE_WRAP, 0, 0},
+      {"and as a 2D texture", PS_CUBE_MIXED_OFFSET, VS_OFFSET, TEX_CUBE_CROSS_SEAM, 0, 0},
+      {"and as one in the vertex stage", PS_CUBE_OFFSET, VS_TEX_OFFSET, TEX_CUBE_CROSS_SEAM, 0, 0},
+  };
+  uint32_t programs[sizeof(cases) / sizeof(cases[0])];
+  for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    g_ps_override = cases[i].ps;
+    g_vs_offset = cases[i].vs;
+    g_tsc_cube_interface = cases[i].interface;
+    g_tic_min_lod = cases[i].min_lod;
+    const uint64_t hw = r->gpu_stats.tex_hw, sw = r->gpu_stats.tex_sw_cube;
+    const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+    programs[i] = seen.last.shader_id;
+    CHECK(seen.count == 1u && seen.last.vs_shader_id != 0u && seen.texture_flags == cases[i].flags,
+          "a cube map sampled %s: %u draws, flags %x, not %x", cases[i].name, seen.count, seen.texture_flags, cases[i].flags);
+    CHECK(seen.samplers == (cases[i].flags ? 1u : 0u) && (!cases[i].flags || seen.sampler_state == CUBE_SAMPLER_WRAPS),
+          "... %u samplers, state %x", seen.samplers, seen.sampler_state);
+    CHECK(r->gpu_stats.tex_hw - hw == (cases[i].flags ? 1u : 0u) && r->gpu_stats.tex_sw_cube - sw == (cases[i].flags ? 0u : 1u),
+          "... counted");
+    float min_lod;
+    memcpy(&min_lod, g_seen_data + 4u * (WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEXP_MIN_LOD), sizeof(min_lod));
+    CHECK(min_lod == (float)cases[i].min_lod / 256.0f, "... from level %f", (double)min_lod);
+  }
+  CHECK(programs[0] == programs[1] && programs[0] == programs[2], "one program for them");
+  CHECK(programs[0] != programs[5] && programs[5] == programs[6], "another where the shader filters");
+  g_ps_override = 0;
+  g_vs_offset = VS_OFFSET;
+  g_tsc_cube_interface = TEX_CUBE_USE_WRAP;
+  g_tic_min_lod = 0;
+}
 static void test_gpu_gathered_cube(Raster3d *r) {
   g_gpu_rt_bl = true;
   for (uint32_t k = 0; k < 6u; k++)
@@ -2450,7 +2605,24 @@ static void test_gpu_gathered_cube(Raster3d *r) {
   CHECK(seen.last_texture_levels == 2u, "gathered cube: a 2-level texture (%u)", seen.last_texture_levels);
   seen = gpu_draw_once(r, FRONT_CW_REG);
   CHECK(seen.count == 1 && seen.copies == 0u, "gathered cube unchanged: no copies (%u)", seen.copies);
-  /* Face 3's level 1 drawn again: copied again. */
+  /* A seamless sampler and a view that starts at level 1.5. */
+  g_tsc_cube_interface = TEX_CUBE_CROSS_SEAM;
+  g_tic_min_lod = 0x180u;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  g_tsc_cube_interface = TEX_CUBE_USE_WRAP;
+  g_tic_min_lod = 0;
+  uint32_t params[WGSL_TEX_PARAM_WORDS];
+  float min_lod, max_lod;
+  memcpy(params, g_seen_data + 4u * WGSL_DRAW_TEXTURE_PARAMS, sizeof(params));
+  memcpy(&min_lod, &params[WGSL_TEXP_MIN_LOD], sizeof(min_lod));
+  memcpy(&max_lod, &params[WGSL_TEXP_MAX_LOD], sizeof(max_lod));
+  CHECK(params[WGSL_TEXP_WRAP] == 0x222u, "seamless cube: its faces' edges clamp (%x)", params[WGSL_TEXP_WRAP]);
+  CHECK(seen.samplers == 0u && seen.texture_flags == 0u, "... in the shader, which samples it as 2D: %u samplers, flags %x",
+        seen.samplers, seen.texture_flags);
+  CHECK(min_lod == 1.5f && max_lod >= 1.5f, "MIN_LOD_CLAMP 1.5: levels %f to %f", (double)min_lod, (double)max_lod);
+  test_cube_samplers(r);
+  /* Face 3's level 1 drawn again: copied again, it alone (all twelve were,
+   * each time one changed). */
   g_gpu_textured = false;
   g_gpu_rt_bl = true;
   g_rt_width = 16u;
@@ -2462,7 +2634,9 @@ static void test_gpu_gathered_cube(Raster3d *r) {
   g_rt_width = g_rt_height = RT_SIZE;
   g_gpu_textured = true;
   seen = gpu_draw_once(r, FRONT_CW_REG);
-  CHECK(seen.copies == 12u, "gathered cube after a face was drawn: copied again (%u)", seen.copies);
+  CHECK(seen.copies == 1u && seen.copy_layers == 1u << 3 && seen.copy_levels == 1u << 1,
+        "gathered cube after a face was drawn: it is copied again (%u, layers %x, levels %x)", seen.copies, seen.copy_layers,
+        seen.copy_levels);
   /* A save state loaded: each target holds the last session's texels.
    * All are filled from guest memory, not the first face alone. */
   uint32_t stale = 0;
@@ -2502,10 +2676,192 @@ static void test_gpu_gathered_cube(Raster3d *r) {
             seen.last_texture_format == GPU_FMT_RGBA8_UNORM,
         "cube from guest memory: %u copies, a %u-level texture of format %u", seen.copies, seen.last_texture_levels,
         seen.last_texture_format);
+  test_cube_samplers(r);
   g_tic_rt_bl_width = 0;
   g_tic_rt_bl_height = RT_SIZE;
   g_tic_rt_bl_cube_levels = 0;
   g_gpu_textured = false;
+}
+
+/* A 2D texture's mip chain drawn level by level, then sampled at a level
+ * the shader picks (a bloom pyramid): the levels are gathered. 16x16 RGBA8
+ * in blocks two GOBs high: level 1 is 1 KiB in, one GOB (512 bytes), level
+ * 2 behind it. */
+#define CHAIN_LEVEL1_OFFSET 1024u
+#define CHAIN_RT_OFFSET 0u
+static Seen_Draw draw_chain_level(Raster3d *r, uint32_t level, bool sampling) {
+  g_gpu_rt_bl = true;
+  g_gpu_textured = sampling;
+  g_rt_width = 16u; /* level 1 is 8 wide in a target as wide as a GOB */
+  g_rt_height = level ? 8u : 16u;
+  g_gpu_rt_offset = CHAIN_RT_OFFSET + (level ? CHAIN_LEVEL1_OFFSET : 0u);
+  const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+  g_rt_width = g_rt_height = RT_SIZE;
+  g_gpu_textured = true;
+  return seen;
+}
+static void test_gpu_gathered_chain(Raster3d *r) {
+  raster3d_gpu_forget(r);
+  (void)draw_chain_level(r, 0, false);
+  (void)draw_chain_level(r, 1, false);
+  g_tic_rt_bl_width = g_tic_rt_bl_height = 16u;
+  /* A one-level texture over the same target: the target itself. */
+  Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.count == 1 && seen.copies == 0u, "one level: no copies (%u)", seen.copies);
+  g_tic_rt_bl_levels = 3u;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.count == 1 && seen.copies == 2u && seen.copy_levels == 3u && seen.last_texture_levels == 2u,
+        "chain: %u copies into levels %x of %u (level 2 was never drawn)", seen.copies, seen.copy_levels, seen.last_texture_levels);
+  CHECK(seen.last_copy.dst_rect[2] == 8 && seen.last_copy.dst_rect[3] == 8, "chain: level 1 is 8x8 (%dx%d)",
+        seen.last_copy.dst_rect[2], seen.last_copy.dst_rect[3]);
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.copies == 0u, "chain unchanged: no copies (%u)", seen.copies);
+  /* Level 1 drawn from the chain: level 0 alone is copied, not the level
+   * drawn to; the next draw that samples it copies that one. */
+  (void)draw_chain_level(r, 0, false);
+  seen = draw_chain_level(r, 1, true);
+  CHECK(seen.count == 1 && seen.copies == 1u && seen.copy_levels == 1u, "chain into its level 1: %u copies, levels %x",
+        seen.copies, seen.copy_levels);
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.copies == 1u && seen.copy_levels == 2u, "after it: %u copies, levels %x", seen.copies, seen.copy_levels);
+  /* Level 0 drawn from the chain: sampled as it is (the consumer's own copy). */
+  seen = draw_chain_level(r, 0, true);
+  CHECK(seen.count == 1 && seen.copies == 0u, "chain into its level 0: no copies (%u)", seen.copies);
+  /* A view of level 1 on is level 1's target, 8x8 of it. */
+  g_tic_rt_bl_levels = 2u;
+  g_tic_rt_bl_base = 1u;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  uint32_t size;
+  memcpy(&size, g_seen_data + 4u * (WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEXP_SIZE), sizeof(size));
+  CHECK(seen.count == 1 && seen.copies == 0u && size == (8u | (8u << 16)), "a view of level 1: %u copies, size %x", seen.copies, size);
+  g_tic_rt_bl_base = 0;
+  g_tic_rt_bl_levels = 0;
+  g_tic_rt_bl_width = 0;
+  g_tic_rt_bl_height = RT_SIZE;
+  g_gpu_textured = false;
+  raster3d_gpu_forget(r);
+}
+
+/* A 64x64 RGBA8 pyramid in RT_BL, two GOBs to a block: its levels' places. */
+#define PYRAMID_LEVELS 4u
+#define PYRAMID_WIDTH_ALIGN 16u /* texels in a GOB's width */
+static const uint32_t k_pyramid_offset[PYRAMID_LEVELS] = {0, 16384u, 20480u, 21504u};
+static Seen_Draw draw_pyramid_level(Raster3d *r, uint32_t level, bool sampling) {
+  const uint32_t size = RT_SIZE >> level;
+  g_gpu_rt_bl = true;
+  g_gpu_textured = sampling;
+  g_rt_width = size < PYRAMID_WIDTH_ALIGN ? PYRAMID_WIDTH_ALIGN : size;
+  g_rt_height = size;
+  g_gpu_rt_offset = k_pyramid_offset[level];
+  const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+  g_rt_width = g_rt_height = RT_SIZE;
+  g_gpu_textured = true;
+  return seen;
+}
+static uint32_t live_gathers(const Raster3d *r, uint64_t address) {
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < RASTER_GPU_GATHERS; i++) n += r->gpu_gathers[i].id && r->gpu_gathers[i].address == address;
+  return n;
+}
+static float texture_param(uint32_t word) {
+  float f;
+  memcpy(&f, g_seen_data + 4u * (WGSL_DRAW_TEXTURE_PARAMS + word), sizeof(f));
+  return f;
+}
+
+/* Each level drawn from the whole chain, all in one frame: one more level
+ * is a target at each draw. One gathered texture is left, as deep as the
+ * chain, and serves the views of fewer levels too. */
+static void test_gpu_gathered_pyramid(Raster3d *r) {
+  raster3d_gpu_forget(r);
+  g_tic_rt_bl_width = RT_SIZE;
+  g_tic_rt_bl_levels = PYRAMID_LEVELS;
+  const uint32_t frame = r->texture_epoch;
+  (void)draw_pyramid_level(r, 0, false);
+  Seen_Draw seen;
+  uint32_t created = 0, destroyed = 0;
+  for (uint32_t v = 1; v < PYRAMID_LEVELS; v++) {
+    seen = draw_pyramid_level(r, v, true);
+    CHECK(seen.count == 1 && !(seen.copy_levels >> v & 1u) && seen.copies == v, "pyramid level %u: %u copies, levels %x", v,
+          seen.copies, seen.copy_levels);
+    created += seen.gathers_created;
+    destroyed += seen.destroys;
+    CHECK(live_gathers(r, RT_BL) == 1u, "pyramid level %u: %u gathered textures", v, live_gathers(r, RT_BL));
+  }
+  CHECK(r->texture_epoch == frame && created - destroyed == 1u, "pyramid: %u gathered textures made, %u destroyed", created, destroyed);
+  g_tic_min_lod = 0x280u; /* level 2.5 */
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.copies == 1u && seen.copy_levels == 1u << (PYRAMID_LEVELS - 1u) && !seen.gathers_created &&
+            texture_param(WGSL_TEXP_MIN_LOD) == 2.5f,
+        "whole pyramid: %u copies, levels %x, from level %f", seen.copies, seen.copy_levels, (double)texture_param(WGSL_TEXP_MIN_LOD));
+  /* A view of two levels and the whole one, in turns: neither is made or copied again. */
+  for (uint32_t turn = 0; turn < 4u; turn++) {
+    const uint32_t levels = turn & 1u ? PYRAMID_LEVELS : 2u;
+    g_tic_rt_bl_levels = levels;
+    seen = gpu_draw_once(r, FRONT_CW_REG);
+    CHECK(seen.count == 1 && !seen.copies && !seen.gathers_created && !seen.destroys, "view of %u levels: %u copies, %u made", levels,
+          seen.copies, seen.gathers_created);
+    if (levels == 2u)
+      CHECK(texture_param(WGSL_TEXP_MIN_LOD) == 1.0f && texture_param(WGSL_TEXP_MAX_LOD) == 1.0f,
+            "view of 2 levels: levels %f to %f of a deeper texture", (double)texture_param(WGSL_TEXP_MIN_LOD),
+            (double)texture_param(WGSL_TEXP_MAX_LOD));
+  }
+  /* The shallow view alone after its level changed: the others wait. */
+  (void)draw_pyramid_level(r, 1, false);
+  (void)draw_pyramid_level(r, 2, false);
+  g_tic_rt_bl_levels = 2u;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.copies == 1u && seen.copy_levels == 1u << 1, "view of 2 levels, 1 and 2 drawn: levels %x copied", seen.copy_levels);
+  g_tic_rt_bl_levels = PYRAMID_LEVELS;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.copies == 1u && seen.copy_levels == 1u << 2, "then the whole one: levels %x copied", seen.copy_levels);
+  g_tic_min_lod = 0;
+  /* Every slot taken: the texture sampled longest ago goes, not the first. */
+  const uint32_t old = RASTER_GPU_GATHERS / 2u;
+  raster3d_gpu_forget(r);
+  (void)draw_pyramid_level(r, 0, false);
+  (void)draw_pyramid_level(r, 1, false);
+  for (uint32_t i = 0; i < RASTER_GPU_GATHERS; i++) {
+    r->gpu_gathers[i].id = UINT32_MAX - i;
+    r->gpu_gathers[i].address = GPU_BASE + GPU_BYTES;
+    r->gpu_gathers[i].draw = r->draw_serial - (i == old ? 2u : 1u);
+  }
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.destroys == 1u && seen.destroyed_id == UINT32_MAX - old && r->gpu_gathers[old].address == RT_BL,
+        "no free slot: %u destroyed, id %x", seen.destroys, seen.destroyed_id);
+  /* 65 texels wide in an 80 wide target: level 1 is 32 wide, less than
+   * half the padded width. */
+  raster3d_gpu_forget(r);
+  g_gpu_textured = false;
+  g_gpu_rt_bl = true;
+  g_rt_width = 80u;
+  g_rt_height = 16u;
+  (void)gpu_draw_once(r, FRONT_CW_REG);
+  g_rt_width = 32u;
+  g_rt_height = 8u;
+  g_gpu_rt_offset = 5u * 1024u; /* five GOBs by two */
+  (void)gpu_draw_once(r, FRONT_CW_REG);
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+  g_rt_width = g_rt_height = RT_SIZE;
+  g_gpu_textured = true;
+  g_tic_rt_bl_width = 65u;
+  g_tic_rt_bl_height = 16u;
+  g_tic_rt_bl_levels = 2u;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.copies == 2u && seen.copy_levels == 3u && seen.last_texture_width == 80u && seen.last_copy.dst_rect[2] == 32 &&
+            seen.last_copy.dst_rect[3] == 8,
+        "padded level 0: %u copies, levels %x, level 1 %dx%d", seen.copies, seen.copy_levels, seen.last_copy.dst_rect[2],
+        seen.last_copy.dst_rect[3]);
+  g_tic_rt_bl_levels = 0;
+  g_tic_rt_bl_width = 0;
+  g_tic_rt_bl_height = RT_SIZE;
+  g_gpu_textured = false;
+  raster3d_gpu_forget(r);
 }
 
 /* GPU mode: an R32F texture (ZF32, a depth surface sampled as a float -
@@ -2702,9 +3058,10 @@ static void test_gpu_vertex_stage(Raster3d *r) {
   /* A longer strip: its first triangle prepares the draw through the
    * assembler, the rest go in bulk. Each comes out as the assembler would
    * give it - every other one flipped to keep the winding - with its
-   * provoking vertex first (the first, or under PROVOKING_VERTEX 1 the
-   * last). */
-  static const uint32_t strip_first[STRIP_TEST_INDICES] = {0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5};
+   * provoking vertex first (triangle i's is i, or under PROVOKING_VERTEX 1
+   * i + 2; as for g_strip_restart_list, this expected i + 1 for the odd
+   * ones under 0). */
+  static const uint32_t strip_first[STRIP_TEST_INDICES] = {0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4};
   static const uint32_t strip_last[STRIP_TEST_INDICES] = {2, 0, 1, 3, 2, 1, 4, 2, 3, 5, 4, 3};
   for (uint32_t last = 0; last < 2u; last++) {
     g_provoking_vertex = last;
@@ -3265,6 +3622,305 @@ static void test_compute_atomics_shared(Raster3d *r) {
   stream_drain(&seen);
 }
 
+/* Images of compute programs: 32-bit unsigned texels in plain rows. */
+#define IMAGE_A (GPU_BASE + 0x9000u) /* texture headers 1 and 2 */
+#define IMAGE_B (GPU_BASE + 0x9800u)
+#define IMAGE_ROW_BYTES 256u
+#define IMAGE_WIDTH 64u
+#define IMAGE_HEIGHT 8u
+#define TIC_R32_UINT (0x0fu | (4u << 7) | (4u << 10) | (4u << 13) | (4u << 16) | (2u << 19) | (3u << 22) | (4u << 25) | (5u << 28))
+static void image_header(uint32_t index, uint64_t address) {
+  uint32_t tic[8];
+  memset(tic, 0, sizeof(tic));
+  tic[0] = TIC_R32_UINT;
+  tic[1] = (uint32_t)address;
+  tic[2] = (uint32_t)(address >> 32) | (2u << 21); /* header version: pitch */
+  tic[3] = IMAGE_ROW_BYTES >> 5;
+  tic[4] = (IMAGE_WIDTH - 1u) | (1u << 23); /* 2D */
+  tic[5] = (IMAGE_HEIGHT - 1u) | (1u << 31);
+  memcpy(g_gpu + (TIC_POOL - GPU_BASE) + index * sizeof(tic), tic, sizeof(tic));
+}
+static uint32_t image_word(uint64_t address, uint32_t x, uint32_t y) {
+  uint32_t v;
+  memcpy(&v, g_gpu + (address - GPU_BASE) + y * IMAGE_ROW_BYTES + 4u * x, 4);
+  return v;
+}
+
+static void compute_launch(Compute_Launch *launch, uint32_t blocks, uint32_t shared_bytes, uint32_t cregs[COMPUTE_REGISTER_WORDS]) {
+  uint32_t qmd[COMPUTE_QMD_WORDS];
+  memset(qmd, 0, sizeof(qmd));
+  qmd_set(qmd, 256, 32, COMPUTE_CODE + SM_SPH_BYTES);
+  qmd_set(qmd, 384, 32, blocks);
+  qmd_set(qmd, 416, 16, 1);
+  qmd_set(qmd, 432, 16, 1);
+  qmd_set(qmd, 544, 18, shared_bytes);
+  qmd_set(qmd, 592, 16, COMPUTE_THREADS);
+  qmd_set(qmd, 608, 16, 1);
+  qmd_set(qmd, 624, 16, 1);
+  CHECK(compute_qmd_parse(qmd, launch), "QMD parses");
+  memset(cregs, 0, COMPUTE_REGISTER_WORDS * sizeof(cregs[0]));
+  cregs[COMPUTE_METHOD_PROGRAM_REGION] = (uint32_t)(PROGRAM_REGION >> 32);
+  cregs[COMPUTE_METHOD_PROGRAM_REGION + 1u] = (uint32_t)PROGRAM_REGION;
+  cregs[COMPUTE_METHOD_TEX_HEADER_POOL] = (uint32_t)(TIC_POOL >> 32);
+  cregs[COMPUTE_METHOD_TEX_HEADER_POOL + 1u] = (uint32_t)TIC_POOL;
+}
+
+/* Thread x of block y: SUST.D n = 64 y + x + 1 to A(x, y), SULD.P and
+ * SULD.D it back, SUST.P their sum; SUATOM.ADD 1 to B(0, 0). The same on
+ * one worker, on four, and in GPU mode (where it stays on the CPU); never
+ * from the memo, or B's count would stand still. */
+#define SUATOM_ADD_U32 (0xea60ull << 48)
+static void test_compute_surfaces(Raster3d *r) {
+  uint8_t no_sph[SM_SPH_BYTES];
+  memset(no_sph, 0, sizeof(no_sph));
+  const uint64_t code[] = {
+      S2R(4, SR_TID_X), S2R(5, SR_CTAID_X), SHL_I(2, 5, 6), IADD_R(2, 2, 4, false), MOV32I(9, 1), IADD_R(2, 2, 9, false),
+      MOV32I(20, 1), MOV32I(21, 2), MOV32I(10, 0), MOV32I(11, 0),
+      SURFACE(SUST_TOP | SURFACE_RAW, 2, 4, 20, SURFACE_B32),
+      SURFACE(SULD_TOP, 6, 4, 20, 1u), SURFACE(SULD_TOP | SURFACE_RAW, 7, 4, 20, SURFACE_B32), IADD_R(6, 6, 7, false),
+      SURFACE(SUST_TOP, 6, 4, 20, 1u),
+      SUATOM_ADD_U32 | SURFACE_2D | GUARD | (21ull << 39) | (9ull << 20) | (10ull << 8) | 12u, EXIT()};
+  write_program(COMPUTE_CODE, no_sph, code, sizeof(code) / sizeof(code[0]));
+  image_header(1, IMAGE_A);
+  image_header(2, IMAGE_B);
+  Compute_Launch launch;
+  static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+  compute_launch(&launch, IMAGE_HEIGHT, 0, cregs);
+  memset(g_gpu + (IMAGE_B - GPU_BASE), 0, 4u);
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  const uint32_t passes = 8u, first_gpu = 4u; /* GPU mode learns a program for a few dispatches first */
+  for (uint32_t pass = 0; pass < passes; pass++) {
+    raster3d_set_workers(r, pass & 1u ? 4u : 1u);
+    if (pass == first_gpu) raster3d_set_gpu(r, &stream);
+    memset(g_gpu + (IMAGE_A - GPU_BASE), 0xee, IMAGE_ROW_BYTES * IMAGE_HEIGHT);
+    raster3d_begin_submission(r);
+    raster3d_compute(r, &launch, cregs, &k_mem);
+    uint32_t wrong = 0;
+    for (uint32_t y = 0; y < IMAGE_HEIGHT; y++)
+      for (uint32_t x = 0; x < IMAGE_WIDTH; x++) wrong += image_word(IMAGE_A, x, y) != 2u * (IMAGE_WIDTH * y + x + 1u);
+    CHECK(wrong == 0, "pass %u: surface stores and loads (%u wrong, A(0,0) %x)", pass, wrong, image_word(IMAGE_A, 0, 0));
+    CHECK(image_word(IMAGE_B, 0, 0) == (pass + 1u) * COMPUTE_THREADS * IMAGE_HEIGHT, "pass %u: SUATOM.ADD count %u", pass,
+          image_word(IMAGE_B, 0, 0));
+    stream_drain(&seen);
+  }
+  raster3d_set_gpu(r, NULL);
+  stream_drain(&seen);
+  CHECK(r->stats.compute_faults == 0, "no compute faults");
+}
+
+/* ATOMS: every thread adds 1 to shared[0]; past the barrier all read the
+ * block's thread count - alone on four workers (its lane groups must not
+ * be shared out: nothing guards the word) and with other blocks. */
+#define SHARED_ATOMIC_REPEATS 32u
+static uint64_t ATOMS_ADD_U32(uint32_t d, uint32_t a, uint32_t b) {
+  return (0xec00ull << 48) | GUARD | ((uint64_t)b << 20) | ((uint64_t)a << 8) | d;
+}
+static void test_compute_shared_atomics(Raster3d *r) {
+  uint8_t no_sph[SM_SPH_BYTES];
+  memset(no_sph, 0, sizeof(no_sph));
+  const uint64_t code[] = {
+      S2R(0, SR_TID_X), S2R(1, SR_CTAID_X), SHL_I(1, 1, 6), IADD_R(0, 0, 1, false), SHL_I(0, 0, 2), MOV32I(2, 0), MOV32I(3, 1),
+      ATOMS_ADD_U32(4, 2, 3), ATOMS_ADD_U32(4, 2, 3), BAR_SYNC(), SHARED(0xef48, 5, 2),
+      MOV32I(6, (uint32_t)COMPUTE_OUT), IADD_R(7, 0, 6, false), STG(5, 7), EXIT()};
+  write_program(COMPUTE_CODE, no_sph, code, sizeof(code) / sizeof(code[0]));
+  Compute_Launch launch;
+  static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+  compute_launch(&launch, 1u, 16u, cregs);
+  raster3d_set_workers(r, 4u);
+  const bool no_memo = r->no_compute_memo;
+  r->no_compute_memo = true;
+  uint32_t wrong = 0;
+  raster3d_begin_submission(r);
+  for (uint32_t i = 0; i < SHARED_ATOMIC_REPEATS; i++) {
+    launch.grid[0] = i & 1u ? COMPUTE_BLOCKS : 1u;
+    memset(g_gpu + (COMPUTE_OUT - GPU_BASE), 0xee, COMPUTE_BLOCKS * COMPUTE_THREADS * 4u);
+    raster3d_compute(r, &launch, cregs, &k_mem);
+    for (uint32_t k = 0; k < launch.grid[0] * COMPUTE_THREADS; k++) {
+      uint32_t v;
+      memcpy(&v, g_gpu + (COMPUTE_OUT - GPU_BASE) + 4u * k, 4);
+      wrong += v != 2u * COMPUTE_THREADS;
+    }
+  }
+  r->no_compute_memo = no_memo;
+  CHECK(wrong == 0, "no shared atomic is lost on 4 workers (%u wrong)", wrong);
+}
+
+/* Surfaces in pixel programs: a store alone runs on the CPU in both modes;
+ * a load gives the colour in software mode, and in GPU mode the draw is
+ * still made (its loads read 0 there). */
+static void test_pixel_surfaces(Raster3d *r) {
+  vertex(0, -1.0f, -1.0f, 1, 0, 0, 1);
+  vertex(1, 1.0f, -1.0f, 1, 0, 0, 1);
+  vertex(2, -1.0f, 1.0f, 1, 0, 0, 1);
+  base_state(RT, false, PS_SULD_OFFSET);
+  texture_state();
+  raster3d_begin_submission(r);
+  clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+  draw_arrays(r, 4, 3);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 255, 0, 255), "SULD.P gives the colour: %08x",
+        *(const uint32_t *)(const void *)pixel(RT, false, 10, 10));
+  base_state(RT, false, PS_SUST_OFFSET);
+  texture_state();
+  image_header(1, IMAGE_A);
+  memset(g_gpu + (IMAGE_A - GPU_BASE), 0, IMAGE_ROW_BYTES * IMAGE_HEIGHT);
+  raster3d_begin_submission(r);
+  g_regs[0x680] = 0; /* every channel masked */
+  draw_arrays(r, 4, 3);
+  raster3d_flush(r, &k_mem);
+  CHECK(image_word(IMAGE_A, 3, 2) == STORED_WORD && image_word(IMAGE_A, 2, 2) == 0u, "a pixel program's SUST.D (%x)",
+        image_word(IMAGE_A, 3, 2));
+  memset(g_gpu + (IMAGE_A - GPU_BASE), 0, IMAGE_ROW_BYTES * IMAGE_HEIGHT);
+  g_masked_targets = true;
+  g_gpu_textured = true;
+  g_ps_override = PS_SUST_OFFSET;
+  const uint64_t cpu_before = r->gpu_stats.cpu_store_draws;
+  const Seen_Draw stores = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(stores.count == 0 && image_word(IMAGE_A, 3, 2) == STORED_WORD && r->gpu_stats.cpu_store_draws == cpu_before + 1u,
+        "GPU mode: a surface store pass is shaded on the CPU (%u GPU draws, %x)", stores.count, image_word(IMAGE_A, 3, 2));
+  g_masked_targets = false;
+  g_ps_override = PS_SULD_OFFSET;
+  const Seen_Draw loads = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(loads.count == 1 && loads.last.shader_id != 0, "GPU mode: a colour draw with a SULD is still drawn (%u)", loads.count);
+  g_ps_override = 0;
+  g_gpu_textured = false;
+}
+
+/* Pixel programs that count their pixels, each pixel for itself: over a
+ * 64x64 square of two triangles, 4096 on one worker and on four (where the
+ * bands race for the word), with inputs that vary or not, and with quads
+ * (SHFL), whose helper pixels along the diagonal do not count. In GPU
+ * mode a program whose only access is a RED draws there, its buffer bound
+ * writable (wgsl_compute_test has its text). */
+#define PS_COUNT_OFFSET 0x266000u
+#define PIXEL_COUNT_REPEATS 4u
+#define COUNT_WORD SSBO
+static uint64_t LDG32(uint32_t d, uint32_t a) { return (0xeed0ull << 48) | GUARD | ((uint64_t)LDST_32 << 48) | ((uint64_t)a << 8) | d; }
+static uint64_t ATOM_CAS_U32(uint32_t d, uint32_t a, uint32_t b) {
+  return (0xeef0ull << 48) | GUARD | ((uint64_t)b << 20) | ((uint64_t)a << 8) | d;
+}
+static uint64_t ISETP_NE_P0(uint32_t a, uint32_t b) {
+  return (0x5b60ull << 48) | GUARD | (5ull << 49) | (7ull << 39) | ((uint64_t)b << 20) | ((uint64_t)a << 8) | 7u;
+}
+/* @P0 BRA from code[from] back to code[to]. */
+static uint64_t BRA_P0_BACK(uint32_t from, uint32_t to) {
+  return (0xe240ull << 48) | ((uint64_t)((code_word(to) - code_word(from) - 1u) * 8u & 0xffffffu) << 20) | 0xfull;
+}
+static void test_pixel_counts(Raster3d *r) {
+  uint8_t sph[SM_SPH_BYTES];
+  memcpy(sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + PS_TEX_OFFSET, sizeof(sph)); /* generic 0 xy, RT0 */
+  const uint64_t suatom = SUATOM_ADD_U32 | SURFACE_2D | GUARD | (21ull << 39) | (9ull << 20) | (10ull << 8) | 12u;
+  const uint64_t count_image[] = {IPA(16, 0x80, 3), MOV32I(9, 1), MOV32I(10, 0), MOV32I(11, 0), MOV32I(21, 2), suatom, EXIT()};
+  const uint64_t count_red[] = {IPA(16, 0x80, 3), MOV32I(6, (uint32_t)COUNT_WORD), MOV32I(9, 1), RED_ADD_U32(9, 6), EXIT()};
+  const uint64_t count_cas[] = {IPA(16, 0x80, 3), MOV32I(6, (uint32_t)COUNT_WORD), MOV32I(9, 1), LDG32(0, 6),
+                                IADD_R(1, 0, 9, false), /* again with the value found, until it was the one compared */
+                                ATOM_CAS_U32(2, 6, 0), ISETP_NE_P0(2, 0), IADD_R(0, 2, (uint32_t)RZ, false), BRA_P0_BACK(8, 4),
+                                EXIT()};
+  const struct {
+    const char *name;
+    const uint64_t *code;
+    uint32_t count;
+    uint64_t at;
+  } programs[] = {{"SUATOM.ADD", count_image, sizeof(count_image) / 8u, IMAGE_B},
+                  {"RED.ADD", count_red, sizeof(count_red) / 8u, COUNT_WORD},
+                  {"ATOM.CAS", count_cas, sizeof(count_cas) / 8u, COUNT_WORD}};
+  for (uint32_t i = 0; i < 24u; i++) {
+    const uint32_t program = i % 3u;
+    const bool quads = (i / 3u) & 1u, varying = (i / 6u) & 1u, parallel = (i / 12u) & 1u;
+    uint64_t code[16];
+    uint32_t count = programs[program].count;
+    memcpy(code, programs[program].code, count * sizeof(code[0]));
+    if (quads) { /* the EXIT, after a derivative */
+      code[count - 1u] = SHFL_BFLY(17, 16, 1);
+      code[count++] = EXIT();
+    }
+    write_program(PS_COUNT_OFFSET, sph, code, count);
+    static const float corner[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, -1}, {1, 1}, {-1, 1}};
+    for (uint32_t v = 0; v < 6u; v++) vertex(v, corner[v][0], corner[v][1], varying ? corner[v][0] : 1.0f, 0, 0, 1);
+    base_state(RT, false, PS_COUNT_OFFSET);
+    texture_state();
+    image_header(2, IMAGE_B);
+    g_regs[0x680] = 0; /* every channel masked */
+    raster3d_set_workers(r, parallel ? 4u : 1u);
+    put32(programs[program].at, 0);
+    const uint64_t faults = r->stats.shader_faults;
+    for (uint32_t k = 0; k < PIXEL_COUNT_REPEATS; k++) {
+      raster3d_begin_submission(r);
+      draw_arrays(r, 4, 6);
+      raster3d_flush(r, &k_mem);
+    }
+    uint32_t counted;
+    memcpy(&counted, g_gpu + (programs[program].at - GPU_BASE), sizeof(counted));
+    CHECK(counted == PIXEL_COUNT_REPEATS * RT_SIZE * RT_SIZE && r->stats.shader_faults == faults,
+          "%s counts every pixel once (%s%s, %u workers): %u of %u", programs[program].name, varying ? "varying" : "flat",
+          quads ? ", quads" : "", parallel ? 4u : 1u, counted, PIXEL_COUNT_REPEATS * RT_SIZE * RT_SIZE);
+  }
+  const uint64_t red_e = RED_ADD_U32(9, 4) | (1ull << 48); /* a 64-bit address */
+  const uint64_t traced[] = {MOV32I(12, 0), IADD_C_CC(4, 12, SSBO_DESC), IADD_C_X(5, SSBO_DESC + 4u), MOV32I(9, 1), red_e, EXIT()};
+  write_program(PS_COUNT_OFFSET, sph, traced, sizeof(traced) / sizeof(traced[0]));
+  put32(CBUF + SSBO_DESC, (uint32_t)SSBO);
+  put32(CBUF + SSBO_DESC + 4u, (uint32_t)(SSBO >> 32));
+  put32(CBUF + SSBO_DESC + 8u, 16u);
+  g_masked_targets = g_gpu_textured = true;
+  g_ps_override = PS_COUNT_OFFSET;
+  const uint64_t cpu_before = r->gpu_stats.cpu_store_draws;
+  const Seen_Draw gpu = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(gpu.count == 1u && r->gpu_stats.cpu_store_draws == cpu_before && gpu.buffer_slot == WGSL_PS_WINDOW_BINDING_BASE &&
+            gpu.buffer_flags == GPU_BIND_WRITABLE,
+        "GPU mode: a RED alone draws with its buffer writable (%u draws, binding %u flags %u)", gpu.count, gpu.buffer_slot,
+        gpu.buffer_flags);
+  g_masked_targets = g_gpu_textured = false;
+  g_ps_override = 0;
+}
+
+/* GPU mode: a pass without output that loads an image by a bound handle and
+ * runs on the CPU finds what the GPU drew there: the target is read back
+ * first (once), and its SUATOM adds to those texels. */
+#define PS_ACCUMULATE_OFFSET 0x266400u /* SUATOM.ADD 1 to texel (0, 0) of the image the handle at c[0][4] names */
+#define ACCUMULATE_HANDLE_WORD 1u
+#define ACCUMULATE_RT RT_BL            /* the masked pass's own target */
+#define HALF_SQUARE_PIXELS (RT_SIZE * (RT_SIZE - 1u) / 2u) /* the triangle's; its long edge's centres belong to the other half */
+static void test_pixel_surface_reads_back(Raster3d *r) {
+  uint8_t sph[SM_SPH_BYTES];
+  memcpy(sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + PS_TEX_OFFSET, sizeof(sph));
+  const uint64_t code[] = {MOV32I(9, 1), MOV32I(10, 0), MOV32I(11, 0),
+                           (0xea00ull << 48) | SURFACE_2D | GUARD | ((uint64_t)ACCUMULATE_HANDLE_WORD << 36) | (9ull << 20) |
+                               (10ull << 8) | 12u,
+                           EXIT()};
+  write_program(PS_ACCUMULATE_OFFSET, sph, code, sizeof(code) / sizeof(code[0]));
+  static Gpu_Stream stream;
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, readback_consumer, NULL);
+  const uint32_t features = GPU_CONSUMER_READBACK;
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_workers(r, 4u);
+  raster3d_set_gpu(r, &stream);
+  vertex(0, -1.0f, -1.0f, 1, 0, 0, 1);
+  vertex(1, 1.0f, -1.0f, 1, 0, 0, 1);
+  vertex(2, -1.0f, 1.0f, 1, 0, 0, 1);
+  raster3d_begin_submission(r);
+  base_state(RT, false, PS_OFFSET);
+  draw_arrays(r, 4, 3);
+  memset(g_gpu + (RT - GPU_BASE), 0, 4u); /* what guest memory held before */
+  const uint32_t before = g_readbacks;
+  const uint64_t cpu_before = r->gpu_stats.cpu_store_draws;
+  base_state(ACCUMULATE_RT, true, PS_ACCUMULATE_OFFSET);
+  texture_state();
+  image_header(1, RT);
+  put32(CBUF + 4u * ACCUMULATE_HANDLE_WORD, 1u);
+  g_regs[0x680] = 0;
+  draw_arrays(r, 4, 3);
+  const uint32_t drawn = 0x005a0000u | (0x70u + before) << 24; /* readback_consumer's texel (0, 0) */
+  const uint32_t counted = image_word(RT, 0, 0) - drawn;
+  CHECK(r->gpu_stats.cpu_store_draws == cpu_before + 1u && g_readbacks == before + 1u,
+        "the pass runs on the CPU, its image read back once (%u readbacks)", g_readbacks - before);
+  CHECK(counted == HALF_SQUARE_PIXELS, "its SUATOM adds to what the GPU drew: texel %x, %u added", image_word(RT, 0, 0), counted);
+  raster3d_flush(r, &k_mem);
+  raster3d_set_gpu(r, NULL);
+}
+
 static void test_compute(Raster3d *r) {
   uint8_t no_sph[SM_SPH_BYTES];
   memset(no_sph, 0, sizeof(no_sph));
@@ -3593,6 +4249,67 @@ static void test_gpu_compute(Raster3d *r) {
   CHECK(r->gpu_stats.gpu_dispatches - dispatches_before == 1u,
         "after %u other programs the first still runs on the GPU (%llu GPU dispatches)", GPU_CS_OTHER_PROGRAMS,
         (unsigned long long)(r->gpu_stats.gpu_dispatches - dispatches_before));
+  raster3d_set_gpu(r, NULL);
+}
+
+/* A dispatch that samples a cube map across its seams: the device's
+ * sampler too. */
+#define CUBE_DISPATCHES 4u
+#define CUBE_DISPATCHES_ON_CPU 2u /* the first of them, which profile the program */
+static void test_gpu_compute_cube(Raster3d *r) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  uint8_t no_sph[SM_SPH_BYTES];
+  memset(no_sph, 0, sizeof(no_sph));
+  const uint64_t code[] = {MOV32I(4, 0x3f800000u), MOV32I(5, 0), MOV32I(6, 0), TEXS_CUBE(8, 10, 4, 6), S2R(0, SR_TID_X),
+                           SHL_I(2, 0, 2), IADD_C_CC(12, 2, CS_SSBO_DESC + 16u), IADD_C_X(13, CS_SSBO_DESC + 20u),
+                           STG_E32(8, 12), EXIT()};
+  write_program(COMPUTE_CODE, no_sph, code, sizeof(code) / sizeof(code[0]));
+  uint32_t qmd[COMPUTE_QMD_WORDS];
+  memset(qmd, 0, sizeof(qmd));
+  qmd_set(qmd, 256, 32, COMPUTE_CODE + SM_SPH_BYTES);
+  qmd_set(qmd, 384, 32, 1);
+  qmd_set(qmd, 416, 16, 1);
+  qmd_set(qmd, 432, 16, 1);
+  qmd_set(qmd, 592, 16, 64);
+  qmd_set(qmd, 608, 16, 1);
+  qmd_set(qmd, 624, 16, 1);
+  qmd_set(qmd, 640 + 0, 1, 1); /* constant buffer 0: the texture handle, the output's descriptor */
+  qmd_set(qmd, 928, 32, (uint32_t)CBUF);
+  qmd_set(qmd, 975, 17, 0x400u);
+  Compute_Launch launch;
+  CHECK(compute_qmd_parse(qmd, &launch), "QMD parses");
+  static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+  cregs[COMPUTE_METHOD_PROGRAM_REGION] = (uint32_t)(PROGRAM_REGION >> 32);
+  cregs[COMPUTE_METHOD_PROGRAM_REGION + 1u] = (uint32_t)PROGRAM_REGION;
+  cregs[COMPUTE_METHOD_TEX_HEADER_POOL] = (uint32_t)(TIC_POOL >> 32);
+  cregs[COMPUTE_METHOD_TEX_HEADER_POOL + 1u] = (uint32_t)TIC_POOL;
+  cregs[COMPUTE_METHOD_TEX_SAMPLER_POOL] = (uint32_t)(TSC_POOL >> 32);
+  cregs[COMPUTE_METHOD_TEX_SAMPLER_POOL + 1u] = (uint32_t)TSC_POOL;
+  g_tic_rt_bl_width = g_tic_rt_bl_height = 16u;
+  g_tic_rt_bl_cube_levels = 1u;
+  for (uint32_t i = 0; i < CUBE_DISPATCHES; i++) {
+    const uint32_t seams = i % 2u; /* by turns: the same dispatch again would do nothing */
+    g_tsc_cube_interface = seams ? TEX_CUBE_CROSS_SEAM : TEX_CUBE_OVERRIDE_WRAP;
+    texture_state();
+    memset(&seen, 0, sizeof(seen));
+    raster3d_begin_submission(r);
+    raster3d_compute(r, &launch, cregs, &k_mem);
+    gpu_stream_publish(&stream);
+    stream_drain(&seen);
+    if (i < CUBE_DISPATCHES_ON_CPU) continue;
+    CHECK(seen.computes == 1u && seen.compute_texture_flags == (seams ? GPU_BIND_FILTERED | GPU_BIND_CUBE : 0u) &&
+              seen.compute_samplers == seams,
+          "a cube map in a dispatch, seams %u: %u dispatches, flags %x, %u samplers", seams, seen.computes,
+          seen.compute_texture_flags, seen.compute_samplers);
+  }
+  g_tic_rt_bl_width = 0;
+  g_tic_rt_bl_height = RT_SIZE;
+  g_tic_rt_bl_cube_levels = 0;
+  g_tsc_cube_interface = TEX_CUBE_USE_WRAP;
   raster3d_set_gpu(r, NULL);
 }
 
@@ -4074,6 +4791,10 @@ static void draw_instance(Raster3d *r, uint32_t instance) {
  * consecutive instances with nothing in between are one GPU record that
  * makes them all; anything in between, or anything the instances do not
  * share, keeps them apart. */
+#define PS_BINDLESS_OFFSET 0x264000u /* colour = TEX.B(generic0.xy) of the handle c[0][0] */
+#define PS_MANY_OFFSET 0x265000u     /* ... after 15, and 16, bound textures */
+#define PS_MANY_STRIDE 0x800u
+#define MANY_HANDLES_WORD 64u /* their handles in c[0] */
 #define VS_INSTANCE_OFFSET 0x263000u /* generic 0 = the instance id */
 #define REG_BEGIN_TEST 0x586u
 #define REG_END_TEST 0x585u
@@ -4185,6 +4906,46 @@ static void test_instances_merged(Raster3d *r) {
         record_instance_id());
   CHECK(g_instance_channel.draws == INSTANCES && r->gpu_stats.merged_instances - merged_before == INSTANCES - 1u,
         "each draw method counted (%llu)", (unsigned long long)g_instance_channel.draws);
+  /* A pixel program with a bindless texture whose handle is a word of a
+   * constant buffer: it is known without shading a triangle of each
+   * instance, which would keep them apart (Breath of the Wild). */
+  uint8_t ps_sph[SM_SPH_BYTES];
+  memcpy(ps_sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + PS_TEX_OFFSET, sizeof(ps_sph)); /* generic 0 xy, RT0 */
+  const uint64_t bindless[] = {IPA(0, 0x80, 3), IPA(1, 0x84, 3), MOV_C0(4, 0), TEX_B_RGBA(0, 0, 4), EXIT()};
+  write_program(PS_BINDLESS_OFFSET, ps_sph, bindless, 5);
+  g_regs[0x801 + 16u * 5u] = PS_BINDLESS_OFFSET;
+  texture_state();
+  const uint64_t probes = r->gpu_stats.probe_runs;
+  for (uint32_t i = 0; i < INSTANCES; i++) draw_methods(i, 3);
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == 1u && record_instances(&seen) == INSTANCES && r->gpu_stats.probe_runs == probes && seen.last.binding_count >= 2u,
+        "a bindless texture: %u records of %u instances, %llu probes, %u bindings", seen.count, record_instances(&seen),
+        (unsigned long long)(r->gpu_stats.probe_runs - probes), seen.last.binding_count);
+  /* With more textures than a draw binds, a shaded pixel says which come
+   * first: the bindless one, last in the list, would be left out. */
+  for (uint32_t full = 0; full < 2u; full++) {
+    const uint32_t bound = WGSL_MAX_TEXTURES - 1u + full;
+    uint64_t many[WGSL_MAX_TEXTURES + 5u];
+    uint32_t n = 0;
+    many[n++] = IPA(0, 0x80, 3);
+    many[n++] = IPA(1, 0x84, 3);
+    for (uint32_t i = 0; i < bound; i++) {
+      const uint32_t handle = (i + 1u) << 20; /* a sampler of its own */
+      memcpy(g_gpu + (CBUF - GPU_BASE) + 4u * (MANY_HANDLES_WORD + i), &handle, sizeof(handle));
+      many[n++] = TEXS_RGBA(4, 6, 0, 1) | ((uint64_t)(MANY_HANDLES_WORD + i) << 36);
+    }
+    many[n++] = MOV_C0(4, 0);
+    many[n++] = TEX_B_RGBA(0, 0, 4);
+    many[n++] = EXIT();
+    write_program(PS_MANY_OFFSET + full * PS_MANY_STRIDE, ps_sph, many, n);
+    g_regs[0x801 + 16u * 5u] = PS_MANY_OFFSET + full * PS_MANY_STRIDE;
+    const uint64_t runs = r->gpu_stats.probe_runs;
+    draw_methods(0, 3);
+    seen = submit_methods(r, &stream);
+    CHECK(seen.count == 1u && (r->gpu_stats.probe_runs != runs) == (full != 0u), "%u textures and a bindless one: %u records, %llu probes",
+          bound, seen.count, (unsigned long long)(r->gpu_stats.probe_runs - runs));
+  }
+  g_regs[0x801 + 16u * 5u] = PS_OFFSET;
   /* The base instance is part of the id; one instance is as before. */
   g_regs[REG_BASE_INSTANCE_TEST] = 7u;
   draw_methods(0, 3);
@@ -4551,6 +5312,972 @@ static void test_layered(Raster3d *r) {
         "layer 2 of 2: no layer is drawn");
 }
 
+/* ---- fixed-function state: clip planes, points, blending, stencil faces ---- */
+
+#define VS_CLIP_OFFSET 0x264000u        /* position = attr0, generic0 = attr1, clip distance 0 = attr1.w */
+#define VS_POINT_OFFSET 0x264400u       /* ... point size = attr1.w instead */
+#define PS_FLAT_OFFSET 0x264800u        /* colour = generic0, not interpolated */
+#define PS_POINT_OFFSET 0x264c00u       /* colour = (point coordinate s, t, 0, 1) */
+#define PS_POINT_W_OFFSET 0x265000u     /* ... through IPA.MULTIPLY by w = 2 */
+#define PS_DUAL_OFFSET 0x265400u        /* colour 0 = generic0, colour 1 = (0.5, 0.25, 1, 0.25) */
+#define VS_CLIP_TEX_OFFSET 0x265800u    /* VS_TEX_OFFSET's; clip distances 0-4 = attr1.x, y, z, w, w */
+#define PS_WIDE_OFFSET 0x268000u        /* reads generics 0 .. WGSL_BASE_VARYINGS - 1 */
+#define PS_WIDE_LESS_OFFSET 0x268800u   /* ... all but the last of them */
+#define REG_USER_CLIP_ENABLE_TEST 0x544u
+#define REG_USER_CLIP_OP_TEST 0x650u
+#define REG_ATTRIBUTE_POINT_SIZE_TEST 0x644u
+#define REG_POINT_SPRITE_TEST 0x548u
+#define REG_POINT_SPRITE_SELECT_TEST 0x581u
+#define POINT_SPRITE_ORIGIN_TOP_TEST 4u
+#define REG_DEPTH_BOUNDS_TEST_TEST 0x66fu
+#define REG_DEPTH_BOUNDS_MIN_TEST 0x3e7u
+#define REG_BLEND_CONST_TEST 0x4c7u
+#define TOPOLOGY_LIST_TEST 4u
+#define CULL_FRONT_REG 0x404u
+#define FACTOR_ONE 0x4001u
+#define FACTOR_ZERO 0x4000u
+#define FACTOR_SRC_ALPHA 0x4302u
+#define FACTOR_INV_SRC_ALPHA 0x4303u
+#define FACTOR_CONST_COLOR 0xC001u
+#define FACTOR_INV_CONST_COLOR 0xC002u
+#define FACTOR_CONST_ALPHA 0xC003u
+#define FACTOR_INV_CONST_ALPHA 0xC004u
+#define FACTOR_INV_SRC1_COLOR 0xC901u
+#define FACTOR_SRC1_ALPHA 0xC902u
+
+static void build_state_programs(void) {
+  uint8_t vs_sph[SM_SPH_BYTES], ps_sph[SM_SPH_BYTES];
+  memset(vs_sph, 0, sizeof(vs_sph));
+  const uint32_t vs0 = (1u << 10) | (3u << 5) | 1u, ps0 = (5u << 10) | (3u << 5) | 2u;
+  memcpy(vs_sph, &vs0, 4);
+  vs_sph[0x18] = 0xff;
+  vs_sph[0x35] = 0xf0;
+  vs_sph[0x36] = 0x0f;
+  const uint64_t clip[] = {ALD(0, 0x80, 4), AST(0, 0x70, 4), ALD(4, 0x90, 4), AST(4, 0x80, 4), AST(7, 0x2c0, 1), EXIT()};
+  write_program(VS_CLIP_OFFSET, vs_sph, clip, 6);
+  const uint64_t point[] = {ALD(0, 0x80, 4), AST(0, 0x70, 4), ALD(4, 0x90, 4), AST(4, 0x80, 4), AST(7, 0x6c, 1), EXIT()};
+  write_program(VS_POINT_OFFSET, vs_sph, point, 6);
+  const uint64_t clip_tex[] = {ALD(0, 0x80, 4), ALD(4, 0x90, 4), TEXS_RGBA(8, 10, 4, 5), AST(0, 0x70, 4), AST(8, 0x80, 4),
+                               AST(4, 0x2c0, 4), AST(7, 0x2d0, 1), EXIT()};
+  write_program(VS_CLIP_TEX_OFFSET, vs_sph, clip_tex, 8);
+  for (uint32_t less = 0; less < 2u; less++) {
+    uint64_t wide[WGSL_BASE_VARYINGS + 1u];
+    const uint32_t n = WGSL_BASE_VARYINGS - less;
+    memset(ps_sph, 0, sizeof(ps_sph));
+    memcpy(ps_sph, &ps0, 4);
+    ps_sph[0x48] = 0x0f;
+    memset(ps_sph + 0x18, 0x03, n); /* x, screen-linear */
+    for (uint32_t v = 0; v < n; v++) wide[v] = IPA(v % 4u, 0x80u + 16u * v, 3);
+    wide[n] = EXIT();
+    write_program(less ? PS_WIDE_LESS_OFFSET : PS_WIDE_OFFSET, ps_sph, wide, n + 1u);
+  }
+  memset(ps_sph, 0, sizeof(ps_sph));
+  memcpy(ps_sph, &ps0, 4);
+  ps_sph[0x48] = 0x0f;
+  ps_sph[0x18] = 0x55; /* generic 0: xyzw constant (1) */
+  const uint64_t flat[] = {IPA(0, 0x80, 2), IPA(1, 0x84, 2), IPA(2, 0x88, 2), IPA(3, 0x8c, 2), EXIT()};
+  write_program(PS_FLAT_OFFSET, ps_sph, flat, 5);
+  ps_sph[0x18] = 0;
+  const uint32_t one = 0x3f800000u, two = 0x40000000u;
+  const uint64_t coord[] = {IPA(0, 0x2e0, 0), IPA(1, 0x2e4, 0), MOV32I(2, 0), MOV32I(3, one), EXIT()};
+  write_program(PS_POINT_OFFSET, ps_sph, coord, 5);
+  const uint64_t by_r4 = (RZ ^ 4ull) << 20; /* IPA's multiplier: R4, not RZ */
+  const uint64_t coord_w[] = {MOV32I(4, two), IPA(0, 0x2e0, 1) ^ by_r4, IPA(1, 0x2e4, 1) ^ by_r4, MOV32I(2, 0), MOV32I(3, one), EXIT()};
+  write_program(PS_POINT_W_OFFSET, ps_sph, coord_w, 6);
+  ps_sph[0x18] = 0xff;
+  ps_sph[0x48] = 0xff; /* RT0 and RT1 rgba */
+  const uint64_t dual[] = {IPA(0, 0x80, 3), IPA(1, 0x84, 3), IPA(2, 0x88, 3), IPA(3, 0x8c, 3), MOV32I(4, 0x3f000000u),
+                           MOV32I(5, 0x3e800000u), MOV32I(6, one), MOV32I(7, 0x3e800000u), EXIT()};
+  write_program(PS_DUAL_OFFSET, ps_sph, dual, 9);
+}
+
+static void set_float(uint32_t reg, float v) { memcpy(&g_regs[reg], &v, sizeof(v)); }
+
+static void state_with(uint32_t vs, uint32_t ps) {
+  g_vs_offset = vs;
+  base_state(RT, false, ps);
+  g_vs_offset = VS_OFFSET;
+}
+
+/* A strip over the whole target, red; attr1.w = `left` at x -1 and `right` at x 1. */
+static void full_quad(float left, float right) {
+  vertex(0, -1.0f, -1.0f, 1, 0, 0, left);
+  vertex(1, 1.0f, -1.0f, 1, 0, 0, right);
+  vertex(2, -1.0f, 1.0f, 1, 0, 0, left);
+  vertex(3, 1.0f, 1.0f, 1, 0, 0, right);
+}
+
+static uint32_t red_pixels(void) {
+  uint32_t n = 0;
+  for (uint32_t y = 0; y < RT_SIZE; y++)
+    for (uint32_t x = 0; x < RT_SIZE; x++) n += pixel(RT, false, x, y)[0] >= 128u;
+  return n;
+}
+
+static uint32_t clip_quad(Raster3d *r, uint32_t enable, uint32_t op, float left, float right) {
+  state_with(VS_CLIP_OFFSET, PS_OFFSET);
+  g_regs[REG_USER_CLIP_ENABLE_TEST] = enable;
+  g_regs[REG_USER_CLIP_OP_TEST] = op;
+  raster3d_begin_submission(r);
+  clear_to(r, 0, 0, 0, 1);
+  full_quad(left, right);
+  draw_arrays(r, TOPOLOGY_STRIP_TEST, 4);
+  raster3d_flush(r, &k_mem);
+  return red_pixels();
+}
+
+/* User clip planes: a distance of -1 at the left edge and 1 at the right
+ * one is 0 in the middle, x = 32: the pixels whose centres lie right of it
+ * stay. CULL (the op's bit 0) drops a primitive with every distance
+ * negative and clips nothing. */
+static void test_user_clip(Raster3d *r) {
+  const uint32_t all = RT_SIZE * RT_SIZE;
+  uint32_t n = clip_quad(r, 1u, 0u, -1.0f, 1.0f);
+  CHECK(n == all / 2u && pixel(RT, false, 31, 20)[0] == 0 && pixel(RT, false, 32, 20)[0] == 255,
+        "clip plane 0: the right half stays (%u pixels)", n);
+  n = clip_quad(r, 1u, 0u, 1.0f, -0.5f); /* 0 at x = 2/3 of 64 = 42.67 */
+  CHECK(n == 43u * RT_SIZE && pixel(RT, false, 41, 5)[0] == 255 && pixel(RT, false, 43, 5)[0] == 0,
+        "clip plane 0: up to x = 42.67 (%u pixels)", n);
+  n = clip_quad(r, 0u, 0u, -1.0f, 1.0f);
+  CHECK(n == all, "plane off: nothing clipped (%u)", n);
+  n = clip_quad(r, 2u, 0u, -1.0f, 1.0f);
+  CHECK(n == all, "a plane the program does not write clips nothing (%u)", n);
+  n = clip_quad(r, 1u, 0u, -1.0f, -0.5f);
+  CHECK(n == 0, "behind the plane: nothing (%u)", n);
+  n = clip_quad(r, 1u, 1u, -1.0f, 1.0f);
+  CHECK(n == all, "cull plane: a primitive partly in front is whole (%u)", n);
+  n = clip_quad(r, 1u, 1u, -1.0f, -0.5f);
+  CHECK(n == 0, "cull plane: a primitive behind it is gone (%u)", n);
+}
+
+/* A point at the target's centre with attr1.w = 8. */
+static void draw_centre_point(Raster3d *r, float w) {
+  raster3d_begin_submission(r);
+  clear_to(r, 0, 0, 0, 0);
+  vertex(0, 0.0f, 0.0f, 1, 0, 0, 8.0f);
+  putf(VERTICES + 12u, w);
+  draw_arrays(r, TOPOLOGY_POINTS_TEST, 1);
+  raster3d_flush(r, &k_mem);
+}
+
+static uint32_t alpha_pixels(void) {
+  uint32_t n = 0;
+  for (uint32_t y = 0; y < RT_SIZE; y++)
+    for (uint32_t x = 0; x < RT_SIZE; x++) n += pixel(RT, false, x, y)[3] != 0;
+  return n;
+}
+
+/* An 8-pixel point at (32, 32) covers [28, 36) both ways; its coordinate at
+ * a pixel's centre is (x + 0.5 - 28) / 8: 1/16 at 28, 15/16 at 35. */
+#define COORD_FIRST 16u  /* 255 / 16 */
+#define COORD_LAST 239u  /* 255 * 15 / 16 */
+static void test_point_size_and_coord(Raster3d *r) {
+  state_with(VS_POINT_OFFSET, PS_OFFSET);
+  g_regs[REG_ATTRIBUTE_POINT_SIZE_TEST] = 1;
+  draw_centre_point(r, 1.0f);
+  CHECK(alpha_pixels() == 64u && pixel(RT, false, 28, 28)[0] == 255 && pixel(RT, false, 35, 35)[0] == 255 &&
+            pixel(RT, false, 27, 30)[0] == 0 && pixel(RT, false, 36, 30)[0] == 0,
+        "the program's point size: 8 x 8 pixels (%u)", alpha_pixels());
+  g_regs[REG_ATTRIBUTE_POINT_SIZE_TEST] = 0;
+  set_float(REG_POINT_SIZE_TEST, 4.0f);
+  draw_centre_point(r, 1.0f);
+  CHECK(alpha_pixels() == 16u, "ATTRIBUTE_POINT_SIZE off: the register's size (%u)", alpha_pixels());
+  g_regs[0x801 + 16u] = VS_OFFSET;
+  g_regs[REG_ATTRIBUTE_POINT_SIZE_TEST] = 1;
+  draw_centre_point(r, 1.0f);
+  CHECK(alpha_pixels() == 16u, "a program that writes no size: the register's (%u)", alpha_pixels());
+
+  static const uint32_t programs[2] = {PS_POINT_OFFSET, PS_POINT_W_OFFSET};
+  for (uint32_t k = 0; k < 2u; k++) {
+    state_with(VS_POINT_OFFSET, programs[k]);
+    g_regs[REG_ATTRIBUTE_POINT_SIZE_TEST] = 1;
+    g_regs[REG_POINT_SPRITE_TEST] = 1;
+    g_regs[REG_POINT_SPRITE_SELECT_TEST] = POINT_SPRITE_ORIGIN_TOP_TEST;
+    const float w = k ? 2.0f : 1.0f; /* the second program multiplies by the vertex's w */
+    draw_centre_point(r, w);
+    CHECK(rgba_is(pixel(RT, false, 28, 28), COORD_FIRST, COORD_FIRST, 0, 255) &&
+              rgba_is(pixel(RT, false, 35, 28), COORD_LAST, COORD_FIRST, 0, 255) &&
+              rgba_is(pixel(RT, false, 28, 35), COORD_FIRST, COORD_LAST, 0, 255),
+          "point coordinates from the top left, program %u (%u %u, %u %u)", k, pixel(RT, false, 28, 28)[0],
+          pixel(RT, false, 28, 28)[1], pixel(RT, false, 35, 28)[0], pixel(RT, false, 28, 35)[1]);
+    set_float(0x281, -(RT_SIZE / 2.0f)); /* y up: the origin is the target's, not the viewport's */
+    draw_centre_point(r, w);
+    CHECK(rgba_is(pixel(RT, false, 28, 28), COORD_FIRST, COORD_FIRST, 0, 255), "... with a flipped viewport, program %u", k);
+    g_regs[REG_POINT_SPRITE_SELECT_TEST] = 0;
+    draw_centre_point(r, w);
+    CHECK(rgba_is(pixel(RT, false, 28, 28), COORD_FIRST, COORD_LAST, 0, 255), "... from the bottom left, program %u", k);
+  }
+  /* No points, no coordinates - even after some. */
+  state_with(VS_OFFSET, PS_POINT_OFFSET);
+  g_regs[REG_POINT_SPRITE_TEST] = 1;
+  full_quad(1, 1);
+  draw_arrays(r, TOPOLOGY_STRIP_TEST, 4);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT, false, 40, 40), 0, 0, 0, 255), "triangles: the point coordinate is 0");
+}
+
+/* The depth bounds test compares the depth already stored (0.5) with
+ * [min, max], whatever the pixel's own depth, with no depth test on. */
+static void test_depth_bounds(Raster3d *r) {
+  static const struct { float min, max; bool drawn; } cases[] = {
+      {0.25f, 0.75f, true}, {0.6f, 1.0f, false}, {0.0f, 0.4f, false}};
+  for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    base_state(RT, false, PS_OFFSET);
+    g_regs[0x3f8] = (uint32_t)(ZT >> 32);
+    g_regs[0x3f9] = (uint32_t)ZT;
+    g_regs[0x3fa] = ZT_Z24S8;
+    g_regs[0x48a] = RT_SIZE;
+    g_regs[0x48b] = RT_SIZE;
+    g_regs[0x54e] = 1;
+    raster3d_begin_submission(r);
+    clear_to(r, 0, 0, 1, 1);
+    set_float(0x364, 0.5f);
+    raster3d_clear(r, g_regs, &k_mem, 1u);
+    g_regs[REG_DEPTH_BOUNDS_TEST_TEST] = 1;
+    set_float(REG_DEPTH_BOUNDS_MIN_TEST, cases[i].min);
+    set_float(REG_DEPTH_BOUNDS_MIN_TEST + 1u, cases[i].max);
+    full_quad(1, 1);
+    draw_arrays(r, TOPOLOGY_STRIP_TEST, 4);
+    raster3d_flush(r, &k_mem);
+    CHECK((pixel(RT, false, 20, 20)[0] == 255) == cases[i].drawn, "depth bounds [%g, %g] against 0.5: %u",
+          (double)cases[i].min, (double)cases[i].max, pixel(RT, false, 20, 20)[0]);
+  }
+}
+
+static void blend_factors(uint32_t color_src, uint32_t color_dst, uint32_t alpha_src, uint32_t alpha_dst) {
+  g_regs[REG_BLEND_ENABLE_TEST] = 1;
+  g_regs[0x4d0] = g_regs[0x4d3] = 0x8006; /* ADD */
+  g_regs[0x4d1] = color_src;
+  g_regs[0x4d2] = color_dst;
+  g_regs[0x4d4] = alpha_src;
+  g_regs[0x4d6] = alpha_dst;
+}
+
+/* Dual-source blending: the factor SRC1 is the program's second colour,
+ * (0.5, 0.25, 1, 0.25). */
+static void test_dual_source(Raster3d *r) {
+  state_with(VS_OFFSET, PS_DUAL_OFFSET);
+  raster3d_begin_submission(r);
+  clear_to(r, 1, 1, 1, 1);
+  for (uint32_t i = 0; i < 4u; i++) vertex(i, i & 1u ? 1.0f : -1.0f, i & 2u ? 1.0f : -1.0f, 0.2f, 0.125f, 0, 1);
+  blend_factors(FACTOR_ONE, FACTOR_INV_SRC1_COLOR, FACTOR_ONE, FACTOR_ZERO);
+  draw_arrays(r, TOPOLOGY_STRIP_TEST, 4);
+  raster3d_flush(r, &k_mem);
+  /* 0.2 + 0.5, 0.125 + 0.75, 0 + 0, 1. */
+  const uint8_t *p = pixel(RT, false, 20, 20);
+  CHECK(rgba_is(p, 179, 223, 0, 255), "ONE, INV_SRC1_COLOR (%u %u %u %u)", p[0], p[1], p[2], p[3]);
+  /* Ordinary alpha blending of the colour with SRC1_ALPHA in the alpha
+   * equation (the RGBA8 shortcut does not know it): alpha 0.5 * 0.25. */
+  clear_to(r, 1, 1, 1, 1);
+  for (uint32_t i = 0; i < 4u; i++) vertex(i, i & 1u ? 1.0f : -1.0f, i & 2u ? 1.0f : -1.0f, 1, 0, 0, 0.5f);
+  blend_factors(FACTOR_SRC_ALPHA, FACTOR_INV_SRC_ALPHA, FACTOR_SRC1_ALPHA, FACTOR_ZERO);
+  draw_arrays(r, TOPOLOGY_STRIP_TEST, 4);
+  raster3d_flush(r, &k_mem);
+  p = pixel(RT, false, 20, 20);
+  CHECK(rgba_is(p, 255, 128, 128, 32), "SRC1_ALPHA in the alpha equation (%u %u %u %u)", p[0], p[1], p[2], p[3]);
+}
+
+/* Which vertex of a strip's triangles colours them flat: triangle i's
+ * first is vertex i, its last i + 2. */
+static void test_strip_provoking(Raster3d *r) {
+  for (uint32_t last = 0; last < 2u; last++) {
+    state_with(VS_OFFSET, PS_FLAT_OFFSET);
+    g_regs[REG_PROVOKING_VERTEX_TEST] = last;
+    raster3d_begin_submission(r);
+    clear_to(r, 0, 0, 0, 1);
+    vertex(0, -1.0f, -1.0f, 1, 0, 0, 1);
+    vertex(1, 1.0f, -1.0f, 0, 1, 0, 1);
+    vertex(2, -1.0f, 1.0f, 0, 0, 1, 1);
+    vertex(3, 1.0f, 1.0f, 1, 1, 1, 1);
+    draw_arrays(r, TOPOLOGY_STRIP_TEST, 4);
+    raster3d_flush(r, &k_mem);
+    const uint8_t *a = pixel(RT, false, 5, 5), *b = pixel(RT, false, 60, 60);
+    CHECK(last ? rgba_is(a, 0, 0, 255, 255) : rgba_is(a, 255, 0, 0, 255), "strip triangle 0, provoking %u (%u %u %u)", last,
+          a[0], a[1], a[2]);
+    CHECK(last ? rgba_is(b, 255, 255, 255, 255) : rgba_is(b, 0, 255, 0, 255), "strip triangle 1, provoking %u (%u %u %u)",
+          last, b[0], b[1], b[2]);
+  }
+}
+
+/* ---- ... on the GPU path ---- */
+
+#define STATE_RECORDS 4u
+#define STATE_TEXT_BYTES (256u * 1024u)
+#define STATE_VERTEX_FLOATS 48u
+typedef struct State_Draws {
+  uint32_t count;
+  Gpu_Rec_Draw draw[STATE_RECORDS];
+  float vertices[STATE_VERTEX_FLOATS]; /* the first CPU-vertex record's */
+} State_Draws;
+static char g_state_ps[STATE_TEXT_BYTES], g_state_vs[STATE_TEXT_BYTES]; /* the last pixel / vertex module */
+
+static void state_drain(void *user, volatile int32_t *word, int32_t expected) {
+  (void)word;
+  (void)expected;
+  State_Draws *seen = (State_Draws *)user;
+  Gpu_Stream_Record rec;
+  while (gpu_stream_read(g_stream_header, &rec)) {
+    if (rec.type == GPU_REC_SHADER && rec.payload_bytes > 8u && rec.payload_bytes - 8u < STATE_TEXT_BYTES) {
+      const char *text = (const char *)rec.payload + 8u;
+      static char copy[STATE_TEXT_BYTES];
+      memcpy(copy, text, rec.payload_bytes - 8u);
+      copy[rec.payload_bytes - 8u] = '\0';
+      strcpy(strstr(copy, "@fragment") ? g_state_ps : g_state_vs, copy);
+      if (getenv("RASTER3D_TEST_WGSL")) { /* as stream_drain */
+        static unsigned files;
+        char path[512];
+        snprintf(path, sizeof(path), "%s/state%03u.wgsl", getenv("RASTER3D_TEST_WGSL"), files++);
+        FILE *f = fopen(path, "w");
+        if (f) {
+          fputs(copy, f);
+          fclose(f);
+        }
+      }
+    }
+    if (rec.type == GPU_REC_DRAW) {
+      Gpu_Rec_Draw d;
+      memcpy(&d, rec.payload, sizeof(d));
+      if (!seen->count && !d.vs_shader_id) { /* they come last, padded to 8 bytes: 16-byte vectors need none */
+        const uint32_t bytes = d.vertex_count * (16u + 16u * d.varying_count);
+        memcpy(seen->vertices, rec.payload + rec.payload_bytes - bytes, bytes < sizeof(seen->vertices) ? bytes : sizeof(seen->vertices));
+      }
+      if (seen->count < STATE_RECORDS) seen->draw[seen->count] = d;
+      seen->count++;
+    }
+    gpu_stream_consume(g_stream_header, &rec);
+  }
+}
+
+/* gpu_state_draw: this page of guest memory (0: none) was written by a
+ * dispatch, and the ids are drawn through indices. */
+static uint64_t g_state_written_va;
+static bool g_state_indexed;
+
+/* The draw g_regs and the vertices describe, in GPU mode on a device with
+ * `features`; its shaders are sent anew. */
+static State_Draws gpu_state_draw(Raster3d *r, uint32_t features, uint32_t topology, uint32_t count) {
+  static Gpu_Stream stream;
+  State_Draws seen;
+  memset(&seen, 0, sizeof(seen));
+  g_state_ps[0] = g_state_vs[0] = '\0';
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, state_drain, &seen);
+  const uint32_t saved = r->gpu_compression;
+  raster3d_gpu_forget(r);
+  raster3d_set_gpu_compression(r, features);
+  raster3d_set_gpu(r, &stream);
+  raster3d_begin_submission(r);
+  if (g_state_written_va) {
+    uint32_t offset;
+    CHECK(gpu_mirror_window(&stream, &k_mem, g_state_written_va, GPU_MIRROR_PAGE_BYTES, r->submission, &offset) != 0u, "mirrored");
+    gpu_mirror_take(&k_mem, g_state_written_va, GPU_MIRROR_PAGE_BYTES, 0);
+  }
+  if (g_state_indexed) draw_indexed(r, topology, count, 4u);
+  else draw_arrays(r, topology, count);
+  raster3d_flush(r, &k_mem);
+  gpu_stream_publish(&stream);
+  state_drain(&seen, NULL, 0);
+  raster3d_set_gpu(r, NULL);
+  raster3d_set_gpu_compression(r, saved);
+  raster3d_gpu_forget(r);
+  return seen;
+}
+
+#define CLIP_LARGE_VERTICES 4098u /* past raster3d.c GPU_CPU_CLIP_VERTICES */
+static void test_gpu_user_clip(Raster3d *r) {
+  state_with(VS_CLIP_OFFSET, PS_OFFSET);
+  full_quad(-1.0f, 1.0f);
+  g_regs[REG_USER_CLIP_ENABLE_TEST] = 1;
+  /* a[0x2c0] is attribute word 176. With the device's clip distances: in
+   * the vertex module, the pixel module as ever. */
+  State_Draws s = gpu_state_draw(r, GPU_DEVICE_CLIP_DISTANCES, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 1 && s.draw[0].vs_shader_id && !strncmp(g_state_vs, "enable clip_distances;\n", 23) &&
+            strstr(g_state_vs, "@builtin(clip_distances) cd: array<f32, 1>") && strstr(g_state_vs, "o.cd[0] = F(aout[176u]);") &&
+            !strstr(g_state_ps, "cd0") && !strstr(g_state_ps, "clip_distances"),
+        "clip plane on a device with clip distances (%u records)", s.count);
+  /* Without: one more varying after generic 0's (location 1), and a discard. */
+  s = gpu_state_draw(r, 0, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 1 && s.draw[0].vs_shader_id && !strstr(g_state_vs, "enable") &&
+            strstr(g_state_vs, "@location(2) @interpolate(perspective) cd0: vec4<f32>") &&
+            strstr(g_state_vs, "o.cd0[0] = F(aout[176u]);") &&
+            strstr(g_state_ps, "@location(2) @interpolate(perspective) cd0: vec4<f32>") &&
+            strstr(g_state_ps, "if (any(fin.cd0 < vec4<f32>(0.0))) { discard; }"),
+        "clip plane on a device without them (%u records)", s.count);
+  g_regs[REG_USER_CLIP_ENABLE_TEST] = 2; /* not written by the program */
+  s = gpu_state_draw(r, GPU_DEVICE_CLIP_DISTANCES, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 1 && s.draw[0].vs_shader_id && !strstr(g_state_vs, "clip_distances"), "a plane not written: no clip distances");
+  /* A cull plane: the CPU's clipper, whole triangles kept or dropped. */
+  g_regs[REG_USER_CLIP_ENABLE_TEST] = 1;
+  g_regs[REG_USER_CLIP_OP_TEST] = 1;
+  s = gpu_state_draw(r, GPU_DEVICE_CLIP_DISTANCES, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 1 && !s.draw[0].vs_shader_id && s.draw[0].vertex_count == 6u, "cull plane: CPU vertices (%u)",
+        s.draw[0].vertex_count);
+  full_quad(-1.0f, -0.5f);
+  s = gpu_state_draw(r, GPU_DEVICE_CLIP_DISTANCES, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 0, "cull plane, all behind: nothing drawn (%u)", s.count);
+  /* Where the CPU would read stale copies of what the GPU wrote (streams,
+   * textures), and for a large mesh, the vertices stay on the GPU. */
+  const uint64_t resident_before = r->gpu_stats.resident_streams;
+  g_state_written_va = VERTICES;
+  s = gpu_state_draw(r, GPU_DEVICE_CLIP_DISTANCES, TOPOLOGY_STRIP_TEST, 4);
+  g_state_written_va = 0;
+  CHECK(s.count == 1 && s.draw[0].vs_shader_id && r->gpu_stats.resident_streams > resident_before,
+        "cull plane, a stream the GPU wrote: GPU vertices from its mirror (%u records)", s.count);
+  g_state_indexed = true;
+  g_index_mod = 4u;
+  s = gpu_state_draw(r, GPU_DEVICE_CLIP_DISTANCES, TOPOLOGY_LIST_TEST, CLIP_LARGE_VERTICES);
+  g_index_mod = 0u;
+  g_state_indexed = false;
+  CHECK(s.count == 1 && s.draw[0].vs_shader_id, "cull plane, a large mesh: GPU vertices (%u records)", s.count);
+  state_with(VS_CLIP_TEX_OFFSET, PS_OFFSET);
+  texture_state();
+  g_regs[REG_USER_CLIP_ENABLE_TEST] = 3;
+  g_regs[REG_USER_CLIP_OP_TEST] = 1;
+  s = gpu_state_draw(r, GPU_DEVICE_CLIP_DISTANCES, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 1 && s.draw[0].vs_shader_id && strstr(g_state_vs, "@builtin(clip_distances) cd: array<f32, 1>") &&
+            strstr(g_state_vs, "o.cd[0] = F(aout[177u]);"),
+        "a texture-reading vertex program: GPU vertices, clipped at plane 1, not culled at plane 0");
+  /* No varying to spare: five planes take two vectors. */
+  static const struct { uint32_t vs, ps; const char *last; } full[] = {
+      {VS_CLIP_TEX_OFFSET, PS_WIDE_LESS_OFFSET, "o.cd0[3] = F(aout[179u]);"}, {VS_CLIP_TEX_OFFSET, PS_WIDE_OFFSET, NULL}, {VS_CLIP_OFFSET, PS_WIDE_OFFSET, NULL}};
+  for (uint32_t i = 0; i < sizeof(full) / sizeof(full[0]); i++) {
+    state_with(full[i].vs, full[i].ps);
+    texture_state();
+    full_quad(1.0f, 1.0f);
+    g_regs[REG_USER_CLIP_ENABLE_TEST] = 0x1f;
+    s = gpu_state_draw(r, 0, TOPOLOGY_STRIP_TEST, 4);
+    CHECK(s.count == 1 && (s.draw[0].vs_shader_id != 0u) == (full[i].vs == VS_CLIP_TEX_OFFSET) && !strstr(g_state_vs, "cd1") &&
+              (full[i].last ? strstr(g_state_vs, full[i].last) != NULL : !strstr(g_state_vs, "cd0")),
+          "clip planes past the varyings, case %u: %u varyings, vertex stage %u", i, s.draw[0].varying_count, s.draw[0].vs_shader_id);
+  }
+}
+
+static void test_gpu_points(Raster3d *r) {
+  state_with(VS_POINT_OFFSET, PS_POINT_OFFSET);
+  vertex(0, 0.0f, 0.0f, 1, 0, 0, 8.0f);
+  g_regs[REG_ATTRIBUTE_POINT_SIZE_TEST] = 1;
+  g_regs[REG_POINT_SPRITE_TEST] = 1;
+  g_regs[REG_POINT_SPRITE_SELECT_TEST] = POINT_SPRITE_ORIGIN_TOP_TEST;
+  State_Draws s = gpu_state_draw(r, 0, TOPOLOGY_POINTS_TEST, 1);
+  CHECK(s.count == 1 && !s.draw[0].vs_shader_id && s.draw[0].vertex_count == 6u && s.draw[0].varying_count == 1u &&
+            strstr(g_state_ps, "F(U(fin.v0[0] * fin.pos.w))") && strstr(g_state_ps, "F(U(fin.v0[1] * fin.pos.w))"),
+        "a sized point: a quad with its coordinates (%u vertices, %u varyings)", s.draw[0].vertex_count, s.draw[0].varying_count);
+  /* Each corner {x, y (up), z, 1/w, s, t}: [28, 36) of 64 pixels is +-1/8. */
+  bool corners = true;
+  for (uint32_t i = 0; i < 6u; i++) {
+    const float *v = s.vertices + 8u * i;
+    corners = corners && fabsf(v[0]) == 0.125f && fabsf(v[1]) == 0.125f && v[4] == (v[0] > 0.0f ? 1.0f : 0.0f) &&
+              v[5] == (v[1] < 0.0f ? 1.0f : 0.0f);
+  }
+  CHECK(corners, "the quad's corners and coordinates (%g %g %g %g)", (double)s.vertices[0], (double)s.vertices[1],
+        (double)s.vertices[4], (double)s.vertices[5]);
+  /* Points a dispatch wrote on the GPU: a one-pixel list from its mirror,
+   * not quads around the guest's stale copy. By the ids drawn: a page of the
+   * stream they do not reach leaves them quads. */
+  static const uint32_t near_id = 3u, far_id = GPU_MIRROR_PAGE_BYTES / 32u + 1u;
+  vertex(near_id, 0.0f, 0.0f, 1, 0, 0, 8.0f);
+  vertex(far_id, 0.0f, 0.0f, 1, 0, 0, 8.0f);
+  for (uint32_t i = 0; i < 4u; i++) {
+    const uint32_t *const ids[2] = {&near_id, &far_id};
+    const bool written = (i & 1u) == (i >> 1u);
+    const uint64_t before = r->gpu_stats.resident_streams;
+    g_index_ids = ids[i & 1u];
+    g_state_indexed = true;
+    g_state_written_va = VERTICES + (i >> 1u) * GPU_MIRROR_PAGE_BYTES;
+    s = gpu_state_draw(r, 0, TOPOLOGY_POINTS_TEST, 1);
+    g_state_written_va = 0;
+    g_state_indexed = false;
+    g_index_ids = NULL;
+    CHECK(s.count == 1 && (s.draw[0].vs_shader_id != 0u) == written && ((s.draw[0].flags & GPU_DRAW_POINTS) != 0u) == written &&
+              (r->gpu_stats.resident_streams > before) == written && (strstr(g_state_ps, "F(0x3f000000u)") != NULL) == written,
+          "point %u, page %u written by the GPU: vertex stage %u, flags 0x%x", ids[i & 1u][0], i >> 1u, s.draw[0].vs_shader_id,
+          s.draw[0].flags);
+  }
+  g_regs[REG_POINT_SPRITE_TEST] = 0;
+  s = gpu_state_draw(r, 0, TOPOLOGY_POINTS_TEST, 1);
+  CHECK(s.count == 1 && s.draw[0].varying_count == 0u && !strstr(g_state_ps, "fin.v0"), "no point sprites: no coordinates");
+  /* A vertex program that samples textures (perhaps drawn on the GPU) keeps
+   * its one-pixel point list; the coordinate there is the point's centre. */
+  state_with(VS_TEX_OFFSET, PS_POINT_OFFSET);
+  texture_state();
+  g_regs[REG_POINT_SPRITE_TEST] = 1;
+  s = gpu_state_draw(r, 0, TOPOLOGY_POINTS_TEST, 1);
+  CHECK(s.count == 1 && s.draw[0].vs_shader_id && (s.draw[0].flags & GPU_DRAW_POINTS) && strstr(g_state_ps, "F(0x3f000000u)"),
+        "a texture-reading vertex program: a point list, centre coordinates (flags 0x%x)", s.draw[0].flags);
+}
+
+static void test_gpu_blend_state(Raster3d *r) {
+  state_with(VS_OFFSET, PS_DUAL_OFFSET);
+  full_quad(1, 1);
+  /* The constant alpha is the constant colour's every component. */
+  static const float constant[4] = {0.125f, 0.25f, 0.75f, 0.5f};
+  for (uint32_t c = 0; c < 4u; c++) set_float(REG_BLEND_CONST_TEST + c, constant[c]);
+  blend_factors(FACTOR_CONST_ALPHA, FACTOR_INV_CONST_ALPHA, FACTOR_CONST_ALPHA, FACTOR_ZERO);
+  State_Draws s = gpu_state_draw(r, 0, TOPOLOGY_STRIP_TEST, 4);
+  bool same = s.count == 1;
+  for (uint32_t c = 0; c < 4u; c++) same = same && s.draw[0].blend_constant[c] == 0x3f000000u;
+  CHECK(same && s.draw[0].targets[0].color_src == GPU_BF_CONSTANT && s.draw[0].targets[0].color_dst == GPU_BF_ONE_MINUS_CONSTANT,
+        "constant alpha: 0.5 in every component");
+  blend_factors(FACTOR_CONST_COLOR, FACTOR_INV_CONST_COLOR, FACTOR_CONST_ALPHA, FACTOR_ZERO);
+  s = gpu_state_draw(r, 0, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 1 && !memcmp(s.draw[0].blend_constant, constant, sizeof(constant)), "constant colour: as it is");
+  /* Dual source, with and without the device's support. */
+  blend_factors(FACTOR_ONE, FACTOR_INV_SRC1_COLOR, FACTOR_SRC1_ALPHA, FACTOR_ZERO);
+  s = gpu_state_draw(r, GPU_DEVICE_DUAL_SOURCE, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 1 && s.draw[0].targets[0].color_src == GPU_BF_ONE &&
+            s.draw[0].targets[0].color_dst == GPU_BF_ONE_MINUS_SRC1 && s.draw[0].targets[0].alpha_src == GPU_BF_SRC1_ALPHA &&
+            !strncmp(g_state_ps, "enable dual_source_blending;\n", 29) && strstr(g_state_ps, "@location(0) @blend_src(1) c1: vec4<f32>") &&
+            strstr(g_state_ps, "fo.c1 = bitcast<vec4<f32>>(vec4<u32>(r4, r5, r6, r7));"),
+        "dual source: factors %u %u, alpha %u", s.draw[0].targets[0].color_src, s.draw[0].targets[0].color_dst,
+        s.draw[0].targets[0].alpha_src);
+  s = gpu_state_draw(r, 0, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 1 && s.draw[0].targets[0].color_dst == GPU_BF_ONE && !strstr(g_state_ps, "blend_src"),
+        "no dual source on the device: ONE");
+}
+
+static void stencil_state(uint32_t front_ref, uint32_t front_write, uint32_t back_ref, uint32_t back_write) {
+  g_regs[0x3f8] = (uint32_t)(ZT >> 32);
+  g_regs[0x3f9] = (uint32_t)ZT;
+  g_regs[0x3fa] = ZT_Z24S8;
+  g_regs[0x48a] = RT_SIZE;
+  g_regs[0x48b] = RT_SIZE;
+  g_regs[0x54e] = 1;
+  g_regs[0x4e0] = 1;
+  stencil_ops(0x4e1, OP_KEEP, OP_KEEP, OP_REPLACE, FUNC_ALWAYS);
+  g_regs[0x4e5] = front_ref;
+  g_regs[0x4e6] = 0xff;
+  g_regs[0x4e7] = front_write;
+  g_regs[0x565] = 1;
+  stencil_ops(0x566, OP_KEEP, OP_KEEP, OP_REPLACE, FUNC_ALWAYS);
+  g_regs[0x3d5] = back_ref;
+  g_regs[0x3d6] = back_write;
+  g_regs[0x3d7] = 0xff;
+}
+
+/* WebGPU has one stencil reference and one pair of masks: a record takes
+ * those of the face it draws, and both faces with values of their own take
+ * two records. */
+static void test_gpu_stencil_faces(Raster3d *r) {
+  state_with(VS_OFFSET, PS_OFFSET);
+  full_quad(1, 1);
+  stencil_state(1, 0x0f, 2, 0xf0);
+  g_regs[REG_FRONT_FACE_TEST] = FRONT_CW_REG;
+  State_Draws s = gpu_state_draw(r, 0, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 2 && s.draw[0].stencil_ref == 1u && s.draw[0].stencil_write_mask == 0x0fu &&
+            s.draw[0].cull_mode == GPU_CULL_BACK && s.draw[1].stencil_ref == 2u && s.draw[1].stencil_write_mask == 0xf0u &&
+            s.draw[1].cull_mode == GPU_CULL_FRONT && s.draw[0].index_count == 6u && s.draw[1].index_count == 6u,
+        "both faces: %u records, references %u %u, culls %u %u", s.count, s.draw[0].stencil_ref, s.draw[1].stencil_ref,
+        s.draw[0].cull_mode, s.draw[1].cull_mode);
+  g_regs[REG_CULL_ENABLE_TEST] = 1;
+  g_regs[REG_CULL_FACE_TEST] = CULL_FRONT_REG;
+  s = gpu_state_draw(r, 0, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 1 && s.draw[0].stencil_ref == 2u && s.draw[0].stencil_write_mask == 0xf0u, "front culled: the back face's (%u, 0x%x)",
+        s.draw[0].stencil_ref, s.draw[0].stencil_write_mask);
+  g_regs[REG_CULL_FACE_TEST] = CULL_BACK_REG;
+  s = gpu_state_draw(r, 0, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 1 && s.draw[0].stencil_ref == 1u && s.draw[0].stencil_write_mask == 0x0fu, "back culled: the front face's");
+  g_regs[REG_CULL_ENABLE_TEST] = 0;
+  /* The front face only keeps: it uses neither the reference nor the write mask. */
+  stencil_ops(0x4e1, OP_KEEP, OP_KEEP, OP_KEEP, FUNC_ALWAYS);
+  s = gpu_state_draw(r, 0, TOPOLOGY_STRIP_TEST, 4);
+  CHECK(s.count == 1 && s.draw[0].stencil_ref == 2u && s.draw[0].stencil_write_mask == 0xf0u && s.draw[0].cull_mode == GPU_CULL_NONE,
+        "one face's values are enough: %u records, reference %u", s.count, s.draw[0].stencil_ref);
+  /* Nor does a face with write mask 0, whatever its operations (Super Smash
+   * Bros. Ultimate's title): one record, that face keeping. */
+  for (uint32_t back = 0; back < 2u; back++) {
+    stencil_state(1, back ? 0xff : 0, 2, back ? 0 : 0xff);
+    s = gpu_state_draw(r, 0, TOPOLOGY_STRIP_TEST, 4);
+    const Gpu_Rec_Stencil_Face *writes = back ? &s.draw[0].stencil_front : &s.draw[0].stencil_back,
+                               *keeps = back ? &s.draw[0].stencil_back : &s.draw[0].stencil_front;
+    CHECK(s.count == 1 && s.draw[0].stencil_ref == (back ? 1u : 2u) && s.draw[0].stencil_write_mask == 0xffu &&
+              s.draw[0].cull_mode == GPU_CULL_NONE && writes->pass == GPU_SOP_REPLACE && keeps->pass == GPU_SOP_KEEP,
+          "write mask 0 on face %u: %u records, reference %u, mask 0x%x", back, s.count, s.draw[0].stencil_ref,
+          s.draw[0].stencil_write_mask);
+  }
+  stencil_state(1, 0x0f, 2, 0xf0);
+  /* Triangles transformed on the CPU: a record per run of one facing, in order. */
+  stencil_ops(0x4e1, OP_KEEP, OP_KEEP, OP_REPLACE, FUNC_ALWAYS);
+  static const uint8_t corners[9] = {0, 1, 2, 0, 2, 1, 0, 1, 2}; /* clockwise (front), back, front */
+  for (uint32_t i = 0; i < 9u; i++) vertex(i, corners[i] == 1u ? 1.0f : -1.0f, corners[i] == 2u ? 1.0f : -1.0f, 1, 0, 0, 1);
+  const bool saved = r->cpu_vertices;
+  r->cpu_vertices = true;
+  s = gpu_state_draw(r, 0, TOPOLOGY_LIST_TEST, 9);
+  r->cpu_vertices = saved;
+  CHECK(s.count == 3 && s.draw[0].stencil_ref == 1u && s.draw[1].stencil_ref == 2u && s.draw[2].stencil_ref == 1u &&
+            s.draw[0].vertex_count == 3u && s.draw[1].vertex_count == 3u,
+        "CPU vertices: %u records, references %u %u %u", s.count, s.draw[0].stencil_ref, s.draw[1].stencil_ref,
+        s.draw[2].stencil_ref);
+}
+
+/* A buffer texture: one row of up to 2^32 texels. The CPU reads it as it
+ * is; the GPU's copy is folded into rows a 2D texture can have, its whole
+ * width in WGSL_TEXP_SIZE. */
+static void test_buffer_texture(Raster3d *r) {
+  uint8_t sph[SM_SPH_BYTES];
+  memset(sph, 0, sizeof(sph));
+  const uint32_t sph0 = (5u << 10) | (3u << 5) | 2u;
+  memcpy(sph, &sph0, 4);
+  sph[0x48] = 0x0f; /* RT0 rgba */
+  const uint64_t tld = (0xdc38ull << 48) | GUARD | (15ull << 31) | (0xffull << 20) | (4ull << 8) | 0u; /* 1D, level 0 */
+  const uint64_t code[] = {MOV32I(4, BUFFER_TEXEL), tld, EXIT()};
+  write_program(PS_BUFFER_OFFSET, sph, code, 3);
+  memset(g_gpu + (BUFFER_TEXELS - GPU_BASE), 0, BUFFER_WIDTH * 4u);
+  put32(BUFFER_TEXELS + 4u * BUFFER_TEXEL, 0xff40c020u);
+  g_tic_buffer = true;
+  base_state(RT, false, PS_BUFFER_OFFSET);
+  raster3d_begin_submission(r);
+  texture_state();
+  vertex(0, -1.0f, -1.0f, 0, 0, 0, 0);
+  vertex(1, 1.0f, -1.0f, 1, 0, 0, 0);
+  vertex(2, -1.0f, 1.0f, 0, 1, 0, 0);
+  draw_arrays(r, 4, 3);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT, false, 10, 10), 0x20, 0xc0, 0x40, 0xff), "texel %u of a buffer texture: %08x", BUFFER_TEXEL,
+        *(const uint32_t *)(const void *)pixel(RT, false, 10, 10));
+  g_gpu_textured = true;
+  g_ps_override = PS_BUFFER_OFFSET;
+  const uint32_t rows = (BUFFER_WIDTH + WGSL_BUFFER_ROW - 1u) / WGSL_BUFFER_ROW, tail = BUFFER_WIDTH % WGSL_BUFFER_ROW;
+  for (uint32_t c = 0; c < 2u; c++) {
+    /* RGBA8 as it is, then R32 UINT as four words a texel. */
+    if (c) g_tic_word0 = 0x0fu | (4u << 7) | (4u << 10) | (4u << 13) | (4u << 16) | (2u << 19);
+    Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+    uint32_t size = 0;
+    memcpy(&size, g_seen_data + 4u * (WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEXP_SIZE), sizeof(size));
+    CHECK(seen.count == 1u && seen.last_texture_format == (c ? GPU_FMT_RGBA32_UINT : GPU_FMT_RGBA8_UNORM) &&
+              seen.last_texture_width == WGSL_BUFFER_ROW && seen.last_texture_height == rows && size == BUFFER_WIDTH,
+          "a wide buffer on the GPU: %ux%u, format %u, size word %u", seen.last_texture_width, seen.last_texture_height,
+          seen.last_texture_format, size);
+    CHECK(seen.last_write.y == rows - 1u && seen.last_write.width == tail && seen.last_write.height == 1u &&
+              seen.last_write.bytes_per_row == tail * (c ? 16u : 4u) && seen.samplers == 0u,
+          "its last row: %u texels at %u", seen.last_write.width, seen.last_write.y);
+  }
+  g_tic_word0 = 0;
+  g_ps_override = 0;
+  g_gpu_textured = false;
+  g_tic_buffer = false;
+}
+
+/* The registers that say which layer a draw or a clear goes to, colour and
+ * depth, and the viewport a vertex program picks. */
+#define REG_RT_BASE_LAYER_TEST 0x208u /* SET_COLOR_TARGET_LAYER(0) */
+#define REG_ZT_ARRAY_PITCH_TEST 0x3fcu
+#define REG_ZT_SIZE_C_TEST 0x48cu /* layers; bit 16: not an array */
+#define REG_ZT_LAYER_TEST 0x5e7u
+#define REG_RT_LAYER_TEST 0x573u /* layer; bit 16: the program's */
+#define RT_LAYER_FROM_PROGRAM_TEST (1u << 16)
+#define ZT_NOT_AN_ARRAY_TEST (1u << 16)
+#define ZT_ZF32 0x0au
+#define ZT_LAYER_BYTES (RT_SIZE * RT_SIZE * 4u) /* four GOBs by eight, blocks one GOB high */
+#define CLEAR_DEPTH_TEST 1u
+#define VS_VIEWPORT_OFFSET 0x263800u /* viewport index = the instance id */
+static float depth_at(uint32_t layer, uint32_t x, uint32_t y) {
+  float z;
+  memcpy(&z, g_gpu + (ZT - GPU_BASE) + layer * ZT_LAYER_BYTES + block_linear_offset(x * 4u, y, RT_SIZE * 4u, 0), sizeof(z));
+  return z;
+}
+static void depth_layers(uint32_t layers) {
+  g_regs[0x3f8] = (uint32_t)(ZT >> 32);
+  g_regs[0x3f9] = (uint32_t)ZT;
+  g_regs[0x3fa] = ZT_ZF32;
+  g_regs[0x48a] = RT_SIZE;
+  g_regs[0x48b] = RT_SIZE;
+  g_regs[REG_ZT_SIZE_C_TEST] = layers;
+  g_regs[REG_ZT_ARRAY_PITCH_TEST] = ZT_LAYER_BYTES / 4u;
+  g_regs[0x54e] = 1;       /* zeta enabled */
+  g_regs[0x4b3] = 1;       /* depth test on */
+  g_regs[0x4ba] = 1;       /* depth write on */
+  g_regs[0x4c3] = 0x201u;  /* less */
+}
+static void depth_clear(Raster3d *r, uint32_t layer, float z) {
+  memcpy(&g_regs[0x364], &z, 4);
+  raster3d_clear(r, g_regs, &k_mem, CLEAR_DEPTH_TEST | (layer << CLEAR_LAYER_SHIFT_TEST));
+}
+static void layered_state(uint32_t vs, uint32_t ps) {
+  g_vs_offset = vs;
+  base_state(RT, false, ps);
+  g_vs_offset = VS_OFFSET;
+  g_regs[REG_RT_LAYERS_TEST] = 2u;
+  g_regs[REG_RT_ARRAY_PITCH_TEST] = RT_LAYER_BYTES / 4u;
+  vertex(0, -1.0f, -1.0f, 1, 0, 0, 1); /* the whole viewport, red, at depth 0.5 */
+  vertex(1, 3.0f, -1.0f, 1, 0, 0, 1);
+  vertex(2, -1.0f, 3.0f, 1, 0, 0, 1);
+}
+static void clear_layers(Raster3d *r) { /* blue */
+  clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+  raster3d_clear(r, g_regs, &k_mem, 0x3cu | (1u << CLEAR_LAYER_SHIFT_TEST));
+}
+static bool layer_is_red(uint32_t layer) { return rgba_is(pixel(RT + layer * RT_LAYER_BYTES, false, 10, 10), 255, 0, 0, 255); }
+static bool layer_is_blue(uint32_t layer) { return rgba_is(pixel(RT + layer * RT_LAYER_BYTES, false, 10, 10), 0, 0, 255, 255); }
+
+static void test_target_layers(Raster3d *r) {
+  /* A shadow map's layers: depth alone, each cleared and drawn by itself. */
+  layered_state(VS_LAYER_OFFSET, PS_OFFSET);
+  depth_layers(2u);
+  g_regs[0x487] = 0; /* CT_SELECT: no colour target */
+  raster3d_begin_submission(r);
+  depth_clear(r, 0, 1.0f);
+  depth_clear(r, 1, 0.75f);
+  raster3d_flush(r, &k_mem);
+  CHECK(depth_at(0, 10, 10) == 1.0f && depth_at(1, 10, 10) == 0.75f, "depth clears: %f in layer 0, %f in layer 1",
+        (double)depth_at(0, 10, 10), (double)depth_at(1, 10, 10));
+  depth_clear(r, 2, 0.0f); /* past the last: nothing */
+  draw_instance(r, 1);
+  raster3d_flush(r, &k_mem);
+  CHECK(depth_at(0, 10, 10) == 1.0f && depth_at(1, 10, 10) == 0.5f, "depth only, layer 1: %f in layer 0, %f in layer 1",
+        (double)depth_at(0, 10, 10), (double)depth_at(1, 10, 10));
+  /* Colour and depth: each layer tests its own depth. */
+  layered_state(VS_LAYER_OFFSET, PS_OFFSET);
+  depth_layers(2u);
+  raster3d_begin_submission(r);
+  clear_layers(r);
+  depth_clear(r, 0, 0.0f); /* nothing passes in layer 0 */
+  depth_clear(r, 1, 1.0f);
+  draw_instance(r, 1);
+  draw_instance(r, 0);
+  raster3d_flush(r, &k_mem);
+  CHECK(layer_is_red(1) && layer_is_blue(0), "colour and depth: layer 1 passes its own test, layer 0 fails its own");
+  CHECK(depth_at(0, 10, 10) == 0.0f && depth_at(1, 10, 10) == 0.5f, "colour and depth: layer 1's depth written");
+  /* A depth target that is no array is every layer's. */
+  g_regs[REG_ZT_SIZE_C_TEST] = 1u | ZT_NOT_AN_ARRAY_TEST;
+  clear_layers(r);
+  depth_clear(r, 0, 1.0f);
+  draw_instance(r, 1);
+  raster3d_flush(r, &k_mem);
+  CHECK(layer_is_red(1) && layer_is_blue(0) && depth_at(0, 10, 10) == 0.5f, "one depth target for every layer");
+  /* The base layers: a framebuffer whose attachments are layer 1. */
+  layered_state(VS_OFFSET, PS_OFFSET);
+  depth_layers(2u);
+  raster3d_begin_submission(r);
+  clear_layers(r);
+  depth_clear(r, 0, 0.0f);
+  g_regs[REG_RT_BASE_LAYER_TEST] = 1u;
+  g_regs[REG_ZT_LAYER_TEST] = 1u;
+  depth_clear(r, 0, 1.0f); /* its layer 0: layer 1 of the array */
+  draw_instance(r, 0);
+  raster3d_flush(r, &k_mem);
+  CHECK(layer_is_red(1) && layer_is_blue(0), "base layer 1: the draw's layer 0 is layer 1");
+  CHECK(depth_at(0, 10, 10) == 0.0f && depth_at(1, 10, 10) == 0.5f, "base layer 1: so is the depth's (%f, %f)",
+        (double)depth_at(0, 10, 10), (double)depth_at(1, 10, 10));
+  clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+  raster3d_flush(r, &k_mem);
+  CHECK(layer_is_blue(1), "base layer 1: a clear's layer 0 too");
+  /* LAYERS counts from the first layer: base 1 + layer 1 of 2 is past it. */
+  g_regs[0x4b3] = 0;
+  g_regs[0x801 + 16u * 1u] = VS_LAYER_OFFSET;
+  draw_instance(r, 1);
+  raster3d_flush(r, &k_mem);
+  CHECK(layer_is_blue(0) && layer_is_blue(1), "base layer 1, layer 1 of 2: nothing drawn");
+  /* SET_RT_LAYER names the layer, or leaves it to the program. */
+  layered_state(VS_OFFSET, PS_OFFSET);
+  raster3d_begin_submission(r);
+  clear_layers(r);
+  g_regs[REG_RT_LAYER_TEST] = 1u;
+  draw_instance(r, 0);
+  raster3d_flush(r, &k_mem);
+  CHECK(layer_is_red(1) && layer_is_blue(0), "SET_RT_LAYER 1: layer 1");
+  layered_state(VS_LAYER_OFFSET, PS_OFFSET);
+  clear_layers(r);
+  g_regs[REG_RT_LAYER_TEST] = 1u | RT_LAYER_FROM_PROGRAM_TEST;
+  draw_instance(r, 0);
+  raster3d_flush(r, &k_mem);
+  CHECK(layer_is_red(0) && layer_is_blue(1), "SET_RT_LAYER from the program: its layer 0");
+  /* A clear of a volume's slice: one GOB stack apart inside a block. */
+  base_state(VOLUME_RT, true, PS_OFFSET);
+  g_regs[0x205] |= (2u << 8) | (1u << 16); /* blocks four deep; the third dimension is depth */
+  g_regs[REG_RT_LAYERS_TEST] = 4u;
+  memset(g_gpu + (VOLUME_RT - GPU_BASE), 0, GPU_BYTES - (VOLUME_RT - GPU_BASE));
+  raster3d_begin_submission(r);
+  const float one = 1.0f;
+  memcpy(&g_regs[0x360], &one, 4);
+  memcpy(&g_regs[0x363], &one, 4);
+  raster3d_clear(r, g_regs, &k_mem, 0x3cu | (1u << CLEAR_LAYER_SHIFT_TEST));
+  raster3d_flush(r, &k_mem);
+  const uint8_t *slice0 = g_gpu + (VOLUME_RT - GPU_BASE) + block_linear_offset_d(10u * 4u, 10u, RT_SIZE * 4u, 1u, 2u);
+  CHECK(rgba_is(slice0 + ((size_t)GOB_TEST_BYTES << 1), 255, 0, 0, 255) && slice0[0] == 0, "a clear of slice 1 of a volume");
+}
+
+/* The same in GPU mode: a depth-only layered draw's record names a depth
+ * target of its own per layer, as do the clears. */
+static void test_gpu_target_layers(Raster3d *r) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  layered_state(VS_LAYER_OFFSET, PS_OFFSET);
+  depth_layers(2u);
+  g_regs[0x487] = 0; /* no colour target */
+  raster3d_begin_submission(r);
+  uint32_t depth_id[2];
+  for (uint32_t layer = 0; layer < 2u; layer++) {
+    draw_instance(r, layer);
+    raster3d_flush(r, &k_mem);
+    gpu_stream_publish(&stream);
+    stream_drain(&seen);
+    depth_id[layer] = seen.last.depth_id;
+  }
+  CHECK(seen.count == 2u && depth_id[0] && depth_id[1] && depth_id[0] != depth_id[1], "GPU: a depth target per layer (%x, %x, %u draws)",
+        depth_id[0], depth_id[1], seen.count);
+  uint64_t at = 0;
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++)
+    if (r->gpu_surfaces[i].in_use && r->gpu_surfaces[i].id == depth_id[1]) at = r->gpu_surfaces[i].address;
+  CHECK(at == ZT + ZT_LAYER_BYTES, "GPU: layer 1's lies one ARRAY_PITCH on");
+  raster3d_set_gpu(r, NULL);
+}
+
+/* A depth pyramid (ZF32 targets sampled as R32F): a texture of two levels,
+ * each copied whole. */
+static void test_gpu_depth_chain(Raster3d *r) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  raster3d_gpu_forget(r);
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  raster3d_begin_submission(r);
+  for (uint32_t v = 0; v < 2u; v++) {
+    layered_state(VS_OFFSET, PS_OFFSET);
+    depth_layers(1u);
+    g_regs[0x487] = 0; /* no colour target */
+    g_regs[0x3f8] = (uint32_t)((RT_BL + k_pyramid_offset[v]) >> 32);
+    g_regs[0x3f9] = (uint32_t)(RT_BL + k_pyramid_offset[v]);
+    g_regs[0x48a] = g_regs[0x48b] = RT_SIZE >> v;
+    draw_instance(r, 0);
+  }
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  CHECK(seen.count == 2u, "depth chain: %u levels drawn", seen.count);
+  g_gpu_textured = true;
+  g_tic_word0 = TIC_R32F;
+  g_tic_rt_bl_width = RT_SIZE;
+  g_tic_rt_bl_levels = 2u;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.copies == 2u && seen.copy_levels == 3u && seen.last_texture_levels == 2u &&
+            seen.last_texture_format == GPU_FMT_DEPTH32F && seen.last_copy.dst_rect[2] == (int32_t)(RT_SIZE / 2u),
+        "depth chain: %u copies, levels %x of %u, format %u", seen.copies, seen.copy_levels, seen.last_texture_levels,
+        seen.last_texture_format);
+  g_tic_rt_bl_levels = 0;
+  g_tic_rt_bl_width = 0;
+  g_tic_word0 = 0;
+  g_gpu_textured = false;
+  raster3d_gpu_forget(r);
+}
+
+/* A program that writes the viewport index: its instances are one record
+ * unless a viewport it could pick differs from viewport 0. */
+#define VS_VIEWPORT_ZERO_OFFSET 0x263400u /* viewport index = RZ */
+#define RZ_TEST 255u
+#define VIEWPORTS_TEST 16u
+static uint32_t viewport_records(Raster3d *r, Gpu_Stream *stream) {
+  for (uint32_t i = 0; i < 3u; i++) draw_methods(i, 3);
+  return submit_methods(r, stream).count;
+}
+static void copy_viewports(void) { /* viewport 0's, in every other */
+  for (uint32_t v = 1; v < VIEWPORTS_TEST; v++) {
+    memcpy(&g_regs[0x280 + 8u * v], &g_regs[0x280], 8u * sizeof(uint32_t));
+    memcpy(&g_regs[0x300 + 4u * v], &g_regs[0x300], 4u * sizeof(uint32_t));
+    memcpy(&g_regs[0x380 + 4u * v], &g_regs[0x380], 3u * sizeof(uint32_t));
+  }
+}
+static void test_gpu_viewport_merge(Raster3d *r) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  const bool pool_was_off = r->no_vertex_pool, cpu_vertices = r->cpu_vertices, no_pull = r->no_vertex_pull;
+  r->no_vertex_pool = true;
+  r->cpu_vertices = r->no_vertex_pull = false;
+  raster3d_set_gpu(r, &stream);
+  uint8_t sph[SM_SPH_BYTES];
+  memset(sph, 0, sizeof(sph));
+  const uint32_t sph0 = (1u << 10) | (3u << 5) | 1u;
+  memcpy(sph, &sph0, 4);
+  sph[0x18] = 0xff; /* inputs: generic 0 and 1 */
+  sph[0x35] = 0xf0; /* outputs: position */
+  sph[0x36] = 0x0f; /* outputs: generic 0 */
+  const uint64_t zero[] = {ALD(0, 0x80, 4), AST(0, 0x70, 4), ALD(4, 0x90, 4), AST(4, 0x80, 4), AST(RZ_TEST, 0x68, 1), EXIT()};
+  write_program(VS_VIEWPORT_ZERO_OFFSET, sph, zero, 6);
+  layered_state(VS_VIEWPORT_OFFSET, PS_OFFSET);
+  g_regs[0x300] = g_regs[0x301] = RT_SIZE << 16;
+  g_regs[0x380] = 1u;
+  g_regs[0x381] = g_regs[0x382] = RT_SIZE << 16;
+  uint32_t n = viewport_records(r, &stream);
+  CHECK(n == 1u, "viewport 0 alone set up: %u records", n);
+  /* Their scissors as a driver leaves them at first: still never set up. */
+  for (uint32_t v = 1; v < VIEWPORTS_TEST; v++) {
+    g_regs[0x380 + 4u * v] = 1u;
+    g_regs[0x381 + 4u * v] = g_regs[0x382 + 4u * v] = 0xffffu << 16;
+  }
+  n = viewport_records(r, &stream);
+  CHECK(n == 1u, "viewports 1-15 without a transform: %u records", n);
+  copy_viewports();
+  n = viewport_records(r, &stream);
+  CHECK(n == 1u, "every viewport the same: %u records", n);
+  g_regs[0x380 + 4u * 15u] = 0; /* the last one: no scissor */
+  n = viewport_records(r, &stream);
+  CHECK(n == 3u, "viewport 15's scissor differs: %u records", n);
+  copy_viewports();
+  g_regs[0x300 + 4u] = (RT_SIZE / 2u) << 16;
+  n = viewport_records(r, &stream);
+  CHECK(n == 3u, "viewport 1's clip rectangle differs: %u records", n);
+  g_regs[0x801 + 16u * 1u] = VS_VIEWPORT_ZERO_OFFSET;
+  n = viewport_records(r, &stream);
+  CHECK(n == 1u, "a program that always stores index 0: %u records", n);
+  /* The transform off: x and y of its registers are not read. */
+  g_regs[0x801 + 16u * 1u] = VS_VIEWPORT_OFFSET;
+  copy_viewports();
+  g_regs[0x64b] = 0;
+  g_regs[0x288] = ONE_F32;
+  n = viewport_records(r, &stream);
+  CHECK(n == 1u, "transform off, viewport 1's scale differs: %u records", n);
+  g_regs[0x64b] = 1;
+  n = viewport_records(r, &stream);
+  CHECK(n == 3u, "transform on: %u records", n);
+  r->no_vertex_pool = pool_was_off;
+  r->cpu_vertices = cpu_vertices;
+  r->no_vertex_pull = no_pull;
+  raster3d_set_gpu(r, NULL);
+}
+
+static void test_viewport_index(Raster3d *r) {
+  uint8_t sph[SM_SPH_BYTES];
+  memset(sph, 0, sizeof(sph));
+  const uint32_t sph0 = (1u << 10) | (3u << 5) | 1u;
+  memcpy(sph, &sph0, 4);
+  sph[0x18] = 0xff; /* inputs: generic 0 and 1 */
+  sph[0x35] = 0xf0; /* outputs: position */
+  sph[0x36] = 0x0f; /* outputs: generic 0 */
+  const uint64_t code[] = {ALD(0, 0x80, 4), AST(0, 0x70, 4), ALD(4, 0x90, 4), AST(4, 0x80, 4),
+                           ALD(8, 0x2f8, 1) /* instance id */, AST(8, 0x68, 1) /* viewport index */, EXIT()};
+  write_program(VS_VIEWPORT_OFFSET, sph, code, 7);
+  layered_state(VS_VIEWPORT_OFFSET, PS_OFFSET);
+  /* Viewport 0: the left half. Viewport 1: the right half, scissored to
+   * its upper half (rows 0-31); its clip rectangle leaves columns 32-55. */
+  const float quarter = RT_SIZE / 4.0f, half = RT_SIZE / 2.0f, right = RT_SIZE * 0.75f;
+  memcpy(&g_regs[0x280], &quarter, 4);
+  memcpy(&g_regs[0x283], &quarter, 4);
+  memcpy(&g_regs[0x288], &g_regs[0x280], 8u * sizeof(uint32_t));
+  memcpy(&g_regs[0x288 + 3u], &right, 4);
+  memcpy(&g_regs[0x288 + 4u], &half, 4);
+  g_regs[0x300] = (RT_SIZE / 2u) << 16;
+  g_regs[0x301] = RT_SIZE << 16;
+  g_regs[0x304] = 32u | (24u << 16);
+  g_regs[0x305] = RT_SIZE << 16;
+  g_regs[0x384] = 1u;
+  g_regs[0x385] = RT_SIZE << 16;
+  g_regs[0x386] = (RT_SIZE / 2u) << 16;
+  raster3d_begin_submission(r);
+  clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+  draw_instance(r, 1);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT, false, 40, 10), 255, 0, 0, 255), "viewport 1: its transform");
+  CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 0, 255, 255), "viewport 1: nothing in viewport 0's half");
+  CHECK(rgba_is(pixel(RT, false, 40, 40), 0, 0, 255, 255), "viewport 1: its scissor");
+  CHECK(rgba_is(pixel(RT, false, 60, 10), 0, 0, 255, 255), "viewport 1: its clip rectangle");
+  draw_instance(r, 0);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT, false, 10, 40), 255, 0, 0, 255), "viewport 0: no scissor");
+}
+
 int main(void) {
   const size_t bytes = raster3d_storage_bytes();
   uint8_t *storage = (uint8_t *)malloc(bytes + 64u);
@@ -4585,6 +6312,11 @@ int main(void) {
   test_stream_out(&r);
   test_stream_out_shared(&r);
   test_layered(&r);
+  test_target_layers(&r);
+  test_viewport_index(&r);
+  test_gpu_target_layers(&r);
+  test_gpu_depth_chain(&r);
+  test_gpu_viewport_merge(&r);
   test_instances_merged(&r);
   test_gpu_aliased_targets(&r);
   test_gpu_packed_upload(&r);
@@ -4595,6 +6327,8 @@ int main(void) {
   test_gpu_depth_equal(&r);
   test_gpu_depth_larger(&r);
   test_gpu_gathered_cube(&r);
+  test_gpu_gathered_chain(&r);
+  test_gpu_gathered_pyramid(&r);
   test_gpu_reinterpret(&r);
   test_gpu_upload_keeps_bytes(&r);
   test_gpu_writeback(&r);
@@ -4609,14 +6343,31 @@ int main(void) {
   test_gpu_depth_copy(&r);
   test_cbuf_past_mapping(&r);
   test_compute(&r);
+  test_compute_surfaces(&r);
+  test_compute_shared_atomics(&r);
+  test_pixel_surfaces(&r);
+  test_pixel_counts(&r);
+  test_pixel_surface_reads_back(&r);
   test_compute_atomics_shared(&r);
   test_gpu_compute(&r);
+  test_gpu_compute_cube(&r);
   test_gpu_compute_reads_back(&r);
   test_gpu_compute_lag(&r);
   test_gpu_record_destroys(&r);
+  build_state_programs();
+  test_user_clip(&r);
+  test_point_size_and_coord(&r);
+  test_depth_bounds(&r);
+  test_dual_source(&r);
+  test_strip_provoking(&r);
+  test_gpu_user_clip(&r);
+  test_gpu_points(&r);
+  test_gpu_blend_state(&r);
+  test_gpu_stencil_faces(&r);
   test_gpu_mirror_cold_pages();
   test_gpu_mirror_neighbours();
   test_gpu_mirror_shared_page();
+  test_buffer_texture(&r);
   CHECK(r.stats.shader_faults == 0, "no shader faults");
   raster3d_shutdown(&r);
   free(storage);

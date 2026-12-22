@@ -4,6 +4,11 @@
  * rgba32uint target on WebGPU (headless Chromium, SwiftShader) and compares
  * the four output registers with the interpreter's.
  *
+ * Equal bits always pass. Float results may differ by 1e-5, those of
+ * vectors named *_hw (a hardware sampler's weights have 8 bits) by 4e-3,
+ * and by a vector's own "tolerance" where it has one: 0.08 at a cube map's
+ * corner, whose fourth texel WebGPU leaves to the device.
+ *
  *   build/native-noop/tests/wgsl_test DIR && node tools/wgsl-vectors.mjs DIR
  *   (WGSL_VECTORS_GPU=metal runs on the host GPU instead of SwiftShader)
  */
@@ -34,6 +39,8 @@ const TEXP_LINEAR = 2;
 const TEXP_MIN_LINEAR = 16;
 const TEXP_3D = 32;
 const TEXP_LOD_BIAS = 5; /* f32 x 3: bias, min LOD, max LOD */
+const HW_TOLERANCE = 4e-3;
+const SHADER_TOLERANCE = 1e-5;
 const KILLED_MARK = 0xdeadbeef;
 
 const dir = process.argv[2];
@@ -66,7 +73,8 @@ const results = await page.evaluate(
       const data = new Uint32Array(k.CONSTANT_WORDS + v.cbuf.length);
       data[0] = new Uint32Array(new Float32Array([1]).buffer)[0];
       const tp = k.DRAW_TEXTURE_PARAMS;
-      data[tp + 0] = k.TEXP_SCALE | (v.texture.linear ? k.TEXP_LINEAR : 0) | (v.texture.is3d ? k.TEXP_3D : 0);
+      data[tp + 0] = k.TEXP_SCALE | (v.texture.linear ? k.TEXP_LINEAR : 0) | (v.texture.is3d ? k.TEXP_3D : 0) |
+        (v.texture.flags ?? 0);
       data[tp + 1] = v.texture.wrap;
       data[tp + 2] = 0x5432;
       data[tp + 3] = v.texture.levels ?? 1;
@@ -86,7 +94,9 @@ const results = await page.evaluate(
         mipLevelCount: v.texture.levels ?? 1,
       });
       if (v.texture.mip1) {
-        device.queue.writeTexture({ texture: tex, mipLevel: 1 }, new Uint8Array(v.texture.mip1), { bytesPerRow: 4 }, [1, 1, 1]);
+        const size = [v.texture.width >> 1, v.texture.height >> 1, v.texture.layers ?? 1];
+        device.queue.writeTexture({ texture: tex, mipLevel: 1 }, new Uint8Array(v.texture.mip1),
+          { bytesPerRow: 4 * size[0], rowsPerImage: size[1] }, size);
       }
       device.queue.writeTexture(
         { texture: tex },
@@ -133,8 +143,10 @@ const results = await page.evaluate(
       /* Draws read constant buffers from the pool (stream version 9): the vector's data holds them where its
        * table points, so the same buffer serves as the pool. */
       const pool = /@binding\((\d+)\) var<storage, read> P:/.exec(v.code);
-      if (v.code.includes("var T0:")) entries.push({ binding: 1, resource: tex.createView({ dimension: "2d-array" }) });
-      if (v.code.includes("var S0:")) {
+      /* The view the program declares: texture_2d_array, texture_cube or texture_cube_array. */
+      const declared = /var T0: texture_(\w+)</.exec(v.code);
+      if (declared) entries.push({ binding: 1, resource: tex.createView({ dimension: declared[1].replace("_", "-") }) });
+      if (v.code.includes(", S0,")) { /* declared and used (a query of a cube map does not) */
         entries.push({ binding: 17, resource: device.createSampler({ magFilter: "linear", minFilter: "linear" }) });
       }
       /* The automatic layout has P only where an entry point reads it. */
@@ -190,7 +202,7 @@ for (const r of results) {
       if (!v.float) return false;
       const a = asFloat(e);
       const b = asFloat(r.got[i]);
-      return Math.abs(a - b) <= (v.name.endsWith("_hw") ? 4e-3 : 1e-5) * Math.max(1, Math.abs(a));
+      return Math.abs(a - b) <= (v.tolerance ?? (v.name.endsWith("_hw") ? HW_TOLERANCE : SHADER_TOLERANCE)) * Math.max(1, Math.abs(a));
     });
   }
   if (!ok) failures++;

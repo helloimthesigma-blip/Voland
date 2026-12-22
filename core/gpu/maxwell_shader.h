@@ -32,6 +32,8 @@
 #define SM_MAX_TEXTURE_PCS 256u /* texture instructions listed per program (Sm_Program.texture_pcs) */
 #define SM_REGISTERS 256u       /* R0-R254, RZ = 255 */
 #define SM_RZ 255u
+#define SM_REG_A_SHIFT 8u /* where an instruction names Ra and Rb */
+#define SM_REG_B_SHIFT 20u
 #define SM_PREDICATES 8u        /* P0-P6, PT = 7 */
 #define SM_PT 7u
 #define SM_ATTRIBUTE_WORDS 0x100u /* attribute space 0x000-0x3FC, by word */
@@ -51,6 +53,30 @@
 #define IADD3_MODE_LEFT_SHIFT 2u
 #define IADD3_HEIGHT_LOWER 1u
 #define IADD3_HEIGHT_UPPER 2u
+/* A result tested into a predicate (LOP @44, LOP3 register form @36). */
+#define LOP_TEST_BIT 44u
+#define LOP3_TEST_BIT 36u
+#define LOP_TEST_FALSE 0u
+#define LOP_TEST_TRUE 1u
+#define LOP_TEST_ZERO 2u
+#define LOP_TEST_NONZERO 3u
+/* The condition-code write of most integer instructions, LOP3 included. */
+#define SM_CC_BIT 47u
+/* XMAD: signed 16-bit operands (every form), then what is added (0 = C). */
+#define XMAD_SIGNED_A_BIT 48u
+#define XMAD_SIGNED_B_BIT 49u
+#define XMAD_CLO 1u
+#define XMAD_CHI 2u
+#define XMAD_CSFU 3u
+#define XMAD_CBCC 4u
+#define XMAD_X_BIT 38u      /* register and immediate forms */
+#define XMAD_CBUF_X_BIT 54u /* constant-buffer forms */
+#define SHR_BREV_BIT 40u
+#define ISCADD32I_CC_BIT 52u
+#define ISCADD32I_SHIFT_BIT 53u /* 5 bits */
+#define F2I_H1_BIT 41u /* an f16 source: the register's high half */
+#define AL2P_ADDRESS_BIT 20u /* 11 bits, signed */
+#define AL2P_ADDRESS_BITS 11u
 #define SM_TEXS_F32_BIT 59u /* TEXS/TLDS: results as f32 (set) or packed halves (clear) */
 #define SM_STACK_DEPTH 16u
 #define SM_LOCAL_BYTES 0x400u   /* per-invocation local memory (LDL/STL) */
@@ -59,9 +85,13 @@
 /* Attribute addresses (bytes). */
 #define SM_ATTR_LAYER 0x64u
 #define SM_ATTR_VIEWPORT_INDEX 0x68u
+#define SM_ATTR_POINT_SIZE 0x6Cu
 #define SM_ATTR_POSITION 0x70u  /* x, y, z, w */
 #define SM_ATTR_GENERIC 0x80u   /* + 16 * n, n < 32 */
 #define SM_ATTR_GENERIC_COUNT 32u
+#define SM_ATTR_CLIP_DISTANCE 0x2C0u /* + 4 * plane */
+#define SM_CLIP_PLANES 8u
+#define SM_ATTR_POINT_COORD 0x2E0u /* s, t (pixel inputs) */
 #define SM_ATTR_INSTANCE_ID 0x2F8u
 #define SM_ATTR_VERTEX_ID 0x2FCu
 #define SM_ATTR_FRONT_FACING 0x3FCu
@@ -114,17 +144,27 @@ typedef enum Sm_Op {
   SM_OP_LDL, SM_OP_STL, SM_OP_OUT,
   /* texture */
   SM_OP_TEX, SM_OP_TEX_B, SM_OP_TEXS, SM_OP_TLD, SM_OP_TLDS, SM_OP_TLD4, SM_OP_TLD4S, SM_OP_TXQ, SM_OP_TMML,
-  SM_OP_TXD,
+  SM_OP_TLD_B, SM_OP_TLD4_B, SM_OP_TXQ_B, SM_OP_TMML_B, SM_OP_TXD_B, /* bindless: the handle in a register */
+  SM_OP_TXD, /* the last texture op (sm_is_texture_op) */
   /* control */
   SM_OP_BRA, SM_OP_SSY, SM_OP_SYNC, SM_OP_PBK, SM_OP_BRK, SM_OP_PCNT, SM_OP_CONT,
   SM_OP_CAL, SM_OP_RET, SM_OP_EXIT, SM_OP_KIL,
   SM_OP_ATOM, /* global atomic: Rd = old, memory = op(old, Rb) */
   SM_OP_RED, /* global reduction: memory = op(old, Rb), nothing returned */
   SM_OP_LEA, /* Rd = (Ra << shift) + B, carry to a predicate */
-  SM_OP_SUST, /* surface store: formatted (.P) or raw (.B) through Sm_Env.surface_store */
+  SM_OP_SUST, /* surface store: formatted (.P) or raw (.D) through Sm_Env.surface_store */
   SM_OP_SHF, /* funnel shift of Rc:Ra (64-bit pairs) */
   SM_OP_BRX, /* indirect: target = next + Ra + imm (Ra from a jump table) */
   SM_OP_VMNMX, /* video min/max of Ra, B, then a second min/max/merge with Rc */
+  SM_OP_ATOM_CAS, /* global compare-and-swap: Rd = old, memory = Rb+1 where old was Rb */
+  SM_OP_ATOMS, /* shared-memory atomic: Rd = old, shared = op(old, Rb) */
+  SM_OP_ATOMS_CAS, /* shared-memory compare-and-swap, as ATOM_CAS */
+  SM_OP_SULD, /* surface load, .P or .D, through Sm_Env.surface_load */
+  SM_OP_SUATOM, /* surface atomic (and compare-and-swap) through Sm_Env.surface_atomic */
+  SM_OP_CSET, /* a condition-code test into a register */
+  SM_OP_LEA_HI, /* Rd = the high word of (Rc:Ra << shift), + B */
+  SM_OP_AL2P, /* attribute address: Ra + imm, for an indexed ALD / AST / IPA */
+  SM_OP_VMAD, /* video multiply-add of byte or half parts of Ra, B, plus Rc */
   SM_OP_COUNT
 } Sm_Op;
 
@@ -187,15 +227,27 @@ typedef struct Sm_Program {
    * 2x2 quads, lanes 4q..4q+3 = top-left, top-right, bottom-left,
    * bottom-right, with helper lanes for uncovered quad members. */
   bool uses_quads;
-  /* Has TEX.B: a texture handle comes from a register, not from the
-   * texture constant buffer at an index the instruction names. */
+  /* Has TEX.B or another bindless form (sm_is_bindless_texture_op): a
+   * texture handle comes from a register, not from the texture constant
+   * buffer at an index the instruction names. */
   bool uses_bindless_textures;
-  /* Writes memory (STG, ST, ATOM, RED): a pixel program with no target to
-   * draw into still has an effect. */
+  /* Writes memory (STG, ST, ATOM, RED, SUST, SUATOM): a pixel program with
+   * no target to draw into still has an effect. */
   bool stores_memory;
+  bool global_atomics; /* ATOM, RED, ATOM.CAS */
+  bool uses_surfaces;  /* SUST, SULD, SUATOM: images through texture headers */
+  bool loads_surfaces; /* SULD, SUATOM */
   /* Writes a[0x64] (layer) or a[0x68] (viewport index): which target
-   * layer, or which viewport and scissor, its primitives go to. */
+   * layer, or which viewport and scissor, its primitives go to. A viewport
+   * index stored from RZ alone is 0, as if never written: not counted. */
   bool writes_layer, writes_viewport_index;
+  /* A vertex program's outputs the fixed function takes: the point size
+   * (a[0x6c]) and the user clip distances (bit per plane). */
+  bool writes_point_size;
+  uint8_t clip_distances;
+  /* A pixel program reads its place in the point (a[0x2e0], a[0x2e4]);
+   * multiplied: through IPA.MULTIPLY, so the input is the coordinate / w. */
+  bool reads_point_coord, point_coord_multiplied;
   /* Its texture instructions' words in order: per-draw setup visits these
    * rather than every instruction. texture_pc_count counts them all; above
    * SM_MAX_TEXTURE_PCS only the first are listed (sm_texture_pcs_complete). */
@@ -206,6 +258,39 @@ typedef struct Sm_Program {
 
 static inline bool sm_texture_pcs_complete(const Sm_Program *p) { return p->texture_pc_count <= SM_MAX_TEXTURE_PCS; }
 static inline bool sm_is_texture_op(uint16_t op) { return op >= SM_OP_TEX && op <= SM_OP_TXD; }
+static inline bool sm_is_global_atomic(uint16_t op) { return op == SM_OP_ATOM || op == SM_OP_RED || op == SM_OP_ATOM_CAS; }
+static inline bool sm_is_shared_atomic(uint16_t op) { return op == SM_OP_ATOMS || op == SM_OP_ATOMS_CAS; }
+static inline bool sm_is_surface_op(uint16_t op) { return op == SM_OP_SUST || op == SM_OP_SULD || op == SM_OP_SUATOM; }
+/* The control instructions that test a condition code beside their
+ * predicate, in the word's low bits. */
+#define SM_CC_TEST_MASK 0x1fu
+#define SM_CC_TRUE 15u
+static inline bool sm_tests_cc(uint16_t op) {
+  return op == SM_OP_BRA || op == SM_OP_BRX || op == SM_OP_EXIT || op == SM_OP_KIL || op == SM_OP_BRK || op == SM_OP_CONT ||
+         op == SM_OP_RET || op == SM_OP_SYNC;
+}
+
+/* LDC's index mode (bits 44-45): .IS (arrays of uniform blocks) takes the
+ * slot from the instruction's plus Ra[31:16], the offset from Ra[15:0].
+ * .ISL is read the same way, .IL as the plain form: how the "linear" modes
+ * run past a buffer's end is not documented. */
+#define SM_LDC_MODE_BIT 44u
+#define SM_LDC_LINEAR 1u
+#define SM_LDC_SEGMENTED 2u
+static inline uint32_t sm_ldc_mode(uint64_t raw) { return (uint32_t)(raw >> SM_LDC_MODE_BIT) & 3u; }
+/* The slot depends on Ra (RZ: it is the instruction's). */
+static inline bool sm_ldc_segmented(uint64_t raw) {
+  return (sm_ldc_mode(raw) & SM_LDC_SEGMENTED) != 0 && ((raw >> 8) & 0xffu) != SM_RZ;
+}
+static inline bool sm_is_bindless_texture_op(uint16_t op) {
+  return op == SM_OP_TEX_B || (op >= SM_OP_TLD_B && op <= SM_OP_TXD_B);
+}
+/* The register a bindless texture instruction's handle is in: Rb, but Ra
+ * of TXD.B and TXQ.B. */
+static inline uint32_t sm_bindless_handle_reg(const Sm_Insn *in) {
+  const uint32_t shift = in->op == SM_OP_TXD_B || in->op == SM_OP_TXQ_B ? SM_REG_A_SHIFT : SM_REG_B_SHIFT;
+  return (uint32_t)(in->raw >> shift) & SM_RZ;
+}
 
 /* Texture requests the interpreter hands to its environment. */
 typedef enum Sm_Tex_Kind {
@@ -230,7 +315,9 @@ typedef struct Sm_Tex_Request {
   bool has_lod;         /* explicit LOD (LL / LZ / TLD.LL) */
   bool has_bias;
   bool has_offset;
+  bool has_texel_offsets; /* GATHER: one offset per result (TLD4 PTP) in texel_offset */
   uint8_t gather_component;
+  int8_t texel_offset[4][2];
   float coords[3];      /* SAMPLE / GATHER */
   int32_t icoords[3];   /* FETCH */
   float layer;          /* array index (float for SAMPLE, rounded) */
@@ -240,6 +327,8 @@ typedef struct Sm_Tex_Request {
   int32_t ilod;         /* FETCH / QUERY */
   uint32_t pc;          /* the texture instruction's word index */
 } Sm_Tex_Request;
+
+#define SM_SURFACE_BYTE_X 0x10u /* beside a surface access's target: x is a byte offset */
 
 /* Everything an invocation reads from outside its registers. */
 typedef struct Sm_Env {
@@ -256,20 +345,30 @@ typedef struct Sm_Env {
   void (*texture_batch)(void *user, const Sm_Tex_Request *requests, Sm_Mask lanes, uint32_t (*out)[4]);
   bool (*global_read)(void *user, uint64_t gpu_va, void *out, uint32_t size);
   bool (*global_write)(void *user, uint64_t gpu_va, const void *src, uint32_t size);
-  /* Held over each ATOM and RED when invocations on other host threads
-   * share the global memory; NULL when none do. */
+  /* Held over each ATOM, ATOM.CAS and RED when invocations on other host
+   * threads share the global memory; NULL when none do. */
   atomic_flag *atomics;
   /* SUST, one lane: store to the surface (image) `handle` names, at texel
    * coords (x, y, then the 3D slice or array layer). Formatted (.P):
    * `data` holds the RGBA components `mask` selects, as the shader has
    * them (floats for float/normalized formats, integers otherwise), for
-   * the surface's format to convert. Raw (.B): `raw_bytes` (1-16) bytes
+   * the surface's format to convert. Raw (.D): `raw_bytes` (1-16) bytes
    * from `data`, little-endian. `target` is the instruction's field
-   * (0 1D, 2 buffer, 4 1D array, 6 2D, 8 2D array, 10 3D). Optional. */
+   * (0 1D, 2 buffer, 4 1D array, 6 2D, 8 2D array, 10 3D), plus
+   * SM_SURFACE_BYTE_X when x counts bytes (.BA). Optional. */
   void (*surface_store)(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], const uint32_t data[4],
                         uint32_t mask, uint32_t raw_bytes);
-  /* Compute: the block's shared memory (LDS/STS); NULL elsewhere, where
-   * LDS/STS act per invocation as LDL/STL. */
+  /* SULD, one lane: the texel converted from the surface's format (raw_bytes
+   * 0) or its raw bytes; `out` stays as given (zeros) outside the image.
+   * SUATOM, one lane: the texel's old value, which `op` (SM_ATOM_*) of
+   * `size` replaces - indivisibly, whatever thread calls. Both optional. */
+  void (*surface_load)(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], uint32_t raw_bytes,
+                       uint32_t out[4]);
+  uint64_t (*surface_atomic)(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], uint32_t op,
+                             uint32_t size, uint64_t src, uint64_t compare);
+  /* Compute: the block's shared memory (LDS/STS, ATOMS); NULL elsewhere,
+   * where they act per invocation as LDL/STL. The groups of a program with
+   * ATOMS run one after the other, never on several threads. */
   uint8_t *shared;
   uint32_t shared_bytes;
 } Sm_Env;
@@ -296,6 +395,10 @@ typedef struct Sm_Thread {
   uint32_t instance_id[SM_LANES];
   Sm_Mask front_facing;
   Sm_Mask killed;
+  /* Quad lanes that are no covered pixel (sm_thread_reset*: none): they
+   * compute, but store nothing. An atomic gives them 0, a compare-and-swap
+   * the value it compared, so that a retry loop ends. */
+  Sm_Mask helpers;
   /* Compute (sm_group_run): each lane's thread id in the block and the
    * block's id in the grid (S2R SR_TID*, SR_CTAID*). */
   uint32_t tid[3][SM_LANES];
@@ -311,6 +414,10 @@ void sm_header_parse(const uint32_t words[SM_SPH_WORDS], Sm_Header *out);
 /* Decodes `size` bytes (SPH + code) at `bytes` into `out`. */
 void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm_Program *out);
 
+/* The handle of a surface instruction that names it in the texture constant
+ * buffer; false when it comes from a register. */
+bool sm_surface_bound_handle(const Sm_Env *env, const Sm_Insn *in, uint32_t *handle);
+
 /* Bytes of a program worth reading: stops after the self-branch the
  * compiler appends past the last EXIT, or at `size`. Returns SPH + code. */
 uint32_t sm_program_extent(const uint8_t *bytes, uint32_t size);
@@ -322,12 +429,44 @@ typedef struct Sm_Shf {
 } Sm_Shf;
 Sm_Shf sm_shf_fields(uint64_t raw);
 uint32_t sm_shf(Sm_Shf f, uint32_t a, uint32_t s, uint32_t c);
+/* IADD / IADD32I: a' + b' + the carry in. A negated operand is its bitwise
+ * NOT plus one more carry in (so 0 - 0 carries out); with .X the condition
+ * code's carry is there instead, the high half of a 64-bit negation. Both
+ * negations at once mean .PO: a + b + 1. */
+typedef struct Sm_Iadd {
+  bool not_a, not_b;
+  bool one; /* one more, not from the condition code */
+  bool x;   /* the condition code's carry in */
+  bool sat, cc;
+} Sm_Iadd;
+Sm_Iadd sm_iadd_fields(const Sm_Insn *in);
+/* AL2P's immediate, sign-extended. */
+uint32_t sm_al2p_offset(uint64_t raw);
+/* LEA: (Ra << shift) + B; LEA.HI: the high word of Rc:Ra << shift, + B.
+ * .NEG and .X as IADD's. */
+typedef struct Sm_Lea {
+  bool neg, x, cc;
+  uint32_t shift, pd;
+} Sm_Lea;
+Sm_Lea sm_lea_fields(const Sm_Insn *in);
 /* Global atomics (ATOM, RED): the operation and the operand size fields. */
 enum { SM_ATOM_ADD = 0, SM_ATOM_MIN = 1, SM_ATOM_MAX = 2, SM_ATOM_INC = 3, SM_ATOM_DEC = 4, SM_ATOM_AND = 5,
-       SM_ATOM_OR = 6, SM_ATOM_XOR = 7, SM_ATOM_EXCH = 8 };
+       SM_ATOM_OR = 6, SM_ATOM_XOR = 7, SM_ATOM_EXCH = 8, SM_ATOM_CAS = 15 };
 enum { SM_ATOM_U32 = 0, SM_ATOM_S32 = 1, SM_ATOM_U64 = 2, SM_ATOM_F32 = 3, SM_ATOM_S64 = 5 };
+/* SUATOM only: 32 or 64 bits, signed as the surface's own type is. */
+enum { SM_ATOM_SD32 = 6, SM_ATOM_SD64 = 7 };
 /* The value an atomic leaves in memory, from the old value and the operand. */
 uint64_t sm_atomic(uint32_t op, uint32_t size, uint64_t old, uint64_t src);
+/* ATOMS (the block's shared memory; bits 28-29 the size, 30-51 a signed
+ * word offset) and the compare-and-swaps, whose Rb.. holds the compared
+ * value, then the new one. */
+typedef struct Sm_Shared_Atomic {
+  uint32_t op, size; /* SM_ATOM_* */
+  int32_t offset;    /* bytes */
+} Sm_Shared_Atomic;
+Sm_Shared_Atomic sm_shared_atomic_fields(const Sm_Insn *in);
+#define SM_ATOM_CAS_WIDE_BIT 49u  /* ATOM.CAS: b64 */
+#define SM_ATOMS_CAS_WIDE_BIT 52u /* ATOMS.CAS: b64 */
 /* VMNMX fields: per source a lane (width 8/16/32 bits, the bit offset
  * of the selected part) and a sign; MX picks max for the first step, op
  * the second step with Rc (SM_VOP_*). */
@@ -339,6 +478,16 @@ typedef struct Sm_Vmnmx {
 } Sm_Vmnmx;
 Sm_Vmnmx sm_vmnmx_fields(uint64_t raw);
 uint32_t sm_vmnmx(Sm_Vmnmx f, uint32_t a, uint32_t b, uint32_t c);
+/* VMAD (PTX vmad): part of Ra * part of B (8 or 16 bits each) + Rc, exactly,
+ * then shifted right (0, 7 or 15) and optionally saturated to 32 bits -
+ * signed when either part is. */
+typedef struct Sm_Vmad {
+  Sm_Vmnmx parts; /* the operand fields, which VMNMX shares */
+  uint32_t shift;
+  bool sat;
+} Sm_Vmad;
+Sm_Vmad sm_vmad_fields(uint64_t raw);
+uint32_t sm_vmad(Sm_Vmad f, uint32_t a, uint32_t b, uint32_t c);
 /* BRX at word `index` with Ra = `ra`: the target word, -1 if misaligned. */
 int64_t sm_brx_target(const Sm_Insn *in, uint32_t index, uint32_t ra);
 

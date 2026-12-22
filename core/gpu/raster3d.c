@@ -26,6 +26,7 @@
 
 /* ---- B197 register words ------------------------------------------ */
 
+#define REG_MANDATED_EARLY_Z 0x084u    /* SET_API_MANDATED_EARLY_Z: bit 0 */
 #define REG_RASTER_ENABLE 0x0dfu
 #define REG_STREAM_OUT_BUFFER 0x0e0u   /* + 8 * buffer: ENABLE, ADDRESS_A, ADDRESS_B, SIZE, LOAD_WRITE_POINTER */
 #define REG_STREAM_OUT_BUFFER_STRIDE 8u
@@ -39,15 +40,20 @@
 #define RT_WORD_MEMORY 5u           /* block width 0-3, height 4-7, depth 8-11, pitch 12, volume 16 */
 #define RT_WORD_LAYERS 6u           /* layers (bits 0-15); bit 16: a volume (slices, not layers) */
 #define RT_WORD_ARRAY_PITCH 7u      /* bytes from one layer to the next, in 4-byte units */
+#define RT_WORD_BASE_LAYER 8u       /* SET_COLOR_TARGET_LAYER: the layer a draw's or clear's layer 0 is */
 #define RT_LAYER_COUNT_MASK 0xffffu
 #define RT_LAYERS_VOLUME (1u << 16)
 #define RT_MEMORY_VOLUME (1u << 16) /* RT word 5 (MEMORY): the third dimension is depth (a volume), not array layers */
 #define RT_ARRAY_PITCH_SHIFT 2u
 #define RT_MEMORY_BLOCK_DEPTH_SHIFT 8u /* RT word 5 (MEMORY): block width 0-3, height 4-7, depth 8-11, pitch 12 */
 #define BLOCK_DEPTH_LOG2_MAX 5u
-#define REG_VIEWPORT 0x280u         /* scale x/y/z, offset x/y/z */
+#define REG_VIEWPORT 0x280u         /* + 8 * viewport: scale x/y/z, offset x/y/z, swizzle, snap */
+#define VIEWPORT_WORDS 8u
+enum { VIEWPORT_SCALE_X, VIEWPORT_SCALE_Y, VIEWPORT_SCALE_Z, VIEWPORT_OFFSET_X, VIEWPORT_OFFSET_Y, VIEWPORT_OFFSET_Z, VIEWPORT_SWIZZLE };
+#define VIEWPORTS 16u
 #define REG_VIEWPORT_SWIZZLE 0x286u /* viewport 0's swizzle (WGSL_VP_SWIZZLE layout) */
-#define REG_VIEWPORT_CLIP 0x300u    /* horizontal, vertical */
+#define REG_VIEWPORT_CLIP 0x300u    /* + 4 * viewport: horizontal, vertical, min z, max z */
+#define VIEWPORT_CLIP_WORDS 4u
 #define REG_CLEAR_RECT_H 0x35bu
 #define REG_CLEAR_RECT_V 0x35cu
 #define REG_VERTEX_ARRAY_START 0x35du
@@ -60,13 +66,17 @@
 #define REG_STENCIL_FRONT 0x4e1u         /* op fail, zfail, zpass, func, ref, func mask, write mask */
 #define REG_STENCIL_TWO_SIDED 0x565u
 #define REG_STENCIL_BACK 0x566u          /* op fail, zfail, zpass, func */
-#define REG_SCISSOR 0x380u          /* enable, horizontal, vertical */
+#define REG_SCISSOR 0x380u          /* + 4 * viewport: enable, horizontal, vertical */
+#define SCISSOR_STRIDE 4u
+#define SCISSOR_WORDS 3u
 #define REG_SINGLE_CT_WRITE 0x3e4u
+#define REG_DEPTH_BOUNDS_MIN 0x3e7u /* f32, then the maximum */
 #define REG_CT_MRT_ENABLE 0x3ebu
 #define REG_ZT_A 0x3f8u
 #define REG_ZT_B 0x3f9u
 #define REG_ZT_FORMAT 0x3fau
 #define REG_ZT_BLOCK 0x3fbu
+#define REG_ZT_ARRAY_PITCH 0x3fcu   /* as RT_WORD_ARRAY_PITCH */
 #define REG_SURFACE_CLIP_H 0x3fdu
 #define REG_SURFACE_CLIP_V 0x3feu
 #define REG_CLEAR_CONTROL 0x43eu
@@ -74,6 +84,8 @@
 #define REG_CT_SELECT 0x487u
 #define REG_ZT_SIZE_A 0x48au
 #define REG_ZT_SIZE_B 0x48bu
+#define REG_ZT_SIZE_C 0x48cu        /* layers (bits 0-15) */
+#define ZT_ARRAY_SIZE_IS_ONE (1u << 16) /* ... not an array: every layer is the one */
 #define REG_SAMPLER_BINDING 0x48du
 #define REG_DEPTH_TEST 0x4b3u
 #define REG_BLEND_PER_TARGET 0x4b9u
@@ -86,6 +98,9 @@
 #define REG_POLY_OFFSET_FILL 0x372u
 #define REG_SLOPE_SCALE_DEPTH_BIAS 0x55bu
 #define REG_DEPTH_BIAS 0x56fu
+#define REG_RT_LAYER 0x573u         /* SET_RT_LAYER: the draw's layer (bits 0-15) unless ... */
+#define RT_LAYER_FROM_PROGRAM (1u << 16) /* ... the last vertex stage names it */
+#define REG_ZT_LAYER 0x5e7u         /* SET_ZT_LAYER, as RT_WORD_BASE_LAYER */
 #define REG_DEPTH_BIAS_CLAMP 0x61fu
 #define REG_ALPHA_REF 0x4c4u
 #define REG_ALPHA_FUNC 0x4c5u
@@ -102,19 +117,29 @@
 #define WINDOW_ORIGIN_FLIP_Y 0x10u /* swaps the facing under a positive y scale (OpenGL drivers, with a NEGATIVE_Y swizzle) */
 #define REG_BASE_VERTEX 0x50du
 #define REG_BASE_INSTANCE 0x50eu
+#define REG_USER_CLIP_ENABLE 0x544u /* bit per user clip plane */
+#define USER_CLIP_ENABLE_MASK 0xffu
 #define REG_POINT_SIZE 0x546u
+#define REG_POINT_SPRITE 0x548u     /* bit 0: points get coordinates (gl_PointCoord) */
 #define REG_ZT_SELECT 0x54eu
+#define REG_ALPHA_CONTROL 0x54fu    /* SET_ANTI_ALIAS_ALPHA_CONTROL: bit 0 alpha to coverage */
 #define REG_SAMPLER_POOL 0x557u
 #define REG_TEX_HEADER_POOL 0x55du
+#define REG_POINT_SPRITE_SELECT 0x581u
+#define POINT_SPRITE_ORIGIN_TOP (1u << 2) /* t is 0 at the top (else the bottom) */
 #define REG_PROGRAM_REGION 0x582u
 #define REG_PRIMITIVE_RESTART 0x591u
 #define REG_PRIMITIVE_RESTART_INDEX 0x592u
 #define REG_PROVOKING_VERTEX 0x5a1u
 #define REG_INDEX_BUFFER 0x5f2u     /* A hi, B lo, C/D limit, E size, F first */
 #define REG_STREAM_INSTANCED 0x620u
+#define REG_ATTRIBUTE_POINT_SIZE 0x644u /* bit 0: the vertex program sizes the points */
 #define REG_CULL_ENABLE 0x646u
 #define REG_FRONT_FACE 0x647u
 #define REG_CULL_FACE 0x648u
+#define CULL_FACE_FRONT 0x404u
+#define CULL_FACE_BACK 0x405u
+#define CULL_FACE_BOTH 0x408u
 #define REG_VIEWPORT_SCALE_OFFSET 0x64bu
 /* SET_VIEW_VOLUME_CLIP_CONTROL (NVIDIA's SET_VIEWPORT_CLIP_CONTROL):
  * bit 1 (PIXEL_MIN_Z) and bit 2 (PIXEL_MAX_Z) say whether a pixel past
@@ -135,6 +160,9 @@
 #define CLIP_CONTROL_GEOMETRY_MASK 7u
 #define CLIP_GEOMETRY_FRUSTUM_XYZ 3u
 #define CLIP_GEOMETRY_FRUSTUM_Z 5u
+#define REG_USER_CLIP_OP 0x650u     /* 4 bits per plane: bit 0 culls (whole primitives), else clips */
+#define USER_CLIP_OP_SHIFT 4u
+#define REG_DEPTH_BOUNDS_TEST 0x66fu /* bit 0 */
 #define REG_CT_WRITE 0x680u
 #define REG_STREAM 0x700u           /* + 4j: format, address hi, lo, frequency */
 #define REG_BLEND_TARGET 0x780u     /* + 8j: separate, color op/src/dst, alpha op/src/dst */
@@ -149,13 +177,19 @@
 #define SUBPIXEL_BITS 8
 #define SUBPIXEL_ONE (1 << SUBPIXEL_BITS)
 #define GUARD_BAND 4096.0f          /* clip-space x/y limit, in w units */
-#define MAX_POLY 12u
+#define FIXED_CLIP_PLANES 7u        /* plane_distance's own; user clip plane k is FIXED_CLIP_PLANES + k */
+#define MAX_POLY 20u                /* a triangle's corners, and one more per clip plane */
 #define VERTEX_CACHE 1024u /* direct-mapped by index; covers a prefetched chunk */
 #define INDEX_BATCH 1024u
 #define TRIANGLE_INDICES 3u
 #define CBUF_SLOT_BYTES 0x10000u
 #define CBUF_READ_PAGE 0x1000u /* a guest page: a constant buffer outrunning readable memory binds what precedes the gap */
 #define MAX_VARYINGS (SM_ATTR_GENERIC_COUNT * 4u)
+/* A vertex's words: the generic outputs, then the point coordinates its
+ * corner of a point has (draw_point). */
+#define POINT_COORD_WORD MAX_VARYINGS
+#define VERTEX_WORDS (MAX_VARYINGS + 2u)
+#define VERTEX_VECTORS (SM_ATTR_GENERIC_COUNT + 1u)
 #define TOPOLOGY_POINTS 0u
 #define TOPOLOGY_LINES 1u
 #define TOPOLOGY_LINE_LOOP 2u
@@ -212,6 +246,9 @@ static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); 
 #define RASTER_GLOBALS_NONE 1u
 #define RASTER_GLOBALS_FOUND 2u
 #define RASTER_GLOBALS_REFUSED 3u
+#define RASTER_HANDLES_UNKNOWN 0u /* Raster3d_Program.handles_state */
+#define RASTER_HANDLES_TRACED 1u  /* every bindless handle is a constant-buffer word */
+#define RASTER_HANDLES_REFUSED 2u /* one is not: the draw's first triangle is shaded for them */
 #define GPU_DATA_STORAGE                                                                                           \
   (((size_t)WGSL_DRAW_CONSTANT_WORDS + (size_t)2u * SM_CBUF_SLOTS * (CBUF_SLOT_BYTES / 4u) + 2u) * 4u +            \
    GPU_GLOBAL_BYTES + 2u * 4u * WGSL_MAX_GLOBALS * 4u)
@@ -703,12 +740,38 @@ static bool color_target_desc(const uint32_t *regs, uint32_t target, Surface_Des
          (uint64_t)out->width * out->height * out->bytes_per_pixel <= RASTER_MAX_SURFACE_BYTES;
 }
 
+/* Moves `d` (colour target `target`) to the layer `layer` past the
+ * target's base layer: an array's layers lie ARRAY_PITCH apart, a volume's
+ * slices as gpu_gather finds them (block-deep slices a GOB stack apart,
+ * slabs of the block depth beyond). False past the last layer (LAYERS
+ * counts from the first, not from the base). */
+static bool color_layer(const uint32_t *regs, uint32_t target, uint32_t layer, Surface_Desc *d) {
+  const uint32_t *rt = regs + REG_RT + target * REG_RT_STRIDE;
+  layer += rt[RT_WORD_BASE_LAYER] & RT_LAYER_COUNT_MASK;
+  if (!layer) return true;
+  if (layer >= (rt[RT_WORD_LAYERS] & RT_LAYER_COUNT_MASK)) return false;
+  /* A volume by its MEMORY word: Pokemon Scarlet renders its 32x32x32
+   * grading volume with that bit set (LAYERS' bit clear) and ARRAY_PITCH
+   * the whole volume's size; as array layers its slices landed past the
+   * volume. */
+  if ((rt[RT_WORD_LAYERS] & RT_LAYERS_VOLUME) || (rt[RT_WORD_MEMORY] & RT_MEMORY_VOLUME)) {
+    if (!d->block_linear) return false;
+    const uint32_t depth_log2 = d->block_depth_log2;
+    d->address += ((uint64_t)(layer & ((1u << depth_log2) - 1u)) * BLOCK_LINEAR_GOB_BYTES << d->block_height_log2) +
+                  (uint64_t)(layer >> depth_log2) *
+                      (block_linear_size(d->width * d->bytes_per_pixel, d->height, d->block_height_log2) << depth_log2);
+  } else {
+    d->address += (uint64_t)layer * ((uint64_t)rt[RT_WORD_ARRAY_PITCH] << RT_ARRAY_PITCH_SHIFT);
+  }
+  return true;
+}
+
 /* CLEAR_SURFACE's target: colour target `target`'s layer from bits 10-25
  * (the target is an array of LAYERS layers ARRAY_PITCH apart). Mario Kart
  * 8 Deluxe accumulates light into a two-layer array and clears each layer
  * by itself; clearing layer 0 for both left layer 1's light adding up every
  * frame until the storm in Cloudtop Cruise turned white. A layer past the
- * last, or a volume's slice, clears nothing. */
+ * last clears nothing. */
 #define CLEAR_LAYER_SHIFT 10u
 #define CLEAR_LAYER_MASK 0xffffu
 /* CLEAR_COMPONENTS: bits 2-5 name the red, green, blue and alpha a clear
@@ -719,15 +782,7 @@ static bool color_target_desc(const uint32_t *regs, uint32_t target, Surface_Des
 #define CLEAR_COMPONENTS_SHIFT 2u
 #define CLEAR_COMPONENTS_MASK 0xfu
 static bool clear_target_desc(const uint32_t *regs, uint32_t target, uint32_t clear, Surface_Desc *out) {
-  if (!color_target_desc(regs, target, out)) return false;
-  const uint32_t layer = (clear >> CLEAR_LAYER_SHIFT) & CLEAR_LAYER_MASK;
-  if (!layer) return true;
-  const uint32_t *rt = regs + REG_RT + target * REG_RT_STRIDE;
-  if ((rt[RT_WORD_LAYERS] & RT_LAYERS_VOLUME) || (rt[RT_WORD_MEMORY] & RT_MEMORY_VOLUME) ||
-      layer >= (rt[RT_WORD_LAYERS] & RT_LAYER_COUNT_MASK))
-    return false;
-  out->address += (uint64_t)layer * ((uint64_t)rt[RT_WORD_ARRAY_PITCH] << RT_ARRAY_PITCH_SHIFT);
-  return true;
+  return color_target_desc(regs, target, out) && color_layer(regs, target, (clear >> CLEAR_LAYER_SHIFT) & CLEAR_LAYER_MASK, out);
 }
 
 static bool zeta_desc(const uint32_t *regs, Surface_Desc *out) {
@@ -745,6 +800,21 @@ static bool zeta_desc(const uint32_t *regs, Surface_Desc *out) {
   if (!out->address || !out->bytes_per_pixel || !out->width || !out->height) return false;
   return surface_guest_bytes(out) <= RASTER_MAX_SURFACE_BYTES &&
          (uint64_t)out->width * out->height * out->bytes_per_pixel <= RASTER_MAX_SURFACE_BYTES;
+}
+
+/* color_layer for the depth target. */
+static bool zeta_layer(const uint32_t *regs, uint32_t layer, Surface_Desc *d) {
+  const uint32_t size = regs[REG_ZT_SIZE_C];
+  layer += regs[REG_ZT_LAYER] & RT_LAYER_COUNT_MASK;
+  if (!layer || (size & ZT_ARRAY_SIZE_IS_ONE)) return true;
+  if (layer >= (size & RT_LAYER_COUNT_MASK)) return false;
+  d->address += (uint64_t)layer * ((uint64_t)regs[REG_ZT_ARRAY_PITCH] << RT_ARRAY_PITCH_SHIFT);
+  return true;
+}
+
+/* CLEAR_SURFACE's depth target (clear_target_desc). */
+static bool clear_zeta_desc(const uint32_t *regs, uint32_t clear, Surface_Desc *out) {
+  return zeta_desc(regs, out) && zeta_layer(regs, (clear >> CLEAR_LAYER_SHIFT) & CLEAR_LAYER_MASK, out);
 }
 
 static void surface_write_back(Raster3d *r, Raster3d_Surface *s, const Gpu_Memory *mem) {
@@ -868,9 +938,9 @@ void raster3d_flush(Raster3d *r, const Gpu_Memory *mem) {
 
 #define STALE_LOG_LIMIT 40u
 #define PRESENT_MISS_LOG_LIMIT 8u
-#define LAYER_LOG_LIMIT 16u
 #define VS_FAULT_LOG_LIMIT 16u
 #define STAGE_LOG_LIMIT 16u
+#define SURFACE_LOG_LIMIT 8u
 
 void raster3d_sync_range(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes, bool write) {
   if (!r || !r->ready || !bytes) return;
@@ -945,11 +1015,6 @@ static void gpu_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, 
 void raster3d_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, uint32_t clear) {
   if (!r || !r->ready || frame_skips(r, frame_target(regs, (clear >> 6) & 0xfu))) return;
   r->stats.clears++;
-  if ((clear & 3u) && ((clear >> CLEAR_LAYER_SHIFT) & CLEAR_LAYER_MASK)) { /* depth or stencil of a layer past 0 */
-    static uint32_t logged;
-    if (!logged++)
-      log_warn("[gpu] a depth/stencil clear names layer %u: not honoured (layer 0 is cleared)", (clear >> CLEAR_LAYER_SHIFT) & CLEAR_LAYER_MASK);
-  }
   if (r->trace_draws) { /* VOLAND_TRACE_DRAWS: clears in draw order */
     const uint32_t *rt = regs + REG_RT;
     const uint32_t mrt = (clear >> 6) & 0xfu, target = mrt < 8u ? (regs[REG_CT_SELECT] >> (4u + 3u * mrt)) & 7u : 0u;
@@ -1031,7 +1096,7 @@ void raster3d_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, ui
   }
   if (depth || stencil) {
     Surface_Desc d;
-    if (zeta_desc(regs, &d)) {
+    if (clear_zeta_desc(regs, clear, &d)) {
       Rect rect = {0, 0, (int32_t)d.width, (int32_t)d.height};
       if (control & 0x100u) rect_scissor(&rect, regs);
       const uint32_t sbyte = stencil_byte(d.format);
@@ -1061,10 +1126,19 @@ void raster3d_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, ui
 
 /* ---- programs ----------------------------------------------------- */
 
-/* Names a program's undecoded words: each distinct opcode (top 16 bits)
+/* Says once when a program uses an LDC mode whose rule is not known, and
+ * names a program's undecoded words: each distinct opcode (top 16 bits)
  * with its first full word, so one warning shows all that is missing. */
 #define UNKNOWN_OPS_LISTED 6u
-static void warn_unknown_ops(const char *kind, const Sm_Program *p) {
+static void warn_program_gaps(const char *kind, const Sm_Program *p) {
+  static bool ldc_logged;
+  for (uint32_t i = 0; i < p->word_count && !ldc_logged; i++) {
+    if (p->insns[i].op != SM_OP_LDC || !(sm_ldc_mode(p->insns[i].raw) & SM_LDC_LINEAR)) continue;
+    ldc_logged = true;
+    log_warn("[gpu] %s @%llx: LDC in a linear index mode (%016llx): past a buffer's end it reads 0", kind,
+             (unsigned long long)p->address, (unsigned long long)p->insns[i].raw);
+  }
+  if (!p->unknown_ops) return;
   uint16_t tops[UNKNOWN_OPS_LISTED];
   uint64_t first[UNKNOWN_OPS_LISTED];
   uint32_t n = 0;
@@ -1197,19 +1271,19 @@ static const Sm_Program *program_get(Raster3d *r, uint64_t address, const Gpu_Me
   slot->content_hash = bytes_content_hash(r->program_bytes, extent);
   program_index_note(r, slot, false);
   slot->globals_state = RASTER_GLOBALS_UNKNOWN;
+  slot->handles_state = RASTER_HANDLES_UNKNOWN;
   slot->desc_ready = false;
   if (r->on_program_decoded) r->on_program_decoded(r->on_program_user, &slot->program);
   slot->valid = true;
   slot->validated = r->submission;
   slot->last_used = r->tick;
   r->stats.unknown_ops += slot->program.unknown_ops;
-  if (slot->program.unknown_ops) warn_unknown_ops("shader", &slot->program);
-  /* The layer is followed per instance (draw_layer); the viewport index is not. */
-  if (slot->program.writes_viewport_index) {
-    static uint32_t logged;
-    if (logged++ < LAYER_LOG_LIMIT)
-      log_warn("[gpu] program %llx writes the viewport index (not honoured: viewport/scissor 0 are used)",
-               (unsigned long long)address);
+  warn_program_gaps("shader", &slot->program);
+  if (r->gpu && slot->program.uses_surfaces && slot->program.header.stage == SM_STAGE_PIXEL) {
+    static uint32_t surfaces_logged;
+    if (surfaces_logged++ < SURFACE_LOG_LIMIT)
+      log_warn("[gpu] pixel program %llx uses surfaces (SUST, SULD, SUATOM): drawn on the GPU, its stores are dropped and "
+               "its loads read 0; without colour or depth output it runs on the CPU", (unsigned long long)address);
   }
   return &slot->program;
 }
@@ -2024,6 +2098,7 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
  * before. (Breath of the Wild's particles collide with the terrain heights
  * the GPU drew: their first dispatches saw stale bytes.) */
 static void compute_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes);
+static void read_back_now(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes);
 static void compute_read_back_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t tic[8]) {
   if (!r->gpu) return;
   Tex_Header h;
@@ -2087,17 +2162,18 @@ static void texture_request(const Raster3d_Texture *t, const Tex_Sampler *s, con
     tex_fetch(img, req->icoords, req->offset, req->ilod, (int32_t)req->layer, out);
     break;
   case SM_TEX_GATHER:
+    if (req->has_texel_offsets) {
+      tex_gather_offsets(img, s, req->coords, req->layer, req->gather_component, req->dref, req->shadow,
+                         req->texel_offset, out);
+      break;
+    }
     tex_gather(img, s, req->coords, req->layer, req->gather_component, req->dref, req->shadow,
                req->has_offset ? req->offset : NULL, out);
     break;
   case SM_TEX_QUERY_DIMS:
-    out[0] = img->width;
-    out[1] = img->height;
-    out[2] = img->header.type == TEX_TYPE_3D ? img->header.depth : img->layers;
-    out[3] = img->header.levels;
+    tex_query_dims(img, (uint32_t)req->ilod, out);
     break;
-  case SM_TEX_QUERY_LOD:
-    out[0] = out[1] = out[2] = out[3] = 0;
+  case SM_TEX_QUERY_LOD: /* no derivatives here: the caller answers 0 */
     break;
   default:
     tex_sample(img, s, req->coords, req->layer, req->dref, req->shadow, req->has_offset ? req->offset : NULL, out);
@@ -2128,6 +2204,7 @@ static void env_texture_batch(void *user, const Sm_Tex_Request *requests, Sm_Mas
   /* The common case: every lane a plain 2D sample of one texture. */
   uint32_t first = 0;
   while (first < SM_LANES && !((lanes >> first) & 1u)) first++;
+  if (first < SM_LANES && requests[first].kind == SM_TEX_QUERY_LOD) return; /* reads 0: no texture to load */
   if (first < SM_LANES) {
     const uint32_t h = requests[first].handle;
     bool uniform = true;
@@ -2207,6 +2284,17 @@ static bool compute_output_overlaps(uint64_t lo, uint64_t hi) {
   return false;
 }
 
+static void env_surface_store(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3],
+                              const uint32_t data[4], uint32_t mask, uint32_t raw_bytes);
+static void env_surface_load(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], uint32_t raw_bytes,
+                             uint32_t out[4]);
+static uint64_t env_surface_atomic(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], uint32_t op,
+                                   uint32_t size, uint64_t src, uint64_t compare);
+static void surfaces_begin(void);
+static void draw_surfaces_begin(Raster3d *r, const Gpu_Memory *mem);
+static void draw_surfaces_end(Raster3d *r, const Gpu_Memory *mem);
+static void draw_surfaces_read_back(const Draw_Context *ctx, const Sm_Program *program);
+
 /* Binds the constant buffers `program` reads from `group`. */
 /* What each stage's constant-buffer slot holds in r->cbuf_data: the bytes
  * of GPU address `va`, `size` long, read in submission `submission` (va
@@ -2246,6 +2334,10 @@ void raster3d_note_gpu_write(Raster3d *r, uint64_t va, uint64_t size) {
   for (uint32_t i = 0; i < GLOBALS_HELD; i++) held_drop(&g_globals_held[i], va, size);
 }
 
+/* Held over one ATOM, ATOM.CAS or RED: pixel bands and compute blocks run
+ * on several workers (Sm_Env.atomics). */
+static atomic_flag g_global_atomics = ATOMIC_FLAG_INIT;
+
 static void env_setup(Draw_Context *ctx, uint32_t stage, const Sm_Program *program, const Raster3d_Bindings *b,
                       uint32_t group) {
   Sm_Env *env = &ctx->env[stage];
@@ -2256,6 +2348,10 @@ static void env_setup(Draw_Context *ctx, uint32_t stage, const Sm_Program *progr
   env->texture_batch = env_texture_batch;
   env->global_read = env_global_read;
   env->global_write = env_global_write;
+  env->surface_store = env_surface_store;
+  env->surface_load = env_surface_load;
+  env->surface_atomic = env_surface_atomic;
+  if (program->global_atomics && program->header.stage == SM_STAGE_PIXEL) env->atomics = &g_global_atomics;
   env->texture_cbuf_slot = ctx->regs[REG_BINDLESS_TEXTURE] & 0x1fu;
   uint32_t used = program->cbuf_used | (1u << env->texture_cbuf_slot);
   for (uint32_t slot = 0; slot < SM_CBUF_SLOTS; slot++) {
@@ -2448,13 +2544,16 @@ static void fetch_attribute(Draw_Context *ctx, uint32_t attrib, uint32_t vertex,
 
 typedef struct Vertex {
   float pos[4];                  /* clip space */
-  uint32_t varying[MAX_VARYINGS];
+  uint32_t varying[VERTEX_WORDS];
+  float point_size;              /* the program's a[0x6c] */
+  float clip[SM_CLIP_PLANES];    /* user clip distances, where the program writes any */
 } Vertex;
 
 typedef struct Varying_Set {
   uint32_t count;
-  uint8_t word[MAX_VARYINGS];    /* generic component index (vector * 4 + comp) */
-  uint8_t interp[MAX_VARYINGS];
+  uint8_t word[VERTEX_WORDS];    /* generic component index (vector * 4 + comp), or POINT_COORD_WORD + 0 / 1 */
+  uint8_t attribute[VERTEX_WORDS]; /* the pixel program's input attribute word */
+  uint8_t interp[VERTEX_WORDS];
 } Varying_Set;
 
 typedef struct Vertex_Cache {
@@ -2573,6 +2672,10 @@ static bool shade_vertices(Draw_Context *ctx, const uint32_t *indices, uint32_t 
     for (uint32_t c = 0; c < 4; c++) out[l]->pos[c] = f32(t->attr_out[SM_ATTR_POSITION / 4u + c][l]);
     if (swizzle != WGSL_VP_SWIZZLE_IDENTITY) viewport_swizzle(swizzle, out[l]->pos);
     for (uint32_t i = 0; i < MAX_VARYINGS; i++) out[l]->varying[i] = t->attr_out[SM_ATTR_GENERIC / 4u + i][l];
+    out[l]->varying[POINT_COORD_WORD] = out[l]->varying[POINT_COORD_WORD + 1u] = 0u;
+    out[l]->point_size = f32(t->attr_out[SM_ATTR_POINT_SIZE / 4u][l]);
+    for (uint32_t k = 0; ctx->vs->clip_distances && k < SM_CLIP_PLANES; k++)
+      out[l]->clip[k] = f32(t->attr_out[SM_ATTR_CLIP_DISTANCE / 4u + k][l]);
   }
   return true;
 }
@@ -2627,6 +2730,7 @@ typedef struct Target {
   uint32_t write_mask;           /* bit per component */
   uint32_t unexported_mask;      /* a target the pixel program does not output: its own write mask (write_mask is 0) */
   bool blend;
+  bool dual;                     /* a factor is the pixel program's second colour (BF_SRC1_*) */
   uint32_t color_op, color_src, color_dst, alpha_op, alpha_src, alpha_dst;
   uint32_t rgba8_blend;          /* RGBA8_BLEND_*: a common blend on an RGBA8 target, done inline */
   float blend_const[4];          /* the draw's blend constant, clamped like the colour (target_color) */
@@ -2646,6 +2750,8 @@ typedef struct Raster_State {
   uint32_t depth_func;
   bool depth_bias; /* filled triangles take the polygon offset */
   float bias_units, bias_slope, bias_clamp;
+  bool depth_bounds; /* pixels whose stored depth is outside [depth_min, depth_max] are dropped */
+  float depth_min, depth_max;
   bool alpha_test;
   uint32_t alpha_func;
   float alpha_ref;
@@ -2665,6 +2771,8 @@ typedef struct Raster_State {
   uint32_t layer; /* the layer the draw renders into: the pixel program's layer input */
   bool z_zero_to_one;
   bool clamp_near, clamp_far; /* depth clamped there, not clipped */
+  uint8_t clip_planes, cull_planes; /* user planes enabled and written: clipped at, or whole primitives culled */
+  bool program_point_size;          /* points take Vertex.point_size, not REG_POINT_SIZE */
   bool cull;
   uint32_t cull_face;
   bool front_ccw;
@@ -2705,7 +2813,7 @@ typedef struct Frag_Result {
 typedef enum Blend_Factor {
   BF_ZERO, BF_ONE, BF_SRC_COLOR, BF_INV_SRC_COLOR, BF_SRC_ALPHA, BF_INV_SRC_ALPHA, BF_DST_ALPHA, BF_INV_DST_ALPHA,
   BF_DST_COLOR, BF_INV_DST_COLOR, BF_SRC_ALPHA_SAT, BF_CONST_COLOR, BF_INV_CONST_COLOR, BF_CONST_ALPHA,
-  BF_INV_CONST_ALPHA,
+  BF_INV_CONST_ALPHA, BF_SRC1_COLOR, BF_INV_SRC1_COLOR, BF_SRC1_ALPHA, BF_INV_SRC1_ALPHA,
 } Blend_Factor;
 
 static Blend_Factor blend_factor(uint32_t v) {
@@ -2725,8 +2833,16 @@ static Blend_Factor blend_factor(uint32_t v) {
   case 0xC002: case 15: return BF_INV_CONST_COLOR;
   case 0xC003: return BF_CONST_ALPHA;
   case 0xC004: return BF_INV_CONST_ALPHA;
+  case 0xC900: case 16: return BF_SRC1_COLOR;
+  case 0xC901: case 17: return BF_INV_SRC1_COLOR;
+  case 0xC902: case 18: return BF_SRC1_ALPHA;
+  case 0xC903: case 19: return BF_INV_SRC1_ALPHA;
   default: return BF_ONE;
   }
+}
+
+static bool factor_is_src1(uint32_t f) {
+  return f == BF_SRC1_COLOR || f == BF_INV_SRC1_COLOR || f == BF_SRC1_ALPHA || f == BF_INV_SRC1_ALPHA;
 }
 
 #define BOP_ADD 0u
@@ -2755,7 +2871,9 @@ static float clamp_fixed(const Color_Format *f, float v) {
   }
 }
 
-static float factor_value(Blend_Factor f, uint32_t c, const float src[4], const float dst[4], const float k[4]) {
+/* `src1`: the pixel program's second colour (only the SRC1 factors read it). */
+static float factor_value(Blend_Factor f, uint32_t c, const float src[4], const float dst[4], const float k[4],
+                          const float src1[4]) {
   switch (f) {
   case BF_ZERO: return 0.0f;
   case BF_ONE: return 1.0f;
@@ -2771,6 +2889,10 @@ static float factor_value(Blend_Factor f, uint32_t c, const float src[4], const 
   case BF_CONST_COLOR: return k[c];
   case BF_INV_CONST_COLOR: return 1.0f - k[c];
   case BF_CONST_ALPHA: return k[3];
+  case BF_SRC1_COLOR: return src1[c];
+  case BF_INV_SRC1_COLOR: return 1.0f - src1[c];
+  case BF_SRC1_ALPHA: return src1[3];
+  case BF_INV_SRC1_ALPHA: return 1.0f - src1[3];
   default: return 1.0f - k[3];
   }
 }
@@ -2935,8 +3057,10 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs) {
       t->alpha_src = blend_factor(regs[REG_BLEND_ALPHA_SRC]);
       t->alpha_dst = blend_factor(regs[REG_BLEND_ALPHA_DST]);
     }
+    t->dual = t->blend && (factor_is_src1(t->color_src) || factor_is_src1(t->color_dst) || factor_is_src1(t->alpha_src) ||
+                           factor_is_src1(t->alpha_dst));
     t->rgba8 = is_unorm8x4(t->format);
-    t->alpha_blend = t->blend && t->color_op == BOP_ADD && t->color_src == BF_SRC_ALPHA && t->color_dst == BF_INV_SRC_ALPHA;
+    t->alpha_blend = t->blend && !t->dual && t->color_op == BOP_ADD && t->color_src == BF_SRC_ALPHA && t->color_dst == BF_INV_SRC_ALPHA;
     t->rgba8_blend = rgba8_blend_kind(t);
     if ((int32_t)d.width < width) width = (int32_t)d.width;
     if ((int32_t)d.height < height) height = (int32_t)d.height;
@@ -2970,7 +3094,12 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs) {
         rs->stencil_func_mask[f] = (uint8_t)(back ? regs[REG_BACK_STENCIL_REF + 2u] : regs[REG_STENCIL_FRONT + 5u]);
       }
     }
-    if (rs->depth_test || rs->depth_write || rs->stencil) {
+    /* Compares the depth stored there, not the pixel's; independent of the
+     * depth test. WebGPU has no such test: note_unhandled_state. */
+    rs->depth_bounds = (regs[REG_DEPTH_BOUNDS_TEST] & 1u) != 0 && !r->gpu && zd.format != ZT_S8;
+    rs->depth_min = f32(regs[REG_DEPTH_BOUNDS_MIN]);
+    rs->depth_max = f32(regs[REG_DEPTH_BOUNDS_MIN + 1u]);
+    if (rs->depth_test || rs->depth_write || rs->stencil || rs->depth_bounds) {
       rs->depth = surface_get(r, &zd, ctx->mem, true);
       if ((int32_t)zd.width < width) width = (int32_t)zd.width;
       if ((int32_t)zd.height < height) height = (int32_t)zd.height;
@@ -3048,6 +3177,13 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs) {
   const bool z_clipped = geometry_clip == CLIP_GEOMETRY_FRUSTUM_XYZ || geometry_clip == CLIP_GEOMETRY_FRUSTUM_Z;
   rs->clamp_near = !z_clipped && (clip_control & CLIP_CONTROL_PIXEL_MIN_Z_CLAMP) != 0u;
   rs->clamp_far = !z_clipped && (clip_control & CLIP_CONTROL_PIXEL_MAX_Z_CLAMP) != 0u;
+  /* A plane the program writes no distance for clips nothing. */
+  for (uint32_t k = 0; k < SM_CLIP_PLANES; k++) {
+    if (!((regs[REG_USER_CLIP_ENABLE] & USER_CLIP_ENABLE_MASK & ctx->vs->clip_distances) >> k & 1u)) continue;
+    if ((regs[REG_USER_CLIP_OP] >> (USER_CLIP_OP_SHIFT * k)) & 1u) rs->cull_planes |= (uint8_t)(1u << k);
+    else rs->clip_planes |= (uint8_t)(1u << k);
+  }
+  rs->program_point_size = (regs[REG_ATTRIBUTE_POINT_SIZE] & 1u) != 0 && ctx->vs->writes_point_size;
   rs->cull = (regs[REG_CULL_ENABLE] & 1u) != 0;
   rs->cull_face = regs[REG_CULL_FACE];
   /* Flip y swaps the facing when the y flip happens outside the viewport
@@ -3068,7 +3204,14 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs) {
   for (uint32_t i = 0; i < MAX_VARYINGS; i++) {
     if (ph->input_interp[i] == SM_INTERP_UNUSED) continue;
     rs->varyings.word[rs->varyings.count] = (uint8_t)i;
+    rs->varyings.attribute[rs->varyings.count] = (uint8_t)(SM_ATTR_GENERIC / 4u + i);
     rs->varyings.interp[rs->varyings.count] = ph->input_interp[i];
+    rs->varyings.count++;
+  }
+  for (uint32_t i = 0; ctx->ps->reads_point_coord && i < 2u; i++) { /* 0 unless the primitives are points */
+    rs->varyings.word[rs->varyings.count] = (uint8_t)(POINT_COORD_WORD + i);
+    rs->varyings.attribute[rs->varyings.count] = (uint8_t)(SM_ATTR_POINT_COORD / 4u + i);
+    rs->varyings.interp[rs->varyings.count] = ctx->ps->point_coord_multiplied ? SM_INTERP_PERSPECTIVE : SM_INTERP_SCREEN_LINEAR;
     rs->varyings.count++;
   }
   /* Output registers: colour components in target order, then the sample
@@ -3092,7 +3235,7 @@ typedef struct Screen_Vertex {
   float x, y, z, inv_w;
   int64_t fx, fy;
   const Vertex *src;
-  float varying[MAX_VARYINGS];   /* pre-divided per interpolation mode */
+  float varying[VERTEX_WORDS];   /* pre-divided per interpolation mode */
 } Screen_Vertex;
 
 typedef struct Plane {
@@ -3122,7 +3265,7 @@ static void setup_lane(const Raster_State *rs, Sm_Thread *t, uint32_t l, int32_t
   t->attr_in[SM_ATTR_POSITION / 4u + 3u][l] = u32f(plane_at(inv_w, dx, dy));
   t->attr_in[SM_ATTR_LAYER / 4u][l] = rs->layer;
   for (uint32_t i = 0; i < rs->varyings.count; i++) {
-    const uint32_t word = SM_ATTR_GENERIC / 4u + rs->varyings.word[i];
+    const uint32_t word = rs->varyings.attribute[i];
     if (rs->varyings.interp[i] == SM_INTERP_CONSTANT)
       t->attr_in[word][l] = provoking->src->varying[rs->varyings.word[i]];
     else
@@ -3138,7 +3281,8 @@ static bool early_depth_reject(const Raster_State *rs, int32_t px, int32_t py, f
 
 static void output_pixel(Raster_State *rs, int32_t px, int32_t py, float depth, const uint32_t *out_regs);
 
-/* Runs the pixel program once for a flat triangle, into `shared`. */
+/* Runs the pixel program once for a flat triangle, into `shared` (never one
+ * that stores: `uniform` in raster_triangle_now). */
 static void shade_shared(Raster_State *rs, int32_t px, int32_t py, float depth, const Plane *planes, const Plane *inv_w,
                          float x0, float y0, bool front, const Screen_Vertex *provoking, Frag_Result *shared) {
   Sm_Thread *t = rs->thread;
@@ -3179,6 +3323,7 @@ static void shade_batch(Raster_State *rs, Pixel_Batch *b, const Plane *planes, c
   Sm_Thread *t = rs->thread;
   sm_thread_reset_light(t, b->count);
   t->front_facing = front ? SM_ALL_LANES : 0;
+  t->helpers = ~b->live;
   for (uint32_t l = 0; l < b->count; l++) setup_lane(rs, t, l, b->x[l], b->y[l], b->z[l], planes, inv_w, x0, y0, provoking);
   const bool ok = sm_run(rs->ctx->ps, &rs->ps_env, t);
   if (!ok) rs->stats.shader_faults++;
@@ -3208,8 +3353,8 @@ static void output_rgba8(const Raster_State *rs, const Target *tg, const uint32_
     dst[3] = tg->format->channel[3] == CH_PAD ? 1.0f : dst[3];
     const float a = src[3], ia = 1.0f - src[3];
     for (uint32_t c = 0; c < 3u; c++) src[c] = src[c] * a + dst[c] * ia;
-    const float sf = factor_value((Blend_Factor)tg->alpha_src, 3, src, dst, tg->blend_const);
-    const float df = factor_value((Blend_Factor)tg->alpha_dst, 3, src, dst, tg->blend_const);
+    const float sf = factor_value((Blend_Factor)tg->alpha_src, 3, src, dst, tg->blend_const, NULL);
+    const float df = factor_value((Blend_Factor)tg->alpha_dst, 3, src, dst, tg->blend_const, NULL);
     src[3] = (tg->alpha_op == BOP_MIN || tg->alpha_op == BOP_MAX) ? apply_op(tg->alpha_op, a, dst[3])
                                                                    : apply_op(tg->alpha_op, a * sf, dst[3] * df);
   }
@@ -3221,8 +3366,8 @@ static void output_rgba8(const Raster_State *rs, const Target *tg, const uint32_
  * register selection). Fixed-point targets (UNORM, sRGB, SNORM) receive it
  * clamped to their range before blending, as the hardware (and every
  * graphics API, WebGPU included) does; NaN becomes 0. */
-static void target_color(const Raster_State *rs, uint32_t target, const uint32_t *out_regs, uint32_t color[4]) {
-  const uint32_t src_target = rs->mrt ? target : 0u;
+static void output_color(const Raster_State *rs, uint32_t target, uint32_t src_target, const uint32_t *out_regs,
+                         uint32_t color[4]) {
   const Color_Format *f = rs->targets[target].format;
   for (uint32_t c = 0; c < 4; c++) {
     const uint8_t reg = rs->color_reg[src_target][c];
@@ -3232,10 +3377,14 @@ static void target_color(const Raster_State *rs, uint32_t target, const uint32_t
   }
 }
 
+static void target_color(const Raster_State *rs, uint32_t target, const uint32_t *out_regs, uint32_t color[4]) {
+  output_color(rs, target, rs->mrt ? target : 0u, out_regs, color);
+}
+
 /* Whether this draw's fixed-function state lets flat triangles fill spans:
  * no depth or alpha test, no depth write, every bound target plain RGBA8. */
 static bool span_state_ok(const Raster_State *rs) {
-  if (rs->alpha_test || rs->stencil || (rs->depth && (rs->depth_test || rs->depth_write))) return false;
+  if (rs->alpha_test || rs->stencil || rs->depth_bounds || (rs->depth && (rs->depth_test || rs->depth_write))) return false;
   for (uint32_t i = 0; i < rs->target_count; i++)
     if (rs->targets[i].surface && !target_is_plain_rgba8(&rs->targets[i])) return false;
   return true;
@@ -3296,6 +3445,10 @@ static void output_pixel(Raster_State *rs, int32_t px, int32_t py, float depth, 
     if (!depth_compare(rs->alpha_func, alpha, rs->alpha_ref)) return;
   }
   if (rs->depth_reg != 0xffu) depth = f32(out_regs[rs->depth_reg]);
+  if (rs->depth_bounds) { /* before the stencil test: a pixel outside changes nothing */
+    const float stored = read_depth(rs->depth->format, zp);
+    if (!(stored >= rs->depth_min && stored <= rs->depth_max)) return;
+  }
   if (rs->stencil) {
     /* Stencil test, then depth; each outcome applies its op through the
      * write mask, and a failure discards the fragment. */
@@ -3354,12 +3507,18 @@ static void output_pixel(Raster_State *rs, int32_t px, int32_t py, float depth, 
       decode_color(tg->format, p, dst);
       float src[4];
       for (uint32_t c = 0; c < 4; c++) src[c] = f32(color[c]);
+      float src1[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+      if (tg->dual) { /* the second source: colour output 1 */
+        uint32_t second[4];
+        output_color(rs, i, 1u, out_regs, second);
+        for (uint32_t c = 0; c < 4; c++) src1[c] = f32(second[c]);
+      }
       float out[4];
       for (uint32_t c = 0; c < 4; c++) {
         if (tg->blend) {
           const bool alpha = c == 3u;
-          const float sf = factor_value((Blend_Factor)(alpha ? tg->alpha_src : tg->color_src), c, src, dst, tg->blend_const);
-          const float df = factor_value((Blend_Factor)(alpha ? tg->alpha_dst : tg->color_dst), c, src, dst, tg->blend_const);
+          const float sf = factor_value((Blend_Factor)(alpha ? tg->alpha_src : tg->color_src), c, src, dst, tg->blend_const, src1);
+          const float df = factor_value((Blend_Factor)(alpha ? tg->alpha_dst : tg->color_dst), c, src, dst, tg->blend_const, src1);
           const uint32_t op = alpha ? tg->alpha_op : tg->color_op;
           out[c] = (op == BOP_MIN || op == BOP_MAX) ? apply_op(op, src[c], dst[c]) : apply_op(op, src[c] * sf, dst[c] * df);
         } else {
@@ -3426,9 +3585,9 @@ static void raster_triangle_now(Raster_State *rs, const Vertex *a, const Vertex 
   const bool front = rs->front_ccw ? !clockwise : clockwise;
   rs->front = front;
   if (rs->cull) {
-    if (rs->cull_face == 0x408u) return;
-    if (rs->cull_face == 0x404u && front) return;
-    if (rs->cull_face == 0x405u && !front) return;
+    if (rs->cull_face == CULL_FACE_BOTH) return;
+    if (rs->cull_face == CULL_FACE_FRONT && front) return;
+    if (rs->cull_face == CULL_FACE_BACK && !front) return;
   }
   if (area < 0) {
     const Screen_Vertex t = sv[1];
@@ -3470,7 +3629,7 @@ static void raster_triangle_now(Raster_State *rs, const Vertex *a, const Vertex 
   const float area2 = (sv[1].x - sv[0].x) * (sv[2].y - sv[0].y) - (sv[1].y - sv[0].y) * (sv[2].x - sv[0].x);
   if (area2 == 0.0f) return;
   const float inv_area2 = 1.0f / area2;
-  Plane planes[MAX_VARYINGS];
+  Plane planes[VERTEX_WORDS];
   for (uint32_t i = 0; i < rs->varyings.count; i++)
     plane_setup(&planes[i], &sv[0], &sv[1], &sv[2], sv[0].varying[i], sv[1].varying[i], sv[2].varying[i], inv_area2);
   Plane zp, wp;
@@ -3486,8 +3645,9 @@ static void raster_triangle_now(Raster_State *rs, const Vertex *a, const Vertex 
   plane_setup(&wp, &sv[0], &sv[1], &sv[2], sv[0].inv_w, sv[1].inv_w, sv[2].inv_w, inv_area2);
   Screen_Vertex prov;
   prov.src = provoking;
-  /* Inputs constant over the triangle: shade once. */
-  bool uniform = !rs->ctx->ps->reads_fragcoord_xy && wp.a == 0.0f && wp.b == 0.0f &&
+  /* Inputs constant over the triangle: shade once - unless the program
+   * stores, which every pixel does for itself (an atomic counts them). */
+  bool uniform = !rs->ctx->ps->reads_fragcoord_xy && !rs->ctx->ps->stores_memory && wp.a == 0.0f && wp.b == 0.0f &&
                  (!rs->ctx->ps->reads_fragcoord_z || (zp.a == 0.0f && zp.b == 0.0f));
   for (uint32_t i = 0; uniform && i < rs->varyings.count; i++)
     if (planes[i].a != 0.0f || planes[i].b != 0.0f) uniform = false;
@@ -3727,20 +3887,38 @@ static float plane_distance(const Raster_State *rs, const Vertex *v, uint32_t pl
   case 3: return GUARD_BAND * w + x;
   case 4: return GUARD_BAND * w - y;
   case 5: return GUARD_BAND * w + y;
-  default: return w - 1e-6f;                     /* w > 0 */
+  case 6: return w - 1e-6f;                      /* w > 0 */
+  default: {                                     /* a user clip plane */
+    const uint32_t k = plane - FIXED_CLIP_PLANES;
+    return (rs->clip_planes >> k) & 1u ? v->clip[k] : 0.0f;
+  }
   }
 }
 
-static void lerp_vertex(const Vertex *a, const Vertex *b, float t, Vertex *out) {
+static void lerp_vertex(const Raster_State *rs, const Vertex *a, const Vertex *b, float t, Vertex *out) {
   for (uint32_t c = 0; c < 4; c++) out->pos[c] = a->pos[c] + (b->pos[c] - a->pos[c]) * t;
-  for (uint32_t i = 0; i < MAX_VARYINGS; i++) {
+  for (uint32_t i = 0; i < VERTEX_WORDS; i++) {
     const float va = f32(a->varying[i]), vb = f32(b->varying[i]);
     out->varying[i] = u32f(va + (vb - va) * t);
   }
+  for (uint32_t k = 0; rs->clip_planes && k < SM_CLIP_PLANES; k++) out->clip[k] = a->clip[k] + (b->clip[k] - a->clip[k]) * t;
+}
+
+/* The planes this draw clips at, plane_distance's numbers below it. */
+static uint32_t clip_plane_count(const Raster_State *rs) {
+  return rs->clip_planes ? FIXED_CLIP_PLANES + SM_CLIP_PLANES : FIXED_CLIP_PLANES;
+}
+
+/* Behind a CULL user plane with every corner: the whole primitive goes. */
+static bool user_culled(const Raster_State *rs, const Vertex *a, const Vertex *b, const Vertex *c) {
+  for (uint32_t k = 0; k < SM_CLIP_PLANES; k++)
+    if (((rs->cull_planes >> k) & 1u) && a->clip[k] < 0.0f && b->clip[k] < 0.0f && c->clip[k] < 0.0f) return true;
+  return false;
 }
 
 static bool needs_clip(const Raster_State *rs, const Vertex *v) {
-  for (uint32_t p = 0; p < 7u; p++)
+  const uint32_t planes = clip_plane_count(rs);
+  for (uint32_t p = 0; p < planes; p++)
     if (plane_distance(rs, v, p) < 0.0f) return true;
   return false;
 }
@@ -3752,11 +3930,12 @@ static void draw_triangle(Raster_State *rs, const Vertex *a, const Vertex *b, co
     gpu_vs_triangle(rs, a, b, c, provoking);
     return;
   }
+  if (rs->cull_planes && user_culled(rs, a, b, c)) return;
   if (!needs_clip(rs, a) && !needs_clip(rs, b) && !needs_clip(rs, c)) {
     raster_triangle(rs, a, b, c, provoking);
     return;
   }
-  static Vertex extra[MAX_POLY * 7u];
+  static Vertex extra[MAX_POLY * FIXED_CLIP_PLANES];
   uint32_t extra_used = 0;
   const Vertex *in[MAX_POLY];
   const Vertex *out[MAX_POLY];
@@ -3764,15 +3943,16 @@ static void draw_triangle(Raster_State *rs, const Vertex *a, const Vertex *b, co
   in[0] = a;
   in[1] = b;
   in[2] = c;
-  for (uint32_t p = 0; p < 7u && n >= 3u; p++) {
+  const uint32_t planes = clip_plane_count(rs);
+  for (uint32_t p = 0; p < planes && n >= 3u; p++) {
     uint32_t m = 0;
     for (uint32_t i = 0; i < n; i++) {
       const Vertex *cur = in[i], *next = in[(i + 1u) % n];
       const float dc = plane_distance(rs, cur, p), dn = plane_distance(rs, next, p);
       if (dc >= 0.0f && m < MAX_POLY) out[m++] = cur;
-      if ((dc >= 0.0f) != (dn >= 0.0f) && m < MAX_POLY && extra_used < MAX_POLY * 7u) {
+      if ((dc >= 0.0f) != (dn >= 0.0f) && m < MAX_POLY && extra_used < MAX_POLY * FIXED_CLIP_PLANES) {
         Vertex *v = &extra[extra_used++];
-        lerp_vertex(cur, next, dc / (dc - dn), v);
+        lerp_vertex(rs, cur, next, dc / (dc - dn), v);
         out[m++] = v;
       }
     }
@@ -3785,15 +3965,25 @@ static void draw_triangle(Raster_State *rs, const Vertex *a, const Vertex *b, co
 /* Points and lines become small screen-aligned quads in clip space. */
 static void draw_point(Raster_State *rs, const Vertex *v) {
   if (v->pos[3] <= 0.0f || !rs->viewport_transform) return;
-  const float size = f32(rs->ctx->regs[REG_POINT_SIZE]);
+  const uint32_t *regs = rs->ctx->regs;
+  const float size = rs->program_point_size ? v->point_size : f32(regs[REG_POINT_SIZE]);
   const float half = (size > 0.0f ? size : 1.0f) * 0.5f;
   const float hx = half / fabsf(rs->vp_scale[0] != 0.0f ? rs->vp_scale[0] : 1.0f) * v->pos[3];
   const float hy = half / fabsf(rs->vp_scale[1] != 0.0f ? rs->vp_scale[1] : 1.0f) * v->pos[3];
+  /* gl_PointCoord: s from the left edge on screen, t from the top or the
+   * bottom one, 0 to 1 over the quad. */
+  const bool coords = rs->ctx->ps->reads_point_coord && (regs[REG_POINT_SPRITE] & 1u);
+  const bool x_right = !(rs->vp_scale[0] < 0.0f), y_down = (rs->vp_scale[1] < 0.0f) == rs->lower_left;
+  const bool from_top = (regs[REG_POINT_SPRITE_SELECT] & POINT_SPRITE_ORIGIN_TOP) != 0;
   Vertex q[4];
   for (uint32_t i = 0; i < 4; i++) {
+    const bool plus_x = i == 1u || i == 2u, plus_y = i >= 2u;
     q[i] = *v;
-    q[i].pos[0] += (i == 1u || i == 2u) ? hx : -hx;
-    q[i].pos[1] += (i >= 2u) ? hy : -hy;
+    q[i].pos[0] += plus_x ? hx : -hx;
+    q[i].pos[1] += plus_y ? hy : -hy;
+    if (!coords) continue;
+    q[i].varying[POINT_COORD_WORD] = u32f(plus_x == x_right ? 1.0f : 0.0f);
+    q[i].varying[POINT_COORD_WORD + 1u] = u32f((plus_y == y_down) == from_top ? 1.0f : 0.0f);
   }
   draw_triangle(rs, &q[0], &q[1], &q[2], v);
   draw_triangle(rs, &q[0], &q[2], &q[3], v);
@@ -3917,7 +4107,7 @@ static void assemble(Raster_State *rs, Vertex_Cache *cache, Assembler *as, uint3
   case TOPOLOGY_TRIANGLE_STRIP:
     if (n >= 2u) {
       if (n % 2u == 0) emit_triangle(rs, cache, as->prev[1], as->prev[0], index, last);
-      else emit_triangle(rs, cache, as->prev[0], as->prev[1], index, last);
+      else emit_triangle(rs, cache, as->prev[0], as->prev[1], index, rs->provoking_last ? 2u : 1u); /* its first vertex is second */
     }
     break;
   case TOPOLOGY_TRIANGLE_FAN:
@@ -3962,11 +4152,14 @@ static uint32_t assemble_bulk_strip(Raster_State *rs, Assembler *as, const uint3
     if ((as->n + k) % 2u == 0) {
       t[0] = a;
       t[1] = b;
-    } else {
+    } else if (rs->provoking_last) {
       t[0] = b;
       t[1] = a;
+    } else { /* the same winding from its first vertex, the provoking one */
+      t[0] = a;
+      t[1] = ids[k];
     }
-    t[2] = ids[k];
+    t[2] = !rs->provoking_last && (as->n + k) % 2u ? b : ids[k];
     memcpy(g_bulk_triangles + TRIANGLE_INDICES * k, t, sizeof(t));
     a = b;
     b = ids[k];
@@ -4035,6 +4228,8 @@ void raster3d_set_gpu_compression(Raster3d *r, uint32_t mask) {
     if (mask & GPU_DEVICE_FLOAT32_FILTERABLE) log_info("[gpu] 32-bit float textures filter in the sampler");
     if (mask & GPU_DEVICE_NORM16) log_info("[gpu] 16-bit normalized colour targets are exact");
     if (mask & GPU_DEVICE_WIDE_VARYINGS) log_info("[gpu] up to %u varyings a draw", WGSL_MAX_VARYINGS);
+    if (mask & GPU_DEVICE_CLIP_DISTANCES) log_info("[gpu] user clip planes clip in the rasteriser");
+    if (mask & GPU_DEVICE_DUAL_SOURCE) log_info("[gpu] dual-source blending");
   }
   r->gpu_compression = mask;
   g_norm16_targets = (mask & GPU_DEVICE_NORM16) != 0;
@@ -4085,7 +4280,6 @@ void raster3d_gpu_forget(Raster3d *r) {
   memset(r->gpu_surface_next, 0, sizeof(r->gpu_surface_next));
   r->gpu_surface_bytes = 0;
   memset(r->gpu_gathers, 0, sizeof(r->gpu_gathers));
-  r->gpu_gather_next = 0;
   memset(r->gpu_shaders, 0, GPU_SHADERS_BYTES);
   gpu_vertex_map_reset();
 }
@@ -4616,7 +4810,7 @@ static void gpu_surface_upload_layer(Raster3d *r, const Raster3d_Gpu_Surface *s,
 
 static void gpu_surface_upload(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_Memory *mem) {
   if (s->depth) return;
-  s->written = ++r->tick;
+  s->written = s->changed = ++r->tick;
   gpu_surface_upload_layer(r, s, mem, 0);
 }
 
@@ -4625,7 +4819,7 @@ static void gpu_surface_upload(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_M
 static void gpu_surface_upload_range(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_Memory *mem, uint64_t lo, uint64_t hi) {
   const Color_Format *norm16;
   if (s->depth) return;
-  s->written = ++r->tick;
+  s->written = s->changed = ++r->tick;
   if (hi <= lo || !gpu_surface_uploads(s, &norm16)) return;
   const uint32_t row = s->width * s->bytes_per_pixel;
   uint8_t *pixels = r->surfaces[0].pixels;
@@ -5319,6 +5513,12 @@ static void compute_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t addre
     if (r->compute_tail != tail) gpu_stream_publish(r->gpu);
     return;
   }
+  read_back_now(r, mem, address, bytes);
+}
+
+/* The targets at [address, address + bytes) reach guest memory before this
+ * returns. */
+static void read_back_now(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes) {
   /* What was asked for here is older than what is read now. */
   for (uint32_t n = r->compute_head; n != r->compute_tail; n++) {
     Raster3d_Small_Readback *b = &r->compute[n % RASTER_COMPUTE_READBACKS];
@@ -5455,6 +5655,7 @@ static Raster3d_Gpu_Surface *gpu_surface_get(Raster3d *r, const Surface_Desc *d,
     if (s->in_use && s->address == d->address && s->width == d->width && s->height == d->height &&
         s->format == d->format && s->depth == d->depth) {
       s->last_used = s->written = r->tick;
+      if (!s->depth) s->changed = r->tick; /* a depth target: by those that write it */
       s->last_frame = r->texture_epoch;
       if (s->stale && load) gpu_surface_upload_range(r, s, mem, s->stale_lo, s->stale_hi);
       s->stale = false;
@@ -5515,7 +5716,7 @@ static Raster3d_Gpu_Surface *gpu_surface_get(Raster3d *r, const Surface_Desc *d,
   r->gpu_surface_span[victim_slot][0] = victim->address;
   r->gpu_surface_span[victim_slot][1] = victim->address + victim->guest_bytes;
   if (victim_slot >= r->gpu_surface_end) r->gpu_surface_end = victim_slot + 1u;
-  victim->last_used = victim->written = r->tick;
+  victim->last_used = victim->written = victim->changed = r->tick;
   victim->last_frame = r->texture_epoch;
   r->gpu_surface_bytes += gpu_surface_size(victim);
   bool direct = false;
@@ -5604,16 +5805,19 @@ static uint32_t gpu_new_id(Raster3d *r);
  * torch light). Those surfaces are copied into the
  * layers (and levels) of one GPU texture, which the draw samples (3D
  * textures are layered, WGSL_TEXP_3D blends slices; cube faces are layers
- * too). The copies run again only when a source was written or re-created
- * since. Each source is refreshed first where guest memory was written
+ * too). A 2D texture's mip chain drawn level by level (a downsample or
+ * bloom pyramid sampled at a level the shader names) is gathered the same
+ * way, as far as its levels are targets; alone, its first target served
+ * every level. A source is copied again only once it changed; a level's all
+ * when one of them was re-created. Each source is refreshed first where guest memory was written
  * over it, and a layer that is no target is filled from guest memory:
  * Breath of the Wild keeps its terrain heights as layers drawn once, and
  * with only the first refreshed, a save state loaded far from where the
  * session was drew the old place's ground.
  * 0: not such a texture (the first surface alone serves it). */
 #define GOB_BYTES 512u
-#define CUBE_FACES 6u
-#define GATHER_MAX_LEVELS 16u
+#define CUBE_FACES GPU_CUBE_FACES
+#define GATHER_MAX_LEVELS RASTER_GPU_GATHER_LEVELS
 #define FNV64_PRIME 1099511628211ull
 /* A volume whose first slice no draw wrote: its second slice's target, the
  * template gpu_gather builds the volume from (the first then comes from
@@ -5627,11 +5831,71 @@ static Raster3d_Gpu_Surface *gpu_volume_slice(Raster3d *r, const Tex_Header *h) 
   return gpu_surface_at(r, h->address + ((uint64_t)GOB_BYTES << h->block_height_log2), h->width);
 }
 
-static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_Surface *first, const Gpu_Memory *mem) {
+static bool gpu_draw_changes(const Raster3d_Gpu_Surface *s);
+static uint32_t gpu_draw_start(void);
+
+static uint32_t level_extent(uint32_t size, uint32_t level) { return size >> level ? size >> level : 1u; }
+
+/* The texels level `v` (`l`) of a gathered texture `width` by `height` at
+ * level 0 takes from the target `s`. Its levels halve the size of level 0's
+ * target, padding and all: 40 texels at level 1 of a texture 65 wide in an
+ * 80 wide target, whose own level 1 target is 32 wide and holds the guest's
+ * whole level. So a colour target gives what both have; a depth one is as
+ * large as the level or gives nothing (depth copies are whole). */
+static bool gpu_level_size(const Raster3d_Gpu_Surface *s, uint32_t width, uint32_t height, uint32_t v, const Tex_Level_Layout *l,
+                           int32_t size[2]) {
+  const uint32_t w = level_extent(width, v), h = level_extent(height, v);
+  if (!v || s->depth) {
+    if (s->width != w || s->height != h) return false;
+  } else if (s->width < l->width || s->height < l->height) {
+    return false;
+  }
+  size[0] = (int32_t)(s->width < w ? s->width : w);
+  size[1] = (int32_t)(s->height < h ? s->height : h);
+  return true;
+}
+
+/* Whether level `v` (`l`) at `address` is a target gpu_gather can copy
+ * into a texture as large as `first`: its format, and its size. */
+#define LEVEL_CUT_LOG_LIMIT 4u
+static bool gpu_level_target(Raster3d *r, const Raster3d_Gpu_Surface *first, uint64_t address, uint32_t v, const Tex_Level_Layout *l) {
+  const Raster3d_Gpu_Surface *s = gpu_surface_at(r, address, l->width);
+  int32_t size[2];
+  if (!s || s->gpu_format != first->gpu_format) return false;
+  if (gpu_level_size(s, first->width, first->height, v, l, size)) return true;
+  static uint32_t logged;
+  if (logged++ < LEVEL_CUT_LOG_LIMIT)
+    log_warn("[gpu] the %ux%u target @%llx is level %u (%ux%u) of the %ux%u target @%llx, but not its size: levels end before it",
+             s->width, s->height, (unsigned long long)address, v, l->width, l->height, first->width, first->height,
+             (unsigned long long)first->address);
+  return false;
+}
+
+/* The slot a gathered texture new to its address takes: a free one, else
+ * the one sampled longest ago - never one the current draw samples, and
+ * not the next in turn: a layer whose target was evicted has its texels in
+ * its gathered texture only. */
+static uint32_t gpu_gather_victim(const Raster3d *r) {
+  uint32_t victim = 0, oldest = 0;
+  for (uint32_t i = 0; i < RASTER_GPU_GATHERS; i++) {
+    if (!r->gpu_gathers[i].id) return i;
+    const uint32_t age = r->draw_serial - r->gpu_gathers[i].draw; /* wraps */
+    if (age <= oldest) continue;
+    oldest = age;
+    victim = i;
+  }
+  return victim;
+}
+
+/* `levels_out`: the view's levels; `deeper`: the texture has more. */
+static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_Surface *first, const Gpu_Memory *mem,
+                           uint32_t *levels_out, bool *deeper) {
   if (h->layout != TEX_LAYOUT_BLOCK_LINEAR) return 0;
   uint32_t layers = 0, levels = 1;
   uint64_t layer_stride = 0, slab = 0;
   uint32_t slab_log2 = 32u; /* layers per slab: a 3D texture's block depth (none: one slab) */
+  uint32_t level_limit = h->levels < GATHER_MAX_LEVELS ? h->levels : GATHER_MAX_LEVELS;
+  while (level_limit > 1u && !((h->width | h->height) >> (level_limit - 1u))) level_limit--;
   if (h->type == TEX_TYPE_3D && h->depth >= 2u) {
     layers = h->depth;
     layer_stride = (uint64_t)GOB_BYTES << h->block_height_log2;
@@ -5656,6 +5920,21 @@ static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_
     layers = tex_layer_count(h);
     layer_stride = tex_layer_stride(h);
     if (!layer_stride || !gpu_surface_at(r, h->address + layer_stride, h->width)) return 0; /* not drawn layer by layer */
+    Tex_Level_Layout l;
+    for (bool all = h->type == TEX_TYPE_2D_ARRAY; all && levels < level_limit && tex_level_layout(h, levels, &l);) {
+      for (uint32_t k = 0; k < layers && all; k++)
+        all = gpu_level_target(r, first, h->address + k * layer_stride + l.offset, levels, &l);
+      if (all) levels++;
+    }
+  } else if (h->type == TEX_TYPE_2D && h->levels > 1u && first->address == h->address &&
+             first->gpu_format != GPU_FMT_DEPTH24_STENCIL8 && first->gpu_format != GPU_FMT_DEPTH32F_STENCIL8) {
+    /* Not beside the first level drawn to: it is sampled as it is. */
+    Tex_Level_Layout l;
+    while (levels < level_limit && tex_level_layout(h, levels, &l) &&
+           gpu_level_target(r, first, h->address + l.offset, levels, &l))
+      levels++;
+    if (levels == 1u || gpu_draw_changes(first)) return 0;
+    layers = 1;
   } else {
     return 0;
   }
@@ -5668,27 +5947,53 @@ static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_
 #define GATHER_LAYER_AT(k) \
   (slab_log2 < 32u ? ((uint64_t)(k) >> slab_log2) * slab + ((uint64_t)(k) & ((1u << slab_log2) - 1u)) * layer_stride \
                    : (uint64_t)(k) * layer_stride)
-  /* The sources: whether any was written since the last copies, and
-   * which surfaces they are now. */
-  uint32_t written = 0;
-  uint64_t sources = 0;
+  /* The sources: when one of a level last changed, which surfaces they are
+   * now, and whether the draw changes one. */
+  uint32_t changed[GATHER_MAX_LEVELS] = {0};
+  bool own = false, skipped = false;
+  uint64_t sources[GATHER_MAX_LEVELS] = {0};
   for (uint32_t k = 0; k < layers; k++)
     for (uint32_t v = 0; v < levels; v++) {
       if (!level_ok[v]) continue;
       const Tex_Level_Layout l = level_at[v];
       Raster3d_Gpu_Surface *s = gpu_surface_at(r, h->address + GATHER_LAYER_AT(k) + (v ? l.offset : 0u), v ? l.width : h->width);
       if (!s) continue;
-      sources = sources * FNV64_PRIME + s->id; /* an order-dependent mix */
+      sources[v] = sources[v] * FNV64_PRIME + s->id; /* an order-dependent mix */
       gpu_surface_refresh(r, s, mem);
-      if (!written || (int32_t)(s->written - written) > 0) written = s->written; /* ticks wrap */
+      if (!changed[v] || (int32_t)(s->changed - changed[v]) > 0) changed[v] = s->changed; /* ticks wrap */
+      if (!gpu_draw_changes(s)) continue;
+      if (h->type == TEX_TYPE_2D) skipped = true; /* a level drawn from the others: not sampled by this draw */
+      else own = true;
     }
-  uint32_t slot = RASTER_GPU_GATHERS;
-  for (uint32_t i = 0; i < RASTER_GPU_GATHERS && slot == RASTER_GPU_GATHERS; i++)
-    if (r->gpu_gathers[i].id && r->gpu_gathers[i].address == h->address) slot = i;
-  if (slot == RASTER_GPU_GATHERS) slot = r->gpu_gather_next++ % RASTER_GPU_GATHERS;
+  /* Its slot: one texture serves the views of a chain, with the levels of
+   * the deepest, so views of several depths in a frame do not make each
+   * other's again, and a pyramid built through a view of the whole chain
+   * (a level more is a target at each draw) leaves no shallower texture
+   * behind. It is made again to grow - not one this draw samples already.
+   * Another shape's slot at the address goes when this frame has not
+   * sampled it. */
+  uint32_t slot = RASTER_GPU_GATHERS, shallow = RASTER_GPU_GATHERS, idle = RASTER_GPU_GATHERS;
+  bool found = false;
+  for (uint32_t i = 0; i < RASTER_GPU_GATHERS && !found; i++) {
+    const __typeof__(r->gpu_gathers[0]) *c = &r->gpu_gathers[i];
+    if (!c->id || c->address != h->address) continue;
+    if (c->width == first->width && c->height == first->height && c->layers == layers && c->gpu_format == first->gpu_format) {
+      found = c->levels >= levels;
+      if (found) slot = i;
+      else if (c->draw != r->draw_serial) shallow = i;
+    } else if (c->epoch != r->texture_epoch && idle == RASTER_GPU_GATHERS) {
+      idle = i;
+    }
+  }
+  if (!found) slot = shallow < RASTER_GPU_GATHERS ? shallow : idle < RASTER_GPU_GATHERS ? idle : gpu_gather_victim(r);
   __typeof__(r->gpu_gathers[0]) *g = &r->gpu_gathers[slot];
-  if (!g->id || g->address != h->address || g->width != first->width || g->height != first->height ||
-      g->layers != layers || g->levels != levels || g->gpu_format != first->gpu_format) {
+  g->own = own || (found && g->own && g->draw == r->draw_serial); /* two views of it in one draw */
+  g->epoch = r->texture_epoch;
+  g->draw = r->draw_serial;
+  *levels_out = levels;
+  *deeper = found && g->levels > levels;
+  bool stale = !found;
+  if (!found) {
     if (g->id) gpu_destroy(r, g->id);
     g->id = gpu_new_id(r);
     g->address = h->address;
@@ -5697,42 +6002,47 @@ static uint32_t gpu_gather(Raster3d *r, const Tex_Header *h, const Raster3d_Gpu_
     g->layers = layers;
     g->levels = levels;
     g->gpu_format = first->gpu_format;
-    g->gathered = 0;
-    g->sources = 0;
+    memset(g->gathered, 0, sizeof(g->gathered));
+    memset(g->sources, 0, sizeof(g->sources));
     gpu_create(r, g->id, g->gpu_format, g->width, g->height, g->layers, GPU_USAGE_SAMPLED | GPU_USAGE_RENDER, levels);
-  } else if ((int32_t)(g->gathered - written) >= 0 && g->sources == sources) {
-    return g->id;
   }
+  for (uint32_t v = 0; v < levels && !stale; v++)
+    stale = (int32_t)(g->gathered[v] - changed[v]) < 0 || g->sources[v] != sources[v];
+  if (!stale) return g->id;
   /* A new texture, or a save state was loaded: the layers that are no
    * target hold guest bytes. Not later - a layer whose target was evicted
    * since has its texels only here. */
-  const bool fill = g->sources == 0;
+  const bool fill = g->sources[0] == 0;
   for (uint32_t k = 0; k < layers; k++)
     for (uint32_t v = 0; v < levels; v++) {
       if (!level_ok[v]) continue;
       const Tex_Level_Layout l = level_at[v];
       const Raster3d_Gpu_Surface *s = gpu_surface_at(r, h->address + GATHER_LAYER_AT(k) + (v ? l.offset : 0u), v ? l.width : h->width);
-      const uint32_t w = g->width >> v ? g->width >> v : 1u, hh = g->height >> v ? g->height >> v : 1u;
       if (!s && !v && fill) {
         Raster3d_Gpu_Surface layer = *first;
         layer.id = g->id;
         layer.address = h->address + GATHER_LAYER_AT(k);
         gpu_surface_upload_layer(r, &layer, mem, k);
       }
-      if (!s || s->gpu_format != g->gpu_format || (v ? s->width < w || s->height < hh : s->width != w || s->height != hh))
-        continue;
+      int32_t size[2];
+      if (!s || s->gpu_format != g->gpu_format || !gpu_level_size(s, g->width, g->height, v, &l, size)) continue;
+      if (g->sources[v] == sources[v] && (int32_t)(g->gathered[v] - s->changed) >= 0) continue;
+      if (skipped && gpu_draw_changes(s)) continue;
       Gpu_Rec_Copy c;
       memset(&c, 0, sizeof(c));
       c.src_id = s->id;
       c.dst_id = g->id;
-      c.src_rect[2] = c.dst_rect[2] = (int32_t)w;
-      c.src_rect[3] = c.dst_rect[3] = (int32_t)hh;
+      c.src_rect[2] = c.dst_rect[2] = size[0];
+      c.src_rect[3] = c.dst_rect[3] = size[1];
       c.dst_layer = k;
       c.dst_level = v;
       gpu_stream_write(r->gpu, GPU_REC_COPY, &c, sizeof(c));
     }
-  g->gathered = r->tick;
-  g->sources = sources;
+  /* What the draw itself changes, it changes after these copies. */
+  for (uint32_t v = 0; v < levels; v++) {
+    g->gathered[v] = own || skipped ? gpu_draw_start() : r->tick;
+    g->sources[v] = sources[v];
+  }
   return g->id;
 }
 #undef GATHER_LAYER_AT
@@ -5949,6 +6259,26 @@ static uint32_t gpu_texture_bc(Raster3d *r, Raster3d_Texture *t, bool srgb8) {
   return t->gpu_id;
 }
 
+/* A buffer texture wider than a 2D texture may be goes up in rows of
+ * WGSL_BUFFER_ROW texels (Wgsl_Program_Desc.folded_mask finds them). */
+static bool gpu_buffer_folds(const Tex_Header *h) { return h->layout == TEX_LAYOUT_BUFFER && h->width > WGSL_BUFFER_ROW; }
+
+/* Its upload: `direct` texels as they are, else as 4 x 32 bits. */
+#define RGBA32_BYTES 16u
+static void gpu_write_folded(Raster3d *r, uint32_t id, const Tex_Image *img, bool direct) {
+  const uint32_t texel = direct ? img->bytes_per_texel : RGBA32_BYTES;
+  const uint32_t band = (uint32_t)(RASTER_MAX_SURFACE_BYTES / (WGSL_BUFFER_ROW * texel)); /* rows at a time */
+  for (uint32_t x0 = 0; x0 < img->width;) {
+    const uint32_t left = img->width - x0, width = left < WGSL_BUFFER_ROW ? left : WGSL_BUFFER_ROW;
+    const uint32_t rows = left / width < band ? left / width : band, count = rows * width;
+    const uint8_t *from = direct ? img->texels + (size_t)x0 * texel : r->staging;
+    uint32_t *to = (uint32_t *)(void *)r->staging;
+    for (uint32_t i = 0; i < count && !direct; i++) tex_texel(img, x0 + i, 0, 0, to + (size_t)i * 4u);
+    gpu_write_rows_at(r, id, width, x0 >> WGSL_BUFFER_ROW_SHIFT, rows, 0, width * texel, from);
+    x0 += count;
+  }
+}
+
 static uint32_t gpu_texture(Raster3d *r, Raster3d_Texture *t) {
   if (t->native) return t->gpu_id; /* gpu_texture_native uploaded it with the load */
   const Tex_Image *img = &t->image;
@@ -5967,21 +6297,25 @@ static uint32_t gpu_texture(Raster3d *r, Raster3d_Texture *t) {
                           : img->header.data_type[0] == TEX_DATA_UINT ? GPU_FMT_RGBA32_UINT
                                                                      : GPU_FMT_RGBA32_SINT;
   const uint32_t levels = gpu_texture_levels(r, img, is_int);
-  const bool same = t->gpu_id && t->gpu_width == img->width && t->gpu_height == img->height && t->gpu_layers == layers &&
+  const bool folded = gpu_buffer_folds(&img->header);
+  const uint32_t width = folded ? WGSL_BUFFER_ROW : img->width;
+  const uint32_t height = folded ? (img->width + WGSL_BUFFER_ROW - 1u) / WGSL_BUFFER_ROW : img->height;
+  const bool same = t->gpu_id && t->gpu_width == width && t->gpu_height == height && t->gpu_layers == layers &&
                     t->gpu_format == format && t->gpu_levels == levels;
   if (same && t->gpu_hash == t->raw_hash) return t->gpu_id;
   if (!same) {
     gpu_destroy(r, t->gpu_id);
     t->gpu_id = gpu_new_id(r);
-    gpu_create(r, t->gpu_id, format, img->width, img->height, layers, GPU_USAGE_SAMPLED, levels);
-    gpu_texture_account(r, t, gpu_decoded_bytes(format, img->width, img->height, layers, levels));
-    t->gpu_width = img->width;
-    t->gpu_height = img->height;
+    gpu_create(r, t->gpu_id, format, width, height, layers, GPU_USAGE_SAMPLED, levels);
+    gpu_texture_account(r, t, gpu_decoded_bytes(format, width, height, layers, levels));
+    t->gpu_width = width;
+    t->gpu_height = height;
     t->gpu_layers = layers;
     t->gpu_format = format;
     t->gpu_levels = levels;
   }
-  for (uint32_t l = 0; l < layers; l++) {
+  if (folded) gpu_write_folded(r, t->gpu_id, img, img->rgba8 || half || srgb8);
+  for (uint32_t l = 0; l < layers && !folded; l++) {
     if (img->rgba8 || half || srgb8) {
       gpu_write_rows(r, t->gpu_id, img->width, img->height, l, img->row_bytes,
                      img->texels + img->layer_bytes * l);
@@ -6076,8 +6410,9 @@ typedef struct Gpu_Draw {
   bool target_unexported[MAX_TARGETS]; /* bound, not output by the pixel program (Target.unexported_mask) */
   uint32_t depth_id;
   uint32_t depth_format;
+  bool depth_writes; /* ... and the draw may change it */
   /* varyings: word (vector * 4 + component) -> rs->varyings index; per location its vector */
-  uint8_t varying_index[MAX_VARYINGS];
+  uint8_t varying_index[VERTEX_VECTORS * 4u];
   uint8_t location_vector[WGSL_MAX_VARYINGS];
   uint32_t locations;
   uint32_t flat_mask;
@@ -6098,6 +6433,11 @@ typedef struct Gpu_Draw {
   uint8_t input_vector[WGSL_MAX_VARYINGS + 2u]; /* vertex input i + 1 -> generic vector */
   uint32_t cull_mode, front_face;
   bool points; /* a point list (GPU_DRAW_POINTS): one index per point */
+  /* WebGPU has one stencil reference and one pair of masks for both faces.
+   * stencil_split: both faces are drawn and need their own, so a record
+   * holds the triangles of one, stencil_face (0 front, 1 back). */
+  bool stencil_split;
+  uint32_t stencil_face;
   /* Vertex pulling (vs_desc.vertex_pull): records carry the ids and each
    * stream's raw bytes over the ids' span [id_lo, id_hi]; the WGSL decodes
    * the inputs. pull_bytes_per_id and pull_fixed_bytes size that copy. */
@@ -6139,6 +6479,19 @@ typedef struct Gpu_Draw {
 
 static Gpu_Draw g_gpu_draw;
 
+/* Whether the draw being assembled changes the surface `s`. */
+static bool gpu_draw_changes(const Raster3d_Gpu_Surface *s) {
+  const Gpu_Draw *g = &g_gpu_draw;
+  if (!g->active) return false;
+  if (s->depth) return s->id == g->depth_id && g->depth_writes;
+  for (uint32_t i = 0; i < MAX_TARGETS; i++)
+    if (s->id == g->target_id[i]) return true;
+  return false;
+}
+
+static uint32_t gpu_draw_start(void) { return g_gpu_draw.start_tick; }
+
+
 /* A vertex-stage draw sends each distinct vertex once and a triangle list
  * of indices: guest vertex id -> slot in the record, per record (a stamp
  * per entry instead of clearing the table). */
@@ -6157,7 +6510,8 @@ static void gpu_vertex_map_reset(void) {
 
 static bool gpu_raw_vertices(void) { return g_gpu_draw.active && g_gpu_draw.vs_mode; }
 
-static uint32_t gpu_blend_factor(uint32_t f) {
+/* `dual`: the pixel program writes its second colour (desc.dual_source). */
+static uint32_t gpu_blend_factor(uint32_t f, bool dual) {
   switch ((Blend_Factor)f) {
   case BF_ZERO: return GPU_BF_ZERO;
   case BF_ONE: return GPU_BF_ONE;
@@ -6170,9 +6524,36 @@ static uint32_t gpu_blend_factor(uint32_t f) {
   case BF_DST_COLOR: return GPU_BF_DST;
   case BF_INV_DST_COLOR: return GPU_BF_ONE_MINUS_DST;
   case BF_SRC_ALPHA_SAT: return GPU_BF_SRC_ALPHA_SATURATED;
-  case BF_CONST_COLOR: case BF_CONST_ALPHA: return GPU_BF_CONSTANT;
+  case BF_CONST_COLOR: case BF_CONST_ALPHA: return GPU_BF_CONSTANT; /* gpu_blend_constant */
+  case BF_SRC1_COLOR: return dual ? GPU_BF_SRC1 : GPU_BF_ONE;
+  case BF_INV_SRC1_COLOR: return dual ? GPU_BF_ONE_MINUS_SRC1 : GPU_BF_ONE;
+  case BF_SRC1_ALPHA: return dual ? GPU_BF_SRC1_ALPHA : GPU_BF_ONE;
+  case BF_INV_SRC1_ALPHA: return dual ? GPU_BF_ONE_MINUS_SRC1_ALPHA : GPU_BF_ONE;
   default: return GPU_BF_ONE_MINUS_CONSTANT;
   }
+}
+
+/* WebGPU has no constant-alpha factor: its constant colour is the alpha in
+ * every component, unless a colour equation reads the colour itself too
+ * (that keeps the colour, logged once). The alpha equation's constant is
+ * the alpha either way. */
+static void gpu_blend_constant(const Raster_State *rs, uint32_t out[4]) {
+  bool color = false, alpha = false;
+  for (uint32_t i = 0; i < rs->target_count; i++) {
+    const Target *t = &rs->targets[i];
+    if (!t->blend) continue;
+    const uint32_t factors[2] = {t->color_src, t->color_dst};
+    for (uint32_t k = 0; k < 2u; k++) {
+      color |= factors[k] == BF_CONST_COLOR || factors[k] == BF_INV_CONST_COLOR;
+      alpha |= factors[k] == BF_CONST_ALPHA || factors[k] == BF_INV_CONST_ALPHA;
+    }
+  }
+  static bool logged;
+  if (color && alpha && !logged) {
+    logged = true;
+    log_warn("[gpu] a draw blends with both the constant colour and the constant alpha: the alpha reads as the colour");
+  }
+  for (uint32_t c = 0; c < 4u; c++) out[c] = u32f(rs->blend_const[alpha && !color ? 3u : c]);
 }
 
 /* OGL 0x200-0x207 or D3D 1-8 -> NEVER .. ALWAYS (depth_compare's rule). */
@@ -6189,6 +6570,41 @@ static uint32_t gpu_stencil_op(uint32_t op) {
   case 0x8508: case 8: return GPU_SOP_DECREMENT_WRAP;
   default: return GPU_SOP_KEEP;
   }
+}
+
+/* The stencil reference and masks of a record. */
+typedef struct Stencil_Values {
+  uint8_t ref, func_mask, write_mask;
+} Stencil_Values;
+
+/* The value that serves both faces, one a face does not use counting for
+ * neither; false when both use it and differ. */
+static bool stencil_value_merged(const uint8_t v[2], const bool used[2], uint8_t *out) {
+  *out = used[1] && !used[0] ? v[1] : v[0];
+  return !(used[0] && used[1]) || v[0] == v[1];
+}
+
+/* A face whose write mask is 0 writes nothing: its operations use neither
+ * the reference nor the mask (Super Smash Bros. Ultimate's title letters
+ * have write mask 0 in front, 0xff behind). */
+static bool stencil_values_merged(const Raster_State *rs, Stencil_Values *out) {
+  bool compares[2], reads_ref[2], writes[2];
+  for (uint32_t f = 0; f < 2u; f++) {
+    const uint32_t func = gpu_compare(rs->stencil_func[f]);
+    const uint32_t ops[3] = {gpu_stencil_op(rs->stencil_op_fail[f]), gpu_stencil_op(rs->stencil_op_zfail[f]),
+                             gpu_stencil_op(rs->stencil_op_zpass[f])};
+    compares[f] = func != GPU_CMP_NEVER && func != GPU_CMP_ALWAYS;
+    reads_ref[f] = compares[f];
+    writes[f] = false;
+    for (uint32_t k = 0; rs->stencil_write_mask[f] && k < 3u; k++) {
+      reads_ref[f] |= ops[k] == GPU_SOP_REPLACE;
+      writes[f] |= ops[k] != GPU_SOP_KEEP;
+    }
+  }
+  const bool ref = stencil_value_merged(rs->stencil_ref, reads_ref, &out->ref);
+  const bool func_mask = stencil_value_merged(rs->stencil_func_mask, compares, &out->func_mask);
+  const bool write_mask = stencil_value_merged(rs->stencil_write_mask, writes, &out->write_mask);
+  return ref && func_mask && write_mask;
 }
 
 /* Attachments for the draw; false when it cannot be expressed. */
@@ -6278,6 +6694,7 @@ static bool gpu_pull_plan(const Draw_Context *ctx, Gpu_Draw *g) {
 /* Draws that kept CPU vertices for points/lines or an overflowing constant
  * window: each reason is logged on its first draw (diagnostics). */
 static uint64_t g_vs_cpu_topology, g_vs_cpu_window;
+static uint64_t g_vs_list_points; /* ... and points kept a one-pixel list */
 
 static uint32_t cbuf_words_read(const Sm_Program *program, const Sm_Env *env, uint32_t slot) {
   if (!((program->cbuf_used >> slot) & 1u)) return 0;
@@ -6319,13 +6736,7 @@ static void program_desc(const Raster3d *r, const Sm_Program *program, const Sm_
  * global memory, could not store on the GPU, and every one of its draws
  * was shaded on the CPU: 0.6 fps. */
 static bool pixel_store_op(uint16_t op, bool pixel) {
-  return op == SM_OP_STG || (pixel && (op == SM_OP_ATOM || op == SM_OP_RED));
-}
-
-static bool pixel_atomics(const Sm_Program *program) {
-  for (uint32_t pc = 0; pc < program->word_count; pc++)
-    if (program->insns[pc].op == SM_OP_ATOM || program->insns[pc].op == SM_OP_RED) return true;
-  return false;
+  return op == SM_OP_STG || (pixel && sm_is_global_atomic(op));
 }
 
 static const Raster3d_Program *program_globals(const Sm_Program *program) {
@@ -6333,7 +6744,7 @@ static const Raster3d_Program *program_globals(const Sm_Program *program) {
   if (p->globals_state == RASTER_GLOBALS_UNKNOWN) {
     p->globals_state = RASTER_GLOBALS_NONE;
     const bool pixel = program->header.stage == SM_STAGE_PIXEL;
-    if (wgsl_reads_globals(program) || (pixel && pixel_atomics(program))) {
+    if (wgsl_reads_globals(program) || (pixel && program->global_atomics)) {
       static Wgsl_Globals found; /* draws are prepared on one thread */
       const bool ok = pixel ? wgsl_find_pixel_globals(program, &found) : wgsl_find_globals(program, &found);
       p->globals_state = ok ? RASTER_GLOBALS_FOUND : RASTER_GLOBALS_REFUSED;
@@ -6643,19 +7054,127 @@ static uint64_t gpu_vs_bytes_per_vertex(void) {
 }
 static uint64_t g_vs_cpu_small;
 
-static void gpu_choose_vertex_stage(Draw_Context *ctx, Raster_State *rs, uint32_t topology, uint32_t vertex_count) {
+/* The lowest and highest vertex id the draw fetches, from its index buffer
+ * where it has one; false when that cannot be read or holds only restarts. */
+static bool draw_vertex_span(const Draw_Context *ctx, const Raster3d_Draw *draw, uint32_t *lo, uint32_t *hi) {
+  if (draw->kind == RASTER_DRAW_ARRAYS) {
+    *lo = draw->first;
+    *hi = draw->first + draw->count - 1u;
+    return true;
+  }
+  const uint32_t *regs = ctx->regs;
+  const bool inline_indices = draw->kind == RASTER_DRAW_INLINE;
+  const uint32_t size = inline_indices ? 4u : draw->index_size;
+  if (size != 1u && size != 2u && size != 4u) return false;
+  const uint64_t base = addr40(regs[REG_INDEX_BUFFER], regs[REG_INDEX_BUFFER + 1u]) + (uint64_t)draw->first * size;
+  const bool restart = (regs[REG_PRIMITIVE_RESTART] & 1u) != 0;
+  const uint32_t restart_value = regs[REG_PRIMITIVE_RESTART_INDEX] & (size == 4u ? UINT32_MAX : (1u << (8u * size)) - 1u);
+  static uint8_t batch[INDEX_BATCH * 4u];
+  static uint32_t ids[INDEX_BATCH];
+  *lo = UINT32_MAX;
+  *hi = 0;
+  bool any = false;
+  for (uint32_t done = 0; done < draw->count;) {
+    const uint32_t n = draw->count - done < INDEX_BATCH ? draw->count - done : INDEX_BATCH;
+    if (inline_indices) memcpy(batch, draw->inline_indices + done, (size_t)n * size);
+    else if (!ctx->mem->read(ctx->mem->user, base + (uint64_t)done * size, batch, (uint64_t)n * size)) return false;
+    read_indices(batch, n, size, ids);
+    for (uint32_t i = 0; i < n; i++) {
+      if (restart && ids[i] == restart_value) continue;
+      const uint32_t id = ids[i] + regs[REG_BASE_VERTEX];
+      *lo = id < *lo ? id : *lo;
+      *hi = id > *hi ? id : *hi;
+      any = true;
+    }
+    done += n;
+  }
+  return any;
+}
+
+/* Whether the draw pulls a vertex stream from memory the GPU wrote (a
+ * compute dispatch's particles): gpu_emit_record binds its mirror, while
+ * the guest copy, all the CPU could read, is stale. */
+static bool draw_streams_resident(const Draw_Context *ctx, const Raster3d_Draw *draw) {
+  if (ctx->r->no_vertex_pull) return false; /* the guest copy either way */
+  const uint32_t *regs = ctx->regs;
+  const Sm_Header *h = &ctx->vs->header;
+  uint32_t lo = 0, hi = 0;
+  bool spanned = false;
+  for (uint32_t v = 0; v < SM_ATTR_GENERIC_COUNT; v++) {
+    if (!((h->input_generic[v / 8u] >> ((v % 8u) * 4u)) & 0xfu)) continue;
+    const uint32_t a = regs[REG_VERTEX_ATTRIB + v]; /* its fields: fetch_attribute */
+    const uint32_t stream = a & 0x1fu;
+    const uint32_t *st = regs + REG_STREAM + 4u * stream;
+    Attrib_Layout layout;
+    if (((a >> 6) & 1u) || !((st[0] >> 12) & 1u) || !attrib_layout((a >> 21) & 0x3fu, &layout)) continue;
+    uint32_t first, last;
+    if (regs[REG_STREAM_INSTANCED + stream] & 1u) {
+      first = last = ctx->instance / (st[3] ? st[3] : 1u) + regs[REG_BASE_INSTANCE];
+    } else {
+      if (!spanned && !draw_vertex_span(ctx, draw, &lo, &hi)) return false;
+      spanned = true;
+      first = lo;
+      last = hi;
+    }
+    const uint32_t stride = st[0] & 0xfffu;
+    const uint64_t from = addr40(st[1], st[2]) + (uint64_t)first * stride;
+    const uint64_t bytes = (uint64_t)(last - first) * stride + ((a >> 7) & 0x3fffu) + layout.bytes;
+    uint32_t id, offset;
+    if (gpu_mirror_resident(from, bytes, &id, &offset)) return true;
+  }
+  return false;
+}
+
+/* Above this many vertices a draw keeps the GPU's vertex stage and does
+ * without the user clip planes that stage cannot take: interpreted, they
+ * would cost milliseconds (Tears of the Kingdom's Depths terrain, 5
+ * million triangles a frame on the CPU, ran at 0.5 fps). */
+#define GPU_CPU_CLIP_VERTICES 4096u
+
+static void gpu_choose_vertex_stage(Draw_Context *ctx, Raster_State *rs, const Raster3d_Draw *draw) {
   Gpu_Draw *g = &g_gpu_draw;
+  const uint32_t topology = draw->topology, vertex_count = draw->count;
   if (ctx->r->cpu_vertices) return;
   Raster3d_Gpu_Stats *st = &ctx->r->gpu_stats;
   /* One-pixel points draw as WebGPU's point list; larger ones stay quads
    * shaded on the CPU (draw_point). On the CPU a program sampling what
    * the GPU drew reads stale guest copies (Tears of the Kingdom measures
    * its scene's brightness with 25 such points). */
-  const bool points = topology == TOPOLOGY_POINTS && f32(ctx->regs[REG_POINT_SIZE]) <= 1.0f;
+  bool points = topology == TOPOLOGY_POINTS && f32(ctx->regs[REG_POINT_SIZE]) <= 1.0f;
+  bool resident = false; /* its streams, where that decides the stage */
+  if (points && (rs->program_point_size || ctx->ps->reads_point_coord)) {
+    /* Sized by the program, or with coordinates across them: quads too -
+     * but not for a program whose inputs may be the GPU's, as above. */
+    resident = draw_streams_resident(ctx, draw);
+    points = resident || ctx->vs->texture_pc_count > 0 || wgsl_reads_globals(ctx->vs);
+    if (points && !g_vs_list_points++)
+      log_warn("[gpu] vertex program %llx reads memory, textures or vertices the GPU wrote: its points are drawn one pixel large",
+               (unsigned long long)ctx->vs->address);
+  }
   if (!vs_topology(topology) && !points) {
     st->cpu_vs_topology++;
     if (!g_vs_cpu_topology++) log_warn("[gpu] vertices on the CPU: topology %u", topology);
     return;
+  }
+  /* User clip planes clip on the GPU: a cull plane, or no room to pass the
+   * distances, leaves them to the CPU's clipper - not for a program whose
+   * inputs may be the GPU's, as above, or a large mesh: those go without. */
+  uint8_t clip_planes = rs->clip_planes;
+  const uint32_t passed = g->locations + (points ? 1u : 0u), most = gpu_max_varyings(ctx->r);
+  const uint32_t room = most > passed ? most - passed : 0u;
+  if (rs->cull_planes || WGSL_CLIP_VECTORS(clip_planes) > room) {
+    const bool few = vertex_count <= GPU_CPU_CLIP_VERTICES;
+    resident = resident || (few && draw_streams_resident(ctx, draw));
+    const bool on_cpu = few && !resident && !ctx->vs->texture_pc_count && !wgsl_reads_globals(ctx->vs);
+    static bool logged[2];
+    if (!logged[on_cpu]) {
+      logged[on_cpu] = true;
+      log_warn("[gpu] vertex program %llx: user cull planes 0x%x, clip planes 0x%x, %u varyings, %u vertices: %s",
+               (unsigned long long)ctx->vs->address, rs->cull_planes, clip_planes, g->locations, vertex_count,
+               on_cpu ? "vertices on the CPU" : "on the GPU, not culled, clipped at the planes that fit");
+    }
+    if (on_cpu) return;
+    for (uint32_t k = SM_CLIP_PLANES; WGSL_CLIP_VECTORS(clip_planes) > room; k--) clip_planes &= (uint8_t)~(1u << (k - 1u));
   }
   /* Both stages' constant buffers must fit the GPU's data window. */
   uint64_t words = WGSL_DRAW_CONSTANT_WORDS + 2u;
@@ -6679,7 +7198,7 @@ static void gpu_choose_vertex_stage(Draw_Context *ctx, Raster_State *rs, uint32_
   /* Not for a program sampling textures or reading GPU-written memory: on
    * the CPU it would read stale guest copies of what the GPU drew (Tears
    * of the Kingdom's light-tile quads sample its 320x180 depth bounds). */
-  const bool reads_gpu = ctx->vs->texture_pc_count > 0 || g->vs_windows;
+  const bool reads_gpu = ctx->vs->texture_pc_count > 0 || g->vs_windows || resident;
   if (per_vertex && !reads_gpu && vs_words * 4u > (uint64_t)vertex_count * per_vertex) {
     st->cpu_vs_small++;
     if (!g_vs_cpu_small++)
@@ -6700,7 +7219,10 @@ static void gpu_choose_vertex_stage(Draw_Context *ctx, Raster_State *rs, uint32_
   wgsl_clear_bindings(d, ctx->vs);
   d->texture_count = 0;
   d->hw_sample_mask = 0;
+  d->hw_cube_mask = 0;
+  d->cube_array_mask = 0;
   d->planar_mask = 0;
+  d->folded_mask = 0;
   d->varying_count = g->locations;
   d->flat_mask = g->flat_mask;
   memset(d->perspective, 0, sizeof(d->perspective));
@@ -6718,6 +7240,8 @@ static void gpu_choose_vertex_stage(Draw_Context *ctx, Raster_State *rs, uint32_
   for (uint32_t v = 0; v < SM_ATTR_GENERIC_COUNT; v++)
     if (d->input_location[v] < d->input_count) g->input_vector[d->input_location[v]] = (uint8_t)v;
   d->global_windows = g->vs_windows;
+  d->clip_planes = clip_planes;
+  d->clip_varyings = clip_planes && !(ctx->r->gpu_compression & GPU_DEVICE_CLIP_DISTANCES);
   uint32_t id = GPU_SHADER_FAILED;
   if (!ctx->r->no_vertex_pull && gpu_pull_plan(ctx, g)) {
     d->vertex_pull = true;
@@ -6731,6 +7255,10 @@ static void gpu_choose_vertex_stage(Draw_Context *ctx, Raster_State *rs, uint32_
   }
   if (id == GPU_SHADER_FAILED) return;
   g->vs_mode = true;
+  if (d->clip_varyings) { /* the pixel program discards behind the planes */
+    g->desc.clip_varyings = true;
+    g->desc.clip_planes = (uint8_t)((1u << (uint32_t)__builtin_popcount(clip_planes)) - 1u);
+  }
   g->vs_shader_id = id;
   g->stride = 16u * (1u + g->input_count);
   /* Culling moves to the pipeline. WebGPU judges winding in framebuffer
@@ -6739,12 +7267,12 @@ static void gpu_choose_vertex_stage(Draw_Context *ctx, Raster_State *rs, uint32_
   g->cull_mode = GPU_CULL_NONE;
   g->points = points;
   if (rs->cull && !points) { /* points have no faces */
-    if (rs->cull_face == 0x408u) g->dead = true; /* both faces: nothing to draw */
-    else g->cull_mode = rs->cull_face == 0x404u ? GPU_CULL_FRONT : GPU_CULL_BACK;
+    if (rs->cull_face == CULL_FACE_BOTH) g->dead = true; /* nothing to draw */
+    else g->cull_mode = rs->cull_face == CULL_FACE_FRONT ? GPU_CULL_FRONT : GPU_CULL_BACK;
   }
 }
 
-static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, uint32_t topology, uint32_t vertex_count) {
+static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, const Raster3d_Draw *draw) {
   Raster3d *r = ctx->r;
   Gpu_Draw *g = &g_gpu_draw;
   memset(g, 0, offsetof(Gpu_Draw, desc));
@@ -6782,6 +7310,8 @@ static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, uint32_t topolog
         g->width = zd.width;
         g->height = zd.height;
       }
+      g->depth_writes = rs->depth_write || rs->stencil;
+      if (g->depth_writes) s->changed = s->written;
       g->depth_id = s->id;
       g->depth_format = s->gpu_format;
     }
@@ -6800,7 +7330,22 @@ static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, uint32_t topolog
   g->stride = GPU_VERTEX_HEADER_BYTES + 16u * g->locations;
   g->active = true;
   gpu_vertex_map_reset();
-  gpu_choose_vertex_stage(ctx, rs, topology, vertex_count);
+  gpu_choose_vertex_stage(ctx, rs, draw);
+  if (draw->topology == TOPOLOGY_POINTS && ctx->ps->reads_point_coord && (regs[REG_POINT_SPRITE] & 1u)) {
+    if (g->vs_mode) {
+      g->desc.point_coord = WGSL_POINT_COORD_CENTRE;
+    } else if (g->desc.varying_count < gpu_max_varyings(r)) { /* one more varying, as any other (gpu_put_vertex) */
+      g->location_vector[g->desc.varying_count] = (uint8_t)(POINT_COORD_WORD / 4u);
+      g->desc.point_coord = (uint8_t)++g->desc.varying_count;
+      g->locations = g->desc.varying_count;
+      g->stride = GPU_VERTEX_HEADER_BYTES + 16u * g->locations;
+    }
+  }
+  if (rs->stencil && !g->points) {
+    Stencil_Values v;
+    g->stencil_split = !rs->cull && !stencil_values_merged(rs, &v);
+    g->stencil_face = rs->cull && rs->cull_face == CULL_FACE_FRONT ? 1u : 0u;
+  }
   return true;
 }
 
@@ -6898,7 +7443,7 @@ static bool gpu_prepare(Raster_State *rs, const Screen_Vertex *at, const Vertex 
   t->attr_in[SM_ATTR_POSITION / 4u + 3u][0] = u32f(at->inv_w);
   t->attr_in[SM_ATTR_LAYER / 4u][0] = rs->layer;
   for (uint32_t i = 0; i < rs->varyings.count; i++) {
-    const uint32_t word = SM_ATTR_GENERIC / 4u + rs->varyings.word[i];
+    const uint32_t word = rs->varyings.attribute[i];
     t->attr_in[word][0] = rs->varyings.interp[i] == SM_INTERP_CONSTANT ? provoking->varying[rs->varyings.word[i]]
                                                                        : u32f(at->varying[i]);
   }
@@ -6909,13 +7454,16 @@ static bool gpu_prepare(Raster_State *rs, const Screen_Vertex *at, const Vertex 
   env.texture_batch = gpu_probe_texture;
   env.global_read = gpu_probe_global_read;
   env.global_write = gpu_probe_global_write;
+  env.surface_store = NULL; /* a probe leaves no trace, and names textures only */
+  env.surface_load = NULL;
+  env.surface_atomic = NULL;
   probe.resolver = &ctx->resolver;
   env.user = &probe;
   (void)sm_run(ctx->ps, &env, t);
   ctx->r->gpu_stats.probe_runs++;
   /* The one pixel shaded above reaches only its own branches' texture
    * instructions; the others' handles come from the constant buffer
-   * (all but TEX.B), or they would read (0, 0, 0, 1) on the GPU (32 of
+   * (all but the bindless forms'), or they would read (0, 0, 0, 1) on the GPU (32 of
    * the 40 in Tears of the Kingdom's tiled-light programs). The shaded
    * ones come first, so they keep their bindings if more than
    * WGSL_MAX_TEXTURES are wanted. */
@@ -6927,38 +7475,97 @@ static bool gpu_prepare(Raster_State *rs, const Screen_Vertex *at, const Vertex 
   return gpu_prepare_textures(rs, &probe);
 }
 
-/* Without TEX.B every texture instruction's handle is a word of the
- * texture constant buffer at an index the instruction names: the probe
- * needs no shading, and covers instructions on every path. Appends the
- * program's texture instructions to `probe`; false with TEX.B, unless
- * `partial`: then every instruction but TEX.B (its handle is a register)
- * and TMML (binds nothing). */
+/* A drawing program's bindless handles, traced at its first use: Breath of
+ * the Wild and Super Mario Odyssey have a TMML.B whose handle is a word of
+ * a constant buffer; shading a triangle of each instance for it kept their
+ * instances from merging (Breath of the Wild, Korok Forest: 1.68 million
+ * merges refused where 17 thousand are). */
+static const Raster3d_Program *program_handles(const Sm_Program *program) {
+  Raster3d_Program *p = (Raster3d_Program *)((uint8_t *)(uintptr_t)program - offsetof(Raster3d_Program, program));
+  if (p->handles_state != RASTER_HANDLES_UNKNOWN) return p;
+  p->handles_state = RASTER_HANDLES_TRACED;
+  p->handle_count = 0;
+  for (uint32_t pc = 0; pc < program->word_count; pc++) {
+    if (!sm_is_bindless_texture_op(program->insns[pc].op)) continue;
+    uint32_t slot = 0, offset = 0;
+    if (p->handle_count == RASTER_PROGRAM_HANDLES || !wgsl_trace_handle(program, pc, &slot, &offset)) {
+      p->handles_state = RASTER_HANDLES_REFUSED;
+      log_info("[gpu] program %llx: the handle of %s at %u is not a constant: found by shading a triangle",
+               (unsigned long long)program->address, sm_op_name((Sm_Op)program->insns[pc].op), pc);
+      break;
+    }
+    p->handle_pc[p->handle_count] = (uint16_t)pc;
+    p->handle_slot[p->handle_count] = (uint8_t)slot;
+    p->handle_offset[p->handle_count] = offset;
+    p->handle_count++;
+  }
+  return p;
+}
+
+/* The constant-buffer word at `offset` of `slot`; 0 outside it. */
+static uint32_t cbuf_word(const Sm_Env *env, uint32_t slot, uint32_t offset) {
+  uint32_t word = 0;
+  if (slot < SM_CBUF_SLOTS && env->cbuf[slot] && offset + sizeof(word) <= env->cbuf_size[slot])
+    memcpy(&word, env->cbuf[slot] + offset, sizeof(word));
+  return word;
+}
+
+static void probe_add(Gpu_Probe *probe, uint32_t pc, uint32_t handle, bool vertex) {
+  if (probe->count == GPU_MAX_PROBE_TEXTURES) return;
+  probe->pc[probe->count] = pc;
+  probe->handle[probe->count] = handle;
+  probe->vertex[probe->count] = vertex;
+  probe->count++;
+}
+
+/* A texture instruction's handle is a word of the texture constant buffer
+ * at an index it names, a bindless one's (TEX.B, ...) mostly a word of a
+ * constant buffer too (program_handles): the probe needs no shading, and
+ * covers instructions on every path. Appends the program's texture
+ * instructions to `probe`; false when a bindless handle is no constant,
+ * unless `partial`: then those the trace found, and all the others.
+ * `program` is a program_get one where it has bindless forms (a compute
+ * program with one stays on the CPU). */
 static bool gpu_static_probe_append(const Sm_Program *program, const Sm_Env *env, bool vertex, bool partial,
                                     Gpu_Probe *probe) {
-  if (program->uses_bindless_textures && !partial) return false;
+  const Raster3d_Program *handles = program->uses_bindless_textures ? program_handles(program) : NULL;
+  if (handles && handles->handles_state != RASTER_HANDLES_TRACED && !partial) return false;
   const uint32_t slot = env->texture_cbuf_slot;
   const bool listed = sm_texture_pcs_complete(program);
   const uint32_t n = listed ? program->texture_pc_count : program->word_count;
   for (uint32_t k = 0; k < n && probe->count < GPU_MAX_PROBE_TEXTURES; k++) {
     const uint32_t pc = listed ? program->texture_pcs[k] : k;
     const Sm_Insn *in = &program->insns[pc];
-    if (!sm_is_texture_op(in->op)) continue;
-    if (partial && (in->op == SM_OP_TEX_B || in->op == SM_OP_TMML)) continue;
-    const uint32_t offset = (uint32_t)((in->raw >> 36) & 0x1fffu) * 4u;
-    uint32_t handle = 0;
-    if (slot < SM_CBUF_SLOTS && env->cbuf[slot] && offset + 4u <= env->cbuf_size[slot])
-      memcpy(&handle, env->cbuf[slot] + offset, sizeof(handle));
-    probe->pc[probe->count] = pc;
-    probe->handle[probe->count] = handle;
-    probe->vertex[probe->count] = vertex;
-    probe->count++;
+    if (!sm_is_texture_op(in->op) || sm_is_bindless_texture_op(in->op)) continue;
+    probe_add(probe, pc, cbuf_word(env, slot, (uint32_t)((in->raw >> 36) & 0x1fffu) * 4u), vertex);
   }
+  for (uint32_t k = 0; handles && k < handles->handle_count; k++)
+    probe_add(probe, handles->handle_pc[k], cbuf_word(env, handles->handle_slot[k], handles->handle_offset[k]), vertex);
   return true;
 }
 
+/* Whether the probe names more textures than a draw can bind. */
+static bool probe_overflows(const Gpu_Probe *probe) {
+  uint32_t handles[WGSL_MAX_TEXTURES], count = 0;
+  for (uint32_t i = 0; i < probe->count; i++) {
+    uint32_t b = 0;
+    while (b < count && handles[b] != probe->handle[i]) b++;
+    if (b < count) continue;
+    if (count == WGSL_MAX_TEXTURES) return true;
+    handles[count++] = probe->handle[i];
+  }
+  return false;
+}
+
+/* A program with bindless forms that names more textures than fit is left
+ * to gpu_prepare, which binds those a shaded pixel reads first: here the
+ * bindless ones, listed last, would go without. */
 static bool gpu_static_probe(const Draw_Context *ctx, Gpu_Probe *probe) {
   probe->count = 0;
-  return gpu_static_probe_append(ctx->ps, &ctx->env[1], false, false, probe);
+  if (!gpu_static_probe_append(ctx->ps, &ctx->env[1], false, false, probe)) return false;
+  if (!ctx->ps->uses_bindless_textures || !probe_overflows(probe)) return true;
+  probe->count = 0;
+  return false;
 }
 
 /* Whether the GPU vertex stage's program samples textures (its handles
@@ -6966,7 +7573,7 @@ static bool gpu_static_probe(const Draw_Context *ctx, Gpu_Probe *probe) {
 static bool vs_samples_textures(const Sm_Program *vs) {
   if (sm_texture_pcs_complete(vs)) return vs->texture_pc_count > 0;
   for (uint32_t pc = 0; pc < vs->word_count; pc++)
-    if (vs->insns[pc].op >= SM_OP_TEX && vs->insns[pc].op <= SM_OP_TXD) return true;
+    if (sm_is_texture_op(vs->insns[pc].op)) return true;
   return false;
 }
 
@@ -6994,6 +7601,16 @@ static Raster3d_Gpu_Surface *gpu_surface_corner(Raster3d *r, const Tex_Header *h
   return s;
 }
 
+/* VOLAND_HW_CUBES=0: every cube map is filtered in the shader (A/B). */
+static bool hw_cubes_wanted(void) {
+  static int32_t wanted = -1;
+  if (wanted < 0) {
+    const char *v = getenv("VOLAND_HW_CUBES");
+    wanted = v && v[0] == '0' ? 0 : 1;
+  }
+  return wanted != 0;
+}
+
 /* Binds texture `handle` (its TIC/TSC from the pools in `regs`) as binding
  * `b`: its GPU texture and sampler, sample type and parameter words in
  * `data`. False when it cannot be bound (no header, an unsupported format). */
@@ -7013,9 +7630,11 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
   s.mag_filter = 1;
   if (tsc_pool && mem->read(mem->user, tsc_pool + (uint64_t)tsc_index * TEX_SAMPLER_BYTES, tsc, sizeof(tsc)))
     tex_sampler_parse(tsc, &s);
-  uint32_t id = 0, sample_type = WGSL_SAMPLE_FLOAT, gpu_format = 0, levels = 1;
+  uint32_t id = 0, sample_type = WGSL_SAMPLE_FLOAT, gpu_format = 0, levels = 1; /* levels: the GPU texture's */
   bool padded = false; /* the image fills only part of its GPU texture (TEXP_SIZE) */
   bool stencil = false; /* bound as its stencil (GPU_BIND_STENCIL) */
+  bool folded = false;  /* a wide buffer in rows (gpu_buffer_folds) */
+  uint32_t layers = 1;  /* the GPU texture's */
   Raster3d_Gpu_Surface *surf = gpu_surface_at(r, h.address, h.width);
   if (!surf) surf = gpu_surface_corner(r, &h);
   Raster3d_Gpu_Surface *slice = surf ? NULL : gpu_volume_slice(r, &h);
@@ -7024,7 +7643,8 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
    * frame into textures it once cleared as targets): the written
    * rows first, or the draw samples the old GPU contents. */
   if (surf) gpu_surface_refresh(r, surf, mem);
-  const uint32_t gathered = surf ? gpu_gather(r, &h, surf, mem) : 0u;
+  bool deeper = false; /* the GPU texture has levels past the view's */
+  const uint32_t gathered = surf ? gpu_gather(r, &h, surf, mem, &levels, &deeper) : 0u;
   if (slice && !gathered) surf = NULL; /* a slice alone is no volume */
   if (surf) {
     /* Gathered slices keep the target's GPU format: an integer target
@@ -7032,6 +7652,7 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
      * declared as one in the program, or the device refuses the pipeline. */
     bool is_signed = false;
     id = gathered ? gathered : surf->id;
+    if (gathered) layers = tex_layer_count(&h);
     gpu_format = surf->gpu_format;
     if (gpu_format_is_int(surf->gpu_format, &is_signed)) sample_type = is_signed ? WGSL_SAMPLE_SINT : WGSL_SAMPLE_UINT;
     /* A depth-stencil target sampled: which component is its depth and
@@ -7061,7 +7682,9 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
     if (!tex) return false;
     id = gpu_texture(r, tex);
     levels = tex->gpu_levels ? tex->gpu_levels : 1u;
-    padded = tex->native && tex->gpu_padded;
+    layers = tex->gpu_layers;
+    folded = gpu_buffer_folds(&h);
+    padded = folded || (tex->native && tex->gpu_padded);
     gpu_format = tex->gpu_format;
     if (h.data_type[0] == TEX_DATA_UINT) sample_type = WGSL_SAMPLE_UINT;
     if (h.data_type[0] == TEX_DATA_SINT) sample_type = WGSL_SAMPLE_SINT;
@@ -7073,9 +7696,20 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
   /* A hardware sampler where it gives the reference's result (not on a
    * padded texture: it would filter, wrap and clamp across the padding). */
   const bool cube_map = h.type == TEX_TYPE_CUBE || h.type == TEX_TYPE_CUBE_ARRAY;
+  /* A cube map's faces have edges of their own (tex_sample's rules). One
+   * filtered across them is the device's to sample, which does just that in
+   * one read (in the shader it is up to eight, and more code to compile;
+   * Super Mario Odyssey lights half its draws from one). Its view needs
+   * square faces, whole cube maps of them; gpu_settle_cubes looks at the
+   * instructions. Without seams, or where the device cannot, the shader's
+   * taps clamp. */
+  if (cube_map && s.cube_interface != TEX_CUBE_USE_WRAP) s.wrap[0] = s.wrap[1] = s.wrap[2] = TEX_WRAP_CLAMP_TO_EDGE;
+  const bool hw_cube = cube_map && s.cube_interface >= TEX_CUBE_SPAN_SEAM && sample_type == WGSL_SAMPLE_FLOAT && !padded &&
+                       gpu_format_filterable(r, gpu_format) && h.width == h.height && layers >= CUBE_FACES &&
+                       layers % CUBE_FACES == 0u && hw_cubes_wanted();
   Raster3d_Gpu_Stats *ts = &r->gpu_stats;
   if (sample_type != WGSL_SAMPLE_FLOAT) ts->tex_sw_int++;
-  else if (cube_map) ts->tex_sw_cube++;
+  else if (cube_map && !hw_cube) ts->tex_sw_cube++;
   else if (padded) ts->tex_sw_padded++;
   else if (!gpu_format_filterable(r, gpu_format)) {
     ts->tex_sw_format++;
@@ -7091,9 +7725,11 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
     }
   } else if (s.wrap[0] > 2u || s.wrap[1] > 2u) ts->tex_sw_wrap++;
   else ts->tex_hw++;
-  if (sample_type == WGSL_SAMPLE_FLOAT && !cube_map && !padded && gpu_format_filterable(r, gpu_format) &&
+  if (sample_type == WGSL_SAMPLE_FLOAT && (!cube_map || hw_cube) && !padded && gpu_format_filterable(r, gpu_format) &&
       s.wrap[0] <= 2u && s.wrap[1] <= 2u) {
     desc->hw_sample_mask |= 1u << b;
+    if (hw_cube) desc->hw_cube_mask |= 1u << b;
+    if (hw_cube && h.type == TEX_TYPE_CUBE_ARRAY) desc->cube_array_mask |= 1u << b;
     /* Minification follows magnification on one level (the
      * reference's single filter); mip chains use the TSC's own. */
     const bool mips = levels > 1u;
@@ -7108,11 +7744,11 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
   desc->sample_type[b] = (uint8_t)sample_type;
   if (stencil) desc->stencil_mask |= 1u << b;
   if (h.type != TEX_TYPE_3D) desc->planar_mask |= 1u << b;
+  if (folded) desc->folded_mask |= 1u << b;
   uint32_t *p = data + WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * b;
-  const bool cube = h.type == TEX_TYPE_CUBE || h.type == TEX_TYPE_CUBE_ARRAY;
-  p[WGSL_TEXP_FLAGS] = ((h.normalized || cube) ? WGSL_TEXP_SCALE : 0u) |
+  p[WGSL_TEXP_FLAGS] = ((h.normalized || cube_map) ? WGSL_TEXP_SCALE : 0u) |
                        (s.mag_filter == 2u && sample_type == WGSL_SAMPLE_FLOAT ? WGSL_TEXP_LINEAR : 0u) |
-                       (cube ? WGSL_TEXP_CUBE : 0u) | (s.depth_compare ? WGSL_TEXP_DEPTH_COMPARE : 0u) |
+                       (cube_map ? WGSL_TEXP_CUBE : 0u) | (s.depth_compare ? WGSL_TEXP_DEPTH_COMPARE : 0u) |
                        (h.type == TEX_TYPE_3D ? WGSL_TEXP_3D : 0u) |
                        (s.depth_compare && tex_format_unorm_depth(h.format) ? WGSL_TEXP_DREF_CLAMP : 0u);
   p[WGSL_TEXP_WRAP] = (uint32_t)s.wrap[0] | ((uint32_t)s.wrap[1] << 4) | ((uint32_t)s.wrap[2] << 8);
@@ -7122,15 +7758,63 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
   p[WGSL_TEXP_COMPARE] = s.compare_func;
   /* Sampled inside a GOB-padded target or a whole-block compressed
    * texture: the texture's own size. */
-  p[WGSL_TEXP_SIZE] = padded ? (h.width & 0xffffu) | ((h.height & 0xffffu) << 16) : 0u;
+  p[WGSL_TEXP_SIZE] = folded ? h.width : padded ? (h.width & 0xffffu) | ((h.height & 0xffffu) << 16) : 0u;
   /* Level selection (textures with a mip chain only; the shader
    * clamps to the levels the GPU texture has). */
   if (s.mip_filter > TEX_MIP_NONE && s.min_filter == 2u) p[WGSL_TEXP_FLAGS] |= WGSL_TEXP_MIN_LINEAR;
   p[WGSL_TEXP_LOD_BIAS] = u32f(s.lod_bias);
   p[WGSL_TEXP_MIN_LOD] = u32f(s.mip_filter > TEX_MIP_NONE ? s.min_lod : 0.0f);
   p[WGSL_TEXP_MAX_LOD] = u32f(s.mip_filter > TEX_MIP_NONE ? s.max_lod : 0.0f);
+  /* The view's own clamp, whatever the sampler's (its first levels are not
+   * loaded yet). The software renderer has level 0 only. */
+  if (h.min_lod > 0.0f) {
+    const float lo = f32(p[WGSL_TEXP_MIN_LOD]), hi = f32(p[WGSL_TEXP_MAX_LOD]);
+    p[WGSL_TEXP_MIN_LOD] = u32f(lo > h.min_lod ? lo : h.min_lod);
+    p[WGSL_TEXP_MAX_LOD] = u32f(hi > f32(p[WGSL_TEXP_MIN_LOD]) ? hi : f32(p[WGSL_TEXP_MIN_LOD]));
+    if (s.min_filter == TEX_FILTER_LINEAR) p[WGSL_TEXP_FLAGS] |= WGSL_TEXP_MIN_LINEAR;
+  }
+  if (deeper) { /* the shader clamps to the GPU texture's levels: here to the view's */
+    const float last = (float)(levels - 1u), hi = f32(p[WGSL_TEXP_MAX_LOD]) < last ? f32(p[WGSL_TEXP_MAX_LOD]) : last;
+    p[WGSL_TEXP_MAX_LOD] = u32f(hi);
+    if (f32(p[WGSL_TEXP_MIN_LOD]) > hi) p[WGSL_TEXP_MIN_LOD] = u32f(hi);
+  }
   for (uint32_t c = 0; c < 4; c++) p[WGSL_TEXP_BORDER + c] = u32f(s.border[c]);
   return true;
+}
+
+/* The cube maps gpu_bind_texture gave to the device's sampler (`desc`), by
+ * the instructions that sample them: one that WGSL's texture_cube has no
+ * function for (wgsl_cube_use) keeps its texture on the shader's taps, one
+ * that names a layer makes it an array. `vs`: the vertex program of a draw
+ * whose GPU vertex stage shares the bindings (its own table: `vs_desc`). */
+#define SHADER_CUBE_LOG_LIMIT 8u
+static void gpu_settle_cubes(Raster3d *r, const Gpu_Probe *probe, const Sm_Program *program, const Sm_Program *vs,
+                             const Wgsl_Program_Desc *vs_desc, Wgsl_Program_Desc *desc) {
+  for (uint32_t i = 0; i < probe->count && desc->hw_cube_mask; i++) {
+    const uint32_t pc = probe->pc[i], b = (probe->vertex[i] ? vs_desc : desc)->binding_of[pc];
+    if (b == WGSL_NO_BINDING || !((desc->hw_cube_mask >> b) & 1u)) continue;
+    const Sm_Program *from = probe->vertex[i] ? vs : program;
+    const Wgsl_Cube_Use use = wgsl_cube_use(&from->insns[pc]);
+    if (use == WGSL_CUBE_ARRAY) desc->cube_array_mask |= 1u << b;
+    if (use != WGSL_CUBE_NONE) continue;
+    desc->hw_cube_mask &= ~(1u << b);
+    desc->cube_array_mask &= ~(1u << b);
+    desc->hw_sample_mask &= ~(1u << b);
+    r->gpu_stats.tex_hw--;
+    r->gpu_stats.tex_sw_cube++;
+    static uint32_t logged;
+    if (logged < SHADER_CUBE_LOG_LIMIT) {
+      logged++;
+      log_info("[gpu] program %llx: a cube map is filtered in the shader, clamped at its faces' edges, for the %s at %u",
+               (unsigned long long)from->address, sm_op_name((Sm_Op)from->insns[pc].op), pc);
+    }
+  }
+}
+
+/* A TEXTURE binding's flags (Gpu_Rec_Binding.bytes). */
+static uint32_t gpu_texture_flags(const Wgsl_Program_Desc *desc, uint32_t b) {
+  return ((desc->hw_sample_mask >> b) & 1u ? GPU_BIND_FILTERED : 0u) | ((desc->stencil_mask >> b) & 1u ? GPU_BIND_STENCIL : 0u) |
+         ((desc->hw_cube_mask >> b) & 1u ? GPU_BIND_CUBE : 0u) | ((desc->cube_array_mask >> b) & 1u ? GPU_BIND_CUBE_ARRAY : 0u);
 }
 
 /* The draw's textures, shader, constants and constant buffers from the
@@ -7153,8 +7837,11 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
   wgsl_clear_bindings(desc, ctx->ps);
   desc->texture_count = 0;
   desc->hw_sample_mask = 0;
+  desc->hw_cube_mask = 0;
+  desc->cube_array_mask = 0;
   desc->stencil_mask = 0;
   desc->planar_mask = 0;
+  desc->folded_mask = 0;
   uint32_t *data = r->gpu_data;
   memset(data, 0, WGSL_DRAW_CONSTANT_WORDS * 4u);
   uint32_t handles[WGSL_MAX_TEXTURES];
@@ -7171,12 +7858,16 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
     if (probe->vertex[i]) g->vs_desc.binding_of[probe->pc[i]] = (uint8_t)b;
     else desc->binding_of[probe->pc[i]] = (uint8_t)b;
   }
+  if (desc->hw_cube_mask) gpu_settle_cubes(r, probe, ctx->ps, ctx->vs, &g->vs_desc, desc);
   g->texture_count = desc->texture_count;
   if (vs_textures) { /* the vertex program again, with the draw's bindings */
     g->vs_desc.texture_count = desc->texture_count;
     memcpy(g->vs_desc.sample_type, desc->sample_type, sizeof(desc->sample_type));
     g->vs_desc.hw_sample_mask = desc->hw_sample_mask;
+    g->vs_desc.hw_cube_mask = desc->hw_cube_mask;
+    g->vs_desc.cube_array_mask = desc->cube_array_mask;
     g->vs_desc.planar_mask = desc->planar_mask;
+    g->vs_desc.folded_mask = desc->folded_mask;
     g->vs_shader_id = gpu_shader_for(r, ctx->vs, &g->vs_desc);
     if (g->vs_shader_id == GPU_SHADER_FAILED) return false;
   }
@@ -7191,6 +7882,18 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
     }
   }
   desc->mrt = rs->mrt;
+  desc->dual_source = false;
+  for (uint32_t i = 0; i < rs->target_count; i++) {
+    if (!rs->targets[i].dual) continue;
+    static bool logged;
+    if ((r->gpu_compression & GPU_DEVICE_DUAL_SOURCE) && rs->target_count == 1u && g->target_id[0] && !desc->target_int_mask) {
+      desc->dual_source = true;
+    } else if (!logged) {
+      logged = true;
+      log_warn("[gpu] dual-source blending (%u targets, device support: %s) not possible: the second colour counts as 1",
+               rs->target_count, (r->gpu_compression & GPU_DEVICE_DUAL_SOURCE) ? "yes" : "no");
+    }
+  }
   desc->drop_depth = ctx->ps->header.omap_depth && !g->depth_id;
   /* Its global memory, copied with the draw's data. */
   /* Stores: a stores-only draw's, or a small colour draw's (GPU_COLOUR_STORES_MAX_SIDE). */
@@ -7297,7 +8000,7 @@ static void pull_read_elements(const Gpu_Memory *mem, const Pull_Stream *s, uint
   }
 }
 
-static void gpu_emit_draw(Raster_State *rs) {
+static void gpu_emit_record(Raster_State *rs) {
   Raster3d *r = rs->ctx->r;
   Gpu_Draw *g = &g_gpu_draw;
   if (!g->vertices && !(g->pull && g->index_count)) return;
@@ -7404,10 +8107,11 @@ static void gpu_emit_draw(Raster_State *rs) {
     o->blend = t->blend ? 1u : 0u;
     o->color_op = t->color_op;
     o->alpha_op = t->alpha_op;
-    o->color_src = gpu_blend_factor(t->color_src);
-    o->color_dst = gpu_blend_factor(t->color_dst);
-    o->alpha_src = gpu_blend_factor(t->alpha_src);
-    o->alpha_dst = gpu_blend_factor(t->alpha_dst);
+    const bool dual = g->desc.dual_source;
+    o->color_src = gpu_blend_factor(t->color_src, dual);
+    o->color_dst = gpu_blend_factor(t->color_dst, dual);
+    o->alpha_src = gpu_blend_factor(t->alpha_src, dual);
+    o->alpha_dst = gpu_blend_factor(t->alpha_dst, dual);
   }
   d.depth_id = g->depth_id;
   d.depth_test = rs->depth_test ? 1u : 0u;
@@ -7425,18 +8129,25 @@ static void gpu_emit_draw(Raster_State *rs) {
   }
   d.stencil = rs->stencil ? 1u : 0u;
   if (rs->stencil) {
+    /* The drawn face's reference and masks, or what suits both. */
+    const uint32_t face = g->stencil_face;
+    Stencil_Values v = {rs->stencil_ref[face], rs->stencil_func_mask[face], rs->stencil_write_mask[face]};
+    const bool both = !rs->cull && !g->points && !g->stencil_split;
+    if (both) (void)stencil_values_merged(rs, &v);
     Gpu_Rec_Stencil_Face *faces[2] = {&d.stencil_front, &d.stencil_back};
     for (uint32_t f = 0; f < 2u; f++) {
-      faces[f]->fail = gpu_stencil_op(rs->stencil_op_fail[f]);
-      faces[f]->depth_fail = gpu_stencil_op(rs->stencil_op_zfail[f]);
-      faces[f]->pass = gpu_stencil_op(rs->stencil_op_zpass[f]);
+      /* A face with write mask 0 in a record with the other's mask. */
+      const bool keeps = both && v.write_mask && !rs->stencil_write_mask[f];
+      faces[f]->fail = keeps ? GPU_SOP_KEEP : gpu_stencil_op(rs->stencil_op_fail[f]);
+      faces[f]->depth_fail = keeps ? GPU_SOP_KEEP : gpu_stencil_op(rs->stencil_op_zfail[f]);
+      faces[f]->pass = keeps ? GPU_SOP_KEEP : gpu_stencil_op(rs->stencil_op_zpass[f]);
       faces[f]->compare = gpu_compare(rs->stencil_func[f]);
     }
-    d.stencil_read_mask = rs->stencil_func_mask[0];
-    d.stencil_write_mask = rs->stencil_write_mask[0];
-    d.stencil_ref = rs->stencil_ref[0];
+    d.stencil_read_mask = v.func_mask;
+    d.stencil_write_mask = v.write_mask;
+    d.stencil_ref = v.ref;
   }
-  for (uint32_t c = 0; c < 4; c++) d.blend_constant[c] = u32f(rs->blend_const[c]);
+  gpu_blend_constant(rs, d.blend_constant);
   d.scissor[0] = rs->clip.x0;
   d.scissor[1] = rs->clip.y0;
   d.scissor[2] = rs->clip.x1 - rs->clip.x0;
@@ -7520,8 +8231,7 @@ static void gpu_emit_draw(Raster_State *rs) {
   }
   for (uint32_t i = 0; i < g->texture_count; i++) {
     const bool hw = (g->desc.hw_sample_mask >> i) & 1u;
-    const uint32_t flags = (hw ? GPU_BIND_FILTERED : 0u) | ((g->desc.stencil_mask >> i) & 1u ? GPU_BIND_STENCIL : 0u);
-    const Gpu_Rec_Binding tb = {GPU_BIND_TEXTURE, WGSL_TEXTURE_BINDING_BASE + i, flags, g->texture_id[i]};
+    const Gpu_Rec_Binding tb = {GPU_BIND_TEXTURE, WGSL_TEXTURE_BINDING_BASE + i, gpu_texture_flags(&g->desc, i), g->texture_id[i]};
     memcpy(p, &tb, sizeof(tb));
     p += sizeof(tb);
     if (!hw) continue;
@@ -7549,6 +8259,33 @@ static void gpu_emit_draw(Raster_State *rs) {
   g->ids_from = UINT32_MAX;
   g->strip = false;
   gpu_vertex_map_reset();
+}
+
+/* The draw's primitives so far as a record - two where the GPU transforms
+ * the vertices and the stencil needs each face's own values: the front
+ * faces, then the back faces (the pipeline culls the others). */
+static void gpu_emit_draw(Raster_State *rs) {
+  Gpu_Draw *g = &g_gpu_draw;
+  if (!g->vs_mode || !g->stencil_split) {
+    gpu_emit_record(rs);
+    return;
+  }
+  const uint32_t vertices = g->vertices, vertex_bytes = g->vertex_bytes, index_count = g->index_count, ids_from = g->ids_from;
+  const uint32_t records = g->records;
+  const bool strip = g->strip;
+  g->stencil_face = 0;
+  g->cull_mode = GPU_CULL_BACK;
+  gpu_emit_record(rs);
+  g->vertices = vertices;
+  g->vertex_bytes = vertex_bytes;
+  g->index_count = index_count;
+  g->ids_from = ids_from;
+  g->strip = strip;
+  g->records = records;
+  g->stencil_face = 1u;
+  g->cull_mode = GPU_CULL_FRONT;
+  gpu_emit_record(rs);
+  g->cull_mode = GPU_CULL_NONE;
 }
 
 static void gpu_put_vertex(Raster_State *rs, const Screen_Vertex *v, const Vertex *provoking) {
@@ -7904,7 +8641,9 @@ static void gpu_index_materialize_strip(const Gpu_Memory *mem) {
       }
       const uint32_t id = v + (uint32_t)g->base_vertex;
       if (run >= 2u) {
-        const uint32_t t[TRIANGLE_INDICES] = {run % 2u ? b : a, run % 2u ? a : b, id};
+        /* As assemble_bulk_strip: an odd triangle's first vertex is a. */
+        const bool odd = run % 2u != 0, first = g->strip_provoking == 0;
+        const uint32_t t[TRIANGLE_INDICES] = {odd && !first ? b : a, !odd ? b : first ? id : a, odd && first ? b : id};
         for (uint32_t k = 0; k < TRIANGLE_INDICES; k++) g_gpu_indices[out++] = t[(g->strip_provoking + k) % TRIANGLE_INDICES];
       }
       a = b;
@@ -7955,9 +8694,9 @@ static void gpu_triangle(Raster_State *rs, const Vertex *a, const Vertex *b, con
   const bool clockwise = area > 0; /* on screen, y down */
   const bool front = rs->front_ccw ? !clockwise : clockwise;
   if (rs->cull) {
-    if (rs->cull_face == 0x408u) return;
-    if (rs->cull_face == 0x404u && front) return;
-    if (rs->cull_face == 0x405u && !front) return;
+    if (rs->cull_face == CULL_FACE_BOTH) return;
+    if (rs->cull_face == CULL_FACE_FRONT && front) return;
+    if (rs->cull_face == CULL_FACE_BACK && !front) return;
   }
   if (!g->prepared) {
     g->prepared = true;
@@ -7966,6 +8705,10 @@ static void gpu_triangle(Raster_State *rs, const Vertex *a, const Vertex *b, con
       rs->ctx->r->gpu_stats.untranslated_draws++;
       return;
     }
+  }
+  if (g->stencil_split && g->stencil_face != (front ? 0u : 1u)) { /* the other face's triangles: a record of their own, in order */
+    gpu_emit_draw(rs);
+    g->stencil_face = front ? 0u : 1u;
   }
   if (g->vertex_bytes + 3u * g->stride > GPU_VERTEX_BYTES) gpu_emit_draw(rs);
   /* Clockwise on screen (y down) is counter-clockwise in NDC (y up): the
@@ -7988,10 +8731,9 @@ static bool gpu_samples_own_target(const Raster_State *rs) {
     if (id == g->depth_id && (rs->depth_write || rs->stencil)) return true;
     for (uint32_t i = 0; i < rs->target_count && i < MAX_TARGETS; i++)
       if (id == g->target_id[i]) return true;
-    /* A volume, cube or array gathered anew since the draw began has one
-     * of its targets among its sources. */
+    /* A volume, cube or array with one of its targets among its sources. */
     for (uint32_t i = 0; i < RASTER_GPU_GATHERS; i++)
-      if (r->gpu_gathers[i].id == id && (int32_t)(r->gpu_gathers[i].gathered - g->start_tick) > 0) return true;
+      if (r->gpu_gathers[i].id == id && r->gpu_gathers[i].own) return true;
   }
   return false;
 }
@@ -8005,7 +8747,7 @@ static uint32_t gpu_merge_count(const Raster_State *rs, uint32_t wanted) {
   if (wanted < 2u) return 1;
   Raster3d_Gpu_Stats *stats = &rs->ctx->r->gpu_stats;
   if (!g->active || g->dead || !g->vs_mode || !g->pull || !g->index_count || g->records || g->prepared_shaded ||
-      rs->stores_only || g->ps_window_writes || gpu_samples_own_target(rs)) {
+      rs->stores_only || g->ps_window_writes || g->stencil_split || gpu_samples_own_target(rs)) {
     stats->merge_refused_other++;
     return 1;
   }
@@ -8103,7 +8845,7 @@ static void gpu_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, 
   }
   if (depth || stencil) {
     Surface_Desc d;
-    if (zeta_desc(regs, &d)) {
+    if (clear_zeta_desc(regs, clear, &d)) {
       Rect zr = {0, 0, (int32_t)d.width, (int32_t)d.height};
       if (control & 0x100u) rect_scissor(&zr, regs);
       const uint32_t sbyte = stencil_byte(d.format);
@@ -8120,6 +8862,7 @@ static void gpu_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, 
           memset(&c, 0, sizeof(c));
         }
         Raster3d_Gpu_Surface *s = gpu_surface_get(r, &d, mem, false);
+        s->changed = s->written;
         c.depth_id = s->id;
         if (clear_depth) c.flags |= GPU_CLEAR_DEPTH;
         if (clear_stencil) c.flags |= GPU_CLEAR_STENCIL;
@@ -8234,7 +8977,7 @@ bool raster3d_gpu_copy(Raster3d *r, const Gpu_Memory *mem, const Raster3d_Surfac
     c.dst_id = to->id;
     memcpy(c.src_rect, src_rect, sizeof(c.src_rect));
     memcpy(c.dst_rect, dst_rect, sizeof(c.dst_rect));
-    to->last_used = to->written = ++r->tick;
+    to->last_used = to->written = to->changed = ++r->tick;
     to->last_frame = r->texture_epoch;
     gpu_stream_write(r->gpu, GPU_REC_COPY, &c, sizeof(c));
     r->gpu_stats.copies++;
@@ -8497,7 +9240,7 @@ typedef struct Stream_Out_Job {
 } Stream_Out_Job;
 
 static bool compute_read_unlocked(void *user, uint64_t va, void *out, uint32_t size);
-static bool program_samples_textures(const Sm_Program *program);
+static bool program_keeps_groups_serial(const Sm_Program *program);
 
 /* Shades shares of the distinct vertices into their rows. Guest memory is
  * only read: the caller writes the buffers after the join. */
@@ -8588,7 +9331,8 @@ static void stream_out_write(const Gpu_Memory *mem, const Stream_Out_Buffers *to
 static bool program_writes_memory(const Sm_Program *program) {
   for (uint32_t i = 0; i < program->word_count; i++) {
     const uint32_t op = program->insns[i].op;
-    if (op == SM_OP_ST || op == SM_OP_STG || op == SM_OP_ATOM || op == SM_OP_RED || op == SM_OP_SUST) return true;
+    if (op == SM_OP_ST || op == SM_OP_STG || sm_is_global_atomic((uint16_t)op) || op == SM_OP_SUST || op == SM_OP_SUATOM)
+      return true;
   }
   return false;
 }
@@ -8666,7 +9410,7 @@ static void stream_out(Raster3d *r, const uint32_t *regs, const Raster3d_Binding
     helpers = !(set && set[0] == '0');
   }
   const bool pure = !program_writes_memory(vs);
-  const bool shared = helpers && pure && !program_samples_textures(vs); /* the texture cache is not shared */
+  const bool shared = helpers && pure && !program_keeps_groups_serial(vs); /* the texture cache is not shared */
   const uint32_t most = STREAM_OUT_ROW_WORDS / to.row < STREAM_OUT_SHADED ? STREAM_OUT_ROW_WORDS / to.row : STREAM_OUT_SHADED;
   for (uint32_t o = 0; o < total;) {
     uint32_t vertices = 0, count = 0;
@@ -8717,63 +9461,134 @@ static bool draw_vertex_id(const Raster3d_Draw *draw, const uint32_t *regs, cons
   return true;
 }
 
-/* A draw whose vertex program writes the layer (gl_Layer): the layer its
- * first vertex names, from the program run here for that vertex alone.
+/* The vertex program's output `a` at the draw's first vertex (lane 0); one
+ * that differs at the last (lane 1) is logged. */
+static uint32_t draw_output(const Sm_Thread *t, uint32_t a, const char *what, const Sm_Program *vs) {
+  const uint32_t *lanes = t->attr_out[a / 4u];
+  static uint32_t logged;
+  if (lanes[1] != lanes[0] && logged++ < LAYER_LOG_LIMIT_DRAWS)
+    log_warn("[gpu] vertex program %llx changes the %s within a draw (%u, then %u): the first is used",
+             (unsigned long long)vs->address, what, lanes[0], lanes[1]);
+  return lanes[0];
+}
+
+/* A draw whose vertex program writes the layer (gl_Layer) or the viewport
+ * index (`viewport` not NULL): those its first vertex names, from the
+ * program run here for that vertex alone.
  * Each instance is its own draw, so a layer per instance (Pokemon
  * Scarlet's colour-grading LUT: 32 slices, one instance each, layer =
  * instance + a base) is followed exactly; a layer that changes within an
  * instance is not (logged; the first vertex's is used). */
-static uint32_t draw_layer(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
-                           const Raster3d_Draw *draw, const Sm_Program *vs, uint32_t vs_group) {
+static void draw_layer(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
+                       const Raster3d_Draw *draw, const Sm_Program *vs, uint32_t vs_group, uint32_t *layer, uint32_t *viewport) {
   uint32_t ids[2];
-  if (!draw_vertex_id(draw, regs, mem, 0, &ids[0]) || !draw_vertex_id(draw, regs, mem, 1, &ids[1])) return 0;
+  if (!draw_vertex_id(draw, regs, mem, 0, &ids[0]) || !draw_vertex_id(draw, regs, mem, 1, &ids[1])) return;
   Draw_Context *ctx = vertex_context(r, regs, bindings, mem, draw, vs, vs_group);
-  if (!vertex_program_run(ctx, ids, 2)) return 0;
-  const Sm_Thread *t = r->thread;
-  const uint32_t layer = t->attr_out[SM_ATTR_LAYER / 4u][0];
-  static uint32_t logged;
-  if (t->attr_out[SM_ATTR_LAYER / 4u][1] != layer && logged++ < LAYER_LOG_LIMIT_DRAWS)
-    log_warn("[gpu] vertex program %llx changes the layer within a draw (%u, then %u): the first is used",
-             (unsigned long long)vs->address, layer, t->attr_out[SM_ATTR_LAYER / 4u][1]);
-  return layer;
+  if (!vertex_program_run(ctx, ids, 2)) return;
+  if (vs->writes_layer) *layer = draw_output(r->thread, SM_ATTR_LAYER, "layer", vs);
+  if (viewport) *viewport = draw_output(r->thread, SM_ATTR_VIEWPORT_INDEX, "viewport index", vs);
 }
 
-/* `regs` with every colour target moved to its layer `layer`: an array's
- * layers lie ARRAY_PITCH apart, a volume's slices as gpu_gather finds them
- * (block-deep slices a GOB stack apart, slabs of the block depth beyond).
- * False when a target has no such layer: the draw writes nothing. */
+/* `regs` with every target the draw writes moved to its layer `layer`:
+ * the colour targets, and the depth target when the draw tests or writes
+ * it (a shadow cascade rendered in one layered pass has no other). False
+ * when a target has no such layer: the draw writes nothing. */
 static bool layer_targets(const uint32_t *regs, uint32_t layer, uint32_t *out) {
   memcpy(out, regs, sizeof(uint32_t) * GPU_3D_REGISTER_WORDS);
-  bool any = false;
   const uint32_t select = regs[REG_CT_SELECT];
   const uint32_t targets = (select & 0xfu) < MAX_TARGETS ? (select & 0xfu) : MAX_TARGETS;
+  uint64_t va[MAX_TARGETS];
+  bool moved[MAX_TARGETS] = {false};
   for (uint32_t i = 0; i < targets; i++) {
     const uint32_t j = (select >> (4u + 3u * i)) & 7u; /* the RT slot output i writes */
-    uint32_t *rt = out + REG_RT + j * REG_RT_STRIDE;
     Surface_Desc d;
     if (!color_target_desc(regs, j, &d)) continue;
-    const uint32_t count = rt[RT_WORD_LAYERS] & RT_LAYER_COUNT_MASK;
-    if (layer >= (count ? count : 1u)) return false;
-    uint64_t offset = 0;
-    /* A volume by its MEMORY word: Pokemon Scarlet renders its 32x32x32
-     * grading volume with that bit set (LAYERS' bit clear) and ARRAY_PITCH
-     * the whole volume's size; as array layers its slices landed past the
-     * volume. */
-    if ((rt[RT_WORD_LAYERS] & RT_LAYERS_VOLUME) || (rt[RT_WORD_MEMORY] & RT_MEMORY_VOLUME)) {
-      if (!d.block_linear) return false;
-      const uint32_t depth_log2 = d.block_depth_log2;
-      offset = ((uint64_t)(layer & ((1u << depth_log2) - 1u)) * GOB_BYTES << d.block_height_log2) +
-               (uint64_t)(layer >> depth_log2) *
-                   (block_linear_size(d.width * d.bytes_per_pixel, d.height, d.block_height_log2) << depth_log2);
-    } else {
-      offset = (uint64_t)layer * ((uint64_t)rt[RT_WORD_ARRAY_PITCH] << RT_ARRAY_PITCH_SHIFT);
-    }
-    const uint64_t va = d.address + offset;
-    rt[0] = (uint32_t)(va >> 32);
-    rt[1] = (uint32_t)va;
-    any = true;
+    if (!color_layer(regs, j, layer, &d)) return false;
+    va[j] = d.address;
+    moved[j] = true;
   }
-  return any;
+  Surface_Desc zd;
+  if (((regs[REG_DEPTH_TEST] | regs[REG_STENCIL_ENABLE]) & 1u) && zeta_desc(regs, &zd)) {
+    if (!zeta_layer(regs, layer, &zd)) {
+      static uint32_t logged;
+      if (!logged++) log_warn("[gpu] a draw to layer %u: the depth target has %u, nothing is drawn", layer, regs[REG_ZT_SIZE_C] & RT_LAYER_COUNT_MASK);
+      return false;
+    }
+    out[REG_ZT_A] = (uint32_t)(zd.address >> 32);
+    out[REG_ZT_B] = (uint32_t)zd.address;
+  }
+  for (uint32_t j = 0; j < MAX_TARGETS; j++) {
+    if (!moved[j]) continue;
+    out[REG_RT + j * REG_RT_STRIDE] = (uint32_t)(va[j] >> 32);
+    out[REG_RT + j * REG_RT_STRIDE + 1u] = (uint32_t)va[j];
+  }
+  return true;
+}
+
+/* Whether a target the draw writes starts past its first layer (a view of
+ * an array's layers: a framebuffer with one layer attached). */
+static bool targets_have_base(const uint32_t *regs) {
+  const uint32_t select = regs[REG_CT_SELECT];
+  const uint32_t targets = (select & 0xfu) < MAX_TARGETS ? (select & 0xfu) : MAX_TARGETS;
+  uint32_t base = regs[REG_ZT_SELECT] & 1u ? regs[REG_ZT_LAYER] : 0u;
+  for (uint32_t i = 0; i < targets; i++)
+    base |= regs[REG_RT + ((select >> (4u + 3u * i)) & 7u) * REG_RT_STRIDE + RT_WORD_BASE_LAYER];
+  return (base & RT_LAYER_COUNT_MASK) != 0;
+}
+
+/* Whether a program that writes the viewport index could pick a viewport
+ * that differs from viewport 0. If not, its draws need no vertex run here
+ * and their instances still merge (Super Smash Bros. Ultimate has such a
+ * program). Compared is what the renderer reads: the transform (its x and
+ * y only while SET_VIEWPORT_SCALE_OFFSET is on), the clip rectangle, the
+ * scissor.
+ * Assumed: a program picks no viewport the guest left unset, which would
+ * draw nothing: one with a zero x or y scale, or with the transform off
+ * (x and y then map onto the clip rectangle) an empty clip rectangle. An
+ * index that names one all the same draws with viewport 0. */
+static bool viewports_differ(const uint32_t *regs) {
+  const bool transform = (regs[REG_VIEWPORT_SCALE_OFFSET] & 1u) != 0;
+  const uint32_t *vp0 = regs + REG_VIEWPORT, *clip0 = regs + REG_VIEWPORT_CLIP, *scissor0 = regs + REG_SCISSOR;
+  for (uint32_t v = 1; v < VIEWPORTS; v++) {
+    const uint32_t *vp = vp0 + v * VIEWPORT_WORDS, *clip = clip0 + v * VIEWPORT_CLIP_WORDS, *scissor = scissor0 + v * SCISSOR_STRIDE;
+    if (transform ? f32(vp[VIEWPORT_SCALE_X]) == 0.0f || f32(vp[VIEWPORT_SCALE_Y]) == 0.0f : !(clip[0] >> 16) || !(clip[1] >> 16)) continue;
+    if (transform && (vp[VIEWPORT_SCALE_X] != vp0[VIEWPORT_SCALE_X] || vp[VIEWPORT_SCALE_Y] != vp0[VIEWPORT_SCALE_Y] ||
+                      vp[VIEWPORT_OFFSET_X] != vp0[VIEWPORT_OFFSET_X] || vp[VIEWPORT_OFFSET_Y] != vp0[VIEWPORT_OFFSET_Y]))
+      return true;
+    if (vp[VIEWPORT_SCALE_Z] != vp0[VIEWPORT_SCALE_Z] || vp[VIEWPORT_OFFSET_Z] != vp0[VIEWPORT_OFFSET_Z] ||
+        vp[VIEWPORT_SWIZZLE] != vp0[VIEWPORT_SWIZZLE] || clip[0] != clip0[0] || clip[1] != clip0[1])
+      return true;
+    if ((scissor[0] ^ scissor0[0]) & 1u) return true;
+    if ((scissor[0] & 1u) && (scissor[1] != scissor0[1] || scissor[2] != scissor0[2])) return true;
+  }
+  return false;
+}
+
+/* Viewport `v`'s transform, clip and scissor in the place of viewport 0's. */
+static void select_viewport(uint32_t *regs, uint32_t v) {
+  memcpy(regs + REG_VIEWPORT, regs + REG_VIEWPORT + v * VIEWPORT_WORDS, VIEWPORT_WORDS * sizeof(uint32_t));
+  memcpy(regs + REG_VIEWPORT_CLIP, regs + REG_VIEWPORT_CLIP + v * VIEWPORT_CLIP_WORDS, VIEWPORT_CLIP_WORDS * sizeof(uint32_t));
+  memcpy(regs + REG_SCISSOR, regs + REG_SCISSOR + v * SCISSOR_STRIDE, SCISSOR_WORDS * sizeof(uint32_t));
+}
+
+/* Draw state nothing here honours: each kind is logged once, on the first
+ * draw that uses it. */
+static void note_unhandled_state(const Raster3d *r, const uint32_t *regs, const Sm_Program *ps) {
+  static bool coverage, early_z, bounds;
+  if ((regs[REG_ALPHA_CONTROL] & 1u) && !coverage) {
+    coverage = true;
+    log_warn("[gpu] a draw uses alpha to coverage (pixel program %llx): not honoured", (unsigned long long)ps->address);
+  }
+  if ((regs[REG_MANDATED_EARLY_Z] & 1u) && !early_z && (ps->stores_memory || ps->header.kills_pixels)) {
+    early_z = true;
+    log_warn("[gpu] a draw tests depth before its pixel program %llx, which %s: not honoured", (unsigned long long)ps->address,
+             ps->stores_memory ? "stores to memory" : "discards");
+  }
+  if ((regs[REG_DEPTH_BOUNDS_TEST] & 1u) && r->gpu && !bounds) {
+    bounds = true;
+    log_warn("[gpu] a draw uses the depth bounds test (%g to %g): not honoured", (double)f32(regs[REG_DEPTH_BOUNDS_MIN]),
+             (double)f32(regs[REG_DEPTH_BOUNDS_MIN + 1u]));
+  }
 }
 
 /* One pass over a draw: its instance draw->instance, and as many after it
@@ -8788,20 +9603,36 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
     g_find_repeat_cb = v && (uint32_t)atoi(v) < SM_CBUF_SLOTS ? atoi(v) : -1;
   }
   if (g_find_repeat_cb >= 0) find_repeat_cb(bindings, mem);
+  surfaces_begin();
   if (r && r->ready && draw->count && (regs[REG_STREAM_OUTPUT] & 1u)) stream_out(r, regs, bindings, mem, draw);
   g_draw_layer = 0;
   if (r && r->ready && draw->count) {
     uint32_t vs_group = 0;
     const Sm_Program *vs = draw_vertex_program(r, regs, mem, &vs_group);
-    if (vs && vs->writes_layer) {
+    uint32_t layer = 0, viewport = 0;
+    const bool picks_viewport = vs && vs->writes_viewport_index && viewports_differ(regs);
+    if (picks_viewport) {
+      static bool logged;
+      if (!logged) log_info("[gpu] vertex program %llx picks its viewport: run here for each instance", (unsigned long long)vs->address);
+      logged = true;
+    }
+    if (vs && (vs->writes_layer || picks_viewport)) {
       wanted = 1;
-      const uint32_t layer = draw_layer(r, regs, bindings, mem, draw, vs, vs_group);
-      if (layer) {
-        static uint32_t layered[GPU_3D_REGISTER_WORDS];
-        if (!layer_targets(regs, layer, layered)) return 1;
-        regs = layered;
-        g_draw_layer = layer;
-      }
+      draw_layer(r, regs, bindings, mem, draw, vs, vs_group, &layer, picks_viewport ? &viewport : NULL);
+    }
+    /* A layer the registers name; 0 is also a SET_RT_LAYER never sent. */
+    const uint32_t fixed = regs[REG_RT_LAYER];
+    if (!(fixed & RT_LAYER_FROM_PROGRAM) && (fixed & RT_LAYER_COUNT_MASK)) layer = fixed & RT_LAYER_COUNT_MASK;
+    static uint32_t layered[GPU_3D_REGISTER_WORDS];
+    if (layer || targets_have_base(regs)) {
+      if (!layer_targets(regs, layer, layered)) return 1;
+      regs = layered;
+      g_draw_layer = layer;
+    }
+    if (viewport && viewport < VIEWPORTS) {
+      if (regs != layered) memcpy(layered, regs, sizeof(layered));
+      select_viewport(layered, viewport);
+      regs = layered;
     }
   }
   if (!r || !r->ready || !draw->count || frame_skips(r, frame_target(regs, 0))) return 1;
@@ -8862,6 +9693,8 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
   env_setup(ctx, 1, ctx->ps, bindings, ps_group);
   g_draw_programs[0] = ctx->vs->address;
   g_draw_programs[1] = ctx->ps->address;
+  const bool surfaces = ctx->vs->uses_surfaces || ctx->ps->uses_surfaces;
+  if (surfaces) draw_surfaces_begin(r, mem);
   static Raster_State rs;
   if (!setup_state(ctx, &rs)) {
     /* Each pixel program's first skipped draw (up to SKIP_LOG_PROGRAMS):
@@ -8893,12 +9726,14 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
     r->stats.skipped_draws++;
     return 1;
   }
+  note_unhandled_state(r, regs, ctx->ps);
   if (rs.stores_only) r->stats.stores_only_draws++;
   /* GPU mode: a stores-only draw stores into its buffers' mirrors on the
    * GPU (what it samples was drawn there); one they cannot take is shaded
    * on the CPU, its texture reads perhaps stale. */
-  rs.stores_cpu = r->gpu && rs.stores_only && !gpu_stores_fit(ctx);
-  if (r->gpu && !rs.stores_cpu && !gpu_draw_begin(ctx, &rs, draw->topology, draw->count)) {
+  /* Image stores go through guest memory: shaded on the CPU too. */
+  rs.stores_cpu = r->gpu && rs.stores_only && (ctx->ps->uses_surfaces || !gpu_stores_fit(ctx));
+  if (r->gpu && !rs.stores_cpu && !gpu_draw_begin(ctx, &rs, draw)) {
     if (!rs.stores_only) {
       r->stats.skipped_draws++;
       return 1;
@@ -8906,6 +9741,7 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
     rs.stores_cpu = true;
   }
   if (rs.stores_cpu) r->gpu_stats.cpu_store_draws++;
+  if (rs.stores_cpu && ctx->ps->loads_surfaces) draw_surfaces_read_back(ctx, ctx->ps);
   rs.span_ok = span_state_ok(&rs);
   rs.row_begin = INT64_MIN;
   rs.row_end = INT64_MAX;
@@ -9009,6 +9845,7 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
   assemble_end(&rs, &cache, &as);
   flush_triangles(&rs);
   if (r->gpu) made = gpu_draw_end(&rs, wanted);
+  if (surfaces) draw_surfaces_end(r, mem);
   r->stats.draws += made - 1u;
   if (r->trace_draws) {
     const Target *t0 = &rs.targets[0];
@@ -9114,7 +9951,7 @@ static const Sm_Program *compute_program_get(Raster3d *r, uint64_t address, cons
   slot->validated = r->submission;
   slot->last_used = r->tick;
   r->stats.unknown_ops += slot->program.unknown_ops;
-  if (slot->program.unknown_ops) warn_unknown_ops("compute program", &slot->program);
+  warn_program_gaps("compute program", &slot->program);
   return &slot->program;
 }
 
@@ -9157,46 +9994,161 @@ static bool compute_global_write(void *user, uint64_t va, const void *src, uint3
   return ok;
 }
 
-/* SUST from a compute program: the surface is a texture header in the
- * pool (handle = its index); the texel is converted to the surface's
- * format and written to guest memory, so textures over it re-validate
- * like any compute output. Runs serially (program_samples_textures). */
-static void compute_surface_store(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3],
-                                  const uint32_t data[4], uint32_t mask, uint32_t raw_bytes) {
-  (void)target;
-  const Draw_Context *ctx = ((const Tex_Resolver *)user)->ctx;
-  const uint64_t tic_pool = addr40(ctx->regs[REG_TEX_HEADER_POOL], ctx->regs[REG_TEX_HEADER_POOL + 1u]);
+/* ---- surfaces (SUST, SULD, SUATOM) --------------------------------------
+ *
+ * A surface is a texture header in the pool (handle = its index); a texel
+ * is converted to or from its format in guest memory, so textures over it
+ * re-validate like any compute output. Each access holds the workers'
+ * lock: pixel programs run on several threads, and SUATOM's read and write
+ * are one step. Compute programs with surfaces run serially anyway
+ * (compute_blocks_shared, program_keeps_groups_serial). */
+#define SURFACE_HEADERS 8u /* parsed headers kept, by handle */
+#define SURFACE_TEXEL_BYTES 16u
+typedef struct Surface_Header {
+  uint64_t pool;
+  uint32_t handle, epoch;
+  Tex_Header header;
+} Surface_Header;
+static Surface_Header g_surface_headers[SURFACE_HEADERS];
+static bool g_cpu_compute_loads; /* the dispatch running here loads from surfaces, in GPU mode */
+static uint32_t g_surface_epoch = 1; /* counts draws and dispatches: headers are read again in each */
+
+/* A draw or dispatch starts: none of its writes noted yet. */
+static void surfaces_begin(void) {
+  g_surface_epoch++;
+  g_compute_writes.count = 0;
+}
+
+/* The surface `handle` names, NULL when its header cannot be read. */
+static const Tex_Header *surface_header(const Draw_Context *ctx, uint32_t handle) {
+  const uint64_t pool = addr40(ctx->regs[REG_TEX_HEADER_POOL], ctx->regs[REG_TEX_HEADER_POOL + 1u]);
+  handle &= 0xfffffu;
+  Surface_Header *s = &g_surface_headers[handle % SURFACE_HEADERS];
+  if (s->epoch == g_surface_epoch && s->pool == pool && s->handle == handle) return &s->header;
   uint32_t words[8];
-  if (!tic_pool) return;
+  if (!pool || !ctx->mem->read(ctx->mem->user, pool + (uint64_t)handle * TEX_HEADER_BYTES, words, sizeof(words))) return NULL;
+  tex_header_parse(words, &s->header);
+  /* An image a dispatch loads from may hold what the GPU drew: read back
+   * now, before the dispatch's own stores, as the textures it samples. */
+  const uint64_t image_bytes = tex_read_bytes(&s->header);
+  if (g_cpu_compute_loads && image_bytes) compute_read_back(ctx->r, ctx->mem, s->header.address, image_bytes);
+  s->pool = pool;
+  s->handle = handle;
+  s->epoch = g_surface_epoch;
+  return &s->header;
+}
+
+/* Where the texel at `coords` lies (`bytes`: the format's texel size). */
+static bool surface_texel(const Tex_Header *h, uint32_t target, const uint32_t coords[3], uint64_t *va, uint32_t *bytes) {
+  uint64_t offset = 0;
+  uint32_t x = coords[0], within = 0, bw = 0, bh = 0;
+  if (target & SM_SURFACE_BYTE_X) {
+    if (!tex_format_info(h->format, bytes, &bw, &bh)) return false;
+    within = x % *bytes;
+    x /= *bytes;
+  }
+  if (!tex_texel_address(h, x, coords[1], coords[2], &offset, bytes)) return false;
+  *va = h->address + offset + within;
+  return true;
+}
+
+static void env_surface_store(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3],
+                              const uint32_t data[4], uint32_t mask, uint32_t raw_bytes) {
+  const Draw_Context *ctx = ((const Tex_Resolver *)user)->ctx;
   workers_lock(&ctx->r->workers);
-  if (ctx->mem->read(ctx->mem->user, tic_pool + (uint64_t)(handle & 0xfffffu) * TEX_HEADER_BYTES, words, sizeof(words))) {
-    Tex_Header h;
-    tex_header_parse(words, &h);
-    uint64_t offset = 0;
-    uint32_t bytes = 0;
-    uint8_t texel[16], keep[16];
-    if (tex_texel_address(&h, coords[0], coords[1], coords[2], &offset, &bytes)) {
-      const uint64_t va = h.address + offset;
-      bool ok = true;
-      if (raw_bytes) {
-        bytes = raw_bytes;
-        memcpy(texel, data, bytes);
-        memset(keep, 0xff, bytes);
-      } else {
-        ok = tex_encode_texel(h.format, h.data_type, data, mask, texel, keep);
-      }
-      if (ok && bytes <= sizeof(texel)) {
-        bool partial = false;
-        for (uint32_t i = 0; i < bytes; i++) partial = partial || keep[i] != 0xffu;
-        uint8_t old[16];
-        if (partial && ctx->mem->read(ctx->mem->user, va, old, bytes))
-          for (uint32_t i = 0; i < bytes; i++) texel[i] = (uint8_t)((texel[i] & keep[i]) | (old[i] & ~keep[i]));
-        (void)ctx->mem->write(ctx->mem->user, va, texel, bytes);
-        compute_note_write(va, va + bytes);
-      }
+  const Tex_Header *h = surface_header(ctx, handle);
+  uint64_t va = 0;
+  uint32_t bytes = 0;
+  if (h && surface_texel(h, target, coords, &va, &bytes)) {
+    uint8_t texel[SURFACE_TEXEL_BYTES], keep[SURFACE_TEXEL_BYTES];
+    bool ok = true;
+    if (raw_bytes) {
+      bytes = raw_bytes;
+      memcpy(texel, data, bytes);
+      memset(keep, 0xff, bytes);
+    } else {
+      ok = tex_encode_texel(h->format, h->data_type, data, mask, texel, keep);
+    }
+    if (ok && bytes <= sizeof(texel)) {
+      bool partial = false;
+      for (uint32_t i = 0; i < bytes; i++) partial = partial || keep[i] != 0xffu;
+      uint8_t old[SURFACE_TEXEL_BYTES];
+      if (partial && ctx->mem->read(ctx->mem->user, va, old, bytes))
+        for (uint32_t i = 0; i < bytes; i++) texel[i] = (uint8_t)((texel[i] & keep[i]) | (old[i] & ~keep[i]));
+      (void)ctx->mem->write(ctx->mem->user, va, texel, bytes);
+      compute_note_write(va, va + bytes);
     }
   }
   workers_unlock(&ctx->r->workers);
+}
+
+static void env_surface_load(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], uint32_t raw_bytes,
+                             uint32_t out[4]) {
+  const Draw_Context *ctx = ((const Tex_Resolver *)user)->ctx;
+  workers_lock(&ctx->r->workers);
+  const Tex_Header *h = surface_header(ctx, handle);
+  uint64_t va = 0;
+  uint32_t bytes = 0;
+  if (h && surface_texel(h, target, coords, &va, &bytes)) {
+    uint8_t texel[SURFACE_TEXEL_BYTES];
+    if (raw_bytes) bytes = raw_bytes;
+    if (bytes <= sizeof(texel) && ctx->mem->read(ctx->mem->user, va, texel, bytes)) {
+      if (raw_bytes) memcpy(out, texel, bytes);
+      else tex_load_texel(h, texel, out);
+    }
+  }
+  workers_unlock(&ctx->r->workers);
+}
+
+static uint64_t env_surface_atomic(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], uint32_t op,
+                                   uint32_t size, uint64_t src, uint64_t compare) {
+  const Draw_Context *ctx = ((const Tex_Resolver *)user)->ctx;
+  uint64_t old = 0, va = 0;
+  uint32_t bytes = 0;
+  workers_lock(&ctx->r->workers);
+  const Tex_Header *h = surface_header(ctx, handle);
+  if (h && surface_texel(h, target, coords, &va, &bytes)) {
+    if (size == SM_ATOM_SD32) size = h->data_type[0] == TEX_DATA_SINT ? SM_ATOM_S32 : SM_ATOM_U32;
+    if (size == SM_ATOM_SD64) size = h->data_type[0] == TEX_DATA_SINT ? SM_ATOM_S64 : SM_ATOM_U64;
+    bytes = size == SM_ATOM_U64 || size == SM_ATOM_S64 ? sizeof(uint64_t) : sizeof(uint32_t);
+    if (ctx->mem->read(ctx->mem->user, va, &old, bytes)) {
+      const uint64_t result = op != SM_ATOM_CAS ? sm_atomic(op, size, old, src) : old == compare ? src : old;
+      (void)ctx->mem->write(ctx->mem->user, va, &result, bytes);
+      compute_note_write(va, va + bytes);
+    }
+  }
+  workers_unlock(&ctx->r->workers);
+  return old;
+}
+
+/* Before a draw whose programs use surfaces: what is drawn so far reaches
+ * guest memory, where they read and write (in GPU mode it stays on the
+ * GPU: draw_surfaces_read_back). */
+static void draw_surfaces_begin(Raster3d *r, const Gpu_Memory *mem) {
+  if (r->gpu) return;
+  for (uint32_t i = 0; i < RASTER_SURFACES; i++) surface_write_back(r, &r->surfaces[i], mem);
+}
+
+/* GPU mode, a pass shaded on the CPU: the images its SULDs and SUATOMs name
+ * may hold what the GPU drew or cleared. They reach guest memory here, on
+ * the draw's thread, before any band runs. A handle from a register is not
+ * known yet: that image is read as guest memory has it. */
+static void draw_surfaces_read_back(const Draw_Context *ctx, const Sm_Program *program) {
+  for (uint32_t pc = 0; pc < program->word_count; pc++) {
+    const Sm_Insn *in = &program->insns[pc];
+    uint32_t handle;
+    if ((in->op != SM_OP_SULD && in->op != SM_OP_SUATOM) || !sm_surface_bound_handle(&ctx->env[1], in, &handle)) continue;
+    const Tex_Header *h = surface_header(ctx, handle);
+    const uint64_t bytes = h ? tex_read_bytes(h) : 0u;
+    if (bytes) read_back_now(ctx->r, ctx->mem, h->address, bytes);
+  }
+}
+
+/* After it: what is cached over the images it wrote is checked again. */
+static void draw_surfaces_end(Raster3d *r, const Gpu_Memory *mem) {
+  for (uint32_t i = 0; i < g_compute_writes.count; i++)
+    raster3d_sync_range(r, mem, g_compute_writes.lo[i], g_compute_writes.hi[i] - g_compute_writes.lo[i], true);
+  g_compute_writes.count = 0;
 }
 
 /* ---- compute blocks on the renderer's workers ---------------------- */
@@ -9217,7 +10169,6 @@ typedef struct Compute_Worker {
   bool used;
 } Compute_Worker;
 static Compute_Worker g_compute_workers[WORKERS_MAX];
-static atomic_flag g_compute_atomics = ATOMIC_FLAG_INIT;
 
 typedef struct Compute_Job {
   const Sm_Program *program;
@@ -9243,43 +10194,40 @@ static bool compute_write_unlocked(void *user, uint64_t va, const void *src, uin
 
 /* What keeps a compute program off the GPU among its instructions, or NULL. */
 static const char *program_cpu_only_reason(const Sm_Program *program) {
-  bool tex = false, sust = false, bindless = false;
+  bool tex = false, bindless = false;
   for (uint32_t i = 0; i < program->word_count; i++) {
     const uint32_t op = program->insns[i].op;
     if (op >= SM_OP_TEX && op <= SM_OP_TXD) tex = true;
-    if (op == SM_OP_TEX_B) bindless = true;
-    if (op == SM_OP_SUST) sust = true;
+    if (sm_is_bindless_texture_op((uint16_t)op)) bindless = true;
   }
-  if (sust) return "it stores to surfaces (SUST)";
-  if (bindless) return "it samples bindless textures (TEX.B)";
+  if (program->uses_surfaces) return "it uses surfaces (SUST, SULD, SUATOM)";
+  if (bindless) return "it samples bindless textures (TEX.B, ...)";
   (void)tex; /* plain sampling binds the textures (compute_on_gpu) */
   return NULL;
 }
 
-static bool program_samples_textures(const Sm_Program *program) {
+/* Whether a block's lane groups must run on one thread: textures and
+ * surfaces (their caches), atomics - ATOMS too, whose shared memory the
+ * groups update a word at a time without a lock. */
+static bool program_keeps_groups_serial(const Sm_Program *program) {
+  if (program->uses_surfaces) return true;
   for (uint32_t i = 0; i < program->word_count; i++) {
-    const uint32_t op = program->insns[i].op;
-    if ((op >= SM_OP_TEX && op <= SM_OP_TXD) || op == SM_OP_SUST || op == SM_OP_ATOM || op == SM_OP_RED) return true;
+    const uint16_t op = program->insns[i].op;
+    if (sm_is_texture_op(op) || sm_is_global_atomic(op) || sm_is_shared_atomic(op)) return true;
   }
-  return false;
-}
-
-static bool program_has_atomics(const Sm_Program *program) {
-  for (uint32_t i = 0; i < program->word_count; i++)
-    if (program->insns[i].op == SM_OP_ATOM || program->insns[i].op == SM_OP_RED) return true;
   return false;
 }
 
 /* Whether the workers may share a dispatch's blocks. Blocks with atomics
  * meet in an order that varies from run to run, as on hardware (a list
  * appended to comes out in another order); the software renderer, whose
- * output is the same for every worker count, runs those in order. */
+ * output is the same for every worker count, runs those in order. ATOMS
+ * stay within their block, which one worker runs. */
 static bool compute_blocks_shared(const Raster3d *r, const Sm_Program *program) {
-  for (uint32_t i = 0; i < program->word_count; i++) {
-    const uint32_t op = program->insns[i].op;
-    if ((op >= SM_OP_TEX && op <= SM_OP_TXD) || op == SM_OP_SUST) return false;
-  }
-  return r->gpu || !program_has_atomics(program);
+  if (program->uses_surfaces) return false;
+  for (uint32_t i = 0; i < program->word_count; i++)
+    if (sm_is_texture_op(program->insns[i].op)) return false;
+  return r->gpu || !program->global_atomics;
 }
 
 /* Runs block `b` of the dispatch on `groups`; false on a fault. */
@@ -9401,7 +10349,7 @@ static void compute_task(void *user, uint32_t index, uint32_t count) {
   w->env.shared = w->shared;
   w->env.global_read = compute_read_unlocked;
   w->env.global_write = compute_write_unlocked;
-  w->env.atomics = &g_compute_atomics;
+  w->env.atomics = &g_global_atomics;
   w->writes.count = 0;
   w->faulted = false;
   w->used = true;
@@ -9645,8 +10593,11 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   wgsl_clear_bindings(&desc, program);
   desc.texture_count = 0;
   desc.hw_sample_mask = 0;
+  desc.hw_cube_mask = 0;
+  desc.cube_array_mask = 0;
   desc.stencil_mask = 0;
   desc.planar_mask = 0;
+  desc.folded_mask = 0;
   uint32_t handles[WGSL_MAX_TEXTURES], texture_id[WGSL_MAX_TEXTURES], sampler_state[WGSL_MAX_TEXTURES];
   for (uint32_t i = 0; i < probe.count; i++) {
     uint32_t b = 0;
@@ -9661,6 +10612,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
     }
     desc.binding_of[probe.pc[i]] = (uint8_t)b;
   }
+  if (desc.hw_cube_mask) gpu_settle_cubes(r, &probe, program, NULL, NULL, &desc);
   if (desc.texture_count && !prof->textures_logged) {
     prof->textures_logged = true;
     const uint64_t tic_pool = addr40(regs[REG_TEX_HEADER_POOL], regs[REG_TEX_HEADER_POOL + 1u]);
@@ -9723,8 +10675,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   }
   for (uint32_t i = 0; i < textures; i++) {
     const bool hw = (desc.hw_sample_mask >> i) & 1u;
-    const uint32_t flags = (hw ? GPU_BIND_FILTERED : 0u) | ((desc.stencil_mask >> i) & 1u ? GPU_BIND_STENCIL : 0u);
-    const Gpu_Rec_Binding tb = {GPU_BIND_TEXTURE, WGSL_TEXTURE_BINDING_BASE + i, flags, texture_id[i]};
+    const Gpu_Rec_Binding tb = {GPU_BIND_TEXTURE, WGSL_TEXTURE_BINDING_BASE + i, gpu_texture_flags(&desc, i), texture_id[i]};
     memcpy(p, &tb, sizeof(tb));
     p += sizeof(tb);
     if (!hw) continue;
@@ -9817,7 +10768,8 @@ static bool compute_memoizable(const Sm_Program *p) {
   if (p->unknown_ops) return false;
   for (uint32_t pc = 0; pc < p->word_count; pc++) {
     const Sm_Insn *in = &p->insns[pc];
-    if (in->op == SM_OP_LDG || in->op == SM_OP_LD || in->op == SM_OP_ATOM || in->op == SM_OP_RED) return false;
+    if (in->op == SM_OP_LDG || in->op == SM_OP_LD || sm_is_global_atomic(in->op)) return false;
+    if (in->op == SM_OP_SULD || in->op == SM_OP_SUATOM) return false; /* the key does not hash the images it reads */
     if (in->op == SM_OP_S2R || in->op == SM_OP_CS2R) {
       const uint32_t id = (uint32_t)(in->raw >> 20) & 0xffu;
       if (id >= SR_CLOCK_FIRST && id <= SR_CLOCK_LAST) return false;
@@ -9983,10 +10935,9 @@ void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t 
   env_setup(&ctx, 0, program, &bindings, 0);
   Sm_Env *env = &ctx.env[0];
   env->global_write = compute_global_write;
-  env->surface_store = compute_surface_store;
   env->shared = shared;
   env->shared_bytes = launch->shared_bytes < sizeof(shared) ? launch->shared_bytes : (uint32_t)sizeof(shared);
-  g_compute_writes.count = 0;
+  surfaces_begin();
   /* Software surfaces the program may read: in guest memory first. */
   if (!r->gpu)
     for (uint32_t i = 0; i < RASTER_SURFACES; i++) surface_write_back(r, &r->surfaces[i], mem);
@@ -10032,6 +10983,7 @@ void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t 
   Compute_Job job = {program, launch, env, &r->workers, threads, group_count, blocks, 0};
   bool faulted = false;
   g_cpu_compute_hash = program->hash;
+  g_cpu_compute_loads = r->gpu && program->loads_surfaces;
   if (r->workers.count > 1u && blocks > 1u && group_count <= COMPUTE_WORKER_GROUPS && compute_blocks_shared(r, program)) {
     for (uint32_t i = 0; i < WORKERS_MAX; i++) g_compute_workers[i].used = false;
     workers_run(&r->workers, blocks < r->workers.count ? blocks : r->workers.count, compute_task, &job);
@@ -10041,12 +10993,13 @@ void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t 
       faulted = faulted || w->faulted;
       for (uint32_t k = 0; k < w->writes.count; k++) compute_note_write(w->writes.lo[k], w->writes.hi[k]);
     }
-  } else if (blocks == 1u && group_count > 1u && r->workers.count > 1u && !program_samples_textures(program)) {
+  } else if (blocks == 1u && group_count > 1u && r->workers.count > 1u && !program_keeps_groups_serial(program)) {
     faulted = !compute_block_split(&job, env, groups, states);
   } else {
     for (uint32_t b = 0; b < blocks && !faulted; b++) faulted = !compute_block(&job, env, b, groups, states);
   }
   g_cpu_compute_hash = 0;
+  g_cpu_compute_loads = false;
   if (r->gpu) compute_note_targets(r, &ctx.resolver, prof);
   if (profiling) {
     g_read_windows = NULL;

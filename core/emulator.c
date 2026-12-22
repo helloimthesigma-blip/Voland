@@ -2549,7 +2549,8 @@ static void savestate_revalidate_renderer(Raster3d *r, const Nvdrv_State *nvdrv)
   }
   /* Layers gathered from targets: those that are no target are filled from
    * guest memory again (raster3d.c gpu_gather). */
-  for (uint32_t i = 0; i < RASTER_GPU_GATHERS; i++) r->gpu_gathers[i].sources = 0;
+  for (uint32_t i = 0; i < RASTER_GPU_GATHERS; i++)
+    memset(r->gpu_gathers[i].sources, 0, sizeof(r->gpu_gathers[i].sources));
 }
 
 static bool savestate_was_live(const CPU_State *state) {

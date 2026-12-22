@@ -175,10 +175,25 @@ static uint8_t g_texels[TEX_W * TEX_H * 4u] = {
     255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 64, 255, 255, 255, 0,
 };
 static Tex_Image g_image;
+/* The level vectors' texture: 4x4 texels, each its own colour, and level 1's 2x2 box. */
+#define LEVEL_TEX 4u
+#define LEVEL1_TEX (LEVEL_TEX / 2u)
+static uint8_t g_texels4[LEVEL_TEX * LEVEL_TEX * 4u];
 /* The 3D vector's texture: 2x2 texels in TEX_DEPTH slices, each slice its own colours. */
 #define TEX_DEPTH 4u
 static uint8_t g_texels3d[TEX_W * TEX_H * 4u * TEX_DEPTH];
 static bool g_vector_3d;
+/* The cube vectors' texture: CUBE_COUNT cube maps of six 2x2 faces. */
+#define CUBE_FACES 6u
+#define CUBE_COUNT 2u
+static uint8_t g_texels_cube[TEX_W * TEX_H * 4u * CUBE_FACES * CUBE_COUNT];
+static uint32_t g_vector_cubes; /* how many the vector binds (0: no cube map) */
+/* At a corner three texels meet, and WebGPU leaves what a device makes of
+ * the fourth open. The reference takes their mean, as weighing the three
+ * alone does right at the corner; one of them twice is up to 0.075 off
+ * (at cube_corner_hw, one face alone 0.15). */
+#define CUBE_CORNER_TOLERANCE 0.08f
+static float g_tolerance; /* the next vectors', where not the tool's own (0) */
 static Tex_Sampler g_sampler;
 static uint32_t g_varying[2][4];
 static float g_inv_w = 0.5f;
@@ -189,7 +204,20 @@ static void fake_texture(void *user, const Sm_Tex_Request *req, uint32_t out[4])
     tex_fetch(&g_image, req->icoords, req->offset, req->ilod, (int32_t)req->layer, out);
     return;
   }
-  tex_sample(&g_image, &g_sampler, req->coords, req->layer, req->dref, req->shadow, NULL, out);
+  if (req->kind == SM_TEX_QUERY_DIMS) {
+    tex_query_dims(&g_image, (uint32_t)req->ilod, out);
+    return;
+  }
+  const int32_t *offset = req->has_offset ? req->offset : NULL;
+  if (req->kind == SM_TEX_GATHER) {
+    if (req->has_texel_offsets)
+      tex_gather_offsets(&g_image, &g_sampler, req->coords, req->layer, req->gather_component, req->dref, req->shadow,
+                         req->texel_offset, out);
+    else
+      tex_gather(&g_image, &g_sampler, req->coords, req->layer, req->gather_component, req->dref, req->shadow, offset, out);
+    return;
+  }
+  tex_sample(&g_image, &g_sampler, req->coords, req->layer, req->dref, req->shadow, offset, out);
 }
 
 static void setup_image(void) {
@@ -245,11 +273,14 @@ static char g_text[1u << 20];
 static uint32_t g_vectors;
 
 static uint32_t g_hw_sample_mask; /* the next vector's hardware-sampled textures */
+static uint32_t g_hw_cube_mask, g_cube_array_mask; /* ... of them the cube maps */
 /* The next vector samples a 2-level texture (level 1 = the 2x2 box of
  * level 0) with the sampler's level clamps at [0, 1]: the expected output
  * is level 1's texel, not the interpreter's (level 0 only - the WebGPU
  * renderer's mip chains are a deliberate improvement, DESIGN.md §13). */
 static bool g_mip_vector;
+static uint32_t g_mip_texel;          /* ... which of level 1's */
+static const uint32_t *g_level_want; /* ... or these registers (a query's answer) */
 
 /* wgsl_default_desc_from (per-program defaults, as draws use them) gives
  * wgsl_default_desc's descriptor, over a binding table another program
@@ -274,7 +305,9 @@ static void finish(const Builder *b, const char *name, bool float_compare) {
   check_desc_from(&desc);
   desc.target_int_mask = 1u; /* raw register bits out (rgba32uint) */
   desc.hw_sample_mask = g_hw_sample_mask;
-  g_hw_sample_mask = 0;
+  desc.hw_cube_mask = g_hw_cube_mask;
+  desc.cube_array_mask = g_cube_array_mask;
+  g_hw_sample_mask = g_hw_cube_mask = g_cube_array_mask = 0;
   desc.planar_mask = g_vector_3d ? 0u : ~0u; /* as a draw's: only a 3D texture's samples blend slices */
   /* Jump tables from the constant buffer, as program_desc reads them for a draw. */
   Wgsl_Brx_Tables tables;
@@ -310,27 +343,44 @@ static void finish(const Builder *b, const char *name, bool float_compare) {
   fprintf(f, "],\"varyings\":[");
   for (uint32_t v = 0; v < desc.varying_count; v++)
     fprintf(f, "%s[%u,%u,%u,%u]", v ? "," : "", g_varying[v][0], g_varying[v][1], g_varying[v][2], g_varying[v][3]);
-  fprintf(f, "],\"texture\":{\"width\":%u,\"height\":%u,\"layers\":%u,\"is3d\":%s,\"rgba8\":[", TEX_W, TEX_H,
-          g_vector_3d ? TEX_DEPTH : 1u, g_vector_3d ? "true" : "false");
-  const uint8_t *texels = g_vector_3d ? g_texels3d : g_texels;
-  const uint32_t texel_bytes = g_vector_3d ? (uint32_t)sizeof(g_texels3d) : (uint32_t)sizeof(g_texels);
+  const uint32_t width = g_image.width, height = g_image.height;
+  const uint32_t layers = g_vector_3d ? TEX_DEPTH : g_vector_cubes ? CUBE_FACES * g_vector_cubes : 1u;
+  fprintf(f, "],\"texture\":{\"width\":%u,\"height\":%u,\"layers\":%u,\"is3d\":%s,\"rgba8\":[", width, height, layers,
+          g_vector_3d ? "true" : "false");
+  const uint8_t *texels = g_image.texels;
+  const uint32_t texel_bytes = width * height * 4u * layers;
   for (uint32_t i = 0; i < texel_bytes; i++) fprintf(f, "%s%u", i ? "," : "", texels[i]);
   fprintf(f, "],\"wrap\":%u,\"linear\":%s,\"textures\":%u", 0x222u, "true", desc.texture_count);
+  if (g_vector_cubes) fprintf(f, ",\"flags\":%u", WGSL_TEXP_CUBE);
   if (g_mip_vector) {
-    uint32_t mip1[4];
-    for (uint32_t c = 0; c < 4; c++) {
-      uint32_t sum = 0;
-      for (uint32_t i = 0; i < TEX_W * TEX_H; i++) sum += g_texels[4u * i + c];
-      mip1[c] = (sum + 2u) / 4u;
-      out[c] = (uint32_t)f_bits((float)mip1[c] / 255.0f);
+    fprintf(f, ",\"levels\":2,\"mip1\":[");
+    const uint32_t per_layer = width / 2u * (height / 2u);
+    for (uint32_t i = 0; i < per_layer * layers; i++) { /* each layer's box after the other */
+      const uint32_t k = i % per_layer;
+      const uint8_t *from = texels + 4u * (i / per_layer * width * height + k / (width / 2u) * 2u * width + k % (width / 2u) * 2u);
+      for (uint32_t c = 0; c < 4; c++) {
+        const uint32_t mip1 = (from[c] + from[4u + c] + from[4u * width + c] + from[4u * width + 4u + c] + 2u) / 4u;
+        if (i == g_mip_texel) out[c] = (uint32_t)f_bits((float)mip1 / 255.0f);
+        fprintf(f, "%s%u", i + c ? "," : "", mip1);
+      }
     }
-    fprintf(f, ",\"levels\":2,\"mip1\":[%u,%u,%u,%u],\"lod\":[0,0,1]", mip1[0], mip1[1], mip1[2], mip1[3]);
-    g_mip_vector = false;
+    fprintf(f, "],\"lod\":[0,0,1]");
+    if (g_level_want) memcpy(out, g_level_want, sizeof(out));
   }
   fprintf(f, "},");
+  if (g_tolerance > 0.0f) fprintf(f, "\"tolerance\":%g,", (double)g_tolerance);
   if (alive) fprintf(f, "\"expected\":[%u,%u,%u,%u]}\n", out[0], out[1], out[2], out[3]);
   else fprintf(f, "\"expected\":\"killed\"}\n");
   fclose(f);
+}
+
+/* finish() for a vector of the mip chain (g_mip_vector). */
+static void finish_level(const Builder *b, const char *name, bool float_compare) {
+  g_mip_vector = true;
+  finish(b, name, float_compare);
+  g_mip_vector = false;
+  g_mip_texel = 0;
+  g_level_want = NULL;
 }
 
 static void put_varying(uint32_t v, float x, float y, float z, float w) {
@@ -363,6 +413,88 @@ static void vector_texture_3d(void) {
   g_image.texels = g_texels;
 }
 
+/* A cube vector as the draws make one: with seams its texture is the
+ * device's cube map (`array`: of an array of them), without them the
+ * shader's taps clamp at the face's edge - in the reference as well.
+ * `red`: what the interpreter must return (NO_COLOUR: integers, for the
+ * vector alone to compare; ANY_COLOUR: another level's). */
+#define ANY_COLOUR (-1.0f)
+#define NO_COLOUR (-2.0f)
+static void finish_cube(const Builder *b, const char *name, bool array, float red) {
+  const bool hw = g_sampler.cube_interface >= TEX_CUBE_SPAN_SEAM;
+  if (hw) {
+    g_hw_sample_mask = g_hw_cube_mask = 1u;
+    g_cube_array_mask = array ? 1u : 0u;
+  }
+  finish(b, name, red != NO_COLOUR);
+  CHECK((strstr(g_text, "fn cubev(") != NULL) == (strstr(g_text, "textureSampleLevel(") != NULL));
+  CHECK((strstr(g_text, "textureSampleLevel(") == NULL || hw) && (strstr(g_text, ": texture_2d_array<f32>;") == NULL) == hw);
+  CHECK(!hw || strstr(g_text, array ? "var T0: texture_cube_array<f32>;" : "var T0: texture_cube<f32>;") != NULL);
+  if (red < 0.0f) return;
+  uint32_t out[4];
+  CHECK(reference(out));
+  float got;
+  memcpy(&got, &out[0], sizeof(got));
+  CHECK(fabsf(got * 255.0f - red) < 0.01f);
+}
+
+/* TEXS of a cube map (target 12) along (x, y, z). */
+static void vector_cube(const char *name, float x, float y, float z, float red) {
+  Builder b;
+  begin(&b);
+  put_varying(0, x, y, z, 0.0f);
+  emit(&b, IPA(4, SM_ATTR_GENERIC, 0, (uint32_t)RZ));
+  emit(&b, IPA(5, SM_ATTR_GENERIC + 4u, 0, (uint32_t)RZ));
+  emit(&b, IPA(6, SM_ATTR_GENERIC + 8u, 0, (uint32_t)RZ));
+  emit(&b, TEXS(0, 2, 4, 6, 12, 4, 0)); /* cube: x, y in r4, r5; z in r6 */
+  emit(&b, EXIT());
+  finish_cube(&b, name, false, red);
+  /* At the automatic level, from the direction's derivatives; the shader's
+   * own taps stay at level 0 (coordinates on a face jump at its edges). */
+  const bool hw = g_sampler.cube_interface >= TEX_CUBE_SPAN_SEAM;
+  CHECK((strstr(g_text, "vec2<i32>(0), t0_lod(tc, tl)); ") != NULL) == hw && (strstr(g_text, "vec2<i32>(0), 0.0); ") != NULL) != hw);
+}
+/* The image as `cubes` cube maps (0: the plain one again), filtered across
+ * their seams or not. */
+static void cube_image(uint32_t cubes, bool seams) {
+  static const uint8_t face_red[CUBE_FACES * CUBE_COUNT] = {30, 210, 60, 150, 120, 180, 90, 240, 10, 200, 40, 70};
+  for (uint32_t i = 0; i < sizeof(g_texels_cube); i++)
+    g_texels_cube[i] = i % 4u ? (uint8_t)(i * 37u + 11u) : face_red[i / sizeof(g_texels)];
+  g_image.header.type = cubes > 1u ? TEX_TYPE_CUBE_ARRAY : cubes ? TEX_TYPE_CUBE : TEX_TYPE_2D;
+  g_image.layers = cubes ? CUBE_FACES * cubes : 1u;
+  g_image.texels = cubes ? g_texels_cube : g_texels;
+  g_image.header.levels = 1u;
+  g_sampler.cube_interface = !cubes ? TEX_CUBE_USE_WRAP : seams ? TEX_CUBE_CROSS_SEAM : TEX_CUBE_OVERRIDE_WRAP;
+  g_vector_cubes = cubes;
+}
+static void vector_cubes(void) {
+  cube_image(1u, true);
+  /* At an edge and at a corner: the texels past them are the neighbouring faces'. */
+  vector_cube("cube_edge_hw", 1.0f, 0.0f, 1.0f, 75.0f);      /* +x and +z */
+  vector_cube("cube_edge_y_hw", 0.0f, -1.0f, -1.0f, 165.0f); /* -y and -z */
+  g_tolerance = CUBE_CORNER_TOLERANCE;
+  vector_cube("cube_corner_hw", 1.0f, 1.0f, 1.0f, 70.0f);         /* +x, +y and +z */
+  vector_cube("cube_corner_far_hw", -1.0f, -1.0f, -1.0f, 180.0f); /* -x, -y and -z */
+  g_tolerance = 0.0f;
+  /* Inside each face, nearest to one of its texels: its layer and its axes. */
+  static const struct { const char *name; float dir[3], red; } inside[CUBE_FACES] = {
+      {"cube_face_px", {1.0f, 0.3f, 0.4f}, 30.0f},  {"cube_face_nx", {-1.0f, 0.3f, 0.4f}, 210.0f},
+      {"cube_face_py", {0.3f, 1.0f, 0.4f}, 60.0f},  {"cube_face_ny", {0.3f, -1.0f, 0.4f}, 150.0f},
+      {"cube_face_pz", {0.3f, 0.4f, 1.0f}, 120.0f}, {"cube_face_nz", {0.3f, 0.4f, -1.0f}, 180.0f}};
+  for (uint32_t hw = 0; hw < 2u; hw++) {
+    cube_image(1u, hw != 0u);
+    for (uint32_t f = 0; f < CUBE_FACES; f++) {
+      char name[32];
+      snprintf(name, sizeof(name), "%s%s", inside[f].name, hw ? "_hw" : "");
+      vector_cube(name, inside[f].dir[0], inside[f].dir[1], inside[f].dir[2], inside[f].red);
+    }
+  }
+  vector_cube("cube_zero_hw", 0.0f, 0.0f, 0.0f, 30.0f); /* no direction: the middle of +x */
+  cube_image(1u, false);
+  vector_cube("cube_edge", 1.0f, 0.0f, 1.0f, 30.0f); /* no seams: +x alone */
+  cube_image(0, false);
+}
+
 /* A packed texel offset (AOFFI): signed nibbles, x lowest. */
 static uint32_t aoffi(int32_t x, int32_t y, int32_t z) {
   return ((uint32_t)x & 15u) | ((uint32_t)y & 15u) << 4 | ((uint32_t)z & 15u) << 8;
@@ -371,15 +503,19 @@ static uint32_t aoffi(int32_t x, int32_t y, int32_t z) {
 /* Texel fetches (TLD, TLDS): the offset operand, a 3D texture's slice, an
  * explicit level. `want` is the texel (x + y * 2 + slice * 4) that must
  * come back, so a renderer that ignores an operand fails here on its own. */
+static void operand_program(Builder *b, uint64_t op, const uint32_t *args, uint32_t count) {
+  begin(b);
+  put_varying(0, 0.0f, 0.0f, 0.0f, 0.0f);
+  emit(b, IPA(3, SM_ATTR_GENERIC, 0, (uint32_t)RZ)); /* a varying, as every vector has */
+  for (uint32_t i = 0; i < count; i++) emit(b, MOV32I(4u + i, args[i]));
+  emit(b, op);
+  emit(b, EXIT());
+}
 static void vector_fetch(const char *name, uint64_t op, const uint32_t args[6], const uint8_t *want) {
   Builder b;
-  begin(&b);
-  put_varying(0, 0.0f, 0.0f, 0.0f, 0.0f);
-  emit(&b, IPA(3, SM_ATTR_GENERIC, 0, (uint32_t)RZ)); /* a varying, as every vector has */
-  for (uint32_t i = 0; i < 6u; i++) emit(&b, MOV32I(4u + i, args[i]));
-  emit(&b, op);
-  emit(&b, EXIT());
-  finish(&b, name, true);
+  operand_program(&b, op, args, 6u);
+  if (want) finish(&b, name, true);
+  else finish_level(&b, name, true);
   uint32_t out[4];
   CHECK(reference(out));
   for (uint32_t c = 0; c < 4u && want; c++) CHECK(out[c] == (uint32_t)f_bits((float)want[c] / 255.0f));
@@ -398,7 +534,7 @@ static void vector_fetches(void) {
   vector_fetch("fetch_tlds_level_offset", TLDS(0, 2, 4, 6, 12, 4, 0), level1, &g_texels[0]);
   const uint32_t level1_past[6] = {0, 0, 1, aoffi(1, 0, 0), 0, 0}; /* x = 1 of a level one texel wide */
   vector_fetch("fetch_tlds_level_past", TLDS(0, 2, 4, 6, 12, 4, 0), level1_past, zero);
-  g_mip_vector = true; /* and of one with two: its own texel */
+  /* and of one with two: its own texel */
   vector_fetch("fetch_tld_level", TLD(0, 4, 6, 2, false, true, 0), level1, NULL);
 
   g_image.header.type = TEX_TYPE_3D;
@@ -776,6 +912,195 @@ static void vector_select_texture(void) {
   finish(&b, "texture", true);
 }
 
+/* ALU forms: R4.. preset, up to four results in R0..R3. `want` is worked
+ * out by hand from the instructions' definitions (as
+ * maxwell_shader_test's test_alu_cases) and checked on the interpreter
+ * here, on the translation by wgsl-vectors.mjs. */
+#define CC_BIT (1ull << 47)
+#define PT48 (PT << 48)
+#define F32_1 0x3f800000u
+#define CC_EQ 2u
+#define CC_GT 4u
+#define CC_NEU 13u
+#define CC_SFT 21u
+#define CC_HS 22u
+#define CC_OFT 23u
+#define ALU_INSNS 9u
+static uint64_t CSET(uint32_t d, uint32_t cond) { return op_top(0x5098) | GUARD | (PT << 39) | ((uint64_t)cond << 8) | rd(d); }
+static uint64_t CSETP(uint32_t pd, uint32_t cond) {
+  return op_top(0x50a0) | GUARD | (PT << 39) | ((uint64_t)cond << 8) | ((uint64_t)pd << 3) | PT;
+}
+/* Rd = Pp ? ~0 : 0. */
+static uint64_t P_TO_R(uint32_t d, uint32_t p) { return PSET(d, p, (uint32_t)PT, (uint32_t)PT, 0, 0, false); }
+static uint64_t I2I_CC(uint32_t d, uint32_t b) { return I2I_R(d, b, 2, false, 2, false, 0, false, false, false) | CC_BIT; }
+
+typedef struct Alu_Vector {
+  const char *name;
+  uint32_t in[4];              /* R4..R7 */
+  uint64_t code[ALU_INSNS];    /* up to the first 0 */
+  uint32_t want[4];
+} Alu_Vector;
+
+static void vector_alu(void) {
+#define ABD(d, a, b) (GUARD | rb(b) | ra(a) | rd(d))
+#define IADD_SUB(d, a, b) (op_top(0x5c10) | (1ull << 48) | ABD(d, a, b))
+#define IADD_X (1ull << 43)
+#define IADD_SAT (1ull << 50)
+#define IADD32I_SUBR(d, a, imm) (IADD32I(d, a, imm) | (1ull << 56)) /* imm - Ra */
+#define XM_SIGNED ((1ull << XMAD_SIGNED_A_BIT) | (1ull << XMAD_SIGNED_B_BIT))
+#define XM_CSFU ((uint64_t)XMAD_CSFU << 50)
+#define LOP3_AND(d, a, b, c) (op_top(0x5be0) | rc(c) | (0x80ull << 28) | ABD(d, a, b)) /* a & b & c */
+#define LEA_S4(d, a, b) (op_top(0x5bd0) | PT48 | (4ull << 39) | ABD(d, a, b))
+#define TO_P1(w) (((w) & ~PT48) | (1ull << 48))
+#define LEA_NEG (1ull << 45)
+#define LEA_X (1ull << 46)
+#define LEA_HI_S4(d, a, b, c) (op_top(0x5bd8) | PT48 | (4ull << 28) | rc(c) | ABD(d, a, b))
+#define LEA_HI_NEG (1ull << 37)
+#define LEA_HI_X (1ull << 38)
+#define VMAD(d, a, b, c, pa, pb) (op_top(0x5f04) | rc(c) | ((uint64_t)(pa) << 36) | ((uint64_t)(pb) << 28) | ABD(d, a, b))
+#define V_SIGNED (3ull << 48)
+  const uint32_t rz = (uint32_t)RZ;
+  const Alu_Vector vectors[] = {
+      /* a + b, a - b, b - a, b, in every quad lane */
+      {"fswzadd", {(uint32_t)f_bits(5.0f), (uint32_t)f_bits(3.0f)},
+       {op_top(0x50f8) | ABD(0, 4, 5), op_top(0x50f8) | (0x55ull << 28) | ABD(1, 4, 5),
+        op_top(0x50f8) | (0xaaull << 28) | ABD(2, 4, 5), op_top(0x50f8) | (0xffull << 28) | ABD(3, 4, 5)},
+       {(uint32_t)f_bits(8.0f), (uint32_t)f_bits(2.0f), (uint32_t)f_bits(-2.0f), (uint32_t)f_bits(3.0f)}},
+      /* NVN's boolean test (the real CSETP word), then GT after 5 - 3 and 3 - 5 */
+      {"csetp_neu", {0, 7, 5, 3},
+       {I2I_CC(rz, 4), 0x50a0038000070d17ull, P_TO_R(0, 2), I2I_CC(rz, 5), 0x50a0038000070d17ull, P_TO_R(1, 2),
+        IADD_SUB(rz, 6, 7) | CC_BIT, CSETP(1, CC_GT), P_TO_R(2, 1)},
+       {0, 0xffffffffu, 0xffffffffu, 0}},
+      {"cset", {3, 5}, {IADD_SUB(rz, 4, 5) | CC_BIT, CSET(0, CC_GT), CSET(1, CC_SFT) | (1ull << 44), CSET(2, CC_HS), CSET(3, CC_NEU)},
+       {0, F32_1, 0, 0xffffffffu}},
+      {"pset_cc", {0}, {PSET(0, 7, 7, 7, 0, 0, false) | (1ull << 15) | CC_BIT, CSET(1, CC_EQ), PSET(2, 7, 7, 7, 0, 0, true) | CC_BIT, CSET(3, CC_EQ)},
+       {0, 0xffffffffu, F32_1, 0}},
+      /* 64-bit subtractions: 0x5_00000000 - 1, then 0 - 0 (which does not borrow) */
+      {"iadd_sub64", {0, 5, 1, 0},
+       {IADD_SUB(0, 4, 6) | CC_BIT, IADD_SUB(1, 5, 7) | IADD_X, IADD_SUB(2, 4, 7) | CC_BIT, IADD_SUB(3, 5, 7) | IADD_X},
+       {0xffffffffu, 4, 0, 5}},
+      {"iadd_po_sat", {0x7fffffffu, 0, 0x80000000u, 4},
+       {IADD_R(0, 7, 7) | (3ull << 48), IADD_SUB(1, 5, 6) | IADD_SAT, IADD_SUB(rz, 5, 5) | CC_BIT, IADD_R(2, 4, 5) | IADD_X | IADD_SAT,
+        IADD32I(3, 7, 10) | (3ull << 55)},
+       {9, 0x7fffffffu, 0x7fffffffu, 15}},
+      {"iadd32i_x", {3, 0}, {IADD32I_SUBR(0, 5, 10) | (1ull << 52), IADD32I_SUBR(1, 4, 10) | (1ull << 53), IADD_R(rz, 5, 5) | CC_BIT,
+                             IADD32I_SUBR(2, 4, 10) | (1ull << 53), IADD32I_SUBR(3, 4, 10)},
+       {10, 7, 6, 7}},
+      /* 0 + 0 - 0 carries; the high half then does not borrow; R3 = 33-bit (a + b) >> 16 */
+      {"iadd3_x", {0, 7, 2, 0xffffffffu},
+       {IADD3_R(0, 4, 4, 4, 1, 0, 0, 0, 0) | CC_BIT, IADD3_R(1, 5, 6, 4, 2, 0, 0, 0, 0) | (1ull << IADD3_X_BIT),
+        IADD_R(rz, 4, 4) | CC_BIT, IADD3_R(2, 5, 6, 4, 2, 0, 0, 0, 0) | (1ull << IADD3_X_BIT),
+        IADD3_R(3, 7, 7, 4, 0, IADD3_MODE_RIGHT_SHIFT, 0, 0, 0)},
+       {0, 5, 4, 0x1ffffu}},
+      {"xmad_signed", {0xffffu, 3, 0xfffeu, 10},
+       {XMAD_R(0, 4, 5, 7) | XM_SIGNED, XMAD_R(1, 4, 6, rz) | (1ull << XMAD_SIGNED_A_BIT), XMAD_R(2, 4, 4, 7) | XM_SIGNED | XM_CSFU,
+        XMAD_R(3, 4, rz, 7) | XM_SIGNED | XM_CSFU},
+       {7, 0xffff0002u, 0xfffe000bu, 10}},
+      /* 0xffff * 0xffff + 0x1ffff = 1_00000000: 0, carry; .X adds it to 2 * 3 */
+      {"xmad_cc_x", {0xffffu, 0x1ffffu, 2, 3},
+       {XMAD_R(0, 4, 4, 5) | CC_BIT, CSET(1, CC_EQ), XMAD_R(2, 6, 7, rz) | (1ull << XMAD_X_BIT), CSET(3, CC_OFT)},
+       {0, 0xffffffffu, 7, 0}},
+      {"lop_test", {3, 1, 2}, {TO_P1(LOP_R(rz, 5, 6, 0)) | (2ull << LOP_TEST_BIT), P_TO_R(0, 1),
+                               TO_P1(LOP_R(1, 4, 5, 0)), P_TO_R(2, 1),
+                               TO_P1(LOP_R(rz, 5, 6, 0)) | (1ull << LOP_TEST_BIT), P_TO_R(3, 1)},
+       {0xffffffffu, 1, 0, 0xffffffffu}},
+      /* a | (0xff & c), a & -16 & c; then a & b & c tested into P1 */
+      {"lop3_imm_pred", {0x100u, 0x1234u, 0xffffffffu, 0x40u},
+       {op_top(0x3cf8) | GUARD | rc(5) | (0xffull << 20) | ra(4) | rd(0), op_top(0x3d80) | GUARD | rc(6) | (0x7fff0ull << 20) | ra(5) | rd(1),
+        LOP3_AND(rz, 4, 5, 6) | (1ull << 48) | (2ull << LOP3_TEST_BIT), P_TO_R(2, 1), LOP3_AND(rz, 4, 5, 6) | PT48 | CC_BIT, CSET(3, CC_EQ)},
+       {0x134u, 0x1230u, 0xffffffffu, 0xffffffffu}},
+      /* (R7:0) >> 4: the high word unsigned (type 2), signed (3) and the low word by 36 */
+      {"shf_types", {4, 36, 0, 0x80000000u},
+       {op_top(0x5cf8) | rc(7) | (1ull << 48) | (2ull << 37) | ABD(0, 6, 4), op_top(0x5cf8) | rc(7) | (1ull << 48) | (3ull << 37) | ABD(1, 6, 4),
+        op_top(0x5cf8) | rc(7) | (2ull << 37) | ABD(2, 6, 5), op_top(0x5cf8) | rc(7) | (3ull << 37) | ABD(3, 6, 5)},
+       {0x08000000u, 0xf8000000u, 0x08000000u, 0xf8000000u}},
+      /* f16 2.0 : 1.0 */
+      {"f2i_h1_shr_brev", {0x40003c00u, 1, 4},
+       {(F2I_R(0, 4) & ~(3ull << 10)) | (1ull << 10), (F2I_R(1, 4) & ~(3ull << 10)) | (1ull << 10) | (1ull << F2I_H1_BIT),
+        op_top(0x5c28) | (1ull << SHR_BREV_BIT) | ABD(2, 5, 6), op_top(0x5c29) | (1ull << SHR_BREV_BIT) | ABD(3, 5, 6)},
+       {1, 2, 0x08000000u, 0xf8000000u}},
+      /* -(0 << 4) + 0 carries; .X adds it: (1 << 4) + 0x20 + 1; ~(1 << 4) + 0x20 without a carry */
+      {"lea_cc_x", {0, 1, 0x20u}, {TO_P1(LEA_S4(0, 4, 4)) | LEA_NEG | CC_BIT, P_TO_R(1, 1), LEA_S4(2, 5, 6) | LEA_X,
+                                   IADD_R(rz, 4, 4) | CC_BIT, LEA_S4(3, 5, 6) | LEA_NEG | LEA_X},
+       {0, 0xffffffffu, 0x31u, 0xfu}},
+      /* The high word of (1:80000000) << 4 = 0x18, + 0x100 */
+      {"lea_hi", {0x80000000u, 0x100u, 1, 0},
+       {IADD_SUB(rz, 7, 7) | CC_BIT, LEA_HI_S4(0, 4, 5, 6), LEA_HI_S4(1, 4, 5, 6) | LEA_HI_X,
+        LEA_HI_S4(2, 4, 5, 6) | LEA_HI_NEG, (LEA_HI_S4(3, 4, 5, 6) & ~(0x1full << 28))},
+       {0x118u, 0x119u, 0xe8u, 0x101u}},
+      /* (3 << 2) - 0 carries out, (0 << 2) - 7 does not, -(0 << 2) + 3 does */
+      {"iscadd_cc_neg", {3, 0, 7},
+       {op_top(0x5c18) | (2ull << 39) | (1ull << 48) | CC_BIT | ABD(rz, 4, 5), IADD_R(0, 5, 5) | IADD_X,
+        op_top(0x5c18) | (2ull << 39) | (1ull << 48) | CC_BIT | ABD(1, 5, 6), IADD_R(2, 5, 5) | IADD_X,
+        op_top(0x5c18) | (2ull << 39) | (1ull << 49) | CC_BIT | ABD(rz, 5, 4), IADD_R(3, 5, 5) | IADD_X},
+       {1, 0xfffffff9u, 0, 1}},
+      {"al2p_iscadd32i", {0x10u, 3, 0x80000000u},
+       {op_top(0xefa0) | GUARD | (PT << 44) | (0x80ull << AL2P_ADDRESS_BIT) | ra(4) | rd(0),
+        op_top(0x1400) | GUARD | (4ull << ISCADD32I_SHIFT_BIT) | (0x100000ull << 20) | ra(5) | rd(1),
+        op_top(0x1400) | GUARD | (1ull << ISCADD32I_CC_BIT) | (0x80000000ull << 20) | ra(6) | rd(2), CSET(3, CC_OFT)},
+       {0x90u, 0x100030u, 0, 0xffffffffu}},
+      /* max(max(a.B2, b.B3), 0) */
+      {"vmnmx_bytes", {0x00450000u, 0x12ffffffu, 0x00770000u},
+       {op_top(0x3b34) | rc(RZ) | (2ull << 36) | (3ull << 28) | ABD(0, 4, 5), op_top(0x3b34) | rc(RZ) | (2ull << 36) | (2ull << 28) | ABD(1, 5, 6),
+        op_top(0x3b34) | rc(RZ) | (5ull << 36) | (4ull << 28) | ABD(2, 4, 4), op_top(0x3b34) | rc(RZ) | (6ull << 36) | (6ull << 28) | ABD(3, 4, 6)},
+       {0x45u, 0xffu, 0x45u, 0x00770000u}},
+      /* -2 * 3 + 10; 128 * 64 + 128 >> 7; -32768 * 1 >> 15 */
+      {"vmad", {0xfffe0080u, 0x00030040u, 10, 0x00018000u},
+       {VMAD(0, 4, 5, 6, 5, 5) | V_SIGNED, VMAD(1, 4, 5, 4, 4, 4) | (1ull << 51), VMAD(2, 7, 7, rz, 4, 5) | V_SIGNED | (2ull << 51),
+        VMAD(3, 4, 5, 6, 0, 0)},
+       {4, 0x01fffc41u, 0xffffffffu, 0x200au}},
+      /* Saturation: signed high and low, unsigned; the last wraps */
+      {"vmad_sat", {0x80007fffu, 0x7fffffffu, 0x80000000u, 0xffffffffu},
+       {VMAD(0, 4, 4, 5, 4, 4) | V_SIGNED | (1ull << 55), VMAD(1, 4, 4, 6, 5, 4) | V_SIGNED | (1ull << 55),
+        VMAD(2, 7, 7, 7, 4, 4) | (1ull << 55), VMAD(3, 7, 7, 7, 4, 4)},
+       {0x7fffffffu, 0x80000000u, 0xffffffffu, 0xfffe0000u}},
+  };
+  for (uint32_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+    const Alu_Vector *v = &vectors[i];
+    Builder b;
+    begin(&b);
+    for (uint32_t r = 0; r < 4u; r++) emit(&b, MOV32I(r, 0));
+    for (uint32_t r = 0; r < 4u; r++) emit(&b, MOV32I(4u + r, v->in[r]));
+    for (uint32_t k = 0; k < ALU_INSNS && v->code[k]; k++) emit(&b, v->code[k]);
+    emit(&b, EXIT());
+    finish(&b, v->name, false);
+    CHECK(g_prog.unknown_ops == 0);
+    for (uint32_t c = 0; c < 4u; c++) {
+      if (g_thread.r[c][0] != v->want[c])
+        fprintf(stderr, "[wgsl_test] %s r%u: %08x, want %08x\n", v->name, c, g_thread.r[c][0], v->want[c]);
+      CHECK(g_thread.r[c][0] == v->want[c]);
+    }
+  }
+}
+
+/* The constant-buffer forms, whose .X, .NEG and shift sit elsewhere; and
+ * SYNC's condition code: SYNC.EQ after a nonzero I2I.CC falls through. */
+static void vector_alu_cbuf(void) {
+  Builder b;
+  begin(&b);
+  g_cb[1] = 0x100u;
+  emit(&b, MOV32I(4, 0x80000000u));
+  emit(&b, MOV32I(5, 1));
+  emit(&b, IADD_SUB((uint32_t)RZ, 5, 5) | CC_BIT); /* C = 1, Z = 1 */
+  const uint64_t lea_hi_c = op_top(0x1800) | GUARD | PT48 | (4ull << 51) | rc(5) | cbuf(CB_SLOT, 4) | ra(4);
+  emit(&b, lea_hi_c | (1ull << 57) | rd(0));
+  emit(&b, lea_hi_c | (1ull << 56) | rd(1));
+  emit(&b, op_top(0x4e00) | GUARD | (1ull << XMAD_CBUF_X_BIT) | rc(5) | cbuf(CB_SLOT, 4) | ra(5) | rd(2)); /* 1 * 0x100 + 1 + C */
+  const uint32_t ssy = next_index(&b);
+  emit(&b, SSY(0));
+  emit(&b, MOV32I(3, 1));
+  emit(&b, I2I_CC((uint32_t)RZ, 5));
+  emit(&b, op_top(0xf0f8) | GUARD | CC_EQ);
+  emit(&b, MOV32I(3, 2));
+  emit(&b, SYNC());
+  const uint64_t target = SSY(offset_to(ssy, next_index(&b)));
+  memcpy(b.bytes + SM_SPH_BYTES + 8u * ssy, &target, 8);
+  emit(&b, EXIT());
+  finish(&b, "alu_cbuf_sync_cc", false);
+  CHECK(g_prog.unknown_ops == 0);
+  CHECK(g_thread.r[0][0] == 0x119u && g_thread.r[1][0] == 0xe8u && g_thread.r[2][0] == 0x102u && g_thread.r[3][0] == 2u);
+}
+
 /* PSET: predicates to registers (all-ones / 1.0 / 0). */
 static void vector_pset(void) {
   Builder b;
@@ -866,8 +1191,295 @@ static void vector_texture_lod(void) {
   emit(&b, IPA(6, SM_ATTR_GENERIC + 16u, 0, (uint32_t)RZ)); /* lod 1.0 */
   emit(&b, TEXS(0, 2, 4, 6, 3, 4, 0));
   emit(&b, EXIT());
+  finish_level(&b, "texture_lod", true);
+}
+
+/* ---- offsets, gradients and queries (TLD4, TXD, TEX, TXQ, TMML) ----- */
+
+/* The vector forms' fields (envytools gm107, NAK sm50.rs): array 28, dimension 29-30, mask 31-34, TLD4's
+ * offset mode 54-55 and component 56-57, TXD's offset 35, TEX's offset 54 and LOD mode 55-56. */
+#define TEX_2D (1ull << 29)
+#define TEX_3D (2ull << 29)
+#define TEX_CUBE (3ull << 29)
+#define TEX_ARRAY_BIT (1ull << 28)
+#define TEX_MASK(m) ((uint64_t)(m) << 31)
+#define TEX_DC_BIT (1ull << 50)
+#define TLD4_AOFFI (1ull << 54)
+#define TLD4_PTP (2ull << 54)
+#define TLD4_COMP(c) ((uint64_t)(c) << 56)
+#define TXD_OFFSET_BIT (1ull << 35)
+#define TEX_OFFSET_BIT (1ull << 54)
+#define TEX_LZ (1ull << 55)
+#define TEX_LL (3ull << 55)
+#define TXQ_DIMENSION (1ull << 22)
+static uint64_t TEX_OP(uint64_t top, uint64_t fields, uint32_t d, uint32_t a, uint32_t b) {
+  return op_top(top) | GUARD | fields | rb(b) | ra(a) | rd(d);
+}
+
+static void vector_operands(const char *name, uint64_t op, const uint32_t *args, uint32_t count, const uint32_t want[4],
+                            bool float_compare) {
+  Builder b;
+  operand_program(&b, op, args, count);
+  finish(&b, name, float_compare);
+  uint32_t out[4];
+  CHECK(reference(out));
+  for (uint32_t c = 0; c < 4u; c++) CHECK(out[c] == want[c]);
+}
+
+/* The alpha of the 2x2 texture's texels (0,0), (1,0), (0,1), (1,1) as a gather returns it. */
+static uint32_t alpha_of(uint32_t texel) { return (uint32_t)f_bits((float)g_texels[4u * texel + 3u] / 255.0f); }
+static void vector_gather(const char *name, uint64_t mode, float u, float v, uint32_t o0, uint32_t o1, const uint32_t texel[4]) {
+  const uint32_t args[6] = {(uint32_t)f_bits(u), (uint32_t)f_bits(v), o0, o1, 0, 0};
+  const uint32_t want[4] = {alpha_of(texel[0]), alpha_of(texel[1]), alpha_of(texel[2]), alpha_of(texel[3])};
+  vector_operands(name, TEX_OP(0xc838, mode | TEX_2D | TEX_MASK(15) | TLD4_COMP(3), 0, 4, 6), args, 6u, want, true);
+}
+
+/* TLD4: a gather returns (i0,j1), (i1,j1), (i1,j0), (i0,j0). Its offset is
+ * a signed byte per axis (TEX's are nibbles); PTP gives each result its
+ * own, applied to (i0, j0), four (x, y) byte pairs in two registers. */
+static void vector_gathers(void) {
+  static const uint32_t plain[4] = {2, 3, 1, 0}, down[4] = {2, 3, 3, 2}, corner[4] = {3, 3, 3, 3}, first[4] = {0, 0, 0, 0};
+  vector_gather("gather", 0, 0.5f, 0.5f, 0, 0, plain);
+  vector_gather("gather_offset_y", TLD4_AOFFI, 0.5f, 0.5f, 0x0100u, 0, down); /* (0, 1), clamped at the edge */
+  vector_gather("gather_offset_xy", TLD4_AOFFI, 0.5f, 0.5f, 0x0101u, 0, corner);
+  vector_gather("gather_offset_negative", TLD4_AOFFI, 0.5f, 0.5f, 0xffffu, 0, first);
+  vector_gather("gather_offset_far", TLD4_AOFFI, -4.0f, 0.5f, 0x0009u, 0, plain); /* texels -9, -8, moved by 9 */
+  static const uint32_t each[4] = {1, 2, 3, 0}, back[4] = {0, 2, 1, 3};
+  vector_gather("gather_offsets", TLD4_PTP, 0.5f, 0.5f, 0x01000001u, 0x00000101u, each); /* (1,0) (0,1); (1,1) (0,0) */
+  /* From (i0, j0) = (1, 1): (-1,-1) (-1,0); (0,-1) (0,0). */
+  vector_gather("gather_offsets_negative", TLD4_PTP, 1.0f, 1.0f, 0x00ffffffu, 0x0000ff00u, back);
+}
+
+static void level_image(bool on) {
+  for (uint32_t i = 0; i < sizeof(g_texels4); i++) g_texels4[i] = (uint8_t)(i * 29u + 7u);
+  const uint32_t size = on ? LEVEL_TEX : TEX_W;
+  g_image.width = g_image.height = size;
+  g_image.row_bytes = size * 4u;
+  g_image.layer_bytes = size * size * 4u;
+  g_image.texels = on ? g_texels4 : g_texels;
+  g_image.header.levels = on ? 2u : 1u;
+}
+
+/* TXD: the coordinates first, then the array index and the offset in one
+ * register; (d/dx, d/dy) per axis in Rb. */
+static void vector_gradients(void) {
+  uint32_t want[4];
+  for (uint32_t c = 0; c < 4u; c++) want[c] = (uint32_t)f_bits((float)g_texels[4u + c] / 255.0f); /* texel (1, 0) */
+  const uint32_t quarter = (uint32_t)f_bits(0.25f);
+  const uint32_t offset[7] = {quarter, quarter, 1u << 16, 0, 0, 0, 0}; /* layer 0, offset (1, 0) */
+  vector_operands("txd_array_offset", TEX_OP(0xde38, TEX_2D | TEX_ARRAY_BIT | TXD_OFFSET_BIT | TEX_MASK(15), 0, 4, 7), offset, 7u,
+                  want, true);
+  /* A step of (1.2, 1.2) texels a pixel in x is 2^0.76: level 1. Read as
+   * (dx.x, dx.y, dy.x, dy.y) it would be 2^0.26: level 0. */
+  const uint32_t step = (uint32_t)f_bits(0.6f);
+  const uint32_t grad[6] = {(uint32_t)f_bits(0.3f), step, step, 0, step, 0};
+  Builder b;
+  operand_program(&b, TEX_OP(0xde38, TEX_2D | TEX_MASK(15), 0, 4, 6), grad, 6u);
+  finish_level(&b, "txd_level", true);
+  CHECK(strstr(g_text, "fn t0_glod(") != NULL && strstr(g_text, "dpdx") == NULL);
+  /* The only sample of a cube, at the edge of +x and +z (as cube_edge). */
+  const uint32_t one = (uint32_t)f_bits(1.0f);
+  const uint32_t edge[9] = {one, 0, one, 0, 0, 0, 0, 0, 0};
+  operand_program(&b, TEX_OP(0xde38, TEX_CUBE | TEX_MASK(15), 0, 4, 7), edge, 9u);
+  cube_image(1u, true);
+  finish_cube(&b, "txd_cube_edge_hw", false, 75.0f);
+  cube_image(1u, false);
+  finish_cube(&b, "txd_cube_edge", false, 30.0f);
+  cube_image(0, false);
+}
+
+/* What else a hardware cube map takes: the layer of an array of them, a
+ * level, a query. */
+static void vector_cube_operands(void) {
+  const uint32_t one = (uint32_t)f_bits(1.0f), minus = (uint32_t)f_bits(-1.0f);
+  Builder b;
+  /* The second cube map at the edge of its +x and +z. */
+  const uint32_t layer[4] = {1, one, 0, one};
+  operand_program(&b, TEX_OP(0xc038, TEX_CUBE | TEX_ARRAY_BIT | TEX_LZ | TEX_MASK(15), 0, 4, (uint32_t)RZ), layer, 4u);
+  cube_image(CUBE_COUNT, true);
+  finish_cube(&b, "cube_array_edge_hw", true, 65.0f);
+  /* Level 1 (one texel a face) in the middle of -x. */
+  const uint32_t level[4] = {minus, 0, 0, one};
+  operand_program(&b, TEXS(0, 2, 4, 6, 13, 4, 0), level, 4u);
+  cube_image(1u, true);
+  g_mip_texel = 1u;
   g_mip_vector = true;
-  finish(&b, "texture_lod", true);
+  finish_cube(&b, "cube_level_hw", false, ANY_COLOUR);
+  g_mip_vector = false;
+  g_mip_texel = 0;
+  CHECK(strstr(g_text, "t0_sample(tc, tl, 0.0, false, vec2<i32>(0), F(r7))") != NULL);
+  /* A query counts faces. */
+  for (uint32_t cubes = 1; cubes <= CUBE_COUNT; cubes++) {
+    const uint32_t zero = 0;
+    operand_program(&b, TEX_OP(0xdf48, TXQ_DIMENSION | TEX_MASK(15), 0, (uint32_t)RZ, 0), &zero, 1u);
+    cube_image(cubes, true);
+    finish_cube(&b, cubes > 1u ? "txq_cube_array_hw" : "txq_cube_hw", cubes > 1u, NO_COLOUR);
+    uint32_t out[4];
+    CHECK(reference(out) && out[0] == TEX_W && out[1] == TEX_H && out[2] == CUBE_FACES * cubes && out[3] == 1u);
+  }
+  cube_image(0, false);
+}
+
+/* Which instructions a hardware cube map takes, and that the translator
+ * refuses the others rather than write WGSL that does not compile. */
+static void cube_uses(void) {
+  const struct { uint64_t op; Wgsl_Cube_Use use; } forms[] = {
+      {TEXS(0, 2, 4, 6, 12, 4, 0), WGSL_CUBE_ONE},
+      {TEXS(0, 2, 4, 6, 13, 4, 0), WGSL_CUBE_ONE},
+      {TEXS(0, 2, 4, 6, 1, 4, 0), WGSL_CUBE_NONE},  /* 2D */
+      {TEXS(0, 2, 4, 6, 10, 4, 0), WGSL_CUBE_NONE}, /* 3D */
+      {TEX_OP(0xc038, TEX_CUBE | TEX_MASK(15), 0, 4, 8), WGSL_CUBE_ONE},
+      {TEX_OP(0xc038, TEX_CUBE | TEX_ARRAY_BIT | TEX_LL | TEX_MASK(15), 0, 4, 8), WGSL_CUBE_ARRAY},
+      {TEX_OP(0xc038, TEX_CUBE | TEX_DC_BIT | TEX_MASK(15), 0, 4, 8), WGSL_CUBE_NONE},
+      {TEX_OP(0xc038, TEX_CUBE | TEX_OFFSET_BIT | TEX_MASK(15), 0, 4, 8), WGSL_CUBE_NONE},
+      {TEX_OP(0xc038, TEX_2D | TEX_MASK(15), 0, 4, 8), WGSL_CUBE_NONE},
+      {TEX_OP(0xde38, TEX_CUBE | TEX_MASK(15), 0, 4, 10), WGSL_CUBE_ONE},
+      {TEX_OP(0xde38, TEX_CUBE | TXD_OFFSET_BIT | TEX_MASK(15), 0, 4, 10), WGSL_CUBE_NONE},
+      {TEX_OP(0xde78, TEX_CUBE | TEX_MASK(15), 0, 4, 10), WGSL_CUBE_ONE}, /* TXD.B */
+      {TEX_OP(0xdf58, TEX_CUBE | TEX_MASK(3), 0, 4, 6), WGSL_CUBE_ONE},   /* TMML */
+      {TEX_OP(0xdf48, TXQ_DIMENSION | TEX_MASK(15), 0, 4, 0), WGSL_CUBE_ANY},
+      {TEX_OP(0xc838, TEX_CUBE | TEX_MASK(15), 0, 4, 6), WGSL_CUBE_NONE}, /* TLD4 */
+      {TLD(0, 4, 6, 2, false, false, 0), WGSL_CUBE_NONE},
+  };
+  for (uint32_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+    Builder b;
+    begin(&b);
+    emit(&b, forms[i].op);
+    emit(&b, EXIT());
+    sm_program_decode(b.bytes, SM_SPH_BYTES + 8u * b.words, 0, &g_prog);
+    const Wgsl_Cube_Use use = wgsl_cube_use(&g_prog.insns[1]);
+    if (use != forms[i].use) fprintf(stderr, "[wgsl_test] form %u: cube use %u, not %u\n", i, use, forms[i].use);
+    CHECK(use == forms[i].use);
+    Wgsl_Program_Desc desc;
+    wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+    desc.planar_mask = desc.hw_sample_mask = 1u;
+    const uint64_t flat = wgsl_desc_hash(&desc, &g_prog);
+    desc.hw_cube_mask = 1u;
+    const uint64_t cube = wgsl_desc_hash(&desc, &g_prog);
+    desc.cube_array_mask = use == WGSL_CUBE_ARRAY ? 1u : 0u;
+    CHECK(flat != cube && (use != WGSL_CUBE_ARRAY || wgsl_desc_hash(&desc, &g_prog) != cube));
+    const Wgsl_Result r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+    CHECK(r.ok == (use != WGSL_CUBE_NONE));
+    CHECK(r.ok || strstr(r.reason, "of a hardware cube map") != NULL);
+    /* No tap of the shader's own, whose functions texture_cube lacks. */
+    CHECK(!r.ok || (strstr(g_text, "textureLoad(") == NULL && strstr(g_text, "texture_2d_array") == NULL));
+    if (use != WGSL_CUBE_ARRAY) continue;
+    desc.cube_array_mask = 0;
+    CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  }
+}
+
+/* TEX with an offset at level 1: one texel of that level, from its texel
+ * (0, 0) to (1, 1) - half a texel short of it as two of level 0's. */
+static void vector_level_offset(const char *name, bool hw) {
+  const uint32_t quarter = (uint32_t)f_bits(0.25f);
+  const uint32_t args[4] = {quarter, quarter, (uint32_t)f_bits(1.0f), aoffi(1, 1, 0)};
+  Builder b;
+  operand_program(&b, TEX_OP(0xc038, TEX_2D | TEX_LL | TEX_OFFSET_BIT | TEX_MASK(15), 0, 4, 6), args, 4u);
+  level_image(true);
+  g_mip_texel = LEVEL1_TEX + 1u;
+  if (hw) g_hw_sample_mask = 1u;
+  finish_level(&b, name, true);
+  level_image(false);
+  CHECK((strstr(g_text, "textureDimensions(T0, u32(floor(lf + 0.5)))") != NULL) == hw);
+}
+
+/* TXQ of level 1, and TMML: a coordinate moving a whole texture (4 texels)
+ * a pixel is level 2.0, clamped to the sampler's and the texture's 1.0,
+ * both in 1/256ths. The reference has no derivatives and answers 0. */
+static void vector_queries(void) {
+  level_image(true);
+  static const uint32_t dims[4] = {2, 2, 1, 2};
+  const uint32_t one = 1;
+  Builder b;
+  operand_program(&b, TEX_OP(0xdf48, TXQ_DIMENSION | TEX_MASK(15), 0, 4, 0), &one, 1u);
+  g_level_want = dims;
+  finish_level(&b, "txq_level", false);
+  uint32_t out[4];
+  CHECK(reference(out));
+  for (uint32_t c = 0; c < 4u; c++) CHECK(out[c] == dims[c]);
+  static const uint32_t levels[4] = {512, 256, 0, 0};
+  begin(&b);
+  put_varying(0, 0.0f, 0.0f, 0.0f, 0.0f);
+  emit(&b, IPA(3, SM_ATTR_GENERIC, 0, (uint32_t)RZ));
+  emit(&b, IPA(4, SM_ATTR_POSITION, 0, (uint32_t)RZ));
+  emit(&b, MOV32I(5, (uint32_t)f_bits(0.5f)));
+  emit(&b, MOV32I(3, 0));
+  emit(&b, TEX_OP(0xdf58, TEX_2D | TEX_MASK(3), 0, 4, (uint32_t)RZ));
+  emit(&b, EXIT());
+  g_level_want = levels;
+  finish_level(&b, "tmml", false);
+  CHECK(strstr(g_text, "t0_lod(vec3<f32>(F(r4), F(r5), F(0u)), 0.0)") != NULL);
+  CHECK(reference(out));
+  for (uint32_t c = 0; c < 4u; c++) CHECK(out[c] == 0u);
+  level_image(false);
+}
+
+/* Translates one instruction as a pixel program; `hw`: hardware sampled. */
+static const char *translate_op(uint64_t op, bool hw, bool folded) {
+  Builder b;
+  begin(&b);
+  emit(&b, op);
+  emit(&b, EXIT());
+  sm_program_decode(b.bytes, SM_SPH_BYTES + 8u * b.words, 0, &g_prog);
+  Wgsl_Program_Desc desc;
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  desc.hw_sample_mask = hw ? 1u : 0u;
+  desc.planar_mask = 1u;
+  desc.folded_mask = folded ? 1u : 0u;
+  const Wgsl_Result r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+  CHECK(r.ok);
+  return strstr(g_text, "@fragment");
+}
+
+/* Register numbers and helpers of the forms the vectors cannot run. */
+static void texture_forms(void) {
+  /* PTP with a depth reference: it follows both offset registers. */
+  const char *fs = translate_op(TEX_OP(0xc838, TLD4_PTP | TEX_2D | TEX_DC_BIT | TEX_MASK(15), 0, 4, 6), false, false);
+  CHECK(strstr(fs, "t0_gathero(vec3<f32>(F(r4), F(r5), F(0u)), f32(0u), 0u, F(r8), true, r6, r7)") != NULL);
+  /* The bindless forms: the handle first in Rb (r6), in Ra (r4) for TXD and TXQ. */
+  fs = translate_op(TEX_OP(0xdef8, (1ull << 36) | (2ull << 38) | TEX_2D | TEX_DC_BIT | TEX_MASK(15), 0, 4, 6), false, false);
+  CHECK(g_prog.insns[1].op == SM_OP_TLD4_B && g_prog.uses_bindless_textures);
+  CHECK(strstr(fs, "t0_gather(vec3<f32>(F(r4), F(r5), F(0u)), f32(0u), 2u, F(r8), true, vec2<i32>(i32(r7 << 24u)") != NULL);
+  fs = translate_op(TEX_OP(0xdd38, (1ull << 55) | (1ull << 35) | TEX_2D | TEX_MASK(15), 0, 4, 6), false, false);
+  CHECK(g_prog.insns[1].op == SM_OP_TLD_B);
+  CHECK(strstr(fs, "t0_fetchl(i32(r4) + (i32(r8 << 28u) >> 28u), i32(r5) + (i32(r8 << 24u) >> 28u), ") != NULL &&
+        strstr(fs, "clamp(i32(r7), 0") != NULL);
+  fs = translate_op(TEX_OP(0xde78, TEX_ARRAY_BIT | TEX_2D | TEX_MASK(15), 0, 4, 10), false, false);
+  CHECK(g_prog.insns[1].op == SM_OP_TXD_B);
+  CHECK(strstr(fs, "vec3<f32>(F(r5), F(r6), F(0u)); let tl = f32(r7 & 0xffffu); ") != NULL);
+  CHECK(strstr(fs, "gx = vec3<f32>(F(r10), F(r12), F(0u)); let gy = vec3<f32>(F(r11), F(r13), F(0u)); ") != NULL);
+  fs = translate_op(TEX_OP(0xdf50, TXQ_DIMENSION | TEX_MASK(15), 0, 4, 0), false, false);
+  CHECK(g_prog.insns[1].op == SM_OP_TXQ_B && strstr(fs, "t0_dimsl(r5)") != NULL);
+  fs = translate_op(TEX_OP(0xdf60, TEX_2D | TEX_MASK(3), 0, 4, 6), false, false);
+  CHECK(g_prog.insns[1].op == SM_OP_TMML_B && g_prog.uses_bindless_textures && strstr(fs, "t0_lod(vec3<f32>(F(r4), ") != NULL);
+  /* Predicated, TMML has no derivatives: 0. */
+  fs = translate_op(TEX_OP(0xdf58, TEX_2D | TEX_MASK(3), 0, 4, 6) & ~(0xfull << 16), false, false);
+  CHECK(strstr(fs, "let tx = vec4<u32>(0u); ") != NULL && strstr(g_text, "var T0:") == NULL);
+  /* TXD of a cube: its gradients; of a 3D texture (one level): none. */
+  fs = translate_op(TEX_OP(0xde38, TEX_CUBE | TEX_MASK(15), 0, 4, 10), true, false);
+  CHECK(strstr(fs, "gy = vec3<f32>(F(r11), F(r13), F(r15)); ") != NULL && strstr(fs, "t0_glod(tc, gx, gy)") != NULL);
+  (void)translate_op(TEX_OP(0xde78, TEX_CUBE | TEX_MASK(15), 0, 4, 10), false, false);
+  CHECK(g_prog.insns[1].op == SM_OP_TXD_B);
+  fs = translate_op(TEX_OP(0xde38, TEX_3D | TEX_MASK(15), 0, 4, 10), true, false);
+  CHECK(strstr(fs, "vec2<i32>(0), 0.0); ") != NULL && strstr(g_text, "glod") == NULL);
+  /* Text programs already have: level 0 of a query, an offset at level 0. */
+  fs = translate_op(TEX_OP(0xdf48, TXQ_DIMENSION | TEX_MASK(15), 0, (uint32_t)RZ, 0), false, false);
+  CHECK(strstr(fs, "t0_dims()") != NULL && strstr(g_text, "dimsl") == NULL);
+  (void)translate_op(TEX_OP(0xc038, TEX_2D | TEX_LZ | TEX_OFFSET_BIT | TEX_MASK(15), 0, 4, 6), true, false);
+  CHECK(strstr(g_text, "let uv = (q0.xy + vec2<f32>(off)) / vec2<f32>(textureDimensions(T0));") != NULL);
+  /* ... at an automatic level: the depth-comparing form scales it too. */
+  (void)translate_op(TEX_OP(0xc038, TEX_2D | TEX_OFFSET_BIT | TEX_DC_BIT | TEX_MASK(15), 0, 4, 6), true, false);
+  CHECK(strstr(g_text, "vec2<f32>(off) * dt / vec2<f32>(textureDimensions(T0, lv))") != NULL);
+  /* A wide buffer: rows of WGSL_BUFFER_ROW texels. */
+  fs = translate_op(TLD(0, 4, 6, 1, false, false, 0), false, true);
+  CHECK(strstr(fs, "t0_fetch(i32(r4), i32(0u), ") != NULL);
+  CHECK(strstr(g_text, "textureLoad(T0, vec2<i32>(x & 8191, x >> 13u), ") != NULL);
+  Wgsl_Program_Desc desc;
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  const uint64_t key = wgsl_desc_hash(&desc, &g_prog);
+  desc.folded_mask = 1u;
+  CHECK(key != wgsl_desc_hash(&desc, &g_prog));
 }
 
 /* SHFL with lane operands in registers, for the one lane the reference
@@ -1038,6 +1650,19 @@ static void structural(void) {
     snprintf(want, sizeof(want), "aout[%uu] = 0x3f800000u;", SM_ATTR_GENERIC / 4u + 3u);
     CHECK(r.ok && strstr(g_text, want) != NULL);
   }
+  /* Clip distances: planes 0 and 5 are the device's first two, else the first
+   * two components of a varying after the last one. */
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  const uint64_t plain = wgsl_desc_hash(&desc, &g_prog);
+  desc.clip_planes = 0x21u;
+  CHECK(wgsl_desc_hash(&desc, &g_prog) != plain);
+  r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+  CHECK(r.ok && !strncmp(g_text, "enable clip_distances;\n", 23) && strstr(g_text, "cd: array<f32, 2>"));
+  CHECK(strstr(g_text, "o.cd[0] = F(aout[176u]);") && strstr(g_text, "o.cd[1] = F(aout[181u]);") && !strstr(g_text, "aout[177u]"));
+  desc.clip_varyings = true;
+  r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+  CHECK(r.ok && !strstr(g_text, "clip_distances") && strstr(g_text, "o.cd0[0] = F(aout[176u]);") &&
+        strstr(g_text, "o.cd0[1] = F(aout[181u]);"));
   wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
   r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
   /* Its position is invariant: a depth pre-pass and the colour pass testing
@@ -1328,6 +1953,8 @@ int main(int argc, char **argv) {
   vector_integer();
   vector_iadd3();
   vector_i2i_abs_neg();
+  vector_alu();
+  vector_alu_cbuf();
   vertex_pull_vectors();
   vector_branches();
   CHECK(strstr(g_text, "switch (pc)") == NULL); /* if / loop, not the dispatch loop */
@@ -1337,9 +1964,19 @@ int main(int argc, char **argv) {
   vector_texture_bad_coord(INFINITY, "texture_inf_coord");
   vector_pset();
   vector_texture_3d();
+  CHECK(strstr(g_text, "cubev") == NULL); /* for hardware cube maps only */
+  vector_cubes();
   vector_fetches();
   vector_texture_hw();
   vector_texture_hw_shadow();
+  vector_gathers();
+  vector_gradients();
+  vector_cube_operands();
+  cube_uses();
+  vector_level_offset("tex_level_offset", false);
+  vector_level_offset("tex_level_offset_hw", true);
+  vector_queries();
+  texture_forms();
   vector_texture_lod();
   vector_shfl();
   vector_kill();

@@ -215,15 +215,15 @@ static void capture_texture(void *user, const Sm_Tex_Request *req, uint32_t out[
   switch (req->kind) {
   case SM_TEX_FETCH: tex_fetch(img, req->icoords, req->offset, req->ilod, (int32_t)req->layer, out); break;
   case SM_TEX_GATHER:
+    if (req->has_texel_offsets) {
+      tex_gather_offsets(img, &t->sampler, req->coords, req->layer, req->gather_component, req->dref, req->shadow,
+                         req->texel_offset, out);
+      break;
+    }
     tex_gather(img, &t->sampler, req->coords, req->layer, req->gather_component, req->dref, req->shadow,
                req->has_offset ? req->offset : NULL, out);
     break;
-  case SM_TEX_QUERY_DIMS:
-    out[0] = img->width;
-    out[1] = img->height;
-    out[2] = img->header.type == TEX_TYPE_3D ? img->header.depth : img->layers;
-    out[3] = img->header.levels;
-    break;
+  case SM_TEX_QUERY_DIMS: tex_query_dims(img, (uint32_t)req->ilod, out); break;
   case SM_TEX_QUERY_LOD: out[0] = out[1] = out[2] = out[3] = 0; break;
   default:
     tex_sample(img, &t->sampler, req->coords, req->layer, req->dref, req->shadow, req->has_offset ? req->offset : NULL,
@@ -523,6 +523,8 @@ static void vector_atomic(void) {
   finish("cs_atomic", block, grid, 0, 0);
 }
 
+#define CC_NE_TEST 5u /* the condition NE */
+#define SSY_TO_EXIT 0x30ull /* from instruction 1 (word 2) to 6 (word 9) */
 /* A warp-wide signed max through SHFL.BFLY 16..1 (each lane ends with its
  * warp's maximum), and VOTE.ANY's ballot of in[g] < 0: out[g], out[256 + g]. */
 static void vector_subgroup(void) {
@@ -555,6 +557,24 @@ static void vector_subgroup(void) {
                               SHFL_BFLY(9, 0, 1), EXIT()};
   build(branchy, sizeof(branchy) / sizeof(branchy[0]));
   CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok); /* @P0 BRA: divergent */
+  /* SSY ; I2I.CC RZ, R0 ; SYNC, BRK or BRA on a condition ; SHFL ; SYNC: the
+   * lanes that left would be missing from the shuffle. On CC.T all do. */
+  static const uint64_t leaves[] = {0xf0f8ull << 48, 0xe340ull << 48, (0xe240ull << 48) | (8ull << 20)};
+  for (uint32_t k = 0; k < sizeof(leaves) / sizeof(leaves[0]); k++) {
+    for (uint32_t always = 0; always < 2u; always++) {
+      const uint64_t cc_flow[] = {S2R(0, SR_TID_X), (0xe290ull << 48) | (SSY_TO_EXIT << 20), 0x5ce0800000070affull,
+                                  leaves[k] | GUARD | (always ? SM_CC_TRUE : CC_NE_TEST), SHFL_BFLY(9, 0, 1),
+                                  (0xf0f8ull << 48) | GUARD | SM_CC_TRUE, EXIT()};
+      build(cc_flow, sizeof(cc_flow) / sizeof(cc_flow[0]));
+      CHECK(g_prog.insns[2].op == SM_OP_SSY && g_prog.insns[3].op == SM_OP_I2I && sm_tests_cc(g_prog.insns[5].op));
+      CHECK(wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok == (always != 0u));
+    }
+  }
+}
+
+/* ATOM.CAS.E Rd, [Ra:Ra+1 + offset], Rb (compared), Rb+1 (new). */
+static uint64_t ATOM_CAS_E(uint32_t d, uint32_t a, uint32_t b, uint32_t offset) {
+  return (0xeef1ull << 48) | GUARD | ((uint64_t)offset << 28) | ((uint64_t)b << 20) | ((uint64_t)a << 8) | d;
 }
 
 /* `atomicAdd(counter, 1)` as NVIDIA's compiler makes it: all lanes vote
@@ -631,6 +651,174 @@ static void vector_elected(void) {
     changed[other[k].at] = other[k].word;
     build(changed, n);
     CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  }
+}
+
+static uint32_t window_word(uint32_t k, uint32_t i) {
+  uint32_t v;
+  memcpy(&v, g_window[k] + 4u * i, 4);
+  return v;
+}
+
+/* ATOMS on the block's shared memory: every thread of two blocks folds its
+ * input into words 0-7 (order-independent operations: ADD and the unsigned
+ * extremes have WGSL atomics, signed MIN / MAX, INC and DEC do not), one of
+ * them swaps word 8 from 0 to 7, and word 9 hands out a slot per thread;
+ * past the barrier each thread stores one of the ten. */
+#define SHARED_ATOMIC_WORDS 16u
+static uint64_t ATOMS(uint32_t d, uint32_t a, uint32_t b, uint32_t op, uint32_t size, uint32_t word) {
+  return (0xec00ull << 48) | GUARD | ((uint64_t)op << 52) | ((uint64_t)word << 30) | ((uint64_t)size << 28) |
+         ((uint64_t)b << 20) | ((uint64_t)a << 8) | d;
+}
+static uint64_t ATOMS_CAS(uint32_t d, uint32_t a, uint32_t b, uint32_t word) {
+  return (0xee40ull << 48) | GUARD | ((uint64_t)word << 30) | ((uint64_t)b << 20) | ((uint64_t)a << 8) | d;
+}
+static void vector_shared_atomic(void) {
+  reset_inputs(8);
+  const uint64_t code[] = {
+      S2R(20, SR_TID_X), S2R(1, SR_CTAID_X), SHL_I(1, 1, 6), IADD_R(0, 20, 1), SHL_I(2, 0, 2),
+      IADD_C_CC(4, 2, 0, SSBO_DESC), IADD_C_X(5, 0, SSBO_DESC + 4u), LDG_E(LDST_32, 8, 4, 0), /* r8 = in[g] */
+      MOV32I(9, 1), MOV32I(10, 9), MOV32I(12, 0), MOV32I(13, 7),
+      ATOMS((uint32_t)RZ, (uint32_t)RZ, 9, SM_ATOM_ADD, 0, 0), ATOMS((uint32_t)RZ, (uint32_t)RZ, 8, SM_ATOM_MIN, 1, 1),
+      ATOMS((uint32_t)RZ, (uint32_t)RZ, 8, SM_ATOM_MAX, 1, 2), ATOMS((uint32_t)RZ, (uint32_t)RZ, 8, SM_ATOM_XOR, 0, 3),
+      ATOMS((uint32_t)RZ, (uint32_t)RZ, 10, SM_ATOM_INC, 0, 4), ATOMS((uint32_t)RZ, (uint32_t)RZ, 10, SM_ATOM_DEC, 0, 5),
+      ATOMS((uint32_t)RZ, (uint32_t)RZ, 8, SM_ATOM_MAX, 0, 6), ATOMS((uint32_t)RZ, (uint32_t)RZ, 8, SM_ATOM_OR, 0, 7),
+      ATOMS_CAS((uint32_t)RZ, (uint32_t)RZ, 12, 8), ATOMS(14, (uint32_t)RZ, 9, SM_ATOM_ADD, 0, 9),
+      IADD_R(14, 14, 1), SHL_I(14, 14, 2),                                                   /* the slot, per block */
+      IADD_C_CC(6, 14, 0, SSBO_DESC + 2u * SSBO_DESC_BYTES), IADD_C_X(7, 0, SSBO_DESC + 2u * SSBO_DESC_BYTES + 4u),
+      STG_E(LDST_32, 13, 6, 0), BAR_SYNC(),
+      MOV32I(15, SHARED_ATOMIC_WORDS - 1u), LOP_AND(15, 20, 15), SHL_I(15, 15, 2), SHARED(0xef48, 16, 15),
+      IADD_C_CC(6, 2, 0, SSBO_DESC + SSBO_DESC_BYTES), IADD_C_X(7, 0, SSBO_DESC + SSBO_DESC_BYTES + 4u),
+      STG_E(LDST_32, 16, 6, 0), EXIT()};
+  build(code, sizeof(code) / sizeof(code[0]));
+  const uint32_t block[3] = {64, 1, 1}, grid[3] = {2, 1, 1};
+  finish("cs_shared_atomic", block, grid, SHARED_ATOMIC_WORDS * 4u, 0);
+  for (uint32_t b = 0; b < 2u; b++) { /* the fold, worked out here */
+    int32_t low = 0, high = 0;
+    uint32_t bits = 0, most = 0, any = 0;
+    for (uint32_t i = 0; i < 64u; i++) {
+      uint32_t v;
+      memcpy(&v, g_window[0] + 4u * (64u * b + i), 4);
+      if ((int32_t)v < low) low = (int32_t)v;
+      if ((int32_t)v > high) high = (int32_t)v;
+      if (v > most) most = v;
+      bits ^= v;
+      any |= v;
+    }
+    /* INC by 9 counts 0..9 (ten values), DEC from 0 wraps to 9. */
+    const uint32_t want[10] = {64, (uint32_t)low, (uint32_t)high, bits, 64u % 10u, (10u - 64u % 10u) % 10u, most, any, 7, 64};
+    for (uint32_t i = 0; i < 64u; i++) {
+      const uint32_t w = i % SHARED_ATOMIC_WORDS;
+      CHECK(window_word(1, 64u * b + i) == (w < 10u ? want[w] : 0u));
+      CHECK(window_word(2, 64u * b + i) == 7u); /* every slot once */
+    }
+  }
+  CHECK(strstr(g_text, "var<workgroup> sh: array<atomic<u32>, 16>") != NULL);
+  CHECK(strstr(g_text, "atomicAdd(&sh[") != NULL && strstr(g_text, "fn satomic(") != NULL);
+  /* 64-bit shared atomics have no WGSL form: the CPU runs them. */
+  const uint64_t wide[] = {ATOMS(4, (uint32_t)RZ, 8, SM_ATOM_ADD, SM_ATOM_U64, 0), EXIT()};
+  build(wide, 2);
+  Wgsl_Program_Desc desc;
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  desc.stage = SM_STAGE_COMPUTE;
+  desc.block[0] = 32;
+  desc.block[1] = desc.block[2] = 1;
+  desc.shared_bytes = 64;
+  CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+}
+
+/* ATOM.CAS on global memory: window 1 holds i at word i; each thread swaps
+ * its word from its number with bit 0 cleared (so only even ones) to g +
+ * 1000, and stores the old value in window 2. Every thread also swaps word
+ * 512 from 0 to 7. */
+#define CAS_ADDED 1000u
+#define CAS_SHARED_WORD 512u
+static void vector_cas(void) {
+  reset_inputs(9);
+  for (uint32_t i = 0; i < WINDOW_BYTES / 4u; i++) {
+    const uint32_t v = i == CAS_SHARED_WORD ? 0u : i;
+    memcpy(g_window[1] + 4u * i, &v, 4);
+  }
+  const uint64_t code[] = {
+      S2R(0, SR_TID_X), S2R(1, SR_CTAID_X), SHL_I(1, 1, 6), IADD_R(0, 0, 1), SHL_I(2, 0, 2),
+      IADD_C_CC(4, 2, 0, SSBO_DESC + SSBO_DESC_BYTES), IADD_C_X(5, 0, SSBO_DESC + SSBO_DESC_BYTES + 4u),
+      MOV32I(8, 0xfffffffeu), LOP_AND(8, 0, 8), MOV32I(9, CAS_ADDED), IADD_R(9, 9, 0), ATOM_CAS_E(10, 4, 8, 0),
+      IADD_C_CC(6, 2, 0, SSBO_DESC + 2u * SSBO_DESC_BYTES), IADD_C_X(7, 0, SSBO_DESC + 2u * SSBO_DESC_BYTES + 4u),
+      STG_E(LDST_32, 10, 6, 0),
+      IADD_C_CC(4, (uint32_t)RZ, 0, SSBO_DESC + SSBO_DESC_BYTES), IADD_C_X(5, 0, SSBO_DESC + SSBO_DESC_BYTES + 4u),
+      MOV32I(12, 0), MOV32I(13, 7), ATOM_CAS_E((uint32_t)RZ, 4, 12, 4u * CAS_SHARED_WORD), EXIT()};
+  build(code, sizeof(code) / sizeof(code[0]));
+  const uint32_t block[3] = {64, 1, 1}, grid[3] = {2, 1, 1};
+  finish("cs_cas", block, grid, 0, 0);
+  for (uint32_t i = 0; i < 128u; i++) {
+    CHECK(window_word(1, i) == (i & 1u ? i : i + CAS_ADDED));
+    CHECK(window_word(2, i) == i);
+  }
+  CHECK(window_word(1, CAS_SHARED_WORD) == 7u);
+  CHECK(strstr(g_text, "fn gcas(") != NULL);
+}
+
+/* LDC.IS: thread t reads c[1 + t][0x20 + 4 t] - a buffer each; slots 6 on
+ * are not bound and slots past 17 do not exist: 0. And a byte of it. */
+#define LDC_IS (2ull << 44)
+#define LDC_U8 0ull
+#define LDC_BOUND 5u
+static uint64_t LDC_AT(uint64_t size, uint32_t d, uint32_t a, uint32_t slot, uint32_t offset) {
+  return (0xef90ull << 48) | (size << 48) | GUARD | ((uint64_t)slot << 36) | ((uint64_t)offset << 20) | ((uint64_t)a << 8) | d;
+}
+static void vector_ldc_segment(void) {
+  reset_inputs(10);
+  for (uint32_t s = 1; s <= LDC_BOUND; s++) {
+    g_cbuf_used |= 1u << s;
+    for (uint32_t i = 0; i < CBUF_BYTES / 4u; i++) {
+      const uint32_t v = (s << 24) | (i * 0x101u);
+      memcpy(g_cbuf[s] + 4u * i, &v, 4);
+    }
+  }
+  const uint64_t code[] = {
+      S2R(0, SR_TID_X), SHL_I(1, 0, 16), SHL_I(2, 0, 2), IADD_R(1, 1, 2), LDC_AT(LDST_64, 8, 1, 1, 0x20) | LDC_IS,
+      LDC_AT(LDC_U8, 10, 1, 1, 0x23) | LDC_IS, SHL_I(3, 0, 4),
+      IADD_C_CC(6, 3, 0, SSBO_DESC + SSBO_DESC_BYTES), IADD_C_X(7, 0, SSBO_DESC + SSBO_DESC_BYTES + 4u),
+      STG_E(LDST_64, 8, 6, 0), STG_E(LDST_32, 10, 6, 8), EXIT()};
+  build(code, sizeof(code) / sizeof(code[0]));
+  const uint32_t block[3] = {32, 1, 1}, grid[3] = {1, 1, 1};
+  finish("cs_ldc_segment", block, grid, 0, 0);
+  for (uint32_t t = 0; t < 32u; t++) {
+    const bool bound = t < LDC_BOUND;
+    const uint32_t i = 8u + t;
+    CHECK(window_word(1, 4u * t) == (bound ? ((t + 1u) << 24) | (i * 0x101u) : 0u));
+    CHECK(window_word(1, 4u * t + 1u) == (bound ? ((t + 1u) << 24) | ((i + 1u) * 0x101u) : 0u));
+    CHECK(window_word(1, 4u * t + 2u) == (bound ? t + 1u : 0u));
+  }
+  /* A plain LDC keeps its own text. */
+  const uint64_t plain[] = {S2R(0, SR_TID_X), LDC_AT(LDST_32, 8, 0, 1, 0), EXIT()};
+  build(plain, 3);
+  Wgsl_Program_Desc desc;
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  desc.stage = SM_STAGE_COMPUTE;
+  desc.block[0] = 32;
+  desc.block[1] = desc.block[2] = 1;
+  const Wgsl_Result r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+  CHECK(r.ok && strstr(g_text, "let ls = ") == NULL);
+}
+
+/* Surface instructions stay on the CPU in compute; in a pixel program the
+ * draw is kept: stores are dropped, loads read 0. */
+static void surfaces_untranslated(void) {
+  const uint64_t tops[] = {0xeb20ull, 0xeb30ull, 0xeb00ull, 0xeb10ull, 0xea60ull, 0xeac0ull, 0xea00ull, 0xea80ull};
+  for (uint32_t k = 0; k < sizeof(tops) / sizeof(tops[0]); k++) {
+    const uint64_t code[] = {(tops[k] << 48) | GUARD | (3ull << 33) | (1ull << 20) | (4ull << 8) | 8ull, EXIT()};
+    build(code, 2);
+    CHECK(g_prog.uses_surfaces && sm_is_surface_op(g_prog.insns[1].op));
+    Wgsl_Program_Desc desc;
+    wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+    desc.stage = SM_STAGE_COMPUTE;
+    desc.block[0] = 32;
+    desc.block[1] = desc.block[2] = 1;
+    CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+    g_prog.header.stage = SM_STAGE_PIXEL;
+    wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+    CHECK(wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
   }
 }
 
@@ -743,6 +931,80 @@ static void globals_through_copies(void) {
   CHECK(!wgsl_find_globals(&g_prog, &globals));
 }
 
+/* Where a bindless texture instruction's handle comes from: TMML.B with
+ * its handle in R6 after `setup` (Breath of the Wild, Super Mario Odyssey:
+ * a constant), a word of c[HANDLE_SLOT] or none. */
+#define HANDLE_SLOT 2u
+#define HANDLE_AT 0x48u
+#define TMML_B_R6 ((0xdf60ull << 48) | GUARD | (3ull << 31) | (1ull << 29) | (6ull << 20) | (4ull << 8) | 0ull)
+static uint64_t LDC_C(uint32_t size, uint32_t d, uint32_t a, uint32_t offset) {
+  return (0xef90ull << 48) | GUARD | ((uint64_t)size << 48) | ((uint64_t)HANDLE_SLOT << 36) | ((uint64_t)offset << 20) | ((uint64_t)a << 8) | d;
+}
+static uint64_t MOV_C(uint32_t d, uint32_t offset) {
+  return (0x4c98ull << 48) | GUARD | (0xfull << 39) | ((uint64_t)HANDLE_SLOT << 34) | ((uint64_t)(offset / 4u) << 20) | d;
+}
+static uint64_t BRA_FROM(uint32_t from, uint32_t to) { return BRA_NOT_P0(from, to) | GUARD; } /* always */
+#define BRX_R9 ((0xe250ull << 48) | GUARD | (9ull << 8) | 0xfull)
+static bool handle_traced(const uint64_t *setup, uint32_t count) {
+  uint64_t code[16];
+  CHECK(count + 2u <= sizeof(code) / sizeof(code[0]));
+  memcpy(code, setup, count * sizeof(code[0]));
+  code[count] = TMML_B_R6;
+  code[count + 1u] = EXIT();
+  build(code, count + 2u);
+  uint32_t pc = 0, slot = 0, offset = 0;
+  while (pc < g_prog.word_count && g_prog.insns[pc].op != SM_OP_TMML_B) pc++;
+  CHECK(pc < g_prog.word_count && sm_bindless_handle_reg(&g_prog.insns[pc]) == 6u);
+  return wgsl_trace_handle(&g_prog, pc, &slot, &offset) && slot == HANDLE_SLOT && offset == HANDLE_AT;
+}
+static void bindless_handles(void) {
+  const uint64_t rz = RZ;
+#define TRACED(...) handle_traced((const uint64_t[]){__VA_ARGS__}, sizeof((const uint64_t[]){__VA_ARGS__}) / sizeof(uint64_t))
+  CHECK(TRACED(MOV_C(6, HANDLE_AT)));
+  CHECK(TRACED(LDC_C(LDST_32, 6, (uint32_t)rz, HANDLE_AT)));
+  CHECK(TRACED(LDC_C(LDST_64, 6, (uint32_t)rz, HANDLE_AT)));      /* its first register */
+  CHECK(TRACED(LDC_C(LDST_64, 5, (uint32_t)rz, HANDLE_AT - 4u))); /* its second */
+  CHECK(TRACED(MOV_C(9, HANDLE_AT), MOV_R(6, 9)));
+  CHECK(TRACED(LDC_C(LDST_64, 8, (uint32_t)rz, HANDLE_AT), MOV_R(6, 8)));
+  CHECK(TRACED(MOV_C(6, 0), MOV_C(6, HANDLE_AT)));                /* the last write counts */
+  CHECK(!TRACED(MOV_C(6, HANDLE_AT), MOV_C(6, 0)));
+  CHECK(!TRACED(LDC_C(LDST_32, 6, 4, HANDLE_AT)));                /* indexed */
+  CHECK(!TRACED(MOV_C(6, HANDLE_AT), IADD_R(6, 6, 4)));           /* computed */
+  CHECK(!TRACED(MOV_C(6, 0), MOV_C(6, HANDLE_AT) & ~GUARD));      /* @P0: either */
+  CHECK(!TRACED(LDC_C(LDST_64, 6, (uint32_t)rz, 0), LDC_C(LDST_64, 6, (uint32_t)rz, HANDLE_AT) & ~GUARD));
+  CHECK(!TRACED(S2R(6, SR_TID_X)));
+  /* Two arms: the same word of the buffer, or one each. */
+  CHECK(TRACED(BRA_NOT_P0(0, 3), LDC_C(LDST_32, 6, (uint32_t)rz, HANDLE_AT), BRA_FROM(2, 4), LDC_C(LDST_32, 6, (uint32_t)rz, HANDLE_AT)));
+  CHECK(!TRACED(BRA_NOT_P0(0, 3), LDC_C(LDST_32, 6, (uint32_t)rz, HANDLE_AT), BRA_FROM(2, 4), LDC_C(LDST_32, 6, (uint32_t)rz, 0x60u)));
+  CHECK(!TRACED(BRA_NOT_P0(0, 3), MOV_C(6, HANDLE_AT), BRA_FROM(2, 4), MOV_C(6, 0x60u)));
+  CHECK(!TRACED(MOV_C(2, HANDLE_AT), MOV_C(3, 0), BRA_NOT_P0(2, 5), MOV_R(6, 2), BRA_FROM(4, 6), MOV_R(6, 3)));
+  CHECK(!TRACED(MOV_C(2, HANDLE_AT), BRA_NOT_P0(1, 4), MOV_R(6, 2), BRA_FROM(3, 6), MOV_C(2, 0), MOV_R(6, 2))); /* the same copy, of another value */
+  /* A register used for something else before: the write every path runs. */
+  CHECK(TRACED(LDC_C(LDST_32, 6, (uint32_t)rz, 0), LDC_C(LDST_32, 6, (uint32_t)rz, HANDLE_AT), BRA_NOT_P0(2, 4), S2R(8, SR_TID_X)));
+  /* A jump table's arms may begin anywhere, so also at the TMML.B. */
+  CHECK(!TRACED(MOV_C(6, 0), BRX_R9, MOV_C(6, HANDLE_AT)));
+  CHECK(!TRACED(LDC_C(LDST_64, 6, (uint32_t)rz, 0), BRX_R9, LDC_C(LDST_64, 6, (uint32_t)rz, HANDLE_AT)));
+  CHECK(TRACED(MOV_C(6, HANDLE_AT), BRX_R9, S2R(8, SR_TID_X)));
+#undef TRACED
+}
+
+/* R2, R3 = 0x1000 ; @P0 MOV R2, R3 = a descriptor's address ;
+ * LOP.AND.NZ Pn, RZ, R4, 1 ; @P0 LDG [R2]: with n = 0 the MOVs may have run
+ * for other lanes than the LDG, which then read 0x1000. LOP into PT leaves
+ * P0. */
+static void globals_past_predicate(void) {
+  const uint64_t mov = (0x4c98ull << 48) | (0xfull << 39), lop = (0x3840ull << 48) | GUARD | (2ull << 44) | (1ull << 20) | (4ull << 8) | RZ;
+  const uint64_t ldg = LDG_E(LDST_32, 5, 2, 0) & ~GUARD; /* @P0 */
+  for (uint32_t kept = 0; kept < 2u; kept++) {
+    const uint64_t code[] = {S2R(4, SR_TID_X), MOV32I(2, 0x1000u), MOV32I(3, 0), mov | ((TEX_GLOBALS_DESC / 4ull) << 20) | 2u,
+                             mov | ((TEX_GLOBALS_DESC / 4ull + 1u) << 20) | 3u, lop | ((kept ? 7ull : 0ull) << 48), ldg, EXIT()};
+    build(code, sizeof(code) / sizeof(code[0]));
+    CHECK(g_prog.insns[5].op == SM_OP_MOV && g_prog.insns[7].op == SM_OP_LOP && g_prog.insns[9].op == SM_OP_LDG);
+    Wgsl_Globals globals;
+    CHECK((wgsl_find_globals(&g_prog, &globals) && globals.count == 1u && globals.offset[0] == TEX_GLOBALS_DESC) == (kept != 0u));
+  }
+}
+
 /* A pixel program's RED at a descriptor's base plus a constant (Tears of
  * the Kingdom's Depths, these words): MOV R8 = c[s][o], IADD32I.CC R8 =
  * R8 + 0x14, IADD.X R9 = RZ + c[s][o + 4], RED.E [R8]. Traced to the
@@ -759,6 +1021,114 @@ static int32_t red_pc(void) {
     if (g_prog.insns[pc].op == SM_OP_RED) return (int32_t)pc;
   return -1;
 }
+/* The pixel program `code`, whose one global access is an atomic, in window
+ * mode: its buffer is bound writable, the address is looked up in it, and
+ * the word is updated there by `function`, through `update`. (Without the
+ * binding the lookup finds nothing and the update is lost, with the same
+ * calls in the text.) A helper pixel's exchange may never succeed, so no
+ * function that exchanges may loop without a count. Outside window mode the
+ * atomic is dropped and nothing is bound. */
+#define PIXEL_ATOMIC_FUNCTION_BYTES 1024u
+#define PIXEL_ATOMIC_EXCHANGE "atomicCompareExchangeWeak(&W0[i], "
+static void pixel_atomic_reaches_buffer(const uint64_t *code, uint32_t count, const char *name, const char *update) {
+  char call[64], function[64];
+  snprintf(call, sizeof(call), "let old = %s(gw, ", name);
+  snprintf(function, sizeof(function), "fn %s(", name);
+  build(code, count);
+  g_prog.header.stage = SM_STAGE_PIXEL;
+  CHECK(g_prog.global_atomics && !wgsl_reads_globals(&g_prog));
+  Wgsl_Program_Desc desc;
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  desc.global_windows = true;
+  CHECK(wgsl_window_writes(&g_prog, &desc));
+  CHECK(wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  char bound[128], found[64], body[PIXEL_ATOMIC_FUNCTION_BYTES];
+  snprintf(bound, sizeof(bound), "@group(0) @binding(%u) var<storage, read_write> W0: array<atomic<u32>>;",
+           WGSL_PS_WINDOW_BINDING_BASE);
+  snprintf(found, sizeof(found), "return vec2<u32>(0u, D[%uu] + rel);", WGSL_DRAW_PS_GLOBALS + 3u);
+  CHECK(strstr(g_text, bound) != NULL && strstr(g_text, "W1") == NULL);
+  CHECK(strstr(g_text, found) != NULL);
+  CHECK(strstr(g_text, "let gw = wfind(ga, gh); ") != NULL && strstr(g_text, call) != NULL);
+  const char *at = strstr(g_text, function), *end = at ? strstr(at, "\n}\n") : NULL;
+  CHECK(end != NULL && (size_t)(end - at) < sizeof(body));
+  snprintf(body, sizeof(body), "%.*s", end ? (int)(end - at) : 0, at ? at : "");
+  CHECK(strstr(body, "case 0u: ") != NULL && strstr(body, update) != NULL);
+  CHECK(strstr(body, "loop {") == NULL && strstr(body, "while") == NULL);
+  /* The only exchanges are this function's, each in a counted loop. */
+  const char *exchange = strstr(g_text, PIXEL_ATOMIC_EXCHANGE), *counted = strstr(body, "for (var n = 0u; n < ");
+  CHECK((exchange != NULL) == !strcmp(update, PIXEL_ATOMIC_EXCHANGE));
+  if (exchange) {
+    CHECK(exchange > at && exchange < end && strstr(exchange + 1, "atomicCompareExchangeWeak(") == NULL);
+    CHECK(counted != NULL && counted < strstr(body, PIXEL_ATOMIC_EXCHANGE));
+  }
+  desc.global_windows = false;
+  CHECK(wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  CHECK(strstr(g_text, "W0") == NULL && strstr(g_text, "wfind") == NULL);
+}
+
+/* ATOM.ADD.U32 Rd, [Ra (64-bit)], Rb */
+static uint64_t ATOM_ADD_E(uint32_t d, uint32_t a, uint32_t b) {
+  return (0xed00ull << 48) | (1ull << 48) | GUARD | ((uint64_t)b << 20) | ((uint64_t)a << 8) | d;
+}
+
+/* Every 32-bit operation of a pixel program's ATOM and RED: WGSL's own
+ * atomic where it has one, else watomic's counted loop, which gives up only
+ * on a word that keeps still. ATOM.CAS answers the word it reads after a
+ * refused exchange, or the compared value, never the exchange's own result.
+ * A program that also loads (LDG) gets the same functions. */
+static void pixel_atomics_end(void) {
+  static const struct {
+    uint32_t op, size;
+    const char *name, *update;
+  } want[] = {
+      {SM_ATOM_ADD, SM_ATOM_U32, "watomicAdd", "return atomicAdd(&W0[i], v);"},
+      {SM_ATOM_ADD, SM_ATOM_S32, "watomicAdd", "return atomicAdd(&W0[i], v);"},
+      {SM_ATOM_ADD, SM_ATOM_F32, "watomic", PIXEL_ATOMIC_EXCHANGE},
+      {SM_ATOM_MIN, SM_ATOM_U32, "watomicMin", "return atomicMin(&W0[i], v);"},
+      {SM_ATOM_MIN, SM_ATOM_S32, "watomic", PIXEL_ATOMIC_EXCHANGE},
+      {SM_ATOM_MAX, SM_ATOM_U32, "watomicMax", "return atomicMax(&W0[i], v);"},
+      {SM_ATOM_MAX, SM_ATOM_S32, "watomic", PIXEL_ATOMIC_EXCHANGE},
+      {SM_ATOM_INC, SM_ATOM_U32, "watomic", PIXEL_ATOMIC_EXCHANGE},
+      {SM_ATOM_DEC, SM_ATOM_U32, "watomic", PIXEL_ATOMIC_EXCHANGE},
+      {SM_ATOM_AND, SM_ATOM_U32, "watomicAnd", "return atomicAnd(&W0[i], v);"},
+      {SM_ATOM_OR, SM_ATOM_U32, "watomicOr", "return atomicOr(&W0[i], v);"},
+      {SM_ATOM_XOR, SM_ATOM_S32, "watomicXor", "return atomicXor(&W0[i], v);"},
+      {SM_ATOM_EXCH, SM_ATOM_U32, "watomicExchange", "return atomicExchange(&W0[i], v);"},
+  };
+  uint64_t code[] = {TOTK_RED_MOV, TOTK_RED_IADD32I, TOTK_RED_IADD_X, 0, EXIT()};
+  const uint32_t words = sizeof(code) / sizeof(code[0]);
+  for (uint32_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+    code[3] = ATOM_ADD_E(13, 8, 2) | ((uint64_t)want[i].op << 52) | ((uint64_t)want[i].size << 49);
+    pixel_atomic_reaches_buffer(code, words, want[i].name, want[i].update);
+    if (want[i].op == SM_ATOM_EXCH) continue; /* RED has no exchange */
+    code[3] = RED_E(want[i].op, want[i].size, 13, 8, 0);
+    pixel_atomic_reaches_buffer(code, words, want[i].name, want[i].update);
+  }
+  code[3] = ATOM_CAS_E(13, 8, 2, 0);
+  pixel_atomic_reaches_buffer(code, words, "wcas", PIXEL_ATOMIC_EXCHANGE);
+
+  const uint64_t mixed[] = {TOTK_RED_MOV, TOTK_RED_IADD32I, TOTK_RED_IADD_X, LDG_E(LDST_32, 2, 8, 0),
+                            RED_E(SM_ATOM_ADD, SM_ATOM_U32, 2, 8, 0), RED_E(SM_ATOM_MAX, SM_ATOM_S32, 2, 8, 4),
+                            ATOM_CAS_E(13, 8, 2, 8), EXIT()};
+  build(mixed, sizeof(mixed) / sizeof(mixed[0]));
+  g_prog.header.stage = SM_STAGE_PIXEL;
+  CHECK(wgsl_reads_globals(&g_prog));
+  Wgsl_Program_Desc desc;
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  desc.global_windows = true;
+  CHECK(wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  CHECK(strstr(g_text, "return atomicAdd(&W0[i], v);") != NULL);
+  CHECK(strstr(g_text, "n < 65536u && still < 64u;") != NULL && strstr(g_text, "still = select(0u, still + 1u, l == o); o = l;") != NULL);
+  CHECK(strstr(g_text, "if (atomicCompareExchangeWeak(&W0[i], c, v).exchanged) { break; }\n"
+                       "        let l = atomicLoad(&W0[i]); if (l != c) { return l; }\n      }\n      return c; }") != NULL);
+  CHECK(strstr(g_text, "old_value") == NULL);
+  if (!g_dir) return;
+  char path[4096]; /* for a WGSL validator; no buffers, so no vector */
+  snprintf(path, sizeof(path), "%s/pixel_atomics.wgsl", g_dir);
+  FILE *f = fopen(path, "wb");
+  CHECK(f != NULL && fputs(g_text, f) >= 0 && fclose(f) == 0);
+}
+
 static void globals_red_base_plus_constant(void) {
   uint64_t code[] = {TOTK_RED_MOV, TOTK_RED_IADD32I, TOTK_RED_IADD_X, TOTK_RED, EXIT()};
   build(code, sizeof(code) / sizeof(code[0]));
@@ -769,6 +1139,17 @@ static void globals_red_base_plus_constant(void) {
   CHECK(wgsl_find_pixel_globals(&g_prog, &globals) && globals.count == 1u);
   CHECK(red >= 0 && globals.buffer_of[red] == 0u);
   CHECK(globals.offset[0] == g_prog.insns[1].imm);
+  /* An ATOM.CAS there is traced and swapped in the mirror the same way. */
+  code[3] = ATOM_CAS_E(13, 8, 2, 0);
+  build(code, sizeof(code) / sizeof(code[0]));
+  g_prog.header.stage = SM_STAGE_PIXEL;
+  CHECK(wgsl_find_pixel_globals(&g_prog, &globals) && globals.count == 1u && globals.buffer_of[red] == 0u);
+  pixel_atomic_reaches_buffer(code, sizeof(code) / sizeof(code[0]), "wcas", PIXEL_ATOMIC_EXCHANGE);
+  code[3] = ATOM_ADD_E(13, 8, 2);
+  pixel_atomic_reaches_buffer(code, sizeof(code) / sizeof(code[0]), "watomicAdd", "return atomicAdd(&W0[i], v);");
+  code[3] = TOTK_RED;
+  pixel_atomic_reaches_buffer(code, sizeof(code) / sizeof(code[0]), "watomicAdd", "return atomicAdd(&W0[i], v);");
+  build(code, sizeof(code) / sizeof(code[0]));
   /* Not for a vertex or compute program: RED stays untraced. */
   g_prog.header.stage = SM_STAGE_COMPUTE;
   CHECK(wgsl_find_globals(&g_prog, &globals) && globals.count == 0u);
@@ -989,8 +1370,11 @@ int main(int argc, char **argv) {
   g_dir = argc > 1 ? argv[1] : NULL;
   structural();
   texture_writes_and_globals();
+  bindless_handles();
   globals_through_copies();
+  globals_past_predicate();
   globals_red_base_plus_constant();
+  pixel_atomics_end();
   globals_red_past_reconvergence();
   vector_global();
   vector_wide();
@@ -998,6 +1382,10 @@ int main(int argc, char **argv) {
   vector_atomic();
   vector_subgroup();
   vector_elected();
+  vector_shared_atomic();
+  vector_cas();
+  vector_ldc_segment();
+  surfaces_untranslated();
   for (int i = 2; i + 1 < argc && !strcmp(argv[i], "capture"); i += 2) capture_vector(argv[i + 1], (uint32_t)(i - 2) / 2u);
   for (int i = 2; i + 2 < argc && strcmp(argv[i], "capture"); i += 4) {
     const uint32_t shared_bytes = i + 3 < argc ? (uint32_t)atoi(argv[i + 3]) : 0u;

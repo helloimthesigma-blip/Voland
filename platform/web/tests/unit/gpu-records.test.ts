@@ -74,7 +74,16 @@ test("the stream version and draw flags match the C headers", async () => {
     DRAW_STRIP: "GPU_DRAW_STRIP", DRAW_INSTANCES_SHIFT: "GPU_DRAW_INSTANCES_SHIFT" } as const;
   const readbacks = { CONSUMER_READBACK: "GPU_CONSUMER_READBACK", CONSUMER_READBACK_LATER: "GPU_CONSUMER_READBACK_LATER",
     READBACK_PIXELS: "GPU_READBACK_PIXELS", READBACK_LATER: "GPU_READBACK_LATER", READBACK_SEQUENCE: "GPU_READBACK_SEQUENCE",
-    DEVICE_NORM16: "GPU_DEVICE_NORM16" } as const;
+    DEVICE_NORM16: "GPU_DEVICE_NORM16", DEVICE_CLIP_DISTANCES: "GPU_DEVICE_CLIP_DISTANCES",
+    DEVICE_DUAL_SOURCE: "GPU_DEVICE_DUAL_SOURCE" } as const;
+  const bindings = { BIND_FILTERED: "GPU_BIND_FILTERED", BIND_STENCIL: "GPU_BIND_STENCIL", BIND_CUBE: "GPU_BIND_CUBE",
+    BIND_CUBE_ARRAY: "GPU_BIND_CUBE_ARRAY", CUBE_FACES: "GPU_CUBE_FACES" } as const;
+  for (const [ts, c] of Object.entries(bindings)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
   for (const [ts, c] of Object.entries(readbacks)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
   for (const [ts, c] of Object.entries(flags)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
+  /* The blend factors by index: one name per GPU_BF_* enumerator, in order. */
+  const factors = (/enum \{\s*(GPU_BF_ZERO[\s\S]*?)\};/.exec(text)?.[1] ?? "").replace(/\/\*[\s\S]*?\*\//g, "").match(/GPU_BF_\w+/g) ?? [];
+  assert.equal(records.BLEND_FACTORS.length, factors.length);
+  for (const [i, name] of ["src1", "one-minus-src1", "src1-alpha", "one-minus-src1-alpha"].entries())
+    assert.equal(records.BLEND_FACTORS[factors.indexOf("GPU_BF_SRC1") + i], name);
 });

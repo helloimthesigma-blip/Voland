@@ -87,7 +87,8 @@ export interface PipelineSpec {
   /** null: vertices arrive transformed (the pass-through vertex stage). */
   readonly vs: VertexStageSpec | null;
   readonly varyings: number;
-  /** Per texture binding: "F" (filtered, float) or its sample type. */
+  /** Per texture binding: "F" (filtered, float), "C" / "A" (the same as a cube
+   * map / an array of them) or its sample type. */
   readonly textures: readonly string[];
   readonly targets: readonly TargetSpec[];
   readonly depth: DepthSpec | null;

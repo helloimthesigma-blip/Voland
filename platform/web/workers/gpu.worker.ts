@@ -23,6 +23,8 @@ import {
   DEVICE_SUBGROUPS,
   DEVICE_FLOAT32_FILTERABLE,
   DEVICE_LARGE_BUFFERS,
+  DEVICE_CLIP_DISTANCES,
+  DEVICE_DUAL_SOURCE,
   DEVICE_NORM16,
   DEVICE_WIDE_VARYINGS,
   GPU_STREAM_MAGIC,
@@ -125,6 +127,7 @@ function yieldTask(): Promise<void> {
 const OPTIONAL_FEATURES: readonly GPUFeatureName[] = [
   "rg11b10ufloat-renderable", "depth32float-stencil8", "float32-filterable", "float32-blendable",
   "texture-compression-bc", "texture-compression-astc", "depth-clip-control", "texture-formats-tier1",
+  "clip-distances", "dual-source-blending",
 ];
 /* Compute warp shuffles and votes need subgroups exactly a warp wide. */
 /** Records consumed between publishing the read position to the producer. */
@@ -885,6 +888,8 @@ async function init(canvas: OffscreenCanvas, memory: WebAssembly.Memory, layout:
       (warpSubgroups && device.features.has("subgroups" as GPUFeatureName) ? DEVICE_SUBGROUPS : 0) |
       (device.features.has("float32-filterable") ? DEVICE_FLOAT32_FILTERABLE : 0) |
       (device.features.has("texture-formats-tier1") ? DEVICE_NORM16 : 0) |
+      (device.features.has("clip-distances") ? DEVICE_CLIP_DISTANCES : 0) |
+      (device.features.has("dual-source-blending") ? DEVICE_DUAL_SOURCE : 0) |
       (device.limits.maxStorageBufferBindingSize >= LARGE_BUFFER_BYTES && device.limits.maxBufferSize >= LARGE_BUFFER_BYTES
         ? DEVICE_LARGE_BUFFERS : 0) |
       (device.limits.maxInterStageShaderVariables >= WIDE_VARYINGS_LIMIT &&

@@ -166,6 +166,11 @@ enum {
 /* WebGPU "texture-formats-tier1": rgba16unorm and r16unorm render targets,
  * exact where a half float keeps 11 of the 16 bits. */
 #define GPU_DEVICE_NORM16 64u
+/* WebGPU "clip-distances": a vertex stage's user clip planes clip in the
+ * rasteriser (else its pixel program discards behind them). */
+#define GPU_DEVICE_CLIP_DISTANCES 128u
+/* WebGPU "dual-source-blending": the GPU_BF_SRC1 factors. */
+#define GPU_DEVICE_DUAL_SOURCE 256u
 #define GPU_LARGE_BUFFER_BYTES (384u << 20)
 
 #define GPU_USAGE_SAMPLED 1u
@@ -211,6 +216,8 @@ enum {
   GPU_BF_ZERO, GPU_BF_ONE, GPU_BF_SRC, GPU_BF_ONE_MINUS_SRC, GPU_BF_SRC_ALPHA, GPU_BF_ONE_MINUS_SRC_ALPHA,
   GPU_BF_DST, GPU_BF_ONE_MINUS_DST, GPU_BF_DST_ALPHA, GPU_BF_ONE_MINUS_DST_ALPHA, GPU_BF_SRC_ALPHA_SATURATED,
   GPU_BF_CONSTANT, GPU_BF_ONE_MINUS_CONSTANT,
+  /* Version 25, only with GPU_DEVICE_DUAL_SOURCE: the pixel program's second colour. */
+  GPU_BF_SRC1, GPU_BF_ONE_MINUS_SRC1, GPU_BF_SRC1_ALPHA, GPU_BF_ONE_MINUS_SRC1_ALPHA,
 };
 enum { GPU_BOP_ADD, GPU_BOP_SUBTRACT, GPU_BOP_REVERSE_SUBTRACT, GPU_BOP_MIN, GPU_BOP_MAX };
 enum {
@@ -316,13 +323,20 @@ _Static_assert(sizeof(Gpu_Rec_Draw) % 8u == 0u, "a draw's tail data starts align
 #define GPU_FRONT_CW 1u
 
 #define GPU_BIND_DATA 1u    /* read-only storage buffer: Gpu_Rec_Binding, then `bytes` of data (a multiple of 8) */
-#define GPU_BIND_TEXTURE 2u /* texture_2d_array (gpu/wgsl.h); `bytes` = GPU_BIND_FILTERED when a sampler filters it */
+#define GPU_BIND_TEXTURE 2u /* texture_2d_array, or a cube map's view (gpu/wgsl.h); `bytes` = GPU_BIND_* flags below */
 #define GPU_BIND_SAMPLER 3u /* filtering sampler; `texture_id` = GPU_SAMPLER_* state */
 #define GPU_BIND_BUFFER 4u  /* read-write storage buffer: `texture_id` = a BUFFER_CREATE id, whole (version 6) */
 #define GPU_BIND_FILTERED 1u
 /* A TEXTURE binding of a depth-stencil texture's stencil (version 23): a
  * stencil-only view, sampled as uint. */
 #define GPU_BIND_STENCIL 2u
+/* A TEXTURE binding sampled as a cube map (version 26), always with
+ * GPU_BIND_FILTERED: a view of dimension "cube" over the texture's first
+ * GPU_CUBE_FACES layers, or with GPU_BIND_CUBE_ARRAY "cube-array" over its
+ * whole cube maps. The program declares it texture_cube(_array)<f32>. */
+#define GPU_BIND_CUBE 4u
+#define GPU_BIND_CUBE_ARRAY 8u
+#define GPU_CUBE_FACES 6u
 /* A BUFFER binding (stream version 14) the shader writes: read-write
  * storage (else read-only). */
 #define GPU_BIND_WRITABLE 1u
@@ -337,7 +351,7 @@ _Static_assert(sizeof(Gpu_Rec_Draw) % 8u == 0u, "a draw's tail data starts align
 typedef struct Gpu_Rec_Binding {
   uint32_t kind;
   uint32_t binding;
-  uint32_t bytes;        /* DATA: data bytes that follow; TEXTURE: GPU_BIND_FILTERED, GPU_BIND_STENCIL or 0 */
+  uint32_t bytes;        /* DATA: data bytes that follow; TEXTURE: GPU_BIND_FILTERED, _STENCIL, _CUBE, _CUBE_ARRAY or 0 */
   uint32_t texture_id;   /* TEXTURE: the texture; SAMPLER: its state */
 } Gpu_Rec_Binding;
 

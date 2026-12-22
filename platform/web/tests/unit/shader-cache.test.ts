@@ -10,7 +10,7 @@ const SPEC: PipelineSpec = {
   wgsl: wgslHash("@fragment fn fs() {}"),
   vs: null,
   varyings: 2,
-  textures: ["F", "uint"],
+  textures: ["F", "uint", "C", "A"],
   targets: [{ format: "rgba8unorm", writeMask: 15, blend: [0, 6, 7, 0, 1, 0] }, { format: null, writeMask: 0, blend: null }],
   depth: { format: "depth24plus-stencil8", test: true, write: false, compare: 3, stencil: null },
 };

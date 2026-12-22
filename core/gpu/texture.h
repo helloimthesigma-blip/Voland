@@ -67,16 +67,29 @@ typedef struct Tex_Header {
   uint32_t block_depth_log2;
   uint32_t width, height, depth; /* depth: layers for arrays, slices for 3D */
   uint32_t levels;
-  uint32_t base_level;      /* the view's first level (RES_VIEW_MIN_MIP_LEVEL); 2D headers already start there */
+  uint32_t base_level;      /* the view's first level (RES_VIEW_MIN_MIP_LEVEL); block-linear headers already start there */
+  uint64_t layer_stride;    /* a view of some of the chain's levels: the whole chain's layer stride (0: the levels here) */
+  float min_lod;            /* MIN_LOD_CLAMP, levels from the view's first: finer ones are never sampled */
   Tex_Type type;
   bool srgb;
   bool normalized;
 } Tex_Header;
 
+#define TEX_FILTER_LINEAR 2u /* TEXSAMP1_MIN_FILTER, MAG_FILTER */
 /* TEXSAMP1_MIP_FILTER values. */
 #define TEX_MIP_NONE 1u
 #define TEX_MIP_POINT 2u
 #define TEX_MIP_LINEAR 3u
+
+/* TEXSAMP1_CUBEMAP_INTERFACE_FILTERING values: a cube face's edge follows
+ * the wrap modes, or not; from SPAN_SEAM on, a bilinear footprint that
+ * crosses it goes on across the neighbouring face. */
+#define TEX_CUBE_USE_WRAP 0u
+#define TEX_CUBE_OVERRIDE_WRAP 1u
+#define TEX_CUBE_SPAN_SEAM 2u
+#define TEX_CUBE_CROSS_SEAM 3u
+
+#define TEX_WRAP_CLAMP_TO_EDGE 2u
 
 typedef struct Tex_Sampler {
   uint8_t wrap[3];
@@ -87,6 +100,7 @@ typedef struct Tex_Sampler {
   uint8_t mip_filter;       /* 1 none, 2 point, 3 linear (TEXSAMP1_MIP_FILTER) */
   float lod_bias;           /* TEXSAMP1_MIP_LOD_BIAS, levels */
   float min_lod, max_lod;   /* TEXSAMP2_MIN/MAX_LOD_CLAMP, levels */
+  uint8_t cube_interface;   /* TEXSAMP1_CUBEMAP_INTERFACE_FILTERING: TEX_CUBE_* */
   bool srgb_border;
   float border[4];
 } Tex_Sampler;
@@ -164,6 +178,13 @@ void tex_sample(const Tex_Image *image, const Tex_Sampler *sampler, const float 
                 float dref, bool shadow, const int32_t offset[3], uint32_t out[4]);
 void tex_gather(const Tex_Image *image, const Tex_Sampler *sampler, const float coords[3], float layer,
                 uint32_t component, float dref, bool shadow, const int32_t offset[3], uint32_t out[4]);
+/* textureGatherOffsets (TLD4 PTP): result i is the gather footprint's
+ * first texel (i0, j0) moved by offsets[i] (x, y). */
+void tex_gather_offsets(const Tex_Image *image, const Tex_Sampler *sampler, const float coords[3], float layer,
+                        uint32_t component, float dref, bool shadow, const int8_t offsets[4][2], uint32_t out[4]);
+/* TXQ's dimension query: `level`'s width and height, its depth (3D) or
+ * the layers, and how many levels the texture has. */
+void tex_query_dims(const Tex_Image *image, uint32_t level, uint32_t out[4]);
 /* One texel of mip level `level` by integer coordinates plus `offset`
  * (TLD / TLDS; coords[2] is a 3D texture's slice). Level 0 is all a
  * Tex_Image holds: a deeper level reads the texel its own would average. */
@@ -181,9 +202,13 @@ void tex_decode_texel(uint32_t format, const uint8_t data_type[4], bool srgb, co
  * `in` (float bits for float/normalized types, integers otherwise)
  * converted into one texel of `format` at `out`, with `write_mask` the
  * bits to write (unselected components keep memory's). False for
- * formats it cannot store (block-compressed, packed float, depth). */
+ * formats it cannot store (block-compressed, shared-exponent, depth). */
 bool tex_encode_texel(uint32_t format, const uint8_t data_type[4], const uint32_t in[4], uint32_t mask, uint8_t *out,
                       uint8_t *write_mask);
+/* A formatted surface load (SULD.P): the texel's R, G, B, A, components
+ * the format lacks 0 and an alpha of 1 (the integer for integer formats).
+ * No swizzle and no sRGB conversion, as the stores. */
+void tex_load_texel(const Tex_Header *h, const uint8_t *texel, uint32_t out[4]);
 /* Byte offset of level-0 texel (x, y, z) from the image's address - z is
  * the slice of a 3D image or the layer of an array - and the texel size.
  * False outside the image or for block-compressed formats. */

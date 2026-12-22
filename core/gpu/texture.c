@@ -32,7 +32,9 @@ static uint32_t u32f(float f) {
   return v;
 }
 
-static void view_from_base_level(Tex_Header *h);
+static void view_levels(Tex_Header *h, uint32_t last_level);
+
+#define LOD_CLAMP_ONE 256.0f /* 4.8 fixed point */
 
 void tex_header_parse(const uint32_t words[8], Tex_Header *out) {
   memset(out, 0, sizeof(*out));
@@ -63,10 +65,10 @@ void tex_header_parse(const uint32_t words[8], Tex_Header *out) {
     out->pitch = mw(words, 96, 16) << 5;
     out->levels = 1;
     break;
-  default: /* 1D buffer: 32-bit width (TEXHEAD_1D WIDTH_MINUS_ONE @128..159) */
+  default: /* 1D buffer: a 32-bit width in halves (TEXHEAD_1D WIDTH_MINUS_ONE_BITS31TO16 @96, _BITS15TO0 @128) */
     out->layout = TEX_LAYOUT_BUFFER;
     out->address = (uint64_t)words[1] | ((uint64_t)mw(words, 64, 16) << 32);
-    out->width = words[4] + 1u;
+    out->width = (mw(words, 96, 16) << 16 | mw(words, 128, 16)) + 1u;
     out->height = 1;
     out->depth = 1;
     out->levels = 1;
@@ -88,9 +90,10 @@ void tex_header_parse(const uint32_t words[8], Tex_Header *out) {
     }
   }
   out->base_level = mw(words, 224, 4); /* RES_VIEW_MIN_MIP_LEVEL */
-  if (out->base_level && out->base_level < out->levels && out->layout == TEX_LAYOUT_BLOCK_LINEAR &&
-      (out->type == TEX_TYPE_2D || out->type == TEX_TYPE_2D_NO_MIPMAP) && out->depth == 1u)
-    view_from_base_level(out);
+  if (out->layout == TEX_LAYOUT_BLOCK_LINEAR && out->levels > 1u) {
+    out->min_lod = (float)mw(words, 236, 12) / LOD_CLAMP_ONE;
+    view_levels(out, mw(words, 228, 4)); /* RES_VIEW_MAX_MIP_LEVEL */
+  }
 }
 
 void tex_sampler_parse(const uint32_t words[8], Tex_Sampler *out) {
@@ -103,6 +106,7 @@ void tex_sampler_parse(const uint32_t words[8], Tex_Sampler *out) {
   out->mag_filter = (uint8_t)(words[1] & 7u);
   out->min_filter = (uint8_t)((words[1] >> 4) & 3u);
   out->mip_filter = (uint8_t)((words[1] >> 6) & 3u);
+  out->cube_interface = (uint8_t)((words[1] >> 8) & 3u);
   out->lod_bias = (float)((int32_t)(((words[1] >> 12) & 0x1fffu) << 19) >> 19) / 256.0f; /* signed 5.8 */
   out->min_lod = (float)(words[2] & 0xfffu) / 256.0f;                                    /* unsigned 4.8 */
   out->max_lod = (float)((words[2] >> 12) & 0xfffu) / 256.0f;
@@ -200,6 +204,13 @@ bool tex_format_info(uint32_t format, uint32_t *bytes_per_element, uint32_t *blo
 
 static uint32_t max1(uint32_t v) { return v ? v : 1u; }
 
+/* A block of 2^`log2` GOBs (or slices), shrunk as the hardware shrinks it
+ * for a level only `extent` of them high (or deep). */
+static uint32_t shrunk_block(uint32_t log2, uint32_t extent) {
+  while (log2 > 0 && (1u << (log2 - 1u)) >= extent) log2--;
+  return log2;
+}
+
 static uint64_t bl_level_bytes(const Tex_Header *h, const Format_Info *f, uint32_t level) {
   const uint32_t w = max1(h->width >> level), ht = max1(h->height >> level);
   const uint32_t cols = (w + f->bw - 1u) / f->bw, rows = (ht + f->bh - 1u) / f->bh;
@@ -209,22 +220,48 @@ static uint64_t bl_level_bytes(const Tex_Header *h, const Format_Info *f, uint32
   return block_linear_size(cols * f->bytes, rows, bh);
 }
 
-/* The view a texture header's minimum mip level selects (texture streaming:
- * Unity points at the full chain while only the small levels are loaded,
- * and the GPU never reads below the view): level `base_level` becomes
- * level 0 - its address, size and (shrunk) GOB block height. */
-static void view_from_base_level(Tex_Header *h) {
+static bool is_bl3d(const Tex_Header *h) { return h->type == TEX_TYPE_3D && h->layout == TEX_LAYOUT_BLOCK_LINEAR; }
+static uint64_t bl3d_bytes(uint32_t width_bytes, uint32_t height, uint32_t depth, uint32_t bh_log2, uint32_t bd_log2);
+
+/* The levels a texture header's RES_VIEW_MIN / MAX_MIP_LEVEL select of its
+ * chain, which the GPU never reads outside: `base_level` becomes level 0 -
+ * its address, size and (shrunk) block - and `last_level` the last
+ * (texture streaming: Unity points at the full chain while only the small
+ * levels are loaded; a probe or pyramid filtered level by level reads one
+ * level through a view of it alone). Layers stay the whole chain apart. */
+static void view_levels(Tex_Header *h, uint32_t last_level) {
   const Format_Info *f = format_info(h->format);
+  const uint32_t base = h->base_level < h->levels ? h->base_level : 0u;
   if (!f) return;
+  if (last_level >= h->levels || last_level < base) last_level = h->levels - 1u;
+  if (!base && last_level == h->levels - 1u) return;
+  if (tex_layer_count(h) > 1u) h->layer_stride = tex_layer_stride(h);
   uint64_t skip = 0;
-  for (uint32_t level = 0; level < h->base_level; level++) skip += bl_level_bytes(h, f, level);
+  uint32_t bh = h->block_height_log2, bd = h->block_depth_log2;
+  for (uint32_t level = 0; level < base; level++) {
+    if (!is_bl3d(h)) {
+      skip += bl_level_bytes(h, f, level);
+      continue;
+    }
+    const uint32_t cols = (max1(h->width >> level) + f->bw - 1u) / f->bw, rows = (max1(h->height >> level) + f->bh - 1u) / f->bh;
+    const uint32_t slices = max1(h->depth >> level);
+    if (level) { /* level 0's block is the header's (tex_read_bytes) */
+      bh = shrunk_block(bh, (rows + BLOCK_LINEAR_GOB_HEIGHT - 1u) / BLOCK_LINEAR_GOB_HEIGHT);
+      bd = shrunk_block(bd, slices);
+    }
+    skip += bl3d_bytes(cols * f->bytes, rows, slices, bh, bd);
+  }
   h->address += skip;
-  h->width = h->width >> h->base_level ? h->width >> h->base_level : 1u;
-  h->height = h->height >> h->base_level ? h->height >> h->base_level : 1u;
-  h->levels -= h->base_level;
+  h->levels = last_level - base + 1u;
+  if (!base) return;
+  h->width = max1(h->width >> base);
+  h->height = max1(h->height >> base);
   const uint32_t rows = (h->height + f->bh - 1u) / f->bh;
-  const uint32_t gob_rows = (rows + BLOCK_LINEAR_GOB_HEIGHT - 1u) / BLOCK_LINEAR_GOB_HEIGHT;
-  while (h->block_height_log2 > 0 && (1u << (h->block_height_log2 - 1u)) >= gob_rows) h->block_height_log2--;
+  h->block_height_log2 = shrunk_block(h->block_height_log2, (rows + BLOCK_LINEAR_GOB_HEIGHT - 1u) / BLOCK_LINEAR_GOB_HEIGHT);
+  if (is_bl3d(h)) {
+    h->depth = max1(h->depth >> base);
+    h->block_depth_log2 = shrunk_block(h->block_depth_log2, h->depth);
+  }
 }
 
 uint64_t tex_level0_bytes(const Tex_Header *h) {
@@ -242,6 +279,7 @@ uint64_t tex_layer_stride(const Tex_Header *h) {
   const Format_Info *f = format_info(h->format);
   if (!f) return 0;
   if (h->layout != TEX_LAYOUT_BLOCK_LINEAR) return tex_level0_bytes(h);
+  if (h->layer_stride) return h->layer_stride;
   uint64_t total = 0;
   for (uint32_t level = 0; level < h->levels && level < 16u; level++) total += bl_level_bytes(h, f, level);
   const uint64_t align = (uint64_t)BLOCK_LINEAR_GOB_BYTES << h->block_height_log2;
@@ -284,7 +322,6 @@ static uint64_t bl3d_bytes(uint32_t width_bytes, uint32_t height, uint32_t depth
 }
 
 #define BL3D_RUN_BYTES 16u /* contiguous bytes of a GOB row */
-static bool is_bl3d(const Tex_Header *h) { return h->type == TEX_TYPE_3D && h->layout == TEX_LAYOUT_BLOCK_LINEAR; }
 
 uint64_t tex_read_bytes(const Tex_Header *h) {
   if (is_bl3d(h)) {
@@ -804,6 +841,25 @@ static uint32_t float_to_half(float f) {
   return h;
 }
 
+/* small_float's inverse: 5 exponent bits, no sign. As GL converts (4.6,
+ * 2.3.4.3): negatives to 0, infinity and NaN kept, a finite value past the
+ * largest to the largest; between two, the nearest. */
+static uint32_t float_to_small(float f, uint32_t mant_bits) {
+  const uint32_t infinity = 0x1fu << mant_bits, largest = infinity - 1u;
+  if (f != f) return infinity | (1u << (mant_bits - 1u));
+  if (!(f > 0.0f)) return 0;
+  if (isinf(f)) return infinity;
+  int exp = 0;
+  (void)frexpf(f, &exp);              /* f = m * 2^exp, m in [0.5, 1) */
+  exp = exp - 1 < -14 ? -14 : exp - 1; /* below 2^-14: subnormal, 2^-14's spacing */
+  if (exp > 15) return largest;
+  /* f in units of its last place; the leading 1 of a normal one (or a
+   * carry of the rounding) counts the exponent up. */
+  const uint32_t units = (uint32_t)(ldexpf(f, (int)mant_bits - exp) + 0.5f);
+  const uint32_t v = ((uint32_t)(exp + 14) << mant_bits) + units;
+  return v > largest ? largest : v;
+}
+
 static uint32_t encode_component(uint32_t v, uint32_t bits, uint32_t type) {
   const uint32_t max = bits >= 32u ? 0xffffffffu : (1u << bits) - 1u;
   switch (type) {
@@ -836,9 +892,21 @@ bool tex_encode_texel(uint32_t format, const uint8_t data_type[4], const uint32_
                       uint8_t *write_mask) {
   const Format_Info *f = format_info(format);
   if (!f || f->bw != 1u || f->bytes > 16u) return false;
+  if (format == FMT_BF10GF11RF11) {
+    static const uint8_t shift[3] = {0, 11, 22}, mant_bits[3] = {6, 6, 5};
+    uint32_t v = 0, keep = 0;
+    for (uint32_t c = 0; c < 3u; c++) {
+      if (!((mask >> c) & 1u)) continue;
+      v |= float_to_small(f32(in[c]), mant_bits[c]) << shift[c];
+      keep |= ((0x20u << mant_bits[c]) - 1u) << shift[c];
+    }
+    memcpy(out, &v, sizeof(v));
+    memcpy(write_mask, &keep, sizeof(keep));
+    return true;
+  }
   uint32_t bit = 0, defined = 0;
   for (uint32_t c = 0; c < 4u; c++) defined += f->bits[c];
-  if (!defined) return false; /* packed float, shared-exponent and depth formats: not stored */
+  if (!defined) return false; /* shared-exponent and depth formats: not stored */
   memset(out, 0, f->bytes);
   memset(write_mask, 0, f->bytes);
   for (uint32_t c = 0; c < 4u; c++) {
@@ -855,6 +923,13 @@ bool tex_encode_texel(uint32_t format, const uint8_t data_type[4], const uint32_
     bit += n;
   }
   return true;
+}
+
+void tex_load_texel(const Tex_Header *h, const uint8_t *texel, uint32_t out[4]) {
+  const Format_Info *f = format_info(h->format);
+  tex_decode_texel(h->format, h->data_type, false, texel, out);
+  const bool is_int = h->data_type[0] == TEX_DATA_SINT || h->data_type[0] == TEX_DATA_UINT;
+  if (f && f->bits[0] && !f->bits[3] && is_int) out[3] = 1u;
 }
 
 bool tex_texel_address(const Tex_Header *h, uint32_t x, uint32_t y, uint32_t z, uint64_t *offset, uint32_t *bytes) {
@@ -1027,6 +1102,12 @@ static uint32_t cube_face(const float c[3], float *s, float *t) {
   return face;
 }
 
+/* The inverse of cube_face: the direction of (sc, tc) in [-1, 1] on `face`. */
+static void cube_direction(uint32_t face, float sc, float tc, float c[3]) {
+  const float d[6][3] = {{1.0f, -tc, -sc}, {-1.0f, -tc, sc}, {sc, 1.0f, tc}, {sc, -1.0f, -tc}, {sc, -tc, 1.0f}, {-sc, -tc, -1.0f}};
+  memcpy(c, d[face], sizeof(d[face]));
+}
+
 /* A texel coordinate as an integer, saturated well inside int32 so the
  * +1 of a bilinear tap and the wrap arithmetic cannot overflow; NaN is 0.
  * (A shader's huge or NaN coordinates once overflowed x0 + 1 past the
@@ -1099,6 +1180,32 @@ void tex_sample(const Tex_Image *img, const Tex_Sampler *s, const float coords[3
   for (uint32_t c = 0; c < 4u; c++) out[c] = u32f(f32(a[c]) + (f32(b[c]) - f32(a[c])) * az);
 }
 
+static bool is_cube(const Tex_Image *img) {
+  return img->header.type == TEX_TYPE_CUBE || img->header.type == TEX_TYPE_CUBE_ARRAY;
+}
+
+/* A cube face's edge follows the wrap modes only if the sampler says so:
+ * else `edge` is `s` with its edges clamped. */
+static const Tex_Sampler *cube_sampler(const Tex_Image *img, const Tex_Sampler *s, Tex_Sampler *edge) {
+  if (!s || !is_cube(img) || s->cube_interface == TEX_CUBE_USE_WRAP) return s;
+  *edge = *s;
+  for (uint32_t c = 0; c < 3u; c++) edge->wrap[c] = TEX_WRAP_CLAMP_TO_EDGE;
+  return edge;
+}
+
+/* The texel at (x, y) of a cube's layer, at most one past an edge: there
+ * it is the neighbouring face's, from the direction a quarter texel past
+ * the edge (well inside that face's first row, whatever rounding does). */
+#define SEAM_REACH 0.25f
+static void seam_texel(const Tex_Image *img, const Tex_Sampler *s, int32_t x, int32_t y, uint32_t layer, uint32_t out[4]) {
+  const float n = (float)img->width;
+  const float u = fminf(fmaxf((float)x + 0.5f, -SEAM_REACH), n + SEAM_REACH), v = fminf(fmaxf((float)y + 0.5f, -SEAM_REACH), n + SEAM_REACH);
+  float c[3], fs, ft;
+  cube_direction(layer % 6u, 2.0f * u / n - 1.0f, 2.0f * v / n - 1.0f, c);
+  const uint32_t face = cube_face(c, &fs, &ft);
+  texel_at(img, s, (int32_t)(fs * n), (int32_t)(ft * n), layer - layer % 6u + face, out);
+}
+
 static void tex_sample_layer(const Tex_Image *img, const Tex_Sampler *s, const float coords[3], float layer, float dref,
                              bool shadow, const int32_t offset[3], uint32_t out[4]) {
   if (!img || !img->valid) {
@@ -1106,6 +1213,8 @@ static void tex_sample_layer(const Tex_Image *img, const Tex_Sampler *s, const f
     out[3] = u32f(1.0f);
     return;
   }
+  Tex_Sampler edge;
+  s = cube_sampler(img, s, &edge);
   float u, v;
   uint32_t lay;
   resolve_coords(img, coords, layer, &u, &v, &lay);
@@ -1143,11 +1252,15 @@ static void tex_sample_layer(const Tex_Image *img, const Tex_Sampler *s, const f
     return;
   }
   uint32_t t00[4], t10[4], t01[4], t11[4];
-  texel_at(img, s, x0, y0, lay, t00);
-  texel_at(img, s, x0 + 1, y0, lay, t10);
-  texel_at(img, s, x0, y0 + 1, lay, t01);
-  texel_at(img, s, x0 + 1, y0 + 1, lay, t11);
-  if (img->height <= 1u) {
+  const int32_t last = (int32_t)img->width - 1;
+  const bool past_x = x0 < 0 || x0 >= last, past_y = y0 < 0 || y0 >= last;
+  const bool seam = s->cube_interface >= TEX_CUBE_SPAN_SEAM && is_cube(img) && (past_x || past_y);
+  void (*const texel_of)(const Tex_Image *, const Tex_Sampler *, int32_t, int32_t, uint32_t, uint32_t *) = seam ? seam_texel : texel_at;
+  texel_of(img, s, x0, y0, lay, t00);
+  texel_of(img, s, x0 + 1, y0, lay, t10);
+  texel_of(img, s, x0, y0 + 1, lay, t01);
+  texel_of(img, s, x0 + 1, y0 + 1, lay, t11);
+  if (img->height <= 1u && !seam) {
     memcpy(t01, t00, sizeof(t01));
     memcpy(t11, t10, sizeof(t11));
   }
@@ -1158,6 +1271,11 @@ static void tex_sample_layer(const Tex_Image *img, const Tex_Sampler *s, const f
       b = compare(s->compare_func, ref, f32(t10[0])) ? 1.0f : 0.0f;
       cc = compare(s->compare_func, ref, f32(t01[0])) ? 1.0f : 0.0f;
       d = compare(s->compare_func, ref, f32(t11[0])) ? 1.0f : 0.0f;
+    }
+    if (seam && past_x && past_y) { /* a cube's corner: three texels meet, the fourth is their mean */
+      float *const none = y0 < 0 ? (x0 < 0 ? &a : &b) : (x0 < 0 ? &cc : &d);
+      *none = 0.0f;
+      *none = (a + b + cc + d) / 3.0f;
     }
     const float top = a + (b - a) * ax, bottom = cc + (d - cc) * ax;
     texel[c] = u32f(top + (bottom - top) * ay);
@@ -1221,28 +1339,55 @@ static int32_t gather_corner(float c) {
   return texel_coord(floorf((floorf(c * GATHER_STEPS + 0.5f) - 0.5f * GATHER_STEPS) / GATHER_STEPS));
 }
 
-void tex_gather(const Tex_Image *img, const Tex_Sampler *s, const float coords[3], float layer, uint32_t component,
-                float dref, bool shadow, const int32_t offset[3], uint32_t out[4]) {
+/* The four results of a gather, from texels (x0, y0) + at[i]. */
+static void gather_texels(const Tex_Image *img, const Tex_Sampler *s, const float coords[3], float layer,
+                          uint32_t component, float dref, bool shadow, const int32_t at[4][2], uint32_t out[4]) {
   if (!img || !img->valid) {
     out[0] = out[1] = out[2] = out[3] = 0;
     return;
   }
+  Tex_Sampler edge;
+  s = cube_sampler(img, s, &edge);
   float u, v;
   uint32_t lay;
   resolve_coords(img, coords, layer, &u, &v, &lay);
-  const int32_t x0 = gather_corner(u) + (offset ? offset[0] : 0);
-  const int32_t y0 = gather_corner(v) + (offset ? offset[1] : 0);
-  /* GL order: (x0,y1), (x1,y1), (x1,y0), (x0,y0). */
-  const int32_t xs[4] = {x0, x0 + 1, x0 + 1, x0};
-  const int32_t ys[4] = {y0 + 1, y0 + 1, y0, y0};
+  const int32_t x0 = gather_corner(u), y0 = gather_corner(v);
   for (uint32_t i = 0; i < 4; i++) {
     uint32_t texel[4], sw[4];
-    texel_at(img, s, xs[i], ys[i], lay, texel);
+    texel_at(img, s, x0 + at[i][0], y0 + at[i][1], lay, texel);
     apply_swizzle(img, texel, sw);
     out[i] = sw[component & 3u];
     if (shadow && s && s->depth_compare)
       out[i] = u32f(compare(s->compare_func, compare_ref(img, dref), f32(texel[0])) ? 1.0f : 0.0f);
   }
+}
+
+void tex_gather(const Tex_Image *img, const Tex_Sampler *s, const float coords[3], float layer, uint32_t component,
+                float dref, bool shadow, const int32_t offset[3], uint32_t out[4]) {
+  const int32_t x = offset ? offset[0] : 0, y = offset ? offset[1] : 0;
+  /* GL order: (x0,y1), (x1,y1), (x1,y0), (x0,y0). */
+  const int32_t at[4][2] = {{x, y + 1}, {x + 1, y + 1}, {x + 1, y}, {x, y}};
+  gather_texels(img, s, coords, layer, component, dref, shadow, at, out);
+}
+
+void tex_gather_offsets(const Tex_Image *img, const Tex_Sampler *s, const float coords[3], float layer,
+                        uint32_t component, float dref, bool shadow, const int8_t offsets[4][2], uint32_t out[4]) {
+  int32_t at[4][2];
+  for (uint32_t i = 0; i < 4; i++) {
+    at[i][0] = offsets[i][0];
+    at[i][1] = offsets[i][1];
+  }
+  gather_texels(img, s, coords, layer, component, dref, shadow, at, out);
+}
+
+#define QUERY_LEVEL_MAX 15u /* MAX_MIP_LEVEL has four bits */
+void tex_query_dims(const Tex_Image *img, uint32_t level, uint32_t out[4]) {
+  const uint32_t shift = level < QUERY_LEVEL_MAX ? level : QUERY_LEVEL_MAX;
+  const bool volume = img->header.type == TEX_TYPE_3D;
+  out[0] = max1(img->width >> shift);
+  out[1] = max1(img->height >> shift);
+  out[2] = volume ? max1(img->header.depth >> shift) : img->layers;
+  out[3] = img->header.levels;
 }
 
 void tex_texel(const Tex_Image *img, uint32_t x, uint32_t y, uint32_t layer, uint32_t out[4]) {

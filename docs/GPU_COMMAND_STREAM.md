@@ -1,4 +1,4 @@
-# GPU command stream (version 24)
+# GPU command stream (version 26)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -95,6 +95,8 @@ means none.
   stencil enable, front and back stencil faces, and the read mask, write
   mask and reference.
 - **Fixed-function extras:** the blend constant and the scissor rectangle.
+  WebGPU has no constant-alpha factor, so where the colour equation uses
+  the guest's, the blend constant is its alpha in every component.
 - **Counts:** varying count, flat mask, binding count and vertex count.
 - **Vertex stage (version 3):** the vertex shader id (0: none), the vertex
   input count, the cull mode (0 none, 1 front, 2 back) and the front face
@@ -120,6 +122,9 @@ Bindings follow the header:
   (R is then the stencil byte and G the depth, as Z24S8's bits lie; Pokemon
   Scarlet's lighting reads the stencil as R of a G24R8 view of its depth
   buffer), else G. A depth view read depth bits in its place.
+  `bytes` = 1 (`GPU_BIND_FILTERED`): a SAMPLER binding follows and the
+  program samples through it. With it, 4 (`GPU_BIND_CUBE`) and 8
+  (`GPU_BIND_CUBE_ARRAY`) say the texture is bound as a cube map (below).
 - **SAMPLER** (kind 3, binding 17 + i): a hardware sampler for texture i
   where that gives the reference's result; its state word is bit 0
   magnification linear, 2 bits per axis u, v, w (0 repeat, 1 mirror, 2
@@ -228,7 +233,9 @@ records carried about 4 GB of indices per 20 s before this.
 `GPU_DRAW_POINTS` in `Gpu_Rec_Draw.flags` (vertex-stage draws only): each
 index is a point, drawn by a `point-list` pipeline - WebGPU points are one
 pixel, so only draws whose point size (POINT_SIZE, 0x546) is at most 1
-come this way; larger points stay quads of CPU-shaded vertices. Before,
+come this way; larger points stay quads of CPU-shaded vertices, and so do
+points whose vertex program writes their size or whose pixel program reads
+its place in them (version 25). Before,
 every point went through the CPU, where a vertex program sampling what the
 GPU drew read stale guest copies: Tears of the Kingdom measures its scene's
 brightness with 25 such points, blended into one pixel of an 8x1 target.
@@ -365,8 +372,8 @@ render target, and samples them as cube maps with an explicit level
 the 6 faces x levels targets into the layers and levels of one GPU
 texture (`gpu_gather`); bound alone, the first face's level 0 read as
 garbage for most directions and levels (bright speckles over the ground).
-Gathers, cube or 3D, copy again only when a source target was drawn into
-or re-created since. Version 11 copies have no level word and parse as
+Gathers copy a source target again only when it was drawn into, cleared or
+uploaded since, and all of a level's when one of them was re-created. Version 11 copies have no level word and parse as
 level 0. A copy into a level above 0 must be a plain texture copy (same
 format and size); other copies draw into level 0.
 
@@ -377,6 +384,26 @@ are separate render targets, one layer stride apart. TOTK's deferred
 lighting draws diffuse and specular light as two targets of one pass and
 samples them as the two layers of one array; bound alone, the first target
 served both layers and torch light washed cave walls out.
+
+### Mip chains from targets
+
+No format change: a 2D texture whose mip levels are separate render targets
+(a downsample or bloom pyramid) is gathered into the levels of one GPU
+texture, as far as its levels are targets of its format, and an array's
+levels where every layer has one. A level the draw itself renders to is not
+copied for that draw; a draw into level 0 samples that target as it is, as
+does a depth-stencil chain. The consumer creates a gathered texture (usage
+render) with the levels asked for in any format, depth and integer ones
+too: they arrive by copies alone, and it never builds a depth or integer
+texture's levels. Depth sources are copied whole, any depth format into the
+same one, at any layer and level, so a depth chain ends before a level whose
+target is not exactly level 0's size halved; a colour level is copied as far
+as its target and the texture's level both reach.
+
+One gathered texture serves every view of a chain, with as many levels as
+the deepest asked for; a view of fewer lowers its LOD clamp (draw constants).
+When a view finds more levels than it has, the texture is destroyed and
+created again with them.
 
 ### Draw constants by bound textures (version 18)
 
@@ -411,7 +438,9 @@ of instanced streams differs, and otherwise draws one instance and carries on fr
 - the draw samples none of its own colour targets, nor a depth target it
   writes, nor a volume or array gathered from one of them;
 - its pixel program does not write guest memory;
-- the program writes no layer, and stream output is off;
+- the program writes no layer, and no viewport index while viewports 1-15
+  differ from viewport 0, and stream output is
+  off;
 - the elements the instances read of each instanced vertex stream fit the
   record's data window (a run stops where they do not), and all of them
   are read from the same place: guest memory, or one mirror whose pages
@@ -420,6 +449,71 @@ of instanced streams differs, and otherwise draws one instance and carries on fr
 Outdoors in Pokemon Scarlet this turns 5.1 million draws of a run into 0.9
 million records; Super Mario Odyssey's New Donk City, whose instances read
 their transforms from an instanced stream, makes half as many. `VOLAND_MERGE_INSTANCES=0` turns the holding off, for
+measurement.
+
+### Clip distances, dual-source blending, point coordinates (version 25)
+
+The records' layout is unchanged; what their values and shaders may hold is
+not:
+
+- **Blend factors** 13-16 are WebGPU's `src1`, `one-minus-src1`,
+  `src1-alpha` and `one-minus-src1-alpha`. They come only to a device that
+  reported `GPU_DEVICE_DUAL_SOURCE` (`dual-source-blending`), in draws with
+  one float colour target; the pixel program then writes `@blend_src(0)` and
+  `@blend_src(1)`, the second from the guest's colour output 1. Elsewhere
+  such a factor is `one`, with a log line.
+- **User clip planes** (USER_CLIP_ENABLE, where the vertex program writes
+  the plane's distance): with `GPU_DEVICE_CLIP_DISTANCES`
+  (`clip-distances`) the vertex module writes `@builtin(clip_distances)`
+  and its pixel module is as ever. Without it, the distances are vec4
+  varyings after the last one and the pixel module discards where one is
+  negative. `varying_count` does not count them. A plane that culls whole
+  primitives (USER_CLIP_OP), or a draw with no varying to spare, takes the
+  CPU's clipper and transformed vertices - unless its vertex program
+  samples textures, reads memory or pulls a stream the GPU wrote (the CPU
+  would read stale copies), or it has more than 4096 vertices: such a draw
+  stays on the GPU, not culled and clipped only at the planes that fit,
+  with a log line.
+- **Point coordinates** (a[0x2E0], a[0x2E4], under POINT_SPRITE): the x and
+  y of one more varying of the transformed vertices, counted in
+  `varying_count`. In a point list (a vertex program that samples textures,
+  reads memory or pulls a stream the GPU wrote keeps it) they read 0.5, the
+  point's centre.
+- **Stencil faces.** WebGPU has one reference and one pair of masks for
+  both faces. A record carries those of the face it draws. A draw of both
+  faces whose values differ, where both use them, takes two records: with a
+  vertex stage, the front faces (`cull_mode` back) and then the back faces
+  (`cull_mode` front); with transformed vertices, one record per run of
+  triangles facing the same way. A face with write mask 0 uses neither the
+  reference nor the write mask for its operations: beside a face that
+  writes, its operations are sent as `keep`.
+
+### Hardware cube maps (version 26)
+
+A cube map with a seam mode (CUBEMAP_INTERFACE_FILTERING) is filtered
+across its faces' edges. The device's sampler does that for a cube view, so
+such a texture is bound as one: `bytes` = `GPU_BIND_FILTERED |
+GPU_BIND_CUBE`, a view of dimension `cube` over its first six layers,
+declared `texture_cube<f32>`; with `GPU_BIND_CUBE_ARRAY` too, a `cube-array`
+view over its whole cube maps, declared `texture_cube_array<f32>`. The
+program passes the guest's direction as it is (both number the faces and
+turn their axes alike) with the level of detail it computes for any
+texture. The view and the program come from one descriptor
+(`Wgsl_Program_Desc.hw_cube_mask`, `cube_array_mask`), and the pipeline's
+key says "C" or "A" for the binding where a 2D-array one says "F".
+
+The producer (`gpu_bind_texture`, `gpu_settle_cubes`) sets it when the
+texture is float, filterable, unpadded and square with a multiple of six
+layers, and every instruction that names it is one WGSL has a cube function
+for: TEXS, TEX and TXD of a cube map without texel offset or depth compare,
+TMML, TXQ. A cube map whose faces clamp or wrap keeps its taps in the
+shader, and so does one that fails the list; those clamp at the edges
+whatever the seam mode. The consumer skips a draw whose texture cannot be
+viewed as the flags say, and logs it once.
+
+Super Mario Odyssey lights about half its draws from a cube map; reading the
+neighbouring faces in the shader instead takes up to eight reads a sample.
+`VOLAND_HW_CUBES=0` keeps every cube map on the shader's taps, for
 measurement.
 
 ### Triangle strips from the index pool (version 19)
@@ -640,9 +734,11 @@ write is read back as vertex streams (269 of 276 MB in a fight).
   invocation runs to the barrier or its end, the workgroup meets at
   `workgroupBarrier` in uniform control flow, and a `workgroupUniformLoad`
   count of the waiting invocations decides whether another phase runs.
-  Shared memory (LDS/STS) is `var<workgroup>`. Warp votes, shuffles,
-  surface stores (SUST), global atomics, bindless textures (TEX.B) and
-  TMML stay on the CPU path.
+  Shared memory (LDS/STS) is `var<workgroup>`, of `atomic<u32>` when the
+  program has shared atomics (ATOMS, ATOMS.CAS; the 64-bit ones stay on
+  the CPU). Warp votes and shuffles need 32-lane subgroups, else the CPU
+  runs them. Surface instructions (SUST, SULD, SUATOM), bindless textures
+  (TEX.B, ...) and TMML stay on the CPU path.
 - **Textures.** A program's texture instructions bind as a draw's do:
   their handles come from the texture constant buffer (the static probe),
   one TEXTURE binding per distinct handle at `WGSL_TEXTURE_BINDING_BASE + i`

@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 24;
+export const GPU_STREAM_VERSION = 26;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -39,6 +39,10 @@ export const LARGE_BUFFER_BYTES = 384 * 1024 * 1024;
 export const DEVICE_WIDE_VARYINGS = 32;
 /* gpu_records.h GPU_DEVICE_NORM16: "texture-formats-tier1" (rgba16unorm, r16unorm targets). */
 export const DEVICE_NORM16 = 64;
+/* gpu_records.h GPU_DEVICE_CLIP_DISTANCES: "clip-distances" (a vertex stage's user clip planes). */
+export const DEVICE_CLIP_DISTANCES = 128;
+/* gpu_records.h GPU_DEVICE_DUAL_SOURCE: "dual-source-blending" (the src1 blend factors). */
+export const DEVICE_DUAL_SOURCE = 256;
 export const WIDE_VARYINGS_LIMIT = 28;
 
 export const REC_PAD = 0;
@@ -171,6 +175,9 @@ export function isCompressedFormat(f: GPUTextureFormat): boolean {
 export const BLEND_FACTORS: readonly GPUBlendFactor[] = [
   "zero", "one", "src", "one-minus-src", "src-alpha", "one-minus-src-alpha", "dst", "one-minus-dst", "dst-alpha",
   "one-minus-dst-alpha", "src-alpha-saturated", "constant", "one-minus-constant",
+  /* version 25; only with DEVICE_DUAL_SOURCE (TypeScript's DOM types do not name them yet) */
+  "src1" as GPUBlendFactor, "one-minus-src1" as GPUBlendFactor, "src1-alpha" as GPUBlendFactor,
+  "one-minus-src1-alpha" as GPUBlendFactor,
 ];
 export const BLEND_OPS: readonly GPUBlendOperation[] = ["add", "subtract", "reverse-subtract", "min", "max"];
 export const COMPARES: readonly GPUCompareFunction[] = [
@@ -203,6 +210,12 @@ export const BIND_FILTERED = 1;
 /* A TEXTURE binding of a depth-stencil texture's stencil (version 23):
  * a stencil-only view, sampled as uint. */
 export const BIND_STENCIL = 2;
+/* A TEXTURE binding sampled as a cube map (version 26; with BIND_FILTERED):
+ * a "cube" view of its first CUBE_FACES layers, or with BIND_CUBE_ARRAY a
+ * "cube-array" view of its whole cube maps. */
+export const BIND_CUBE = 4;
+export const BIND_CUBE_ARRAY = 8;
+export const CUBE_FACES = 6;
 /* A BUFFER binding's bytes word: the shader writes it (read-write storage). */
 export const BIND_WRITABLE = 1;
 export const SAMPLER_LINEAR = 1;

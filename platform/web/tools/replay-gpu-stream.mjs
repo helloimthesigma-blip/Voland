@@ -169,6 +169,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
   /* As gpu.worker.ts: a stream recorded with VOLAND_GPU_COMPRESSION uploads BCn / ASTC as they are. */
   const features = ["rg11b10ufloat-renderable", "depth32float-stencil8", "float32-filterable", "float32-blendable",
     "texture-compression-bc", "texture-compression-astc", "subgroups", "depth-clip-control", "texture-formats-tier1",
+    "clip-distances", "dual-source-blending",
     ...(globalThis.PASS_TIMES ? ["timestamp-query"] : [])].filter((f) => a.features.has(f));
   const device = await a.requestDevice({
     requiredFeatures: features,

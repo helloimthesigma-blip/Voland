@@ -39,7 +39,9 @@ await page.goto("file:///");
 const results = await page.evaluate(async (mods) => {
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) return [{ name: "(adapter)", errors: ["no WebGPU adapter"] }];
-  const device = await adapter.requestDevice();
+  /* What translated programs may enable (gpu/wgsl.c's directives). */
+  const optional = ["subgroups", "clip-distances", "dual-source-blending"].filter((f) => adapter.features.has(f));
+  const device = await adapter.requestDevice({ requiredFeatures: optional });
   const out = [];
   for (const m of mods) {
     const errors = [];
@@ -86,7 +88,7 @@ const results = await page.evaluate(async (mods) => {
     }
     const varyings = inputs - 1;
     const fout = m.code.match(/struct FOut \{([\s\S]*?)\}/)?.[1] ?? "";
-    const targets = [...fout.matchAll(/@location\((\d+)\) c\d+: vec4<(\w+)>/g)].map((t) => ({
+    const targets = [...fout.matchAll(/@location\((\d+)\) (?:@blend_src\(0\) )?c\d+: vec4<(\w+)>/g)].map((t) => ({
       format: t[2] === "f32" ? "rgba8unorm" : t[2] === "u32" ? "rgba32uint" : "rgba32sint",
     }));
     const attributes = [{ shaderLocation: 0, offset: 0, format: "float32x4" }];

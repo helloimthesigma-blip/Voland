@@ -74,6 +74,7 @@ static const Op_Pattern k_patterns[] = {
     {0xfe00, 0x1c00, SM_OP_IADD32I, L, 0},
     {0xfff0, 0x5cc0, SM_OP_IADD3, R, 0}, {0xfff0, 0x4cc0, SM_OP_IADD3, C, 0}, {0xfef0, 0x38c0, SM_OP_IADD3, I, 0},
     {0xfff8, 0x5c18, SM_OP_ISCADD, R, 0}, {0xfff8, 0x4c18, SM_OP_ISCADD, C, 0}, {0xfef8, 0x3818, SM_OP_ISCADD, I, 0},
+    {0xfc00, 0x1400, SM_OP_ISCADD32I, L, 0},
     {0xfff8, 0x5c20, SM_OP_IMNMX, R, 0}, {0xfff8, 0x4c20, SM_OP_IMNMX, C, 0}, {0xfef8, 0x3820, SM_OP_IMNMX, I, 0},
     {0xfff0, 0x5b50, SM_OP_ISET, R, 0}, {0xfff0, 0x4b50, SM_OP_ISET, C, 0}, {0xfef0, 0x3650, SM_OP_ISET, I, 0},
     {0xfff0, 0x5b60, SM_OP_ISETP, R, 0}, {0xfff0, 0x4b60, SM_OP_ISETP, C, 0}, {0xfef0, 0x3660, SM_OP_ISETP, I, 0},
@@ -90,6 +91,7 @@ static const Op_Pattern k_patterns[] = {
     {0xfff8, 0x5be0, SM_OP_LOP3, R, 0}, {0xfe00, 0x0200, SM_OP_LOP3, C, 0}, {0xfe00, 0x3c00, SM_OP_LOP3, I, 0},
     {0xfff8, 0x5c48, SM_OP_SHL, R, 0}, {0xfff8, 0x4c48, SM_OP_SHL, C, 0}, {0xfef8, 0x3848, SM_OP_SHL, I, 0},
     {0xfff8, 0x5bd0, SM_OP_LEA, R, 0}, {0xfff8, 0x4bd0, SM_OP_LEA, C, 0}, {0xfef8, 0x36d0, SM_OP_LEA, I, 0}, /* bit 56: the immediate's sign */
+    {0xfff8, 0x5bd8, SM_OP_LEA_HI, R, 0}, {0xfc00, 0x1800, SM_OP_LEA_HI, C, 0},
     {0xfff8, 0x5bf8, SM_OP_SHF, R, 0}, {0xfff8, 0x5cf8, SM_OP_SHF, R, 0}, {0xfff8, 0x36f8, SM_OP_SHF, I, 0},
     {0xfff8, 0x38f8, SM_OP_SHF, I, 0},
     {0xfff8, 0x5c28, SM_OP_SHR, R, 0}, {0xfff8, 0x4c28, SM_OP_SHR, C, 0}, {0xfef8, 0x3828, SM_OP_SHR, I, 0},
@@ -106,7 +108,7 @@ static const Op_Pattern k_patterns[] = {
     {0xfff8, 0x5090, SM_OP_PSETP, R, 0}, {0xfff8, 0x5088, SM_OP_PSET, R, 0},
     {0xfff8, 0x5ce8, SM_OP_P2R, R, 0}, {0xfff8, 0x4ce8, SM_OP_P2R, C, 0}, {0xfef8, 0x38e8, SM_OP_P2R, I, 0},
     {0xfff8, 0x5cf0, SM_OP_R2P, R, 0}, {0xfff8, 0x4cf0, SM_OP_R2P, C, 0}, {0xfef8, 0x38f0, SM_OP_R2P, I, 0},
-    {0xfff8, 0x50a0, SM_OP_CSETP, R, 0},
+    {0xfff8, 0x50a0, SM_OP_CSETP, R, 0}, {0xfff8, 0x5098, SM_OP_CSET, R, 0},
     /* system */
     {0xfff8, 0xf0c8, SM_OP_S2R, R, 0}, {0xfff8, 0x50c8, SM_OP_CS2R, R, 0},
     {0xfff8, 0x50d8, SM_OP_VOTE, R, 0}, {0xfff8, 0xef10, SM_OP_SHFL, R, 0},
@@ -114,9 +116,15 @@ static const Op_Pattern k_patterns[] = {
     {0xfff8, 0x50b0, SM_OP_NOP, R, 0}, {0xfff8, 0x50e0, SM_OP_NOP, R, 0}, /* VOTE.VTG: a VTG-culling hint, no effect here */
     /* memory */
     {0xfff8, 0xefd8, SM_OP_ALD, R, 0}, {0xfff8, 0xeff0, SM_OP_AST, R, 0}, {0xff00, 0xe000, SM_OP_IPA, R, 0},
+    {0xfff8, 0xefa0, SM_OP_AL2P, R, 0},
     {0xfff8, 0xef90, SM_OP_LDC, R, 0},
-    {0xfff0, 0xeb20, SM_OP_SUST, R, 0}, {0xfff8, 0xebf8, SM_OP_RED, R, 0}, {0xff00, 0xed00, SM_OP_ATOM, R, 0},
+    {0xffe0, 0xeb20, SM_OP_SUST, R, 0}, {0xffe0, 0xeb00, SM_OP_SULD, R, 0}, /* bit 52: .P or .D */
+    {0xffe0, 0xea60, SM_OP_SUATOM, R, 0}, {0xffe0, 0xeac0, SM_OP_SUATOM, R, 0}, /* and .CAS, handle in a register */
+    {0xffc0, 0xea00, SM_OP_SUATOM, R, 0}, {0xffc0, 0xea80, SM_OP_SUATOM, R, 0}, /* and .CAS, bound handle */
+    {0xfff8, 0xebf8, SM_OP_RED, R, 0}, {0xff00, 0xed00, SM_OP_ATOM, R, 0}, {0xfff0, 0xeef0, SM_OP_ATOM_CAS, R, 0},
+    {0xff00, 0xec00, SM_OP_ATOMS, R, 0}, {0xffe0, 0xee40, SM_OP_ATOMS_CAS, R, 0},
     {0xfe00, 0x3a00, SM_OP_VMNMX, R, 0}, /* B is Rb with bit 50, else imm16 */
+    {0xff60, 0x5f00, SM_OP_VMAD, R, 0}, /* bits 53-54 (its negations, .PO) stay undecoded */
     {0xfff8, 0xeed0, SM_OP_LDG, R, 0}, {0xfff8, 0xeed8, SM_OP_STG, R, 0},
     {0xfff8, 0xef40, SM_OP_LDL, R, 0}, {0xfff8, 0xef50, SM_OP_STL, R, 0},
     {0xfff8, 0xef48, SM_OP_LDL, R, 0}, {0xfff8, 0xef58, SM_OP_STL, R, 0}, /* LDS/STS: per-invocation */
@@ -124,7 +132,8 @@ static const Op_Pattern k_patterns[] = {
     {0xfff8, 0xfbe0, SM_OP_OUT, R, 0}, {0xfef8, 0xf6e0, SM_OP_OUT, I, 0}, {0xfff8, 0xebe0, SM_OP_OUT, C, 0},
     /* texture */
     {0xfff8, 0xdf48, SM_OP_TXQ, R, 0}, {0xfff8, 0xdf58, SM_OP_TMML, R, 0},
-    {0xfff8, 0xdf60, SM_OP_TMML, R, 0}, /* TMML.B: bindless; the query reads 0 either way */
+    {0xfff8, 0xdf50, SM_OP_TXQ_B, R, 0}, {0xfff8, 0xdf60, SM_OP_TMML_B, R, 0},
+    {0xff78, 0xdd38, SM_OP_TLD_B, R, 0}, {0xfff8, 0xdef8, SM_OP_TLD4_B, R, 0}, {0xfff8, 0xde78, SM_OP_TXD_B, R, 0},
     {0xffc0, 0xdf00, SM_OP_TLD4S, R, 0},
     {0xfe00, 0xd800, SM_OP_TEXS, R, 0}, {0xfe00, 0xda00, SM_OP_TLDS, R, 0},
     {0xfe00, 0xd000, SM_OP_TEXS, R, 0}, {0xfe00, 0xd200, SM_OP_TLDS, R, 0}, /* bit 59 clear: half results */
@@ -161,7 +170,10 @@ static const char *const k_names[SM_OP_COUNT] = {
     [SM_OP_IPA] = "IPA", [SM_OP_LDC] = "LDC", [SM_OP_LD] = "LD", [SM_OP_ST] = "ST", [SM_OP_LDG] = "LDG",
     [SM_OP_STG] = "STG", [SM_OP_LDL] = "LDL", [SM_OP_STL] = "STL", [SM_OP_OUT] = "OUT", [SM_OP_TEX] = "TEX", [SM_OP_TEX_B] = "TEX.B",
     [SM_OP_TEXS] = "TEXS", [SM_OP_TLD] = "TLD", [SM_OP_TLDS] = "TLDS", [SM_OP_TLD4] = "TLD4", [SM_OP_TLD4S] = "TLD4S",
-    [SM_OP_TXQ] = "TXQ", [SM_OP_TMML] = "TMML", [SM_OP_TXD] = "TXD", [SM_OP_BRA] = "BRA", [SM_OP_ATOM] = "ATOM", [SM_OP_RED] = "RED", [SM_OP_LEA] = "LEA", [SM_OP_SUST] = "SUST", [SM_OP_SHF] = "SHF", [SM_OP_BRX] = "BRX", [SM_OP_VMNMX] = "VMNMX", [SM_OP_SSY] = "SSY",
+    [SM_OP_TXQ] = "TXQ", [SM_OP_TMML] = "TMML", [SM_OP_TXD] = "TXD", [SM_OP_BRA] = "BRA", [SM_OP_ATOM] = "ATOM", [SM_OP_RED] = "RED", [SM_OP_LEA] = "LEA", [SM_OP_SUST] = "SUST", [SM_OP_SHF] = "SHF", [SM_OP_BRX] = "BRX", [SM_OP_VMNMX] = "VMNMX", [SM_OP_ATOM_CAS] = "ATOM.CAS",
+    [SM_OP_TLD_B] = "TLD.B", [SM_OP_TLD4_B] = "TLD4.B", [SM_OP_TXQ_B] = "TXQ.B", [SM_OP_TMML_B] = "TMML.B", [SM_OP_TXD_B] = "TXD.B",
+    [SM_OP_ATOMS] = "ATOMS", [SM_OP_ATOMS_CAS] = "ATOMS.CAS", [SM_OP_SULD] = "SULD", [SM_OP_SUATOM] = "SUATOM",
+    [SM_OP_CSET] = "CSET", [SM_OP_LEA_HI] = "LEA.HI", [SM_OP_AL2P] = "AL2P", [SM_OP_VMAD] = "VMAD", [SM_OP_SSY] = "SSY",
     [SM_OP_SYNC] = "SYNC", [SM_OP_PBK] = "PBK", [SM_OP_BRK] = "BRK", [SM_OP_PCNT] = "PCNT", [SM_OP_CONT] = "CONT",
     [SM_OP_CAL] = "CAL", [SM_OP_RET] = "RET", [SM_OP_EXIT] = "EXIT", [SM_OP_KIL] = "KIL",
 };
@@ -224,9 +236,6 @@ static Sm_Insn decode_word(uint64_t w, uint32_t index) {
   case SM_OP_XMAD:
     if (insn.form == SM_FORM_IMM) insn.imm = BITS(w, 20, 16);
     break;
-  case SM_OP_LOP3:
-    if (insn.form == SM_FORM_IMM) insn.imm = BITS(w, 20, 32);
-    break;
   case SM_OP_SHF: /* the generic 19-bit field would run into the type bits (37-38) */
     if (insn.form == SM_FORM_IMM) insn.imm = BITS(w, 20, 17);
     break;
@@ -264,7 +273,38 @@ Sm_Shf sm_shf_fields(uint64_t w) {
   f.wrap = BIT(w, 50) != 0;
   f.high = BIT(w, 48) != 0;
   f.wide = BITS(w, 37, 2) >= 2u;
-  f.is_signed = BITS(w, 37, 2) == 2u;
+  f.is_signed = BITS(w, 37, 2) == 3u; /* 2 = U64, 3 = S64 */
+  return f;
+}
+
+uint32_t sm_al2p_offset(uint64_t w) {
+  const uint32_t unused = 32u - AL2P_ADDRESS_BITS;
+  return (uint32_t)((int32_t)(BITS(w, AL2P_ADDRESS_BIT, AL2P_ADDRESS_BITS) << unused) >> unused);
+}
+
+Sm_Iadd sm_iadd_fields(const Sm_Insn *in) {
+  const uint64_t w = in->raw;
+  const bool is32i = in->op == SM_OP_IADD32I;
+  Sm_Iadd f;
+  f.x = is32i ? BIT(w, 53) != 0 : BIT(w, 43) != 0;
+  f.sat = is32i ? BIT(w, 54) != 0 : BIT(w, 50) != 0;
+  f.cc = is32i ? BIT(w, 52) != 0 : BIT(w, SM_CC_BIT) != 0;
+  const bool plus_one = !f.x && (is32i ? BITS(w, 55, 2) : BITS(w, 48, 2)) == 3u;
+  f.not_a = !plus_one && (is32i ? BIT(w, 56) : BIT(w, 49)) != 0;
+  f.not_b = !plus_one && !is32i && BIT(w, 48) != 0;
+  f.one = plus_one || (!f.x && (f.not_a || f.not_b));
+  return f;
+}
+
+Sm_Lea sm_lea_fields(const Sm_Insn *in) {
+  const uint64_t w = in->raw;
+  const bool high = in->op == SM_OP_LEA_HI, cbuf_high = high && in->form == SM_FORM_CBUF;
+  Sm_Lea f;
+  f.neg = (cbuf_high ? BIT(w, 56) : high ? BIT(w, 37) : BIT(w, 45)) != 0;
+  f.x = (cbuf_high ? BIT(w, 57) : high ? BIT(w, 38) : BIT(w, 46)) != 0;
+  f.cc = BIT(w, SM_CC_BIT) != 0;
+  f.shift = cbuf_high ? BITS(w, 51, 5) : high ? BITS(w, 28, 5) : BITS(w, 39, 5);
+  f.pd = BITS(w, 48, 3);
   return f;
 }
 
@@ -281,17 +321,19 @@ uint32_t sm_shf(Sm_Shf f, uint32_t a, uint32_t s, uint32_t c) {
   return f.high ? (uint32_t)(r >> 32) : (uint32_t)r;
 }
 
-/* Source lanes: width at 37 (A) / 29 (B), 0 = byte, 2 = half, 3 = word;
- * the part selector just below it (36 / 28); signs at 48 / 49. */
-static void video_lane(uint32_t width, uint32_t sel, uint32_t *bits, uint32_t *shift) {
-  *bits = width == 3u ? 32u : width == 2u ? 16u : 8u;
-  *shift = *bits == 32u ? 0u : sel * *bits;
+/* Source lanes: a 3-bit part at 36 (A) / 28 (B): 0-3 = byte 0-3, 4-5 =
+ * half 0-1, 6 = the word; signs at 48 / 49. */
+#define VIDEO_PART_HALF 4u
+#define VIDEO_PART_WORD 6u
+static void video_lane(uint32_t part, uint32_t *bits, uint32_t *shift) {
+  *bits = part >= VIDEO_PART_WORD ? 32u : part >= VIDEO_PART_HALF ? 16u : 8u;
+  *shift = part >= VIDEO_PART_WORD ? 0u : part >= VIDEO_PART_HALF ? (part & 1u) * 16u : part * 8u;
 }
 
 Sm_Vmnmx sm_vmnmx_fields(uint64_t w) {
   Sm_Vmnmx f;
-  video_lane(BITS(w, 37, 2), BIT(w, 36), &f.a_bits, &f.a_shift);
-  video_lane(BITS(w, 29, 2), BIT(w, 28), &f.b_bits, &f.b_shift);
+  video_lane(BITS(w, 36, 3), &f.a_bits, &f.a_shift);
+  video_lane(BITS(w, 28, 3), &f.b_bits, &f.b_shift);
   f.a_signed = BIT(w, 48) != 0;
   f.b_signed = BIT(w, 49) != 0;
   f.b_reg = BIT(w, 50) != 0;
@@ -332,6 +374,34 @@ uint32_t sm_vmnmx(Sm_Vmnmx f, uint32_t a, uint32_t b, uint32_t c) {
   }
 }
 
+#define VMAD_SCALE_BIT 51u /* 2 bits: none, .SHR_7, .SHR_15 */
+#define VMAD_SAT_BIT 55u
+Sm_Vmad sm_vmad_fields(uint64_t w) {
+  static const uint32_t shifts[4] = {0, 7, 15, 0};
+  Sm_Vmad f;
+  f.parts = sm_vmnmx_fields(w);
+  /* No word parts here: the product fits 32 bits. */
+  if (f.parts.a_bits == 32u) f.parts.a_bits = 16u;
+  if (f.parts.b_bits == 32u) f.parts.b_bits = 16u;
+  f.shift = shifts[BITS(w, VMAD_SCALE_BIT, 2)];
+  f.sat = BIT(w, VMAD_SAT_BIT) != 0;
+  return f;
+}
+
+uint32_t sm_vmad(Sm_Vmad f, uint32_t a, uint32_t b, uint32_t c) {
+  const Sm_Vmnmx p = f.parts;
+  const bool is_signed = p.a_signed || p.b_signed;
+  const uint32_t x = video_value(a, p.a_bits, p.a_shift, p.a_signed);
+  const uint32_t y = p.b_reg ? video_value(b, p.b_bits, p.b_shift, p.b_signed) : video_value(b, 16u, 0u, p.b_signed);
+  int64_t r = (p.a_signed ? (int64_t)(int32_t)x : (int64_t)x) * (p.b_signed ? (int64_t)(int32_t)y : (int64_t)y);
+  r = (r + (is_signed ? (int64_t)(int32_t)c : (int64_t)c)) >> f.shift;
+  if (f.sat) {
+    const int64_t lo = is_signed ? INT32_MIN : 0, hi = is_signed ? INT32_MAX : (int64_t)UINT32_MAX;
+    r = r < lo ? lo : r > hi ? hi : r;
+  }
+  return (uint32_t)r;
+}
+
 int64_t sm_brx_target(const Sm_Insn *in, uint32_t index, uint32_t ra) {
   const int64_t offset = (int64_t)(int32_t)ra + (int64_t)(int32_t)in->imm;
   if (offset % 8) return -1;
@@ -369,6 +439,21 @@ uint64_t sm_atomic(uint32_t op, uint32_t size, uint64_t old, uint64_t src) {
   default: r = old; break;
   }
   return wide ? r : r & 0xffffffffu;
+}
+
+#define ATOMS_SIZE_S64 3u /* ATOMS numbers s64 differently from ATOM */
+Sm_Shared_Atomic sm_shared_atomic_fields(const Sm_Insn *in) {
+  const uint64_t w = in->raw;
+  Sm_Shared_Atomic f;
+  f.offset = ((int32_t)(BITS(w, 30, 22) << 10) >> 10) * 4;
+  if (in->op == SM_OP_ATOMS_CAS) {
+    f.op = SM_ATOM_CAS;
+    f.size = BIT(w, SM_ATOMS_CAS_WIDE_BIT) ? SM_ATOM_U64 : SM_ATOM_U32;
+    return f;
+  }
+  f.op = BITS(w, 52, 4);
+  f.size = BITS(w, 28, 2) == ATOMS_SIZE_S64 ? (uint32_t)SM_ATOM_S64 : BITS(w, 28, 2);
+  return f;
 }
 
 uint32_t sm_hash(const uint8_t *bytes, uint32_t size) {
@@ -441,6 +526,9 @@ void sm_header_parse(const uint32_t words[SM_SPH_WORDS], Sm_Header *out) {
   }
 }
 
+#define IPA_MODE_SHIFT 54u /* IPA's interpolation mode, two bits */
+#define IPA_MODE_MULTIPLY 1u
+
 void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm_Program *out) {
   out->address = address;
   out->byte_size = size;
@@ -452,8 +540,13 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
   out->uses_quads = false;
   out->uses_bindless_textures = false;
   out->stores_memory = false;
+  out->global_atomics = false;
+  out->uses_surfaces = out->loads_surfaces = false;
   out->writes_layer = false;
   out->writes_viewport_index = false;
+  out->writes_point_size = false;
+  out->clip_distances = 0;
+  out->reads_point_coord = out->point_coord_multiplied = false;
   out->texture_pc_count = 0;
   memset(out->cbuf_extent, 0, sizeof(out->cbuf_extent));
   uint32_t sph[SM_SPH_WORDS];
@@ -475,14 +568,27 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
     const Sm_Insn *in = &out->insns[i];
     if (in->op == SM_OP_INVALID) out->unknown_ops++;
     if (in->form == SM_FORM_CBUF || in->form == SM_FORM_REG_CBUF) note_cbuf(out, in->cbuf, in->imm + 4u);
-    if (in->op == SM_OP_LDC) note_cbuf(out, BITS(w, 36, 5), 0x10000u);
+    if (in->op == SM_OP_LDC) { /* .IS: any slot from the instruction's on */
+      const uint32_t slot = BITS(w, 36, 5), last = sm_ldc_segmented(w) ? SM_CBUF_SLOTS - 1u : slot;
+      for (uint32_t s = slot; s <= last; s++) note_cbuf(out, s, 0x10000u);
+    }
     if (in->op == SM_OP_FSWZADD || in->op == SM_OP_SHFL) out->uses_quads = true;
-    if (in->op == SM_OP_TEX_B) out->uses_bindless_textures = true;
-    if (in->op == SM_OP_STG || in->op == SM_OP_ST || in->op == SM_OP_ATOM || in->op == SM_OP_RED) out->stores_memory = true;
+    if (sm_is_bindless_texture_op(in->op)) out->uses_bindless_textures = true;
+    if (in->op == SM_OP_STG || in->op == SM_OP_ST || sm_is_global_atomic(in->op) || in->op == SM_OP_SUST ||
+        in->op == SM_OP_SUATOM)
+      out->stores_memory = true;
+    if (sm_is_global_atomic(in->op)) out->global_atomics = true;
+    if (sm_is_surface_op(in->op)) out->uses_surfaces = true;
+    if (in->op == SM_OP_SULD || in->op == SM_OP_SUATOM) out->loads_surfaces = true;
     if (in->op == SM_OP_AST) {
       const uint32_t base = BITS(w, 20, 10), end = base + 4u * (BITS(w, 47, 2) + 1u);
       if (base <= SM_ATTR_LAYER && SM_ATTR_LAYER < end) out->writes_layer = true;
-      if (base <= SM_ATTR_VIEWPORT_INDEX && SM_ATTR_VIEWPORT_INDEX < end) out->writes_viewport_index = true;
+      if (base <= SM_ATTR_VIEWPORT_INDEX && SM_ATTR_VIEWPORT_INDEX < end && BITS(w, 0, 8) != SM_RZ) out->writes_viewport_index = true;
+      if (base <= SM_ATTR_POINT_SIZE && SM_ATTR_POINT_SIZE < end) out->writes_point_size = true;
+      for (uint32_t k = 0; k < SM_CLIP_PLANES; k++) {
+        const uint32_t at = SM_ATTR_CLIP_DISTANCE + 4u * k;
+        if (base <= at && at < end) out->clip_distances |= (uint8_t)(1u << k);
+      }
     }
     if (sm_is_texture_op(in->op)) {
       if (out->texture_pc_count < SM_MAX_TEXTURE_PCS) out->texture_pcs[out->texture_pc_count] = (uint16_t)i;
@@ -492,6 +598,10 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
       const uint32_t addr = BITS(w, 28, 10);
       if (BIT(w, 38) || addr == SM_ATTR_POSITION || addr == SM_ATTR_POSITION + 4u) out->reads_fragcoord_xy = true;
       if (addr == SM_ATTR_POSITION + 8u) out->reads_fragcoord_z = true;
+      if (addr == SM_ATTR_POINT_COORD || addr == SM_ATTR_POINT_COORD + 4u) {
+        out->reads_point_coord = true;
+        if (BITS(w, IPA_MODE_SHIFT, 2) == IPA_MODE_MULTIPLY) out->point_coord_multiplied = true;
+      }
     }
   }
   /* Fall-through successors skip what does nothing here: scheduling
@@ -507,13 +617,13 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
 
 /* ---- execution helpers -------------------------------------------- */
 
-/* Control flow's condition-code test (bits 4:0; 15 = always). The
+/* Control flow's condition-code test (bits 4:0; 15 = always), CSETP's and
+ * CSET's (bits 12:8). The
  * comparisons read the flags; the overflow/carry/sign-only tests read one
  * flag; the special CSM / FCSM / RLE / RGT conditions belong to fixed-
  * function hardware (e.g. VTG culling - NVN's vertex prologues EXIT on
  * FCSM_TR when a primitive is culled) that is not modelled: never true,
  * so execution falls through to the real work. */
-#define SM_CC_TEST_MASK 0x1fu
 static Sm_Mask cc_test(const Sm_Thread *t, uint32_t cond) {
   const Sm_Mask n = t->cc_sign, z = t->cc_zero, c = t->cc_carry, v = t->cc_overflow, all = SM_ALL_LANES;
   const Sm_Mask lt = (Sm_Mask)(n ^ v);
@@ -543,15 +653,6 @@ static Sm_Mask cc_test(const Sm_Thread *t, uint32_t cond) {
   case 22: return c;                                 /* HS */
   case 23: return v;                                 /* OFT */
   default: return 0;                                 /* CSM_*, FCSM_*, RLE, RGT */
-  }
-}
-
-static bool is_cc_tested_control(uint8_t op) {
-  switch ((Sm_Op)op) {
-  case SM_OP_BRA: case SM_OP_BRX: case SM_OP_EXIT: case SM_OP_KIL: case SM_OP_BRK: case SM_OP_CONT: case SM_OP_RET:
-    return true;
-  default:
-    return false;
   }
 }
 
@@ -609,14 +710,24 @@ static void set_pred(Sm_Thread *t, uint32_t p, Sm_Mask m, Sm_Mask value) {
 
 static void set_mask(Sm_Mask *flag, Sm_Mask m, Sm_Mask value) { *flag = (Sm_Mask)((*flag & ~m) | (value & m)); }
 
-/* FSET / ISET with .CC (bit 47): the condition code from the result -
- * zero and sign, no carry or overflow (wgsl.c set_cc_from_set). */
+/* FSET / ISET / PSET / I2I with .CC (bit 47): the condition code from the
+ * result - zero and sign, no carry or overflow (wgsl.c set_cc_from_set). */
 #define SET_CC_BIT 47u
 static void set_cc_from_set(Sm_Thread *t, Sm_Mask m, Sm_Mask zero, Sm_Mask sign) {
   set_mask(&t->cc_zero, m, zero);
   set_mask(&t->cc_sign, m, sign);
   set_mask(&t->cc_carry, m, 0);
   set_mask(&t->cc_overflow, m, 0);
+}
+
+/* LOP / LOP3: the predicate their result's test gives. */
+static Sm_Mask lop_test(uint32_t test, Sm_Mask zero) {
+  switch (test) {
+  case LOP_TEST_FALSE: return 0;
+  case LOP_TEST_TRUE: return SM_ALL_LANES;
+  case LOP_TEST_ZERO: return zero;
+  default: return (Sm_Mask)~zero;
+  }
 }
 
 static uint32_t cbuf_read(const Sm_Env *env, uint32_t slot, uint32_t offset) {
@@ -1061,10 +1172,86 @@ static void regs_to_bytes(const Sm_Thread *t, uint32_t d, uint32_t size, uint8_t
   }
 }
 
+/* An atomic's operand `k` in Rb.. (a register each, a pair when `wide`),
+ * and its result: the old value to Rd. */
+static uint64_t atomic_operand(const Sm_Thread *t, uint32_t rb, uint32_t k, bool wide, uint32_t l) {
+  if (rb == SM_RZ) return 0;
+  const uint32_t r = rb + (wide ? 2u * k : k);
+  uint64_t v = t->r[r & 0xffu][l];
+  if (wide) v |= (uint64_t)t->r[(r + 1u) & 0xffu][l] << 32;
+  return v;
+}
+
+static void atomic_result(Sm_Thread *t, uint32_t rd, bool wide, uint64_t old, uint32_t l) {
+  if (rd == SM_RZ) return;
+  t->r[rd][l] = (uint32_t)old;
+  if (wide) t->r[(rd + 1u) & 0xffu][l] = (uint32_t)(old >> 32);
+}
+
+/* The lanes of `m` whose atomic takes effect: the others are helpers, and
+ * get what Sm_Thread.helpers says. */
+static Sm_Mask atomic_lanes(Sm_Thread *t, Sm_Mask m, uint32_t rd, uint32_t rb, bool cas, bool wide) {
+  const Sm_Mask helpers = m & t->helpers;
+  if (helpers) FOR_LANES(helpers) atomic_result(t, rd, wide, cas ? atomic_operand(t, rb, 0, wide, l) : 0u, l);
+  return m & ~helpers;
+}
+
 /* ---- textures ----------------------------------------------------- */
 
 static uint32_t texture_handle(const Sm_Env *env, uint32_t index) {
   return cbuf_read(env, env->texture_cbuf_slot, index * 4u);
+}
+
+/* ---- surfaces (SUST, SULD, SUATOM) -------------------------------- */
+
+#define SURFACE_RAW_BIT 52u    /* SUST / SULD: .D (raw), else .P (formatted) */
+#define SURFACE_BYTE_X_BIT 23u /* ... .D.BA: x is a byte offset */
+#define SURFACE_BOUND_BIT 51u  /* ... the handle is a word of the texture constant buffer, else in a register */
+#define SUATOM_BYTE_X_BIT 28u
+#define SUATOM_REG_HANDLE_BIT 54u
+#define SUATOM_CAS_BIT 55u
+#define SURFACE_TARGET(w) (BITS(w, 33, 3) * 2u)
+#define SURFACE_TARGET_1D_ARRAY 4u
+
+/* The fields SUST and SULD share: RGBA mask, or raw size (u8, s8, u16,
+ * s16, b32, b64, b128), at 20. */
+typedef struct Surface_Fields {
+  uint32_t target, mask, raw_bytes;
+  bool raw;
+} Surface_Fields;
+
+static Surface_Fields surface_fields(uint64_t w) {
+  static const uint8_t raw_size[8] = {1, 1, 2, 2, 4, 8, 16, 0};
+  Surface_Fields f;
+  f.raw = BIT(w, SURFACE_RAW_BIT) != 0;
+  f.target = SURFACE_TARGET(w) | (f.raw && BIT(w, SURFACE_BYTE_X_BIT) ? SM_SURFACE_BYTE_X : 0u);
+  f.mask = f.raw ? 0u : BITS(w, 20, 4);
+  f.raw_bytes = f.raw ? raw_size[BITS(w, 20, 3)] : 0u;
+  return f;
+}
+
+static void surface_coords(const Sm_Thread *t, uint64_t w, uint32_t l, uint32_t xyz[3]) {
+  static const uint8_t coord_count[8] = {1, 1, 2, 2, 3, 3, 1, 1};
+  const uint32_t ra = REG_A(w), coords = coord_count[BITS(w, 33, 3)];
+  for (uint32_t i = 0; i < 3u; i++) xyz[i] = i >= coords || ra == SM_RZ ? 0u : t->r[(ra + i) & 0xffu][l];
+  if (SURFACE_TARGET(w) == SURFACE_TARGET_1D_ARRAY) { /* x, layer */
+    xyz[2] = xyz[1];
+    xyz[1] = 0;
+  }
+}
+
+static uint32_t surface_handle(const Sm_Env *env, const Sm_Thread *t, uint64_t w, bool bound, uint32_t l) {
+  return bound ? texture_handle(env, BITS(w, 36, 13)) : t->r[BITS(w, 39, 8)][l];
+}
+
+static bool surface_bound(const Sm_Insn *in) {
+  return in->op == SM_OP_SUATOM ? !BIT(in->raw, SUATOM_REG_HANDLE_BIT) : BIT(in->raw, SURFACE_BOUND_BIT) != 0;
+}
+
+bool sm_surface_bound_handle(const Sm_Env *env, const Sm_Insn *in, uint32_t *handle) {
+  if (!surface_bound(in)) return false;
+  *handle = texture_handle(env, BITS(in->raw, 36, 13));
+  return true;
 }
 
 /* Reads `n` packed texture arguments: TEXS/TLDS put the first one or two
@@ -1082,7 +1269,7 @@ static void tex_args(const Sm_Thread *t, uint64_t w, uint32_t n, uint32_t args[8
 /* TEX/TLD/TLD4 vector packing: the array index and coordinates (the
  * first `in_a` arguments) in Ra.., everything after them - LOD/bias,
  * offsets, multisample index, depth reference - in Rb.., after `b_skip`
- * registers (TEX.B's handle). */
+ * registers (a bindless form's handle). */
 static void tex_args_vec(const Sm_Thread *t, uint64_t w, uint32_t n, uint32_t in_a, uint32_t args[8], uint32_t l,
                          uint32_t b_skip) {
   const uint32_t a = REG_A(w), b = REG_B(w);
@@ -1272,7 +1459,21 @@ static void exec_tld4s(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Ma
   FOR_LANES(m) write_scalar_results(t, w, texels[l], 4, l);
 }
 
-/* TEX / TLD / TLD4 / TXD / TXQ / TMML (vector forms). */
+/* One axis of a packed texel offset (AOFFI): signed nibbles from bit
+ * `shift`, x lowest. */
+static int32_t offset_nibble(uint32_t packed, uint32_t shift, uint32_t axis) {
+  return (int32_t)(packed << (28u - 4u * axis - shift)) >> 28;
+}
+/* TLD4's reach further: signed bytes. PTP packs (x, y) of two texels to a register. */
+static int32_t offset_byte(uint32_t packed, uint32_t index) { return (int32_t)(packed << (24u - 8u * index)) >> 24; }
+
+/* TLD4's offset mode. */
+#define TLD4_OFFSET_NONE 0u
+#define TLD4_OFFSET_AOFFI 1u
+#define TLD4_OFFSET_PTP 2u
+#define TXD_OFFSET_SHIFT 16u /* TXD: the offset's nibbles, above the array index in one register */
+
+/* TEX / TLD / TLD4 / TXD / TXQ / TMML (vector forms, and their .B). */
 static void exec_tex_vector(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask m) {
   const uint64_t w = in->raw;
   const uint32_t handle = texture_handle(env, BITS(w, 36, 13));
@@ -1280,14 +1481,17 @@ static void exec_tex_vector(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, 
   Sm_Tex_Request reqs[SM_LANES];
   uint32_t texels[SM_LANES][4];
   Sm_Mask sampled = 0; /* lanes whose result comes from the texture unit */
+  Sm_Mask queried = 0; /* TMML's: they name their texture (the renderer's probe binds it) and read 0 */
+  const bool bindless = sm_is_bindless_texture_op(in->op);
+  const uint32_t handle_reg = sm_bindless_handle_reg(in);
   FOR_LANES(m) {
     Sm_Tex_Request *req = &reqs[l];
     memset(req, 0, sizeof(*req));
     req->pc = g_current_pc;
-    /* TEX.B (bindless): the handle is Rb's first register, in the same
-     * {TIC index, TSC index << 20} encoding the constant buffer holds;
-     * Rb's other arguments follow it. */
-    req->handle = in->op == SM_OP_TEX_B ? (REG_B(w) == SM_RZ ? 0u : t->r[REG_B(w)][l]) : handle;
+    /* Bindless: the handle is the first register of Rb (TXD.B and TXQ.B:
+     * Ra), in the same {TIC index, TSC index << 20} encoding the constant
+     * buffer holds; the other arguments follow it. */
+    req->handle = bindless ? (handle_reg == SM_RZ ? 0u : t->r[handle_reg][l]) : handle;
     const uint32_t dim = BITS(w, 29, 2);
     req->dims = (uint8_t)(dim == 3u ? 3u : dim + 1u);
     req->cube = dim == 3u;
@@ -1296,6 +1500,7 @@ static void exec_tex_vector(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, 
     uint32_t args[8] = {0};
     uint32_t n = (req->array ? 1u : 0u) + coord_count;
     bool lod = false, bias = false, offset = false, dc = false, ms = false;
+    uint32_t tld4_offset = TLD4_OFFSET_NONE;
     switch (in->op) {
     case SM_OP_TEX: {
       const uint32_t lodm = BITS(w, 55, 2);
@@ -1318,39 +1523,57 @@ static void exec_tex_vector(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, 
       break;
     }
     case SM_OP_TLD:
+    case SM_OP_TLD_B:
       req->kind = SM_TEX_FETCH;
       lod = BIT(w, 55) != 0;
       ms = BIT(w, 50) != 0;
       offset = BIT(w, 35) != 0;
       break;
     case SM_OP_TLD4:
+    case SM_OP_TLD4_B: /* the offset mode and component moved down (36-39) */
       req->kind = SM_TEX_GATHER;
-      req->gather_component = (uint8_t)BITS(w, 56, 2);
-      offset = BITS(w, 54, 2) != 0;
+      req->gather_component = (uint8_t)(bindless ? BITS(w, 38, 2) : BITS(w, 56, 2));
+      tld4_offset = bindless ? BITS(w, 36, 2) : BITS(w, 54, 2);
       dc = BIT(w, 50) != 0;
       break;
     case SM_OP_TXD:
+    case SM_OP_TXD_B:
       req->kind = SM_TEX_SAMPLE;
-      req->has_lod = true; /* derivatives ignored: base level */
+      req->has_lod = true; /* the gradients (Rb..) are not read: level 0 is all there is here */
+      offset = BIT(w, 35) != 0;
       break;
     case SM_OP_TXQ:
+    case SM_OP_TXQ_B:
       req->kind = SM_TEX_QUERY_DIMS;
       break;
-    default: /* TMML */
+    default: /* TMML, TMML.B */
       req->kind = SM_TEX_QUERY_LOD;
       break;
     }
     if (req->kind == SM_TEX_QUERY_DIMS) {
-      req->ilod = (int32_t)t->r[REG_A(w)][l];
+      const uint32_t level = REG_A(w) == SM_RZ ? SM_RZ : (REG_A(w) + (bindless ? 1u : 0u)) & 0xffu;
+      req->ilod = (int32_t)t->r[level][l];
       if (BITS(w, 22, 6) == 1u) sampled |= (Sm_Mask)(1u << l); /* other queries read 0 */
     } else if (req->kind == SM_TEX_QUERY_LOD) {
-      /* reads 0 */
+      queried |= (Sm_Mask)(1u << l);
+    } else if (in->op == SM_OP_TXD || in->op == SM_OP_TXD_B) {
+      /* Ra: the coordinates first, then the array index (low half) and the
+       * offset (high half) in one register. */
+      const uint32_t first = bindless ? 1u : 0u;
+      tex_args_vec(t, w, first + coord_count + 1u, first + coord_count + 1u, args, l, 0u);
+      for (uint32_t c = 0; c < coord_count; c++) req->coords[c] = f32(args[first + c]);
+      const uint32_t packed = args[first + coord_count];
+      if (req->array) req->layer = (float)(packed & 0xffffu);
+      req->has_offset = offset;
+      for (uint32_t c = 0; c < coord_count && offset; c++) req->offset[c] = offset_nibble(packed, TXD_OFFSET_SHIFT, c);
+      sampled |= (Sm_Mask)(1u << l);
     } else {
       n += (lod || bias) ? 1u : 0u;
       n += offset ? 1u : 0u;
+      n += tld4_offset; /* one register for AOFFI, two for PTP */
       n += ms ? 1u : 0u;
       n += dc ? 1u : 0u;
-      tex_args_vec(t, w, n, (req->array ? 1u : 0u) + coord_count, args, l, in->op == SM_OP_TEX_B ? 1u : 0u);
+      tex_args_vec(t, w, n, (req->array ? 1u : 0u) + coord_count, args, l, bindless ? 1u : 0u);
       uint32_t k = 0;
       if (req->array) req->layer = (float)(args[k++] & 0xffffu);
       for (uint32_t c = 0; c < coord_count; c++) {
@@ -1367,8 +1590,18 @@ static void exec_tex_vector(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, 
       }
       if (offset) {
         req->has_offset = true;
-        for (uint32_t c = 0; c < coord_count && c < 3u; c++) req->offset[c] = (int32_t)(args[k] << (28u - 4u * c)) >> 28;
+        for (uint32_t c = 0; c < coord_count && c < 3u; c++) req->offset[c] = offset_nibble(args[k], 0u, c);
         k++;
+      }
+      if (tld4_offset == TLD4_OFFSET_AOFFI) {
+        req->has_offset = true;
+        for (uint32_t c = 0; c < 2u; c++) req->offset[c] = offset_byte(args[k], c);
+        k++;
+      } else if (tld4_offset == TLD4_OFFSET_PTP) {
+        req->has_texel_offsets = true;
+        for (uint32_t i = 0; i < 4u; i++)
+          for (uint32_t c = 0; c < 2u; c++) req->texel_offset[i][c] = (int8_t)offset_byte(args[k + i / 2u], 2u * (i & 1u) + c);
+        k += 2u;
       }
       if (ms) k++;
       if (dc) {
@@ -1378,7 +1611,7 @@ static void exec_tex_vector(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, 
       sampled |= (Sm_Mask)(1u << l);
     }
   }
-  tex_lanes(env, reqs, sampled, texels);
+  tex_lanes(env, reqs, sampled | queried, texels);
   FOR_LANES(m) {
     const uint32_t *out = texels[l];
     static const uint32_t zero[4] = {0, 0, 0, 0};
@@ -1449,6 +1682,7 @@ void sm_thread_reset_light(Sm_Thread *t, uint32_t lanes) {
   t->p[SM_PT] = SM_ALL_LANES;
   t->cc_carry = t->cc_zero = t->cc_sign = t->cc_overflow = 0;
   t->killed = 0;
+  t->helpers = 0;
   t->faulted = false;
   memset(t->r[SM_RZ], 0, sizeof(t->r[SM_RZ]));
 }
@@ -1762,10 +1996,11 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     return;
   }
   case SM_OP_FSWZADD: {
-    /* Per quad lane q, mask bits 2q..2q+1 pick ADD (a + b), SUBR (b - a),
-     * SUB (a - b) or MOV2 (b) - with a SHFL of the neighbour, the
-     * screen-space derivative compilers build dFdx/dFdy from. */
-    static const float k_a[4] = {1.0f, -1.0f, 1.0f, 0.0f}, k_b[4] = {1.0f, 1.0f, -1.0f, 1.0f};
+    /* Per quad lane q, mask bits 2q..2q+1 pick a + b, a - b, b - a or b
+     * (Mesa NAK's OpFSwzAdd) - with a SHFL of the neighbour as a and the
+     * lane's own value as b, the screen-space derivative compilers build
+     * dFdx/dFdy from. */
+    static const float k_a[4] = {1.0f, 1.0f, -1.0f, 0.0f}, k_b[4] = {1.0f, -1.0f, 1.0f, 1.0f};
     const uint32_t *a = t->r[REG_A(w)], *b = t->r[REG_B(w)];
     uint32_t *d = dst_row(t, REG_D(w));
     const uint32_t mask = BITS(w, 28, 8);
@@ -1790,10 +2025,10 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t *b = op_b(in, env, t, tb);
     uint32_t *d = dst_row(t, REG_D(w));
     const uint32_t src_size = BITS(w, 10, 2), ab = BIT(w, 49), nb = BIT(w, 45), rm = BITS(w, 39, 2),
-                   dst_size = BITS(w, 8, 2);
+                   dst_size = BITS(w, 8, 2), half = BIT(w, F2I_H1_BIT) ? HALF_HIGH_SHIFT : 0u;
     const bool is_signed = BIT(w, 12) != 0;
     FOR_LANES(m) {
-      float v = src_size == 1u ? half_to_float((uint16_t)b[l]) : f32(b[l]);
+      float v = src_size == 1u ? half_to_float((uint16_t)(b[l] >> half)) : f32(b[l]);
       v = round_mode(fmod_abs_neg(v, ab, nb), rm);
       d[l] = float_to_int(v, is_signed, dst_size);
     }
@@ -1820,34 +2055,40 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const bool src_signed = BIT(w, 13) != 0, dst_signed = BIT(w, 12) != 0, sat = BIT(w, 50) != 0;
     const uint32_t src_size = BITS(w, 10, 2), sel = BITS(w, 41, 2), ab = BIT(w, 49), nb = BIT(w, 45),
                    dst_size = BITS(w, 8, 2);
+    Sm_Mask zero = 0, sign = 0;
     FOR_LANES(m) {
       int64_t v = int_source(b[l], src_size, sel, src_signed);
       if (ab && v < 0) v = -v;
       if (nb) v = -v;
-      d[l] = clamp_int(v, dst_size, dst_signed, sat);
+      const uint32_t r = clamp_int(v, dst_size, dst_signed, sat);
+      if (r == 0) zero |= (Sm_Mask)(1u << l);
+      if (r >> 31) sign |= (Sm_Mask)(1u << l);
+      d[l] = r;
     }
+    /* I2I.CC RZ, Rn + CSETP.NEU: how NVN's compiler tests a boolean. */
+    if (BIT(w, SET_CC_BIT)) set_cc_from_set(t, m, zero, sign);
     return;
   }
 
   /* ---- integer ---- */
   case SM_OP_IADD:
   case SM_OP_IADD32I: {
-    const bool is32i = in->op == SM_OP_IADD32I;
+    const Sm_Iadd f = sm_iadd_fields(in);
     const uint32_t *a = t->r[REG_A(w)], *b = op_b(in, env, t, tb);
     uint32_t *d = dst_row(t, REG_D(w));
-    const uint32_t na = is32i ? BIT(w, 56) : BIT(w, 49), nb = is32i ? 0u : BIT(w, 48);
-    const bool x = is32i ? BIT(w, 53) != 0 : BIT(w, 43) != 0;
-    const bool sat = is32i ? BIT(w, 54) != 0 : BIT(w, 50) != 0;
-    const bool cc = is32i ? BIT(w, 52) != 0 : BIT(w, 47) != 0;
+    const uint32_t ia = f.not_a ? 0xffffffffu : 0u, ib = f.not_b ? 0xffffffffu : 0u, one = f.one ? 1u : 0u;
+    if (!f.x && !f.sat && !f.cc) {
+      LANES_ASSIGN(m, d, (a[l] ^ ia) + (b[l] ^ ib) + one);
+      return;
+    }
     Sm_Mask carry = 0, zero = 0, sign = 0, over = 0;
     FOR_LANES(m) {
-      uint32_t av = a[l], bv = b[l];
-      if (na) av = (uint32_t)(-(int64_t)av);
-      if (nb) bv = (uint32_t)(-(int64_t)bv);
-      const uint64_t sum = (uint64_t)av + (uint64_t)bv + (x && LANE(t->cc_carry, l) ? 1u : 0u);
+      const uint32_t av = a[l] ^ ia, bv = b[l] ^ ib;
+      const uint32_t cin = f.x ? (uint32_t)LANE(t->cc_carry, l) : one;
+      const uint64_t sum = (uint64_t)av + (uint64_t)bv + cin;
       uint32_t r = (uint32_t)sum;
-      if (sat) {
-        const int64_t s = (int64_t)(int32_t)av + (int64_t)(int32_t)bv;
+      if (f.sat) {
+        const int64_t s = (int64_t)(int32_t)av + (int64_t)(int32_t)bv + (int64_t)cin;
         r = s > INT32_MAX ? (uint32_t)INT32_MAX : s < INT32_MIN ? (uint32_t)INT32_MIN : (uint32_t)s;
       }
       if (sum >> 32) carry |= (Sm_Mask)(1u << l);
@@ -1856,7 +2097,7 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
       if (r >> 31) sign |= (Sm_Mask)(1u << l);
       d[l] = r;
     }
-    if (cc) {
+    if (f.cc) {
       set_mask(&t->cc_carry, m, carry);
       set_mask(&t->cc_overflow, m, over);
       set_mask(&t->cc_zero, m, zero);
@@ -1875,16 +2116,24 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
                                  reg_form ? BITS(w, IADD3_HEIGHT_C_BIT, 2) : 0u};
     const uint32_t negs[3] = {BIT(w, IADD3_NEG_A_BIT), BIT(w, IADD3_NEG_B_BIT), BIT(w, IADD3_NEG_C_BIT)};
     const bool x = BIT(w, IADD3_X_BIT) != 0, cc = BIT(w, IADD3_CC_BIT) != 0;
+    if (!x && !cc && !mode && !heights[0] && !heights[1] && !heights[2]) {
+      const uint32_t ia = 0u - negs[0], ib = 0u - negs[1], ic = 0u - negs[2], ones = negs[0] + negs[1] + negs[2];
+      LANES_ASSIGN(m, d, (a[l] ^ ia) + (b[l] ^ ib) + (c[l] ^ ic) + ones);
+      return;
+    }
     Sm_Mask carry = 0, zero = 0, sign = 0;
     FOR_LANES(m) {
-      uint32_t v[3] = {a[l], b[l], c[l]};
+      uint64_t v[3] = {a[l], b[l], c[l]};
       for (uint32_t k = 0; k < 3u; k++) {
         if (heights[k] == IADD3_HEIGHT_LOWER) v[k] &= HALF_LOW_MASK;
         else if (heights[k] == IADD3_HEIGHT_UPPER) v[k] >>= HALF_HIGH_SHIFT;
-        if (negs[k]) v[k] = (uint32_t)(-(int64_t)v[k]);
+        /* As IADD: a NOT (and one more, which carries out of a zero; with
+         * .X the carry in stands for it). */
+        if (negs[k]) v[k] = (uint64_t)(uint32_t)~v[k] + (x ? 0u : 1u);
       }
-      uint64_t ab = (uint64_t)v[0] + v[1];
-      if (mode == IADD3_MODE_RIGHT_SHIFT) ab = (uint32_t)ab >> HALF_HIGH_SHIFT;
+      uint64_t ab = v[0] + v[1];
+      if (mode == IADD3_MODE_RIGHT_SHIFT) /* a 33-bit sum */
+        ab = ((uint64_t)(uint32_t)v[0] + (uint32_t)v[1]) >> HALF_HIGH_SHIFT;
       else if (mode == IADD3_MODE_LEFT_SHIFT) ab = (uint64_t)((uint32_t)ab << HALF_HIGH_SHIFT);
       const uint64_t sum = ab + v[2] + (x && LANE(t->cc_carry, l) ? 1u : 0u);
       const uint32_t r = (uint32_t)sum;
@@ -1901,10 +2150,13 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     }
     return;
   }
-  case SM_OP_ISCADD: {
+  case SM_OP_ISCADD:
+  case SM_OP_ISCADD32I: { /* the 32I form: no negations */
+    const bool is32i = in->op == SM_OP_ISCADD32I;
     const uint32_t *a = t->r[REG_A(w)], *b = op_b(in, env, t, tb);
     uint32_t *d = dst_row(t, REG_D(w));
-    const uint32_t na = BIT(w, 49), nb = BIT(w, 48), shift = BITS(w, 39, 5);
+    const uint32_t na = is32i ? 0u : BIT(w, 49), nb = is32i ? 0u : BIT(w, 48),
+                   shift = is32i ? BITS(w, ISCADD32I_SHIFT_BIT, 5) : BITS(w, 39, 5);
     Sm_Mask zero = 0, sign = 0, carry = 0, over = 0;
     FOR_LANES(m) {
       uint32_t av = a[l], bv = b[l];
@@ -1915,12 +2167,13 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
       if (r == 0) zero |= (Sm_Mask)(1u << l);
       if (r >> 31) sign |= (Sm_Mask)(1u << l);
       /* .CC carries like IADD's: ISCADD.CC + IADD.X is how a 64-bit
-       * pointer gets a scaled index (TOTK's storage-buffer addresses). */
-      if (r < sv) carry |= (Sm_Mask)(1u << l);
+       * pointer gets a scaled index (TOTK's storage-buffer addresses).
+       * A negated zero (NOT + 1) carries out by itself. */
+      if (r < sv || (na && !sv) || (nb && !bv)) carry |= (Sm_Mask)(1u << l);
       if ((~(sv ^ bv) & (sv ^ r)) >> 31) over |= (Sm_Mask)(1u << l);
       d[l] = r;
     }
-    if (BIT(w, 47)) {
+    if (is32i ? BIT(w, ISCADD32I_CC_BIT) : BIT(w, SM_CC_BIT)) {
       set_mask(&t->cc_carry, m, carry);
       set_mask(&t->cc_overflow, m, over);
       set_mask(&t->cc_zero, m, zero);
@@ -2009,58 +2262,80 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t *a = t->r[REG_A(w)];
     uint32_t *d = dst_row(t, REG_D(w));
     const uint32_t *b, *c;
-    bool psl, mrg, b_hi;
+    bool psl, mrg, b_hi, x;
     uint32_t cmode;
     switch (in->form) {
     case SM_FORM_REG:
       b = t->r[REG_B(w)]; c = t->r[REG_C(w)];
       psl = BIT(w, 36) != 0; mrg = BIT(w, 37) != 0; b_hi = BIT(w, 35) != 0; cmode = BITS(w, 50, 3);
+      x = BIT(w, XMAD_X_BIT) != 0;
       break;
     case SM_FORM_CBUF:
       b = splat(cbuf_read(env, in->cbuf, in->imm), tb); c = t->r[REG_C(w)];
       psl = BIT(w, 55) != 0; mrg = BIT(w, 56) != 0; b_hi = BIT(w, 52) != 0; cmode = BITS(w, 50, 2);
+      x = BIT(w, XMAD_CBUF_X_BIT) != 0;
       break;
     case SM_FORM_IMM:
       b = splat(in->imm, tb); c = t->r[REG_C(w)];
       psl = BIT(w, 36) != 0; mrg = BIT(w, 37) != 0; b_hi = false; cmode = BITS(w, 50, 3);
+      x = BIT(w, XMAD_X_BIT) != 0;
       break;
     default: /* REG_CBUF: b = Rc slot, c = cbuf */
       b = t->r[REG_C(w)]; c = splat(cbuf_read(env, in->cbuf, in->imm), tc);
       psl = false; mrg = false; b_hi = BIT(w, 52) != 0; cmode = BITS(w, 50, 2);
+      x = BIT(w, XMAD_CBUF_X_BIT) != 0;
       break;
     }
-    const bool a_hi = BIT(w, 53) != 0;
-    FOR_LANES(m) {
-      const uint32_t a16 = a_hi ? a[l] >> 16 : a[l] & 0xffffu;
-      const uint32_t b16 = b_hi ? b[l] >> 16 : b[l] & 0xffffu;
-      uint32_t prod = a16 * b16;
-      if (psl) prod <<= 16;
-      uint32_t cv;
-      switch (cmode) {
-      case 1: cv = c[l] & 0xffffu; break;
-      case 2: cv = c[l] >> 16; break;
-      case 4: cv = c[l] + (b[l] << 16); break;
-      default: cv = c[l]; break;
-      }
-      uint32_t r = prod + cv;
-      if (mrg) r = (r & 0xffffu) | (b[l] << 16);
-      d[l] = r;
+    const bool a_hi = BIT(w, 53) != 0, a_signed = BIT(w, XMAD_SIGNED_A_BIT) != 0,
+               b_signed = BIT(w, XMAD_SIGNED_B_BIT) != 0, cc = BIT(w, SM_CC_BIT) != 0;
+    uint32_t a16[SM_LANES], b16[SM_LANES], prod[SM_LANES], cv[SM_LANES], res[SM_LANES];
+    const uint32_t a_shift = a_hi ? 16u : 0u, b_shift = b_hi ? 16u : 0u, prod_shift = psl ? 16u : 0u;
+    FOR_ALL_LANES a16[l] = (a[l] >> a_shift) & 0xffffu;
+    FOR_ALL_LANES b16[l] = (b[l] >> b_shift) & 0xffffu;
+    if (a_signed) FOR_ALL_LANES a16[l] = (uint32_t)(int32_t)(int16_t)a16[l];
+    if (b_signed) FOR_ALL_LANES b16[l] = (uint32_t)(int32_t)(int16_t)b16[l];
+    FOR_ALL_LANES prod[l] = (a16[l] * b16[l]) << prod_shift;
+    switch (cmode) {
+    case XMAD_CLO: FOR_ALL_LANES cv[l] = c[l] & 0xffffu; break;
+    case XMAD_CHI: FOR_ALL_LANES cv[l] = c[l] >> 16; break;
+    case XMAD_CSFU: /* 0x10000 less per negative operand, unless either is 0 */
+      FOR_ALL_LANES cv[l] = c[l] - (a16[l] && b16[l] ? ((a16[l] >> 31) + (b16[l] >> 31)) << 16 : 0u);
+      break;
+    case XMAD_CBCC: FOR_ALL_LANES cv[l] = c[l] + (b[l] << 16); break;
+    default: FOR_ALL_LANES cv[l] = c[l]; break;
     }
+    FOR_ALL_LANES res[l] = prod[l] + cv[l];
+    if (x) FOR_ALL_LANES res[l] += (uint32_t)LANE(t->cc_carry, l);
+    if (cc) { /* of the addition, before .MRG */
+      Sm_Mask carry = 0, zero = 0, sign = 0, over = 0;
+      FOR_LANES(m) {
+        const uint32_t p = prod[l], r = res[l], cin = x ? (uint32_t)LANE(t->cc_carry, l) : 0u;
+        if (((uint64_t)p + cv[l] + cin) >> 32) carry |= (Sm_Mask)(1u << l);
+        if ((~(p ^ cv[l]) & (p ^ r)) >> 31) over |= (Sm_Mask)(1u << l);
+        if (r == 0) zero |= (Sm_Mask)(1u << l);
+        if (r >> 31) sign |= (Sm_Mask)(1u << l);
+      }
+      set_mask(&t->cc_carry, m, carry);
+      set_mask(&t->cc_overflow, m, over);
+      set_mask(&t->cc_zero, m, zero);
+      set_mask(&t->cc_sign, m, sign);
+    }
+    if (mrg) FOR_ALL_LANES res[l] = (res[l] & 0xffffu) | (b[l] << 16);
+    store_masked(d, res, m);
     return;
   }
   case SM_OP_LOP: {
     const uint32_t *a = t->r[REG_A(w)], *b = op_b(in, env, t, tb);
     uint32_t *d = dst_row(t, REG_D(w));
     const uint32_t ia = BIT(w, 39) ? 0xffffffffu : 0u, ib = BIT(w, 40) ? 0xffffffffu : 0u, op = BITS(w, 41, 2);
-    Sm_Mask nonzero = 0, zero = 0, sign = 0;
+    Sm_Mask zero = 0, sign = 0;
     FOR_LANES(m) {
       const uint32_t r = lop(op, a[l] ^ ia, b[l] ^ ib);
-      if (r) nonzero |= (Sm_Mask)(1u << l);
-      else zero |= (Sm_Mask)(1u << l);
+      if (r == 0) zero |= (Sm_Mask)(1u << l);
       if (r >> 31) sign |= (Sm_Mask)(1u << l);
       d[l] = r;
     }
-    set_pred(t, BITS(w, 48, 3), m, nonzero);
+    set_pred(t, BITS(w, 48, 3), m, lop_test(BITS(w, LOP_TEST_BIT, 2), zero));
     if (BIT(w, 47)) {
       set_mask(&t->cc_zero, m, zero);
       set_mask(&t->cc_sign, m, sign);
@@ -2087,9 +2362,25 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
   case SM_OP_LOP3: {
     const uint32_t lut = in->form == SM_FORM_REG ? BITS(w, 28, 8) : BITS(w, 48, 8);
     const uint32_t *a = t->r[REG_A(w)], *c = t->r[REG_C(w)];
-    const uint32_t *b = in->form == SM_FORM_IMM ? splat(in->imm, tb) : op_b(in, env, t, tb);
+    const uint32_t *b = op_b(in, env, t, tb);
     uint32_t *d = dst_row(t, REG_D(w));
-    LANES_ASSIGN(m, d, lop3(lut, a[l], b[l], c[l]));
+    uint32_t res[SM_LANES];
+    FOR_ALL_LANES res[l] = lop3(lut, a[l], b[l], c[l]);
+    store_masked(d, res, m);
+    /* The register form alone names a predicate: the LUT is there in the others. */
+    const uint32_t pd = in->form == SM_FORM_REG ? BITS(w, 48, 3) : SM_PT;
+    const bool cc = BIT(w, SM_CC_BIT) != 0;
+    if (pd == SM_PT && !cc) return;
+    Sm_Mask zero = 0, sign = 0;
+    FOR_LANES(m) {
+      if (res[l] == 0) zero |= (Sm_Mask)(1u << l);
+      if (res[l] >> 31) sign |= (Sm_Mask)(1u << l);
+    }
+    set_pred(t, pd, m, lop_test(BITS(w, LOP3_TEST_BIT, 2), zero));
+    if (cc) {
+      set_mask(&t->cc_zero, m, zero);
+      set_mask(&t->cc_sign, m, sign);
+    }
     return;
   }
   case SM_OP_SHL: {
@@ -2106,6 +2397,11 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t *a = t->r[REG_A(w)], *b = op_b(in, env, t, tb);
     uint32_t *d = dst_row(t, REG_D(w));
     const bool wrap = BIT(w, 39) != 0, is_signed = BIT(w, 48) != 0;
+    uint32_t reversed[SM_LANES];
+    if (BIT(w, SHR_BREV_BIT)) {
+      FOR_ALL_LANES reversed[l] = bit_reverse(a[l]);
+      a = reversed;
+    }
     FOR_LANES(m) {
       const uint32_t s = wrap ? b[l] & 31u : b[l];
       if (is_signed) d[l] = s >= 32u ? (uint32_t)((int32_t)a[l] >> 31) : (uint32_t)((int32_t)a[l] >> s);
@@ -2113,20 +2409,36 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     }
     return;
   }
-  case SM_OP_LEA: {
-    const uint32_t *a = t->r[REG_A(w)], *b = op_b(in, env, t, tb);
+  case SM_OP_LEA:
+  case SM_OP_LEA_HI: {
+    const Sm_Lea f = sm_lea_fields(in);
+    const uint32_t *a = t->r[REG_A(w)], *b = op_b(in, env, t, tb), *c = t->r[REG_C(w)];
     uint32_t *d = dst_row(t, REG_D(w));
-    const uint32_t shift = BITS(w, 39, 5), pd = BITS(w, 48, 3);
-    const bool neg = BIT(w, 45) != 0;
-    Sm_Mask carry = 0;
-    FOR_LANES(m) {
-      uint32_t x = a[l] << shift;
-      if (neg) x = 0u - x;
-      const uint64_t sum = (uint64_t)x + b[l];
-      d[l] = (uint32_t)sum;
-      if (sum >> 32) carry |= (Sm_Mask)1 << l;
+    const bool high = in->op == SM_OP_LEA_HI;
+    const uint32_t invert = f.neg ? 0xffffffffu : 0u, one = f.neg ? 1u : 0u;
+    if (!high && !f.x && !f.cc && f.pd == SM_PT) {
+      LANES_ASSIGN(m, d, ((a[l] << f.shift) ^ invert) + b[l] + one);
+      return;
     }
-    if (pd != SM_PT) set_pred(t, pd, m, carry);
+    Sm_Mask carry = 0, zero = 0, sign = 0, over = 0;
+    FOR_LANES(m) {
+      const uint32_t v = high ? (uint32_t)((((uint64_t)c[l] << 32 | a[l]) << f.shift) >> 32) : a[l] << f.shift;
+      const uint32_t xv = v ^ invert, cin = f.x ? (uint32_t)LANE(t->cc_carry, l) : one;
+      const uint64_t sum = (uint64_t)xv + b[l] + cin;
+      const uint32_t r = (uint32_t)sum;
+      if (sum >> 32) carry |= (Sm_Mask)(1u << l);
+      if ((~(xv ^ b[l]) & (xv ^ r)) >> 31) over |= (Sm_Mask)(1u << l);
+      if (r == 0) zero |= (Sm_Mask)(1u << l);
+      if (r >> 31) sign |= (Sm_Mask)(1u << l);
+      d[l] = r;
+    }
+    set_pred(t, f.pd, m, carry);
+    if (f.cc) {
+      set_mask(&t->cc_carry, m, carry);
+      set_mask(&t->cc_overflow, m, over);
+      set_mask(&t->cc_zero, m, zero);
+      set_mask(&t->cc_sign, m, sign);
+    }
     return;
   }
   case SM_OP_VMNMX: {
@@ -2134,6 +2446,13 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t *a = t->r[REG_A(w)], *b = t->r[BITS(w, 20, 8)], *c = t->r[REG_C(w)], imm = BITS(w, 20, 16);
     uint32_t *d = dst_row(t, REG_D(w));
     LANES_ASSIGN(m, d, sm_vmnmx(f, a[l], f.b_reg ? b[l] : imm, c[l]));
+    return;
+  }
+  case SM_OP_VMAD: {
+    const Sm_Vmad f = sm_vmad_fields(w);
+    const uint32_t *a = t->r[REG_A(w)], *b = t->r[REG_B(w)], *c = t->r[REG_C(w)], imm = BITS(w, 20, 16);
+    uint32_t *d = dst_row(t, REG_D(w));
+    LANES_ASSIGN(m, d, sm_vmad(f, a[l], f.parts.b_reg ? b[l] : imm, c[l]));
     return;
   }
   case SM_OP_SHF: {
@@ -2257,10 +2576,15 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t bop1 = BITS(w, 24, 2), bop2 = BITS(w, 45, 2);
     const uint32_t true_value = BIT(w, 44) ? u32f(1.0f) : 0xffffffffu;
     uint32_t *d = dst_row(t, REG_D(w));
+    Sm_Mask zero = 0, sign = 0;
     FOR_LANES(m) {
       const bool ab = bool_op(bop1, LANE(pa, l) != 0, LANE(pb, l) != 0);
-      d[l] = bool_op(bop2, ab, LANE(pc, l) != 0) ? true_value : 0u;
+      const uint32_t r = bool_op(bop2, ab, LANE(pc, l) != 0) ? true_value : 0u;
+      if (r == 0) zero |= (Sm_Mask)(1u << l);
+      if (r >> 31) sign |= (Sm_Mask)(1u << l);
+      d[l] = r;
     }
+    if (BIT(w, SET_CC_BIT)) set_cc_from_set(t, m, zero, sign);
     return;
   }
   case SM_OP_P2R: {
@@ -2290,14 +2614,7 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
   case SM_OP_CSETP: {
     const Sm_Mask pc = pred_mask(t, BITS(w, 39, 3), BIT(w, 42));
     const uint32_t bop = BITS(w, 45, 2);
-    Sm_Mask cond;
-    switch (BITS(w, 8, 5)) {
-    case 0x00: cond = 0; break;
-    case 0x01: cond = t->cc_sign; break;          /* LT */
-    case 0x02: cond = t->cc_zero; break;          /* EQ */
-    case 0x05: cond = (Sm_Mask)~t->cc_zero; break; /* NE */
-    default: cond = SM_ALL_LANES; break;
-    }
+    const Sm_Mask cond = cc_test(t, BITS(w, 8, 5));
     Sm_Mask p0 = 0, p1 = 0;
     FOR_LANES(m) {
       const bool c = LANE(cond, l) != 0, p = LANE(pc, l) != 0;
@@ -2306,6 +2623,14 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     }
     set_pred(t, BITS(w, 3, 3), m, p0);
     set_pred(t, BITS(w, 0, 3), m, p1);
+    return;
+  }
+
+  case SM_OP_CSET: { /* Rd = bop(the condition, Pc) ? (.BF ? 1.0 : ~0) : 0 */
+    const Sm_Mask cond = cc_test(t, BITS(w, 8, 5)), pc = pred_mask(t, BITS(w, 39, 3), BIT(w, 42));
+    const uint32_t bop = BITS(w, 45, 2), yes = BIT(w, 44) ? u32f(1.0f) : 0xffffffffu;
+    uint32_t *d = dst_row(t, REG_D(w));
+    LANES_ASSIGN(m, d, bool_op(bop, LANE(cond, l) != 0, LANE(pc, l) != 0) ? yes : 0u);
     return;
   }
 
@@ -2362,6 +2687,13 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
   }
 
   /* ---- memory ---- */
+  case SM_OP_AL2P: { /* attribute arrays have no other addresses here: Ra + imm */
+    const uint32_t *a = t->r[REG_A(w)];
+    uint32_t *d = dst_row(t, REG_D(w));
+    const uint32_t offset = sm_al2p_offset(w);
+    LANES_ASSIGN(m, d, a[l] + offset);
+    return;
+  }
   case SM_OP_ALD: {
     const uint32_t count = BITS(w, 47, 2) + 1u, d = REG_D(w);
     const uint32_t *idx = t->r[REG_A(w)];
@@ -2395,7 +2727,7 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     uint32_t *d = dst_row(t, REG_D(w));
     const uint32_t *idx = t->r[REG_A(w)], *mul = t->r[REG_B(w)];
     const uint32_t addr0 = BITS(w, 28, 10);
-    const bool indexed = BIT(w, 38) != 0, multiply = BITS(w, 54, 2) == 1u, sat = BIT(w, 51) != 0;
+    const bool indexed = BIT(w, 38) != 0, multiply = BITS(w, IPA_MODE_SHIFT, 2) == IPA_MODE_MULTIPLY, sat = BIT(w, 51) != 0;
     if (!indexed && addr0 != SM_ATTR_FRONT_FACING) {
       /* The common form: one attribute row for every lane. */
       const uint32_t *row = t->attr_in[(addr0 / 4u) % SM_ATTRIBUTE_WORDS];
@@ -2426,12 +2758,14 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t slot = BITS(w, 36, 5), size = BITS(w, 48, 3), n = access_bytes(size);
     const int32_t off = (int32_t)(BITS(w, 20, 16) << 16) >> 16;
     const uint32_t *idx = t->r[REG_A(w)];
+    const bool segmented = sm_ldc_segmented(w);
     FOR_LANES(m) {
-      const uint32_t addr = idx[l] + (uint32_t)off;
+      const uint32_t s = segmented ? slot + (idx[l] >> 16) : slot;
+      const uint32_t addr = (segmented ? idx[l] & 0xffffu : idx[l]) + (uint32_t)off;
       uint8_t buf[16];
       memset(buf, 0, sizeof(buf));
-      if (slot < SM_CBUF_SLOTS && env->cbuf[slot] && (uint64_t)addr + n <= env->cbuf_size[slot])
-        memcpy(buf, env->cbuf[slot] + addr, n);
+      if (s < SM_CBUF_SLOTS && env->cbuf[s] && (uint64_t)addr + n <= env->cbuf_size[s])
+        memcpy(buf, env->cbuf[s] + addr, n);
       load_to_regs(t, REG_D(w), size, buf, l);
     }
     return;
@@ -2446,6 +2780,7 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const bool wide = generic ? BIT(w, 52) != 0 : BIT(w, 45) != 0;
     const int64_t off = generic ? (int64_t)(int32_t)BITS(w, 20, 32) : (int64_t)((int32_t)(BITS(w, 20, 24) << 8) >> 8);
     const uint32_t ra = REG_A(w);
+    if (!load) m &= ~t->helpers;
     FOR_LANES(m) {
       uint64_t addr = t->r[ra][l];
       if (wide && ra != SM_RZ) addr |= (uint64_t)t->r[(ra + 1u) & 0xffu][l] << 32;
@@ -2474,6 +2809,7 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const bool wide_addr = BIT(w, 48) != 0, wide = size == SM_ATOM_U64 || size == SM_ATOM_S64;
     const int64_t off = (int64_t)((int32_t)(BITS(w, 28, 20) << 12) >> 12);
     if (!env->global_read || !env->global_write) return;
+    m = atomic_lanes(t, m, red ? SM_RZ : rd, rv, false, wide);
     FOR_LANES(m) {
       uint64_t addr = ra == SM_RZ ? 0u : t->r[ra][l];
       if (wide_addr && ra != SM_RZ) addr |= (uint64_t)t->r[(ra + 1u) & 0xffu][l] << 32;
@@ -2496,21 +2832,101 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     }
     return;
   }
+  case SM_OP_ATOM_CAS: {
+    /* Rb the compared value and Rb+1 the new one (.B64: pairs); address and
+     * offset as ATOM's. */
+    const uint32_t ra = REG_A(w), rb = REG_B(w);
+    const bool wide_addr = BIT(w, 48) != 0, wide = BIT(w, SM_ATOM_CAS_WIDE_BIT) != 0;
+    const int64_t off = (int64_t)((int32_t)(BITS(w, 28, 20) << 12) >> 12);
+    if (!env->global_read || !env->global_write) return;
+    m = atomic_lanes(t, m, REG_D(w), rb, true, wide);
+    FOR_LANES(m) {
+      uint64_t addr = ra == SM_RZ ? 0u : t->r[ra][l];
+      if (wide_addr && ra != SM_RZ) addr |= (uint64_t)t->r[(ra + 1u) & 0xffu][l] << 32;
+      addr += (uint64_t)off;
+      uint64_t old = 0;
+      const uint64_t compare = atomic_operand(t, rb, 0, wide, l), src = atomic_operand(t, rb, 1, wide, l);
+      if (env->atomics)
+        while (atomic_flag_test_and_set_explicit(env->atomics, memory_order_acquire)) {} /* held for one read and write */
+      const bool read = env->global_read(env->user, addr, &old, wide ? 8u : 4u);
+      /* Written either way, as ATOM: what a program writes is learnt from its writes. */
+      if (read) (void)env->global_write(env->user, addr, old == compare ? &src : &old, wide ? 8u : 4u);
+      if (env->atomics) atomic_flag_clear_explicit(env->atomics, memory_order_release);
+      if (read) atomic_result(t, REG_D(w), wide, old, l);
+    }
+    return;
+  }
+  case SM_OP_ATOMS:
+  case SM_OP_ATOMS_CAS: {
+    /* The block's shared memory, one lane at a time; out of range or
+     * misaligned reads 0 and writes nothing, as LDS / STS. */
+    const Sm_Shared_Atomic f = sm_shared_atomic_fields(in);
+    const uint32_t rb = REG_B(w), *idx = t->r[REG_A(w)];
+    const bool wide = f.size == SM_ATOM_U64 || f.size == SM_ATOM_S64;
+    const uint32_t n = wide ? 8u : 4u;
+    FOR_LANES(m) {
+      uint8_t *memory = env->shared ? env->shared : t->local[l];
+      const uint32_t limit = env->shared ? env->shared_bytes : SM_LOCAL_BYTES;
+      const uint32_t addr = idx[l] + (uint32_t)f.offset;
+      uint64_t old = 0;
+      if ((uint64_t)addr + n <= limit && addr % n == 0) {
+        memcpy(&old, memory + addr, n);
+        const uint64_t src = atomic_operand(t, rb, f.op == SM_ATOM_CAS ? 1u : 0u, wide, l);
+        const uint64_t result = f.op != SM_ATOM_CAS                         ? sm_atomic(f.op, f.size, old, src)
+                                : old == atomic_operand(t, rb, 0, wide, l) ? src
+                                                                           : old;
+        memcpy(memory + addr, &result, n);
+      }
+      atomic_result(t, REG_D(w), wide, old, l);
+    }
+    return;
+  }
+  case SM_OP_SULD: {
+    if (!env->surface_load) return;
+    const Surface_Fields f = surface_fields(w);
+    const uint32_t rd = REG_D(w);
+    FOR_LANES(m) {
+      uint32_t xyz[3], out[4] = {0, 0, 0, 0};
+      surface_coords(t, w, l, xyz);
+      const uint32_t handle = surface_handle(env, t, w, surface_bound(in), l);
+      env->surface_load(env->user, handle, f.target, xyz, f.raw_bytes, out);
+      if (f.raw) {
+        if (f.raw_bytes) load_to_regs(t, rd, BITS(w, 20, 3), (const uint8_t *)out, l);
+        continue;
+      }
+      uint32_t n = 0;
+      for (uint32_t c = 0; c < 4u; c++) /* the components kept, packed from Rd */
+        if ((f.mask >> c) & 1u && rd != SM_RZ) t->r[(rd + n++) & 0xffu][l] = out[c];
+      t->r[SM_RZ][l] = 0;
+    }
+    return;
+  }
+  case SM_OP_SUATOM: {
+    if (!env->surface_atomic) return;
+    const bool bound = surface_bound(in), cas = BIT(w, SUATOM_CAS_BIT) != 0;
+    const uint32_t op = cas ? (uint32_t)SM_ATOM_CAS : BITS(w, 29, 4), size = bound ? BITS(w, 51, 3) : BITS(w, 36, 3);
+    const bool wide = size == SM_ATOM_U64 || size == SM_ATOM_S64 || size == SM_ATOM_SD64;
+    const uint32_t target = SURFACE_TARGET(w) | (BIT(w, SUATOM_BYTE_X_BIT) ? SM_SURFACE_BYTE_X : 0u), rb = REG_B(w);
+    m = atomic_lanes(t, m, REG_D(w), rb, cas, wide);
+    FOR_LANES(m) {
+      uint32_t xyz[3];
+      surface_coords(t, w, l, xyz);
+      const uint64_t first = atomic_operand(t, rb, 0, wide, l);
+      const uint64_t old = env->surface_atomic(env->user, surface_handle(env, t, w, bound, l), target, xyz, op, size,
+                                               cas ? atomic_operand(t, rb, 1, wide, l) : first, first);
+      atomic_result(t, REG_D(w), wide, old, l);
+    }
+    return;
+  }
   case SM_OP_SUST: {
     if (!env->surface_store) return;
-    static const uint8_t coord_count[16] = {1, 0, 1, 0, 2, 0, 2, 0, 3, 0, 3, 0, 0, 0, 0, 0};
-    static const uint8_t raw_size[8] = {1, 1, 2, 2, 4, 8, 16, 0};
-    const uint32_t target = BITS(w, 32, 4), coords = coord_count[target] ? coord_count[target] : 1u;
-    const bool raw = BIT(w, 52) != 0, bound = BIT(w, 51) != 0;
-    const uint32_t mask = raw ? 0u : BITS(w, 20, 4), bytes = raw ? raw_size[BITS(w, 20, 3)] : 0u;
-    const uint32_t ra = REG_A(w), rd = REG_D(w);
+    const Surface_Fields f = surface_fields(w);
+    const bool raw = f.raw, bound = surface_bound(in);
+    const uint32_t target = f.target, mask = f.mask, bytes = f.raw_bytes, rd = REG_D(w);
+    m &= ~t->helpers;
     FOR_LANES(m) {
-      uint32_t xyz[3] = {0, 0, 0}, data[4] = {0, 0, 0, 0};
-      for (uint32_t i = 0; i < coords; i++) xyz[i] = ra == SM_RZ ? 0u : t->r[(ra + i) & 0xffu][l];
-      if (target == 4u) { /* 1D array: x, layer */
-        xyz[2] = xyz[1];
-        xyz[1] = 0;
-      }
+      uint32_t xyz[3], data[4] = {0, 0, 0, 0};
+      surface_coords(t, w, l, xyz);
       uint32_t n = 0;
       if (raw) {
         for (uint32_t i = 0; i < (bytes + 3u) / 4u; i++) data[i] = rd == SM_RZ ? 0u : t->r[(rd + i) & 0xffu][l];
@@ -2518,8 +2934,7 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
         for (uint32_t c = 0; c < 4u; c++)
           if ((mask >> c) & 1u) data[c] = rd == SM_RZ ? 0u : t->r[(rd + n++) & 0xffu][l];
       }
-      const uint32_t handle = bound ? cbuf_read(env, env->texture_cbuf_slot, BITS(w, 36, 13) * 4u) : t->r[BITS(w, 39, 8)][l];
-      env->surface_store(env->user, handle, target, xyz, data, mask, bytes);
+      env->surface_store(env->user, surface_handle(env, t, w, bound, l), target, xyz, data, mask, bytes);
     }
     return;
   }
@@ -2575,6 +2990,11 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
   case SM_OP_TXD:
   case SM_OP_TXQ:
   case SM_OP_TMML:
+  case SM_OP_TLD_B:
+  case SM_OP_TLD4_B:
+  case SM_OP_TXD_B:
+  case SM_OP_TXQ_B:
+  case SM_OP_TMML_B:
     exec_tex_vector(in, env, t, m);
     return;
 
@@ -2627,7 +3047,7 @@ static Sm_Group_Status run_warps(const Sm_Program *program, const Sm_Env *env, S
       }
       const Sm_Insn *in = &program->insns[w->pc];
       Sm_Mask guard = pred_mask(t, in->pred & 7u, in->pred & 8u) & w->mask;
-      if (is_cc_tested_control(in->op)) guard &= cc_test(t, (uint32_t)(in->raw & SM_CC_TEST_MASK));
+      if (sm_tests_cc(in->op)) guard &= cc_test(t, (uint32_t)(in->raw & SM_CC_TEST_MASK));
       switch ((Sm_Op)in->op) {
       case SM_OP_BRA:
         if (!guard) {

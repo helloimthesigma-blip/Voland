@@ -89,9 +89,9 @@ async function benchInPage({ last, skip, only, replace, salt, parallel, stubText
   const VERTEX_HEADER_BYTES = 16; /* bindings/gpu-records.ts */
   const DRAW_FLAGS_WORD = 1; /* core/gpu/wgsl.h WGSL_DRAW_FLAGS: a few low bits, never a salt */
   const SALT_BASE = 0x5a000000;
-  /* --stub-textures: each `fn tN_sample2(...) -> vec4<u32> {` body becomes `return vec4<u32>(0u);`. */
+  /* --stub-textures: each `fn tN_sample2(...)` (a hardware cube map's `tN_sample`) `-> vec4<u32> {` body becomes `return vec4<u32>(0u);`. */
   const stubbed = (code) => {
-    const head = /^fn t\d+_sample2\(.*\) -> vec4<u32> \{\n/gm;
+    const head = /^fn t\d+_sample2?\(.*\) -> vec4<u32> \{\n/gm;
     let out = "", at = 0, m;
     while ((m = head.exec(code)) !== null) {
       let depth = 1, end = m.index + m[0].length;

@@ -18,6 +18,9 @@
  * Also: a gather at a texel's centre reads the same four texels whichever
  * side of the centre rounding left the coordinate on (dark rows in Breath
  * of the Wild's shadows).
+ *
+ * Also: the levels a header's view selects, in array, cube and 3D chains,
+ * and samples across a cube map's edges.
  */
 #define CHECK_NAME "tex_sample_test"
 #include "check.h"
@@ -96,8 +99,124 @@ static void check_gather(const Tex_Image *img, const Tex_Sampler *s) {
   CHECK(gather_first(img, s, 2.0f, 2.0f) == centre);
 }
 
+/* A block-linear RGBA8 header: `levels` in the chain, viewed from `base`
+ * to `last` (RES_VIEW_MIN / MAX_MIP_LEVEL, bits 224-231). */
+#define VIEW_ADDRESS 0x10000u
+#define TIC_TYPE_3D 2u
+#define TIC_TYPE_CUBE 3u
+#define TIC_TYPE_2D_ARRAY 5u
+static Tex_Header view_header(uint32_t type, uint32_t size, uint32_t depth, uint32_t bh_log2, uint32_t bd_log2, uint32_t levels,
+                              uint32_t base, uint32_t last) {
+  uint32_t tic[8] = {0};
+  tic[0] = 0x08u; /* A8B8G8R8 */
+  tic[1] = VIEW_ADDRESS;
+  tic[2] = 3u << 21; /* block linear */
+  tic[3] = (bh_log2 << 3) | (bd_log2 << 6) | ((levels - 1u) << 28);
+  tic[4] = (size - 1u) | (type << 23);
+  tic[5] = (size - 1u) | ((depth - 1u) << 16) | (1u << 31);
+  tic[7] = base | (last << 4) | (0x180u << 12); /* MIN_LOD_CLAMP 1.5 */
+  Tex_Header h;
+  tex_header_parse(tic, &h);
+  return h;
+}
+
+static void check_views(void) {
+  /* 64x64, blocks two GOBs high: levels of 32, 8 and 2 GOBs. */
+  const uint32_t level0 = 32u * 512u, chain = 42u * 512u;
+  Tex_Header h = view_header(TIC_TYPE_2D_ARRAY, 64u, 3u, 1u, 0u, 3u, 0u, 2u);
+  CHECK(h.type == TEX_TYPE_2D_ARRAY && h.levels == 3u && h.address == VIEW_ADDRESS && tex_layer_stride(&h) == chain);
+  CHECK(h.min_lod == 1.5f);
+  h = view_header(TIC_TYPE_2D_ARRAY, 64u, 3u, 1u, 0u, 3u, 1u, 1u);
+  CHECK(h.address == VIEW_ADDRESS + level0 && h.width == 32u && h.height == 32u && h.depth == 3u && h.levels == 1u);
+  CHECK(tex_layer_stride(&h) == chain); /* the layers stay whole chains apart */
+  uint64_t at = 0;
+  uint32_t bytes = 0;
+  CHECK(tex_texel_address(&h, 0, 0, 2, &at, &bytes) && at == 2u * chain);
+  Tex_Level_Layout l;
+  h = view_header(TIC_TYPE_CUBE, 64u, 1u, 1u, 0u, 3u, 1u, 2u);
+  CHECK(h.address == VIEW_ADDRESS + level0 && h.levels == 2u && tex_layer_stride(&h) == chain);
+  CHECK(tex_level_layout(&h, 1, &l) && l.offset == 8u * 512u && l.width == 16u);
+  h = view_header(TIC_TYPE_CUBE, 64u, 1u, 1u, 0u, 3u, 0u, 0u); /* level 0 alone, its faces still chains apart */
+  CHECK(h.address == VIEW_ADDRESS && h.width == 64u && h.levels == 1u && tex_layer_stride(&h) == chain);
+  /* 16x16x16 in blocks two GOBs high and four slices deep: level 0 is four
+   * blocks of 8 GOBs; level 1 (8x8x8) two blocks of one GOB by four. */
+  h = view_header(TIC_TYPE_3D, 16u, 16u, 1u, 2u, 3u, 1u, 2u);
+  CHECK(h.address == VIEW_ADDRESS + 32u * 512u && h.width == 8u && h.depth == 8u && h.levels == 2u);
+  CHECK(h.block_height_log2 == 0u && h.block_depth_log2 == 2u);
+  h = view_header(TIC_TYPE_3D, 16u, 16u, 1u, 2u, 3u, 2u, 2u);
+  CHECK(h.address == VIEW_ADDRESS + 40u * 512u && h.width == 4u && h.height == 4u && h.depth == 4u && h.levels == 1u);
+}
+
+/* A cube map's edges: bilinear samples there per
+ * CUBEMAP_INTERFACE_FILTERING (TSC bits 40-41). */
+#define CUBE_FACES 6u
+static uint8_t g_cube[CUBE_FACES * SIDE * SIDE * 4u];
+static float cube_red(const Tex_Image *img, const Tex_Sampler *s, float x, float y, float z) {
+  const float coords[3] = {x, y, z};
+  uint32_t out[4];
+  float red;
+  tex_sample(img, s, coords, 0.0f, 0.0f, false, NULL, out);
+  memcpy(&red, &out[0], sizeof(red));
+  return red * 255.0f;
+}
+static void check_cube_edges(void) {
+  Tex_Image img;
+  memset(&img, 0, sizeof(img));
+  img.header.type = TEX_TYPE_CUBE;
+  img.header.normalized = true;
+  for (uint32_t c = 0; c < 4u; c++) img.header.swizzle[c] = (uint8_t)(TEX_SOURCE_R + c);
+  img.width = img.height = SIDE;
+  img.layers = CUBE_FACES;
+  img.bytes_per_texel = 4;
+  img.row_bytes = SIDE * 4u;
+  img.layer_bytes = SIDE * SIDE * 4u;
+  img.texels = g_cube;
+  img.rgba8 = true;
+  img.valid = true;
+  uint32_t tsc[8] = {0};
+  tsc[1] = 2u | (2u << 4); /* linear; repeat wraps */
+  Tex_Sampler s[4];
+  for (uint32_t i = 0; i < 4u; i++) {
+    tsc[1] = (tsc[1] & ~(3u << 8)) | (i << 8);
+    tex_sampler_parse(tsc, &s[i]);
+    CHECK(s[i].cube_interface == i);
+  }
+  /* +x 30, last column of its rows 90; the rest by face: +y 60, +z 120. */
+  static const uint8_t face_red[CUBE_FACES] = {30, 200, 60, 200, 120, 200};
+  for (uint32_t i = 0; i < CUBE_FACES * SIDE * SIDE; i++) g_cube[4u * i] = face_red[i / (SIDE * SIDE)];
+  for (uint32_t y = 0; y < SIDE; y++) g_cube[4u * (y * SIDE + SIDE - 1u)] = 90; /* +x's far column: next to -z */
+  const float near = 0.01f;
+  /* The edge of +x and +z: half of each when seamless; +x's own texel when
+   * only overridden; its opposite column (90) through a repeat. */
+  CHECK(fabsf(cube_red(&img, &s[TEX_CUBE_CROSS_SEAM], 1.0f, 0.0f, 1.0f) - 75.0f) < near);
+  CHECK(fabsf(cube_red(&img, &s[TEX_CUBE_SPAN_SEAM], 1.0f, 0.0f, 1.0f) - 75.0f) < near);
+  CHECK(fabsf(cube_red(&img, &s[TEX_CUBE_OVERRIDE_WRAP], 1.0f, 0.0f, 1.0f) - 30.0f) < near);
+  CHECK(fabsf(cube_red(&img, &s[TEX_CUBE_USE_WRAP], 1.0f, 0.0f, 1.0f) - 60.0f) < near);
+  /* The corner of +x, +y and +z: a third of each. */
+  CHECK(fabsf(cube_red(&img, &s[TEX_CUBE_CROSS_SEAM], 1.0f, 1.0f, 1.0f) - 70.0f) < near);
+  /* Every edge, every face with texels of its own: a sample just on one
+   * side is the sample just on the other. */
+  for (uint32_t i = 0; i < sizeof(g_cube); i++) g_cube[i] = (uint8_t)((i * 2654435761u) >> 24);
+  const float past = 1.0f + 1e-5f;
+  for (uint32_t axis = 0; axis < 3u; axis++)
+    for (uint32_t signs = 0; signs < 4u; signs++)
+      for (uint32_t k = 0; k <= 2u * SIDE; k++) {
+        float d[2][3];
+        const uint32_t a = (axis + 1u) % 3u, b = (axis + 2u) % 3u;
+        for (uint32_t side = 0; side < 2u; side++) {
+          d[side][axis] = ((float)k / (float)SIDE - 1.0f) * 0.99f;
+          d[side][a] = (signs & 1u ? 1.0f : -1.0f) * (side ? past : 1.0f);
+          d[side][b] = (signs & 2u ? 1.0f : -1.0f) * (side ? 1.0f : past);
+        }
+        CHECK(fabsf(cube_red(&img, &s[TEX_CUBE_CROSS_SEAM], d[0][0], d[0][1], d[0][2]) -
+                    cube_red(&img, &s[TEX_CUBE_CROSS_SEAM], d[1][0], d[1][1], d[1][2])) < 0.05f);
+      }
+}
+
 int main(void) {
   tex_init_tables();
+  check_views();
+  check_cube_edges();
   for (uint32_t i = 0; i < sizeof(g_texels); i++) g_texels[i] = (uint8_t)(i * 7u);
   Tex_Image img;
   memset(&img, 0, sizeof(img));
@@ -244,6 +363,61 @@ int main(void) {
     CHECK(tex_encode_texel(0x08u /* A8B8G8R8 */, unorm4, in, 0x5u, texel, keep));
     CHECK(texel[0] == 0u && texel[2] == 255u && keep[0] == 0xffu && keep[1] == 0u && keep[2] == 0xffu && keep[3] == 0u);
     CHECK(!tex_encode_texel(0x40u /* ASTC */, unorm4, in, 0xfu, texel, keep));
+    /* R11G11B10F (GL 4.6, 2.3.4.3-4): no sign, 5 exponent bits (bias 15),
+     * 6 / 6 / 5 mantissa bits. */
+    static const struct { float v; uint32_t r11, b10; } packed[] = {
+        {0.0f, 0u, 0u},
+        {1.0f, 15u << 6, 15u << 5},
+        {1.5f, (15u << 6) | 32u, (15u << 5) | 16u},
+        {-1.0f, 0u, 0u},
+        {65024.0f, (30u << 6) | 63u, (30u << 5) | 31u}, /* the 11-bit maximum; the 10-bit one is 64512 */
+        {1e9f, (30u << 6) | 63u, (30u << 5) | 31u},
+        {INFINITY, 31u << 6, 31u << 5},
+        {-INFINITY, 0u, 0u},
+        {0x1p-14f, 1u << 6, 1u << 5},                   /* the smallest normal */
+        {0x1p-15f, 32u, 16u},                           /* subnormals: units of 2^-20, 2^-19 */
+        {0x1p-20f, 1u, 1u},                             /* 2^-20 is half a 10-bit unit: up */
+        {0x1.fffffep-15f, 1u << 6, 1u << 5},            /* rounds up into the normals */
+        {0x1.ffp0f, 16u << 6, 16u << 5},                /* 1.996: nearer 2 than 1.984 */
+    };
+    for (uint32_t i = 0; i < sizeof(packed) / sizeof(packed[0]); i++) {
+      for (uint32_t c = 0; c < 4u; c++) memcpy(&in[c], &packed[i].v, 4);
+      CHECK(tex_encode_texel(0x21u /* BF10GF11RF11 */, float4, in, 0xfu, texel, keep));
+      uint32_t word, kept;
+      memcpy(&word, texel, 4);
+      memcpy(&kept, keep, 4);
+      CHECK(word == (packed[i].r11 | (packed[i].r11 << 11) | (packed[i].b10 << 22)) && kept == 0xffffffffu);
+    }
+    const float nan_v = NAN;
+    memcpy(&in[0], &nan_v, 4);
+    CHECK(tex_encode_texel(0x21u, float4, in, 0x1u, texel, keep)); /* R alone */
+    uint32_t word, kept;
+    memcpy(&word, texel, 4);
+    memcpy(&kept, keep, 4);
+    CHECK(kept == 0x7ffu && (word >> 6) == 0x1fu && (word & 0x3fu) != 0u);
+    /* Every value the format holds comes back as itself. */
+    for (uint32_t v = 0; v < 31u << 6; v++) {
+      const uint32_t b10 = v < 31u << 5 ? v : 0u, stored = v | (v << 11) | (b10 << 22);
+      tex_decode_texel(0x21u, float4, false, (const uint8_t *)&stored, back);
+      CHECK(tex_encode_texel(0x21u, float4, back, 0xfu, texel, keep));
+      memcpy(&word, texel, 4);
+      CHECK(word == stored);
+    }
+    /* A surface load: no alpha in the format reads 1, integers the integer 1. */
+    {
+      static const uint8_t uint4[4] = {TEX_DATA_UINT, TEX_DATA_UINT, TEX_DATA_UINT, TEX_DATA_UINT};
+      Tex_Header hl;
+      memset(&hl, 0, sizeof(hl));
+      const uint32_t stored = 0xfffffffbu;
+      hl.format = 0x0fu; /* R32 */
+      memcpy(hl.data_type, uint4, 4);
+      tex_load_texel(&hl, (const uint8_t *)&stored, back);
+      CHECK(back[0] == stored && back[1] == 0u && back[2] == 0u && back[3] == 1u);
+      memcpy(hl.data_type, float4, 4);
+      tex_load_texel(&hl, (const uint8_t *)&in8[1], back);
+      const float one = 1.0f;
+      CHECK(memcmp(&back[0], &in8[1], 4) == 0 && memcmp(&back[3], &one, 4) == 0);
+    }
     Tex_Header h3;
     memset(&h3, 0, sizeof(h3));
     h3.format = 0x03u;
@@ -271,6 +445,48 @@ int main(void) {
     uint64_t off = 0;
     uint32_t bytes = 0;
     CHECK(!tex_texel_address(&h3, 16u, 0, 0, &off, &bytes));
+  }
+  /* A buffer texture's width is 32 bits in halves of two words (clb197tex.h
+   * TEXHEAD_1D), beside the sRGB bit and the texture type in the second. */
+  {
+    const uint32_t width = 0x12345u, texel = 0x12000u;
+    uint32_t words[8] = {0x1du | (TEX_DATA_UNORM << 7) | (TEX_DATA_UNORM << 10) | (TEX_DATA_UNORM << 13) |
+                             (TEX_DATA_UNORM << 16) | (TEX_SOURCE_R << 19) | (TEX_SOURCE_ONE_FLOAT << 28), /* R8 */
+                         0x89abcde1u, 0x12u, 0xffff0000u | ((width - 1u) >> 16), ((width - 1u) & 0xffffu) | (6u << 23)};
+    Tex_Header h1;
+    tex_header_parse(words, &h1);
+    CHECK(h1.layout == TEX_LAYOUT_BUFFER && h1.type == TEX_TYPE_1D_BUFFER && h1.width == width && h1.height == 1u);
+    CHECK(h1.address == 0x1289abcde1ull && tex_read_bytes(&h1) == width);
+    static uint8_t raw[0x12345u], decoded[0x12345u * 5u];
+    raw[texel] = 255u;
+    CHECK(tex_decoded_bytes(&h1) <= sizeof(decoded));
+    Tex_Image buffer;
+    CHECK(tex_decode(&h1, raw, decoded, &buffer));
+    const int32_t at[3] = {(int32_t)texel, 0, 0}, past[3] = {(int32_t)width, 0, 0}, none[3] = {0, 0, 0};
+    uint32_t got[4];
+    tex_fetch(&buffer, at, none, 0, 0, got);
+    CHECK(got[0] == 0x3f800000u && got[3] == 0x3f800000u);
+    tex_fetch(&buffer, past, none, 0, 0, got);
+    CHECK(got[0] == 0u && got[3] == 0u);
+    uint32_t dims[4];
+    tex_query_dims(&buffer, 0, dims);
+    CHECK(dims[0] == width && dims[1] == 1u && dims[2] == 1u && dims[3] == 1u);
+  }
+  /* TXQ's sizes: halved per level, never 0; a 3D texture's depth too, an array's layers not. */
+  {
+    Tex_Image size;
+    memset(&size, 0, sizeof(size));
+    size.width = 20;
+    size.height = 4;
+    size.layers = size.header.depth = 6;
+    size.header.levels = 5;
+    size.header.type = TEX_TYPE_2D_ARRAY;
+    uint32_t dims[4];
+    tex_query_dims(&size, 3, dims);
+    CHECK(dims[0] == 2u && dims[1] == 1u && dims[2] == 6u && dims[3] == 5u);
+    size.header.type = TEX_TYPE_3D;
+    tex_query_dims(&size, 1, dims);
+    CHECK(dims[0] == 10u && dims[1] == 2u && dims[2] == 3u && dims[3] == 5u);
   }
   printf("[tex_sample_test] passed\n");
   /* The compare's reference: clamped for fixed-point depth only. */
