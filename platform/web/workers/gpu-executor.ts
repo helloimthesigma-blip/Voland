@@ -463,6 +463,19 @@ function intBlitShader(type: "u32" | "i32"): string {
 }`;
 }
 
+/** A rect of a depth buffer into a rect of another, point sampled
+ * (floor, as the 2D engine's copy samples): a pass writing frag_depth. */
+const DEPTH_BLIT_SHADER = `${FULLSCREEN_VS}
+@group(0) @binding(0) var<storage, read> P: array<u32>;
+@group(0) @binding(1) var S: texture_depth_2d_array;
+@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+  let s = vec4<f32>(bitcast<f32>(P[0]), bitcast<f32>(P[1]), bitcast<f32>(P[2]), bitcast<f32>(P[3]));
+  let d = vec4<f32>(bitcast<f32>(P[4]), bitcast<f32>(P[5]), bitcast<f32>(P[6]), bitcast<f32>(P[7]));
+  let p = vec2<f32>(s.x + (pos.x - d.x) / d.z * s.z, s.y + (pos.y - d.y) / d.w * s.w);
+  let dm = vec2<f32>(textureDimensions(S));
+  return textureLoad(S, vec2<i32>(clamp(floor(p), vec2<f32>(0.0), dm - 1.0)), 0, 0);
+}`;
+
 function clearShader(type: "f32" | "u32" | "i32"): string {
   return `${FULLSCREEN_VS}
 @group(0) @binding(0) var<storage, read> P: array<u32>;
@@ -3113,6 +3126,11 @@ export class GpuExecutor {
     const lw = Math.max(1, dst.width >> c.dstLevel), lh = Math.max(1, dst.height >> c.dstLevel);
     const whole = sx === 0 && sy === 0 && dx === 0 && dy === 0 && sw === src.width && sh === src.height &&
       dw === sw && dh === sh && lw === sw && lh === sh;
+    if (c.srcId !== c.dstId && isDepthFormat(dst.format) && dst.renderView && c.dstLevel === 0 && c.dstLayer === 0 &&
+        (dst.format !== "depth16unorm" || !whole || src.format !== dst.format)) {
+      this.blitDepthRect(c, src, dst);
+      return;
+    }
     if (c.srcId === c.dstId || src.format !== dst.format || dst.format !== "depth16unorm" || !whole ||
         c.dstLevel >= dst.texture.mipLevelCount) {
       this.warnOnce(`copy ${src.format}->${dst.format}`,
@@ -3126,6 +3144,34 @@ export class GpuExecutor {
     this.endPass("copy-depth");
     this.ensureEncoder().copyTextureToTexture({ texture: src.texture }, { texture: dst.texture, mipLevel: c.dstLevel,
       origin: { x: 0, y: 0, z: c.dstLayer } }, [sw, sh, 1]);
+    this.stats.copies++;
+  }
+
+  /** One depth buffer's rect into another's, scaled (Pokemon Scarlet
+   * halves its depth into a 960x540 one for its half-resolution passes):
+   * a pass with the destination as its depth attachment, writing the
+   * source's texels as frag_depth. Its stencil stays as it was (no shader
+   * writes stencil). */
+  private blitDepthRect(c: Copy, src: Tex, dst: Tex): void {
+    this.materialize(c.srcId);
+    this.touched.add(src.texture);
+    const pass = this.passFor([], c.dstId);
+    if (!pass || !this.scissor(pass, c.dstRect)) return;
+    const entries: GPUBindGroupLayoutEntry[] = [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth", viewDimension: "2d-array" } },
+    ];
+    const { pipeline, layout } = this.simplePipeline("depth-blit", DEPTH_BLIT_SHADER, null, 0,
+      { format: dst.format, depthWriteEnabled: true, depthCompare: "always" }, entries);
+    const words = [...c.srcRect.map(f32Bits), ...c.dstRect.map(f32Bits)];
+    const offset = this.stageWords(words);
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.device.createBindGroup({ layout, entries: [
+      { binding: 0, resource: { buffer: this.dataBuffer, offset, size: words.length * 4 } },
+      { binding: 1, resource: src.sampleView },
+    ] }));
+    pass.draw(3);
+    this.invalidateDrawState();
     this.stats.copies++;
   }
 

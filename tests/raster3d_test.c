@@ -1183,6 +1183,7 @@ typedef struct Seen_Draw {
   /* Stream version 12: copies into layers and levels (gathered cube maps). */
   uint32_t copies, copy_layers, copy_levels; /* bit per destination layer / level */
   uint32_t last_texture_levels;
+  Gpu_Rec_Copy last_copy;
 } Seen_Draw;
 #define SEEN_DATA_BYTES (256u * 1024u)
 static uint8_t g_seen_data[SEEN_DATA_BYTES];
@@ -1205,6 +1206,7 @@ static void stream_drain(Seen_Draw *seen) {
       Gpu_Rec_Copy c;
       memcpy(&c, rec.payload, sizeof(c));
       seen->copies++;
+      seen->last_copy = c;
       seen->copy_layers |= 1u << (c.dst_layer & 31u);
       seen->copy_levels |= 1u << (c.dst_level & 31u);
     }
@@ -1459,6 +1461,63 @@ static void test_gpu_surface_views_kept(Raster3d *r) {
     orphans += !g->in_use && g->id != 0;
   }
   CHECK(live == 2u && orphans == 0u, "surface views: %u live, %u dropped without a destroy", live, orphans);
+}
+
+/* GPU mode: the 2D engine copies a depth buffer, named as colour of its
+ * texel size, to an address no draw ever bound as a target (Pokemon Scarlet's
+ * half and quarter size depth): one COPY into a new depth texture of the
+ * destination's size, taken again for the next copy. The CPU's copy read
+ * guest memory the depth never reached. A destination of another texel
+ * size is the caller's. */
+#define DEPTH_COPY_DST (GPU_BASE + 0x50000u)
+#define DEPTH_COPY_R11G11B10F 0xE0u
+#define DEPTH_COPY_RGBA16F 0xCAu
+static void test_gpu_depth_copy(Raster3d *r) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  base_state(RT, false, PS_OFFSET);
+  g_regs[0x3f8] = (uint32_t)(ZT >> 32);
+  g_regs[0x3f9] = (uint32_t)ZT;
+  g_regs[0x3fa] = ZT_Z24S8;
+  g_regs[0x3fb] = 0;
+  g_regs[0x48a] = RT_SIZE;
+  g_regs[0x48b] = RT_SIZE;
+  g_regs[0x54e] = 1;
+  raster3d_begin_submission(r);
+  memcpy(&g_regs[0x364], &(float){1.0f}, 4);
+  raster3d_clear(r, g_regs, &k_mem, 1u);
+  uint32_t depth_id = 0;
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++)
+    if (r->gpu_surfaces[i].in_use && r->gpu_surfaces[i].address == ZT && r->gpu_surfaces[i].depth) depth_id = r->gpu_surfaces[i].id;
+  CHECK(depth_id != 0, "depth copy: the depth buffer is a GPU surface");
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  memset(&seen, 0, sizeof(seen));
+  const uint32_t half = RT_SIZE / 2u;
+  const Raster3d_Surface_Ref src = {ZT, RT_SIZE, RT_SIZE, DEPTH_COPY_R11G11B10F, true, 0, 0};
+  Raster3d_Surface_Ref dst = {DEPTH_COPY_DST, half, half, DEPTH_COPY_R11G11B10F, true, 0, 0};
+  const int32_t from[4] = {0, 0, (int32_t)RT_SIZE, (int32_t)RT_SIZE}, to[4] = {0, 0, (int32_t)half, (int32_t)half};
+  CHECK(raster3d_gpu_copy(r, &k_mem, &src, &dst, from, to, false), "depth copy: taken by the GPU");
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  const uint32_t made = seen.last_texture_id;
+  CHECK(seen.copies == 1u && seen.last_copy.src_id == depth_id && made && seen.last_copy.dst_id == made &&
+            seen.last_texture_format == GPU_FMT_DEPTH24_STENCIL8 && seen.last_texture_width == half && seen.last_texture_height == half,
+        "depth copy: %u copies, %u -> %u; made texture %u format %u %ux%u", seen.copies, seen.last_copy.src_id, seen.last_copy.dst_id, made,
+        seen.last_texture_format, seen.last_texture_width, seen.last_texture_height);
+  CHECK(!memcmp(seen.last_copy.src_rect, from, sizeof(from)) && !memcmp(seen.last_copy.dst_rect, to, sizeof(to)), "depth copy: its rectangles");
+  memset(&seen, 0, sizeof(seen));
+  CHECK(raster3d_gpu_copy(r, &k_mem, &src, &dst, from, to, false), "depth copy: taken again");
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  CHECK(seen.copies == 1u && seen.last_copy.dst_id == made && !seen.last_texture_id, "depth copy: the same texture again (made %u)", seen.last_texture_id);
+  dst.format = DEPTH_COPY_RGBA16F;
+  CHECK(!raster3d_gpu_copy(r, &k_mem, &src, &dst, from, to, false), "depth copy: another texel size is the caller's");
+  raster3d_set_gpu(r, NULL);
+  g_regs[0x54e] = 0;
 }
 
 /* GPU mode: render targets past the byte budget evict the least recently
@@ -3958,6 +4017,7 @@ int main(void) {
   test_gpu_small_targets(&r);
   test_gpu_surface_budget(&r);
   test_gpu_surface_views_kept(&r);
+  test_gpu_depth_copy(&r);
   test_cbuf_past_mapping(&r);
   test_compute(&r);
   test_gpu_compute(&r);

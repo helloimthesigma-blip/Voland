@@ -342,6 +342,17 @@ texture (`gpu_gather`), and the shader blends between layers as for
 any 3D texture. Mario Kart 8 Deluxe draws its colour-grading LUT this way.
 Version 6 copies have no layer word, and parse as layer 0.
 
+### Depth buffer to depth buffer
+
+A COPY whose source and destination are both depth textures moves depth
+between their rectangles, point sampled when they differ in size: a pass
+that writes `frag_depth`, as WebGPU copies depth24plus only whole. The
+destination keeps its stencil (no shader writes stencil). Pokemon Scarlet
+makes full, half and quarter size copies of its depth each frame with the
+2D engine, naming both as a colour format of the same texel size; raster3d
+sends a COPY for those (`raster3d_gpu_copy`), as the depth itself never
+reaches guest memory.
+
 ### Cube maps from targets (version 12)
 
 COPY carries the destination's mip level too. Super Mario Odyssey renders

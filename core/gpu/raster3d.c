@@ -8065,9 +8065,47 @@ bool raster3d_gpu_copy(Raster3d *r, const Gpu_Memory *mem, const Raster3d_Surfac
                        bool linear) {
   if (!r || !r->gpu) return false;
   Raster3d_Gpu_Surface *from = gpu_surface_at(r, src->address, src->width);
-  if (!from || from->depth) return false;
+  if (!from) return false;
   const Color_Format *f = color_format(dst->format);
   if (!f) return false;
+  if (from->depth) {
+    /* A depth buffer copied as colour of its texel size: Pokemon Scarlet
+     * keeps full, half and quarter size copies of its depth each frame
+     * this way (and samples them as Z24S8). Done on the CPU, row by row,
+     * it took a seventh of the GPU thread's frame outdoors - and copied
+     * stale bytes, as a GPU depth buffer is never read back into guest
+     * memory. The GPU copy carries depth only: a shader cannot write
+     * stencil. */
+    Raster3d_Gpu_Surface *to = gpu_surface_at(r, dst->address, dst->width);
+    if (from->bytes_per_pixel != f->bytes) return false;
+    if (!to) { /* never bound as a target: only sampled */
+      Surface_Desc z;
+      memset(&z, 0, sizeof(z));
+      z.address = dst->address;
+      z.width = dst->width;
+      z.height = dst->height;
+      z.format = from->format;
+      z.bytes_per_pixel = from->bytes_per_pixel;
+      z.block_linear = dst->block_linear;
+      z.block_height_log2 = dst->block_height_log2;
+      z.pitch = dst->pitch;
+      z.depth = true;
+      to = gpu_surface_get(r, &z, mem, false);
+    }
+    if (!to || !to->depth || to == from || to->bytes_per_pixel != f->bytes) return false;
+    Gpu_Rec_Copy c;
+    memset(&c, 0, sizeof(c));
+    c.src_id = from->id;
+    c.dst_id = to->id;
+    memcpy(c.src_rect, src_rect, sizeof(c.src_rect));
+    memcpy(c.dst_rect, dst_rect, sizeof(c.dst_rect));
+    to->last_used = to->written = ++r->tick;
+    to->last_frame = r->texture_epoch;
+    gpu_stream_write(r->gpu, GPU_REC_COPY, &c, sizeof(c));
+    r->gpu_stats.copies++;
+    r->gpu_stats.depth_copies++;
+    return true;
+  }
   gpu_surface_refresh(r, from, mem);
   Surface_Desc d;
   memset(&d, 0, sizeof(d));

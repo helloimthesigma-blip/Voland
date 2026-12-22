@@ -300,6 +300,7 @@ typedef struct Raster3d_Gpu_Stats {
   uint64_t surfaces;
   uint64_t presents;
   uint64_t copies;
+  uint64_t depth_copies; /* ...of them a depth buffer onto another (raster3d_gpu_copy) */
   uint64_t hashed_bytes; /* guest texture bytes re-hashed to detect changes */
   /* ...by reason: first sight (or evicted), too small or unreadable to
    * sample, the sampled hash changed, the periodic whole hash, forced by
