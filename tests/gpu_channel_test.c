@@ -474,6 +474,41 @@ static void test_mme(void) {
     CHECK(word == (copy ? 0x1111u : 0x2222u));
   }
 
+  /* The shadow RAM: a macro turns the scissor off for its own work without
+   * the shadow seeing it, then replays it - the value sent is not used. What
+   * the pushbuffer wrote while methods were tracked is what comes back; the
+   * 0xD18 it writes in between shows the scissor was off there. */
+  const uint32_t restore[] = {
+      mme_addi(2, 6, 0, 0x49, false),  mme_addi(4, 0, 0, 2, false), /* passthrough */
+      mme_addi(2, 6, 0, 0x380, false), mme_addi(4, 0, 0, 0, false),
+      mme_addi(2, 6, 0, 0xD18, false), mme_state(4, 0, 0, 0x380),
+      mme_addi(2, 6, 0, 0x49, false),  mme_addi(4, 0, 0, 3, false), /* replay */
+      mme_addi(2, 6, 0, 0x380, false), mme_addi(4, 0, 0, 0, false),
+      mme_addi(2, 6, 0, 0x381, false), mme_addi(4, 0, 0, 0x55, false),
+      mme_addi(2, 6, 0, 0x49, false),  mme_addi(4, 0, 0, 1, true), /* track again */
+      mme_addi(1, 0, 0, 0, false),
+  };
+  one(2, 0x45, 96);
+  port(2, 0x46, restore, sizeof(restore) / 4);
+  one(2, 0x47, 5);
+  one(2, 0x48, 96);
+  one(2, 0x380, 1);
+  one(2, 0x381, 0x46000A0);
+  one(2, 0xD18, 9);
+  one(2, 0xE0A, 0); /* CALL_MME_MACRO(5) */
+  submit();
+  CHECK(g_channel.engine3d[0x380] == 1 && g_channel.engine3d[0x381] == 0x46000A0 && g_channel.engine3d[0xD18] == 0);
+  one(2, 0x381, 0x1234); /* tracked: the next replay's value */
+  one(2, 0xE0A, 0);
+  submit();
+  CHECK(g_channel.engine3d[0x380] == 1 && g_channel.engine3d[0x381] == 0x1234);
+  /* A register nothing has written replays its power-on value. */
+  one(2, 0x49, 3);
+  one(2, 0x286, 0);
+  one(2, 0x49, 0);
+  submit();
+  CHECK(g_channel.engine3d[0x286] == 0x6420u);
+
   /* A runaway macro (branch to itself, no exit) is cut off and counted. */
   const uint32_t spin[] = {mme_branch(0, false, true, 0, false)};
   one(2, 0x45, 32);

@@ -79,6 +79,13 @@
 #define M3D_LOAD_MME_INSTRUCTION_RAM 0x46u
 #define M3D_LOAD_MME_START_ADDRESS_RAM_POINTER 0x47u
 #define M3D_LOAD_MME_START_ADDRESS_RAM 0x48u
+/* What the shadow RAM does with a method (macros use it to change state and
+ * put it back): keep its value, leave the shadow alone, or run the method
+ * with the value kept, not its own. */
+#define M3D_MME_SHADOW_RAM_CONTROL 0x49u
+#define M3D_SHADOW_MODE_MASK 3u
+#define M3D_SHADOW_PASSTHROUGH 2u /* below it: METHOD_TRACK, METHOD_TRACK_WITH_FILTER */
+#define M3D_SHADOW_REPLAY 3u
 #define M3D_CB_SELECTOR_SIZE 0x8E0u
 #define M3D_CB_SELECTOR_ADDRESS_HI 0x8E1u
 #define M3D_CB_SELECTOR_ADDRESS_LO 0x8E2u
@@ -190,6 +197,7 @@ void gpu_channel_init(Gpu_Channel *channel) {
   for (uint32_t i = 0; i < M3D_VIEWPORTS; i++) channel->engine3d[M3D_VIEWPORT_SWIZZLE(i)] = M3D_VIEWPORT_SWIZZLE_IDENTITY;
   /* Rendering is enabled at power-on: most titles never write SET_RENDER_ENABLE_C. */
   channel->engine3d[M3D_RENDER_ENABLE_C] = M3D_RENDER_ALWAYS;
+  memcpy(channel->shadow3d, channel->engine3d, sizeof(channel->shadow3d));
 }
 
 static uint64_t addr40(uint32_t upper, uint32_t lower) { return ((uint64_t)(upper & 0xFFu) << 32) | lower; }
@@ -1183,6 +1191,11 @@ static void engine3d_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t met
   if (method >= M3D_MACRO_FIRST) {
     macro_method(ch, mem, method, data);
     return;
+  }
+  if (method != M3D_MME_SHADOW_RAM_CONTROL) {
+    const uint32_t mode = ch->engine3d[M3D_MME_SHADOW_RAM_CONTROL] & M3D_SHADOW_MODE_MASK;
+    if (mode < M3D_SHADOW_PASSTHROUGH) ch->shadow3d[method] = data;
+    else if (mode == M3D_SHADOW_REPLAY) data = ch->shadow3d[method];
   }
   if (!held_through(method)) held_flush(ch, mem);
   if (method >= M3D_CB_LOAD_FIRST && method <= M3D_CB_LOAD_LAST) {

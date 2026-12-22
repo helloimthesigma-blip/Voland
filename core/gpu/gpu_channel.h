@@ -96,6 +96,7 @@ typedef struct Gpu_Channel {
   uint32_t host[0x40];                       /* host method registers */
   uint32_t dma[GPU_DMA_REGISTER_WORDS];      /* B0B5 registers, by word address */
   uint32_t engine3d[GPU_3D_REGISTER_WORDS];  /* B197 registers, by word address */
+  uint32_t shadow3d[GPU_3D_REGISTER_WORDS];  /* the values SET_MME_SHADOW_RAM_CONTROL tracks and replays */
   uint32_t engine2d[GPU_2D_REGISTER_WORDS];  /* 902D registers, by word address */
   uint32_t compute[COMPUTE_REGISTER_WORDS];  /* B1C0 registers, by word address */
   uint64_t compute_launches;
