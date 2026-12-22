@@ -6183,7 +6183,13 @@ typedef struct Pull_Stream {
   uint32_t stride;
   uint32_t end;       /* bytes of an element the attributes read */
   bool instanced;
+  uint32_t divisor, phase; /* instanced: instances an element lasts, and how many of them came before the draw's */
 } Pull_Stream;
+
+/* The bytes `instances` instances read of an instanced stream. */
+static uint64_t pull_instanced_bytes(const Pull_Stream *s, uint32_t instances) {
+  return (uint64_t)((s->phase + instances - 1u) / s->divisor) * s->stride + s->end;
+}
 
 /* The streams the translated program's inputs read (input location l ->
  * stream_of[l], 0xff: the input is inactive and reads its default). False
@@ -6204,16 +6210,17 @@ static bool pull_streams(const Draw_Context *ctx, const Gpu_Draw *g, Pull_Stream
     const bool instanced = (regs[REG_STREAM_INSTANCED + stream] & 1u) != 0;
     uint64_t address = addr40(st[1], st[2]);
     const uint32_t stride = st[0] & 0xfffu;
+    const uint32_t divisor = instanced && st[3] ? st[3] : 1u;
     if (instanced) {
-      const uint32_t divisor = st[3] ? st[3] : 1u;
       address += (uint64_t)(ctx->instance / divisor + regs[REG_BASE_INSTANCE]) * stride;
     }
     const uint32_t end = ((a >> 7) & 0x3fffu) + layout.bytes;
     uint32_t k = 0;
-    while (k < *count && !(streams[k].address == address && streams[k].stride == stride && streams[k].instanced == instanced))
+    while (k < *count && !(streams[k].address == address && streams[k].stride == stride && streams[k].instanced == instanced &&
+                           streams[k].divisor == divisor))
       k++;
     if (k == *count) {
-      streams[k] = (Pull_Stream){address, stride, end, instanced};
+      streams[k] = (Pull_Stream){address, stride, end, instanced, divisor, ctx->instance % divisor};
       (*count)++;
     } else if (end > streams[k].end) {
       streams[k].end = end;
@@ -7245,6 +7252,21 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
 
 static void gpu_index_materialize(const Gpu_Memory *mem);
 
+/* A stream that cannot be read whole: an instanced one element by element.
+ * What is unreadable reads as zeros. */
+static void pull_read_elements(const Gpu_Memory *mem, const Pull_Stream *s, uint64_t from, uint8_t *out, uint64_t bytes) {
+  memset(out, 0, (size_t)bytes);
+  if (!s->instanced || !s->stride || bytes <= s->end) return;
+  /* Elements overlap where the attributes reach past the stride: last
+   * first, and a failed one clears only what no later one covers. */
+  const uint64_t last = (bytes - s->end) / s->stride;
+  for (uint64_t e = last + 1u; e-- > 0;) {
+    const uint64_t at = e * s->stride;
+    if (!mem->read(mem->user, from + at, out + at, s->end))
+      memset(out + at, 0, e == last || s->end < s->stride ? s->end : s->stride);
+  }
+}
+
 static void gpu_emit_draw(Raster_State *rs) {
   Raster3d *r = rs->ctx->r;
   Gpu_Draw *g = &g_gpu_draw;
@@ -7257,6 +7279,7 @@ static void gpu_emit_draw(Raster_State *rs) {
   uint8_t stream_of[WGSL_VSI_MAX];
   uint32_t stream_count = 0;
   uint64_t stream_at[RASTER_STREAMS], stream_bytes[RASTER_STREAMS], pull_bytes = 0;
+  const uint32_t instances = g->instances ? g->instances : 1u;
   /* Streams a compute dispatch wrote on the GPU are read from its mirror
    * (one per draw), not copied: the guest copy is stale. */
   uint32_t resident_id = 0, resident_offset[RASTER_STREAMS];
@@ -7264,7 +7287,7 @@ static void gpu_emit_draw(Raster_State *rs) {
   if (g->pull) {
     if (!pull_streams(rs->ctx, g, streams, stream_of, &stream_count)) stream_count = 0;
     for (uint32_t k = 0; k < stream_count; k++) {
-      stream_bytes[k] = streams[k].instanced ? streams[k].end
+      stream_bytes[k] = streams[k].instanced ? pull_instanced_bytes(&streams[k], instances)
                                              : (uint64_t)(g->id_hi - g->id_lo) * streams[k].stride + streams[k].end;
       const uint64_t from = streams[k].address + (streams[k].instanced ? 0u : (uint64_t)g->id_lo * streams[k].stride);
       vertex_pages_note(r, rs->ctx->mem, from, stream_bytes[k]);
@@ -7433,7 +7456,10 @@ static void gpu_emit_draw(Raster_State *rs) {
       at[1] = (streams[k].stride & WGSL_VSI_STRIDE_MASK) | WGSL_VSI_ACTIVE | (streams[k].instanced ? WGSL_VSI_INSTANCED : 0u) |
               (resident[k] ? WGSL_VSI_RESIDENT : 0u);
       at[2] = rs->ctx->regs[REG_VERTEX_ATTRIB + g->input_vector[l]];
-      at[3] = streams[k].instanced ? 0u : g->id_lo;
+      at[3] = !streams[k].instanced ? g->id_lo
+              : instances > 1u && streams[k].divisor <= WGSL_VSI_DIVISOR_MASK
+                  ? (streams[k].phase << WGSL_VSI_PHASE_SHIFT) | streams[k].divisor
+                  : 0u;
     }
     uint8_t *blob = p + (size_t)g->data_words * 4u;
     memset(blob, 0, (size_t)pull_bytes);
@@ -7441,7 +7467,7 @@ static void gpu_emit_draw(Raster_State *rs) {
       if (resident[k]) continue;
       const uint64_t from = streams[k].address + (streams[k].instanced ? 0u : (uint64_t)g->id_lo * streams[k].stride);
       if (!rs->ctx->mem->read(rs->ctx->mem->user, from, blob + stream_at[k], stream_bytes[k]))
-        memset(blob + stream_at[k], 0, (size_t)stream_bytes[k]); /* unreadable: the inputs read zeros */
+        pull_read_elements(rs->ctx->mem, &streams[k], from, blob + stream_at[k], stream_bytes[k]);
       if (g_compute_out_next && compute_output_overlaps(from, from + stream_bytes[k])) {
         r->gpu_stats.compute_fed_streams++;
         r->gpu_stats.compute_fed_stream_bytes += stream_bytes[k];
@@ -7942,7 +7968,8 @@ static bool gpu_samples_own_target(const Raster_State *rs) {
 
 /* How many of the `wanted` instances the draw's record can make: more than
  * one only when it is the draw's only record, its vertices are pulled, and
- * nothing but the instance id differs between them. */
+ * nothing but the instance id and the instanced streams' elements differs
+ * between them. */
 static uint32_t gpu_merge_count(const Raster_State *rs, uint32_t wanted) {
   const Gpu_Draw *g = &g_gpu_draw;
   if (wanted < 2u) return 1;
@@ -7953,16 +7980,25 @@ static uint32_t gpu_merge_count(const Raster_State *rs, uint32_t wanted) {
     return 1;
   }
   uint32_t n = wanted < GPU_DRAW_MAX_INSTANCES ? wanted : GPU_DRAW_MAX_INSTANCES;
-  /* An instanced vertex stream's element is the record's: the instances
-   * that share one. */
-  const uint32_t *regs = rs->ctx->regs;
-  for (uint32_t l = 0; l < g->vs_desc.input_count && l < WGSL_VSI_MAX; l++) {
-    const uint32_t a = regs[REG_VERTEX_ATTRIB + g->input_vector[l]], stream = a & 0x1fu;
-    const uint32_t *st = regs + REG_STREAM + 4u * stream;
-    if (((a >> 6) & 1u) || !((st[0] >> 12) & 1u) || !(st[0] & 0xfffu) || !(regs[REG_STREAM_INSTANCED + stream] & 1u)) continue;
-    const uint32_t divisor = st[3] ? st[3] : 1u, left = divisor - rs->ctx->instance % divisor;
-    if (left < n) n = left;
+  /* The record carries the elements its instances read of each instanced
+   * stream: as many as fit its data, and a descriptor's divisor. */
+  Pull_Stream streams[RASTER_STREAMS];
+  uint8_t stream_of[WGSL_VSI_MAX];
+  uint32_t count = 0;
+  if (!pull_streams(rs->ctx, g, streams, stream_of, &count)) return 1;
+  uint64_t strides = 0;
+  for (uint32_t k = 0; k < count; k++) {
+    if (!streams[k].instanced) continue;
+    strides += streams[k].stride;
+    if (streams[k].divisor > WGSL_VSI_DIVISOR_MASK && streams[k].divisor - streams[k].phase < n)
+      n = streams[k].divisor - streams[k].phase; /* one element */
   }
+  const uint64_t copied = pull_copy_bytes(g, g->id_lo, g->id_hi), budget = pull_budget(g);
+  if (strides && copied + (uint64_t)(n - 1u) * strides > budget) n = copied < budget ? (uint32_t)((budget - copied) / strides) + 1u : 1u;
+  /* Elements a dispatch wrote are read from its mirror, where the ones
+   * beside them may be old; guest memory holds an old copy of these. */
+  for (uint32_t k = 0; k < count && n > 1u; k++)
+    if (streams[k].instanced && !gpu_mirror_uniform(streams[k].address, pull_instanced_bytes(&streams[k], n))) n = 1;
   if (n < 2u) stats->merge_refused_stream++;
   return n;
 }

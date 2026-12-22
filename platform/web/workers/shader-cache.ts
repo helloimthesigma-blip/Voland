@@ -15,8 +15,10 @@
  * 3: texture helpers follow each texture's use, which changed the text of
  *    nearly every shader: the old entries would be prewarmed for nothing.
  * 4: branches as if / loop instead of the dispatch loop (core/gpu/wgsl.c),
- *    again nearly every shader. */
-export const SHADER_CACHE_VERSION = 4;
+ *    again nearly every shader.
+ * 5: pulled vertex programs take the instance of a record that makes
+ *    several (stream version 24). */
+export const SHADER_CACHE_VERSION = 5;
 const CACHE_DIRECTORY = "shader-cache";
 /* Bounds per title: the most recently used entries win. */
 const MAX_SHADERS = 4096;

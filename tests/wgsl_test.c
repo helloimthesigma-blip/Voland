@@ -975,9 +975,9 @@ static void structural(void) {
   /* Its position is invariant: a depth pre-pass and the colour pass testing
    * against it compute the same depth in different programs. */
   CHECK(strstr(g_text, "@invariant @builtin(position) pos: vec4<f32>") != NULL);
-  /* A pulled record may make several instances: a program that reads the
-   * instance id adds WebGPU's instance_index to the record's. Any other
-   * keeps its text, and so does the form with fetched vertices. */
+  /* A pulled record may make several instances: the program adds WebGPU's
+   * instance_index to the record's instance id. The form with fetched
+   * vertices has no instances of its own. */
   for (uint32_t c = 0; c < 6u; c++) {
     const bool pulled = (c & 1u) != 0, reads = c >= 2u, indexed = c >= 4u; /* indexed: a[R1 + ...] */
     Builder ib;
@@ -991,7 +991,8 @@ static void structural(void) {
     desc.vertex_pull = pulled;
     r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
     const bool counted = strstr(g_text, "@builtin(instance_index)") != NULL && strstr(g_text, "+ vin.ii") != NULL;
-    CHECK(r.ok && strstr(g_text, reads ? "= iid;" : "= vid;") != NULL && counted == (pulled && reads));
+    CHECK(!pulled || desc.input_count == 0 || strstr(g_text, ", vid, vin.ii);") != NULL);
+    CHECK(r.ok && strstr(g_text, reads ? "= iid;" : "= vid;") != NULL && counted == pulled);
   }
   /* A vertex program reading its lane id (S2R SR_LANEID: TOTK's outdoor
    * vertex programs) sees lane 0 of a one-lane warp - `ql` is declared. */
@@ -1139,10 +1140,10 @@ static void vertex_pull_vectors(void) {
   static const uint32_t sizes[] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x0A, 0x0F, 0x12, 0x13, 0x18, 0x1B, 0x1D,
                                    0x2F, 0x30, 0x31, 0x32, 0x33, 0x34};
   const uint32_t n_sizes = sizeof(sizes) / sizeof(sizes[0]);
-  enum { TYPES = 7, CASES_MAX = 18 * 7 * 2 + 2 };
+  enum { TYPES = 7, CASES_MAX = 18 * 7 * 2 + 2 + 5 };
   static uint32_t words[WGSL_VSI_WORDS * CASES_MAX + (CASES_MAX * VP_STRIDE * VP_ELEMENTS) / 4u + 16u];
   static uint32_t expected[CASES_MAX][4];
-  static uint32_t vid[CASES_MAX], ulps[CASES_MAX];
+  static uint32_t vid[CASES_MAX], ulps[CASES_MAX], instance[CASES_MAX];
   uint32_t cases = 0, state = 12345u;
   const uint32_t blob_word = WGSL_VSI_WORDS * CASES_MAX;
   uint8_t *blob = (uint8_t *)(words + blob_word);
@@ -1206,6 +1207,26 @@ static void vertex_pull_vectors(void) {
     expected[i][3] = 1u; /* integer default w */
     ulps[i] = 0;
   }
+  /* A record of several instances: instance i reads element (phase + i) / divisor. */
+  static const struct { uint32_t phase, divisor, instance, element; } steps[] = {
+      {0, 1, 0, 0}, {0, 1, 1, 1}, {1, 2, 0, 0}, {1, 2, 1, 1}, {0, 3, 2, 0}};
+  for (uint32_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+    const uint32_t c = cases++;
+    uint32_t *d = words + WGSL_VSI_WORDS * c;
+    uint8_t *elements = blob + c * VP_STRIDE * VP_ELEMENTS;
+    for (uint32_t e = 0; e < VP_ELEMENTS; e++) {
+      const float v[4] = {(float)(s + 1u), (float)e, -2.0f, 1.0f};
+      memcpy(elements + VP_STRIDE * e, v, sizeof(v));
+    }
+    d[0] = (uint32_t)(blob_word * 4u + c * VP_STRIDE * VP_ELEMENTS);
+    d[1] = VP_STRIDE | WGSL_VSI_ACTIVE | WGSL_VSI_INSTANCED;
+    d[2] = (7u << 27) | (0x01u << 21);
+    d[3] = (steps[s].phase << WGSL_VSI_PHASE_SHIFT) | steps[s].divisor;
+    vid[c] = 99u;
+    instance[c] = steps[s].instance;
+    raster3d_decode_attribute(d[2], elements + VP_STRIDE * steps[s].element, expected[c]);
+    ulps[c] = 0;
+  }
   g_vectors++;
   if (!g_dir) return;
   char path[1024];
@@ -1217,8 +1238,8 @@ static void vertex_pull_vectors(void) {
   for (uint32_t i = 0; i < word_count; i++) fprintf(f, "%s%u", i ? "," : "", words[i]);
   fprintf(f, "],\"cases\":[");
   for (uint32_t c = 0; c < cases; c++)
-    fprintf(f, "%s[%u,%u,%u,%u,%u,%u,%u]", c ? "," : "", WGSL_VSI_WORDS * c, vid[c], expected[c][0], expected[c][1],
-            expected[c][2], expected[c][3], ulps[c]);
+    fprintf(f, "%s[%u,%u,%u,%u,%u,%u,%u,%u]", c ? "," : "", WGSL_VSI_WORDS * c, vid[c], expected[c][0], expected[c][1],
+            expected[c][2], expected[c][3], ulps[c], instance[c]);
   fprintf(f, "]}\n");
   fclose(f);
   snprintf(path, sizeof(path), "%s/vertex_pull.wgsl", g_dir);

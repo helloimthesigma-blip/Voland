@@ -271,10 +271,13 @@ data binding, which carries after the constants and constant buffers:
   - the byte offset in the binding of its stream's first copied element;
   - the stride | `WGSL_VSI_ACTIVE` | `WGSL_VSI_INSTANCED`;
   - the guest's VERTEX_ATTRIB word (offset, size, number type, BGRA swap);
-  - the vertex id of the first copied element;
+  - the vertex id of the first copied element; for an instanced input
+    (since version 24) 0 when every instance of the record reads the
+    first copied element, else phase << 16 | divisor: instance i reads
+    element (phase + i) / divisor;
 - the instance id at `WGSL_DRAW_VS_INSTANCE`;
 - each stream's bytes over the record's id span (an instanced stream:
-  the draw's one element), 8-byte aligned.
+  the elements the record's instances read), 8-byte aligned.
 
 A record ends where its ids' span would no longer fit the 2 MiB data
 window. A triangle whose own ids are too far apart switches the rest of
@@ -390,17 +393,18 @@ each, most of them sampler state for textures no program bound.
 Bits 16-31 of a draw's `flags` (`GPU_DRAW_INSTANCES_SHIFT`) hold the
 instances it makes, less one; the consumer passes the count to WebGPU's
 draw. A record without them, as in older recordings, makes one. More than
-one comes only with `GPU_DRAW_VERTEX_PULL`: a vertex program that reads
-the instance id adds WebGPU's `instance_index`, which counts from 0, to
-`WGSL_DRAW_VS_INSTANCE`, the first instance's id.
+one comes only with `GPU_DRAW_VERTEX_PULL`: a pulled vertex program takes
+WebGPU's `instance_index`, which counts from 0. It adds it to
+`WGSL_DRAW_VS_INSTANCE`, the first instance's id, and picks each instanced
+input's element with it.
 
 The guest issues an instanced draw one instance at a time (a macro's
 BEGIN, draw, END), so `gpu_channel.c` holds a draw back while the next
 methods only repeat it for the next instance; any other method issues it
 first, and a submission's end does too. Draws under a render condition and
 draws with inline indices are never held. The renderer then makes one
-record of the run only where nothing but the instance id differs, and
-otherwise draws one instance and carries on from the next:
+record of the run only where nothing but the instance id and the elements
+of instanced streams differs, and otherwise draws one instance and carries on from the next:
 
 - the record is the draw's only one, and its vertices are pulled;
 - its textures were found without shading a vertex;
@@ -408,11 +412,14 @@ otherwise draws one instance and carries on from the next:
   writes, nor a volume or array gathered from one of them;
 - its pixel program does not write guest memory;
 - the program writes no layer, and stream output is off;
-- instanced vertex streams keep their element: a stream that advances
-  every N instances gives records of up to N.
+- the elements the instances read of each instanced vertex stream fit the
+  record's data window (a run stops where they do not), and all of them
+  are read from the same place: guest memory, or one mirror whose pages
+  the GPU wrote. A divisor above 65535 ends the run with its element.
 
 Outdoors in Pokemon Scarlet this turns 5.1 million draws of a run into 0.9
-million records. `VOLAND_MERGE_INSTANCES=0` turns the holding off, for
+million records; Super Mario Odyssey's New Donk City, whose instances read
+their transforms from an instanced stream, makes half as many. `VOLAND_MERGE_INSTANCES=0` turns the holding off, for
 measurement.
 
 ### Triangle strips from the index pool (version 19)
@@ -706,7 +713,8 @@ write is read back as vertex streams (269 of 276 MB in a fight).
   and BGRA swap at unaligned offsets, with raster3d's CPU decoder
   (`raster3d_decode_attribute`) as the oracle.
   `platform/web/tools/vertex-pull-vectors.mjs` runs the WGSL decoder in a
-  compute shader on WebGPU and compares (254 cases on Metal).
+  compute shader on WebGPU and compares (259 cases on Metal, the last
+  ones instances of one record).
 - `voland-cli run X --gpu-stream F` records a stream. `node
   platform/web/tools/replay-gpu-stream.mjs F OUT [--adapter default]`
   replays it through the executor and writes the presented frames.

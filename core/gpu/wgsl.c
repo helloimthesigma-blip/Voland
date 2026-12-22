@@ -91,7 +91,6 @@ typedef struct Tr {
   uint32_t cbt;       /* the draw-constant word of this stage's constant-buffer table */
   Wgsl_Globals globals; /* a vertex program's storage buffers (LDG) */
   bool uses_globals;
-  bool reads_instance; /* a vertex program's instance id (iid) */
   bool windows;       /* draws: global memory in GPU mirrors W<k> (desc->global_windows) */
   bool leader[SM_MAX_WORDS];
   bool reached[SM_MAX_WORDS];
@@ -1172,14 +1171,11 @@ static void emit_ald(Tr *t, const Sm_Insn *in) {
       const uint32_t r = (d + i) & 0xffu, a = BITS(w, 20, 10) + 4u * i;
       if (r == SM_RZ) continue;
       if (!out && a == SM_ATTR_VERTEX_ID) EMIT("%s = vid; ", reg_dst(t, r).s);
-      else if (!out && a == SM_ATTR_INSTANCE_ID) {
-        t->reads_instance = true;
-        EMIT("%s = iid; ", reg_dst(t, r).s);
-      } else EMIT("%s = %s[%uu]; ", reg_dst(t, r).s, out ? "aout" : "ain", (a >> 2u) & (SM_ATTRIBUTE_WORDS - 1u));
+      else if (!out && a == SM_ATTR_INSTANCE_ID) EMIT("%s = iid; ", reg_dst(t, r).s);
+      else EMIT("%s = %s[%uu]; ", reg_dst(t, r).s, out ? "aout" : "ain", (a >> 2u) & (SM_ATTRIBUTE_WORDS - 1u));
     }
     return;
   }
-  if (!out) t->reads_instance = true;
   EMIT("{ let ab = %uu + %s; ", BITS(w, 20, 10), reg(t, REG_A(w)).s);
   for (uint32_t i = 0; i < count; i++) {
     const uint32_t r = (d + i) & 0xffu;
@@ -3078,7 +3074,7 @@ static const char k_vertex_pull[] =
     "    }\n"
     "  }\n"
     "}\n"
-    "fn vfetch(at: u32, vid: u32) -> vec4<u32> {\n"
+    "fn vfetch(at: u32, vid: u32, ii: u32) -> vec4<u32> {\n"
     "  let st = D[at + 1u]; let a = D[at + 2u];\n"
     "  let ty = (a >> 27u) & 7u;\n"
     "  var o = vec4<u32>(0u, 0u, 0u, select(0x3f800000u, 1u, ty == 3u || ty == 4u));\n"
@@ -3102,7 +3098,9 @@ static const char k_vertex_pull[] =
     "    case 0x31u: { cnt = 3u; bits = vec4<u32>(11u, 11u, 10u, 0u); }\n"
     "    default: { return o; }\n"
     "  }\n"
-    "  let elem = select(vid - D[at + 3u], 0u, (st & 0x80000000u) != 0u);\n"
+    "  let first = D[at + 3u];\n"
+    "  var elem = vid - first;\n"
+    "  if ((st & 0x80000000u) != 0u) { elem = select(0u, ((first >> 16u) + ii) / max(first & 0xffffu, 1u), first != 0u); }\n"
     "  let b = D[at] + elem * (st & 0xfffu) + ((a >> 7u) & 0x3fffu);\n"
     "  let res = (st & 0x20000000u) != 0u;\n" /* WGSL_VSI_RESIDENT */
     "  var bit = 0u;\n"
@@ -3607,11 +3605,11 @@ static const char k_gword[] =
 
 const char *wgsl_vertex_pull_source(void) { return k_vertex_pull; }
 
-static void emit_vertex_io(Out *o, const Wgsl_Program_Desc *d, bool instances) {
+static void emit_vertex_io(Out *o, const Wgsl_Program_Desc *d) {
   if (d->vertex_pull) {
     out_add(o, "@group(0) @binding(%u) var<storage, read> R: array<u32>;\n", WGSL_VS_RESIDENT_BINDING);
     out_add(o, "%s", k_vertex_pull);
-    out_add(o, "struct VIn {\n  @builtin(vertex_index) vi: u32,\n%s}\n", instances ? "  @builtin(instance_index) ii: u32,\n" : "");
+    out_add(o, "struct VIn {\n  @builtin(vertex_index) vi: u32,\n  @builtin(instance_index) ii: u32,\n}\n");
   } else {
     out_add(o, "struct VIn {\n  @location(%u) ids: vec4<u32>,\n", WGSL_VERTEX_ID_LOCATION);
     for (uint32_t i = 0; i < d->input_count; i++) out_add(o, "  @location(%u) a%u: vec4<u32>,\n", i + 1u, i);
@@ -4055,12 +4053,10 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
   if (t->compute) {
     emit_compute_head(t, &head);
   } else if (t->vertex) {
-    /* A pulled record may make several instances (GPU_DRAW_INSTANCES_SHIFT);
-     * the other programs keep the text their cached pipelines have. */
-    emit_vertex_io(&head, desc, t->reads_instance);
+    /* A pulled record may make several instances (GPU_DRAW_INSTANCES_SHIFT). */
+    emit_vertex_io(&head, desc);
     if (desc->vertex_pull)
-      out_add(&head, "@vertex fn vs(vin: VIn) -> VOut {\n  let vid = vin.vi; let iid = D[%uu]%s;\n", WGSL_DRAW_VS_INSTANCE,
-              t->reads_instance ? " + vin.ii" : "");
+      out_add(&head, "@vertex fn vs(vin: VIn) -> VOut {\n  let vid = vin.vi; let iid = D[%uu] + vin.ii;\n", WGSL_DRAW_VS_INSTANCE);
     else
       out_add(&head, "@vertex fn vs(vin: VIn) -> VOut {\n  let vid = vin.ids.x; let iid = vin.ids.y;\n");
     /* No quads in a vertex stage: lane id, lane masks and votes see lane 0
@@ -4082,7 +4078,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
       const uint8_t loc = desc->input_location[v];
       if (loc == 0xffu || loc >= desc->input_count) continue;
       if (desc->vertex_pull) {
-        out_add(&head, "  { let a = vfetch(%uu, vid);", WGSL_DRAW_VS_INPUTS + WGSL_VSI_WORDS * loc);
+        out_add(&head, "  { let a = vfetch(%uu, vid, vin.ii);", WGSL_DRAW_VS_INPUTS + WGSL_VSI_WORDS * loc);
         for (uint32_t c = 0; c < 4u; c++) out_add(&head, " ain[%uu] = a[%u];", SM_ATTR_GENERIC / 4u + 4u * v + c, c);
         out_add(&head, " }\n");
       } else {

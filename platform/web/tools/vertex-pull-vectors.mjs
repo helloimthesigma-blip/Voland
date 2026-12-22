@@ -2,8 +2,8 @@
  * Differential test of the vertex-pulling decoder (core/gpu/wgsl.c vfetch)
  * against raster3d's CPU decoder: tests/wgsl_test.c writes DIR/vertex_pull.json
  * (a data buffer of attribute descriptors and element bytes, and per case
- * the descriptor, the vertex id, the expected four words and a float
- * tolerance in ULPs) and DIR/vertex_pull.wgsl (the decoder); this runs the
+ * the descriptor, the vertex id, the expected four words, a float
+ * tolerance in ULPs and the instance within the record) and DIR/vertex_pull.wgsl (the decoder); this runs the
  * decoder in a compute shader on WebGPU and compares - twice: reading the
  * data buffer, then with every descriptor marked resident (WGSL_VSI_RESIDENT)
  * reading the same words from the second source R (a GPU mirror).
@@ -45,12 +45,12 @@ try {
     if (!adapter) throw new Error("no WebGPU adapter");
     const device = await adapter.requestDevice();
     const code = `@group(0) @binding(0) var<storage, read> D: array<u32>;
-@group(0) @binding(1) var<storage, read> C: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read> C: array<vec4<u32>>;
 @group(0) @binding(2) var<storage, read_write> O: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> R: array<u32>;
 ${decoder}
 @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
-  O[g.x] = vfetch(C[g.x].x, C[g.x].y);
+  O[g.x] = vfetch(C[g.x].x, C[g.x].y, C[g.x].z);
 }`;
     const module = device.createShaderModule({ code });
     const info = await module.getCompilationInfo();
@@ -67,7 +67,7 @@ ${decoder}
     if (resident) cases.forEach((k) => { dWords[k[0] + 1] = (dWords[k[0] + 1] | 0x20000000) >>> 0; });
     const d = buffer(dWords, GPUBufferUsage.STORAGE);
     const rBuf = buffer(new Uint32Array(words), GPUBufferUsage.STORAGE);
-    const c = buffer(new Uint32Array(cases.flatMap((k) => [k[0], k[1]])), GPUBufferUsage.STORAGE);
+    const c = buffer(new Uint32Array(cases.flatMap((k) => [k[0], k[1], k[7], 0])), GPUBufferUsage.STORAGE);
     const outBytes = 16 * cases.length;
     const o = device.createBuffer({ size: outBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     const read = device.createBuffer({ size: outBytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });

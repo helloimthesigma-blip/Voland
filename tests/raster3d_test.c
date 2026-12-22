@@ -3448,6 +3448,9 @@ static void test_gpu_mirror_shared_page(void) {
   CHECK(same && gpu_mirror_stats()->created == made, "one mirror holds both windows");
   CHECK(gpu_mirror_owned(wide + 4u, 4u, &writer) && writer == MIRROR_WRITER, "written by %08x", writer);
   CHECK(!gpu_mirror_owned(after + 2u * GPU_MIRROR_PAGE_BYTES, 4u, &writer), "nothing written past it");
+  CHECK(gpu_mirror_uniform(wide, GPU_MIRROR_WINDOW_BYTES) && !gpu_mirror_uniform(wide, GPU_MIRROR_WINDOW_BYTES + GPU_MIRROR_PAGE_BYTES) &&
+            gpu_mirror_uniform(after + 2u * GPU_MIRROR_PAGE_BYTES, 4u),
+        "written pages, those and unwritten ones, unwritten ones");
   gpu_mirror_cpu_wrote(wide, GPU_MIRROR_WINDOW_BYTES);
   CHECK(!gpu_mirror_owned(wide, GPU_MIRROR_WINDOW_BYTES, &writer), "the guest's own writes take the pages back");
   gpu_mirror_reset(&stream);
@@ -3526,6 +3529,28 @@ static void test_gpu_compute(Raster3d *r) {
   uint32_t vsi[WGSL_VSI_WORDS];
   memcpy(vsi, g_seen_data + 4u * WGSL_DRAW_VS_INPUTS, sizeof(vsi));
   CHECK((vsi[1] & WGSL_VSI_RESIDENT) && vsi[0] == 0u, "input 0 is resident at the mirror's start (0x%x, %u)", vsi[1], vsi[0]);
+  /* Instances read it from there too, while all their elements are the
+   * dispatch's: past them, a record each. */
+  g_regs[REG_STREAM_INSTANCED_TEST] = 1u;
+  g_regs[0x703] = 1u;
+  for (uint32_t past = 0; past < 2u; past++) {
+    const uint64_t at = GPU_CS_OUT + (past ? GPU_MIRROR_PAGE_BYTES - g_vertex_stride : 0u);
+    g_regs[0x702] = (uint32_t)at;
+    Raster3d_Draw two;
+    memset(&two, 0, sizeof(two));
+    two.kind = RASTER_DRAW_ARRAYS;
+    two.topology = 4;
+    two.count = 3;
+    two.instances = 2;
+    memset(&seen, 0, sizeof(seen));
+    raster3d_draw(r, g_regs, &g_bindings, &k_mem, &two);
+    gpu_stream_publish(&stream);
+    stream_drain(&seen);
+    CHECK(seen.count == 1u + past && (seen.last.flags >> GPU_DRAW_INSTANCES_SHIFT) == 1u - past,
+          "%s: %u records", past ? "elements partly the dispatch's" : "elements all the dispatch's", seen.count);
+  }
+  g_regs[REG_STREAM_INSTANCED_TEST] = 0u;
+  g_regs[0x703] = 0u;
   /* Many other programs later, the profiled one still runs on the GPU: a
    * forgotten profile ran it on the CPU again, against the guest copy of
    * what dispatches wrote on the GPU. */
@@ -4097,7 +4122,24 @@ static uint32_t record_instance_id(void) {
   return id;
 }
 
+/* Word 3 of the first input's descriptor, and the bytes of streams the
+ * record carries (r->no_vertex_pool set, or they are in the pool). */
+#define INSTANCED_END 16u /* the one attribute read of an element */
+#define BIG_RING_BYTES (8u * 1024u * 1024u)
+static uint32_t record_input_step(void) {
+  uint32_t step;
+  memcpy(&step, g_seen_data + 4u * (WGSL_DRAW_VS_INPUTS + 3u), sizeof(step));
+  return step;
+}
+static uint32_t instanced_data_bytes(const Seen_Draw *seen) {
+  uint32_t at;
+  memcpy(&at, g_seen_data + 4u * WGSL_DRAW_VS_INPUTS, sizeof(at));
+  return (seen->data_bytes - at) & ~7u;
+}
+
 static void test_instances_merged(Raster3d *r) {
+  const bool pool_was_off = r->no_vertex_pool;
+  r->no_vertex_pool = true; /* the streams in the record */
   static Gpu_Stream stream;
   Seen_Draw seen;
   memset(&seen, 0, sizeof(seen));
@@ -4158,17 +4200,111 @@ static void test_instances_merged(Raster3d *r) {
   seen = submit_methods(r, &stream);
   CHECK(seen.count == 1u && record_instances(&seen) == 2u && seen.last.blend_constant[0] == 0u,
         "issued before the later state (blend constant %x)", seen.last.blend_constant[0]);
-  /* An instanced vertex stream: a record holds one element of it. */
+  /* An instanced vertex stream: the record carries each element its
+   * instances read, and which of them come before the first. */
   g_regs[REG_STREAM_INSTANCED_TEST] = 1u;
   g_regs[0x703] = 2u; /* a new element every 2 instances */
   for (uint32_t i = 0; i < INSTANCES; i++) draw_methods(i, 3);
   seen = submit_methods(r, &stream);
-  CHECK(seen.count == 3u && record_instances(&seen) == 1u && record_instance_id() == INSTANCES - 1u,
-        "divisor 2: %u records, the last of %u from %u", seen.count, record_instances(&seen), record_instance_id());
+  CHECK(seen.count == 1u && record_instances(&seen) == INSTANCES && record_input_step() == 2u &&
+            instanced_data_bytes(&seen) == 2u * g_vertex_stride + INSTANCED_END,
+        "divisor 2: %u records of %u, step 0x%x, %u bytes", seen.count, record_instances(&seen), record_input_step(),
+        instanced_data_bytes(&seen));
+  Raster3d_Draw from1;
+  memset(&from1, 0, sizeof(from1));
+  from1.kind = RASTER_DRAW_ARRAYS;
+  from1.topology = 4;
+  from1.count = 3;
+  from1.instance = 1; /* the second of element 0's two */
+  from1.instances = 2;
+  memset(&seen, 0, sizeof(seen));
+  stream.wait_user = &seen;
+  raster3d_draw(r, g_regs, &g_bindings, &k_mem, &from1);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  CHECK(seen.count == 1u && record_instances(&seen) == 2u && record_input_step() == ((1u << WGSL_VSI_PHASE_SHIFT) | 2u) &&
+            instanced_data_bytes(&seen) == g_vertex_stride + INSTANCED_END,
+        "from the middle of an element: step 0x%x, %u bytes", record_input_step(), instanced_data_bytes(&seen));
   g_regs[0x703] = 1u;
   for (uint32_t i = 0; i < INSTANCES; i++) draw_methods(i, 3);
   seen = submit_methods(r, &stream);
-  CHECK(seen.count == INSTANCES && record_instances(&seen) == 1u, "divisor 1: a record each (%u)", seen.count);
+  CHECK(seen.count == 1u && record_instances(&seen) == INSTANCES && record_input_step() == 1u &&
+            instanced_data_bytes(&seen) == (INSTANCES - 1u) * g_vertex_stride + INSTANCED_END,
+        "divisor 1: %u records, %u bytes", seen.count, instanced_data_bytes(&seen));
+  draw_methods(0, 3);
+  seen = submit_methods(r, &stream);
+  CHECK(seen.count == 1u && record_input_step() == 0u && instanced_data_bytes(&seen) == INSTANCED_END,
+        "one instance: one element (%u bytes)", instanced_data_bytes(&seen));
+  /* The third element cannot be read: it reads as zeros, the others stay. */
+  {
+    const uint64_t last_two = GPU_BASE + GPU_BYTES - 2u * (uint64_t)g_vertex_stride;
+    uint8_t kept[2][INSTANCED_END], element[INSTANCED_END], zeros[INSTANCED_END];
+    memset(zeros, 0, sizeof(zeros));
+    uint32_t at;
+    for (uint32_t e = 0; e < 2u; e++) {
+      uint8_t *p = g_gpu + (last_two - GPU_BASE) + e * g_vertex_stride;
+      memcpy(kept[e], p, INSTANCED_END);
+      memset(p, (int)(0x31u + e), INSTANCED_END);
+    }
+    g_regs[0x701] = (uint32_t)(last_two >> 32);
+    g_regs[0x702] = (uint32_t)last_two;
+    for (uint32_t i = 0; i < 3u; i++) draw_methods(i, 3);
+    seen = submit_methods(r, &stream);
+    memcpy(&at, g_seen_data + 4u * WGSL_DRAW_VS_INPUTS, sizeof(at));
+    bool right = seen.count == 1u && record_instances(&seen) == 3u;
+    for (uint32_t e = 0; e < 3u && right; e++) {
+      memset(element, (int)(0x31u + e), sizeof(element));
+      right = !memcmp(g_seen_data + at + e * g_vertex_stride, e < 2u ? element : zeros, INSTANCED_END);
+    }
+    CHECK(right, "an unreadable element: zeros, beside the readable ones (%u records)", seen.count);
+    for (uint32_t e = 0; e < 2u; e++) memcpy(g_gpu + (last_two - GPU_BASE) + e * g_vertex_stride, kept[e], INSTANCED_END);
+    g_regs[0x701] = (uint32_t)(g_vertices >> 32);
+    g_regs[0x702] = (uint32_t)g_vertices;
+  }
+  /* More elements than a record's data window holds: several records. */
+  {
+    static _Alignas(64) uint8_t big_header[GPU_STREAM_HEADER_BYTES];
+    static uint64_t big_ring[BIG_RING_BYTES / 8u];
+    static Gpu_Stream big;
+    gpu_stream_init(&big, big_header, (uint8_t *)big_ring, BIG_RING_BYTES, stream_wait, &seen);
+    raster3d_set_gpu(r, &big);
+    raster3d_begin_submission(r);
+    const uint32_t layout = g_regs[0x700];
+    g_regs[0x700] = 0xfffu | (1u << 12);
+    from1.instance = 0;
+    from1.instances = 700u; /* 2.7 MiB of elements */
+    raster3d_draw(r, g_regs, &g_bindings, &k_mem, &from1);
+    gpu_stream_publish(&big);
+    g_regs[0x700] = layout;
+    uint32_t records = 0, made = 0, most = 0;
+    Gpu_Stream_Record rec;
+    while (gpu_stream_read(big_header, &rec)) {
+      if (rec.type == GPU_REC_DRAW) {
+        Gpu_Rec_Draw d;
+        Gpu_Rec_Binding data;
+        memcpy(&d, rec.payload, sizeof(d));
+        memcpy(&data, rec.payload + sizeof(d), sizeof(data));
+        records++;
+        made += (d.flags >> GPU_DRAW_INSTANCES_SHIFT) + 1u;
+        if (data.bytes > most) most = data.bytes;
+      }
+      gpu_stream_consume(big_header, &rec);
+    }
+    CHECK(records == 2u && made == 700u && most <= 2u * 1024u * 1024u, "a data window each: %u records, %u instances, %u bytes at most",
+          records, made, most);
+    raster3d_set_gpu(r, &stream);
+    raster3d_begin_submission(r);
+  }
+  /* A step too long for the descriptor: the instances that share an element. */
+  g_regs[0x703] = 0x10000u;
+  from1.instance = 0xfffeu;
+  from1.instances = 4;
+  memset(&seen, 0, sizeof(seen));
+  raster3d_draw(r, g_regs, &g_bindings, &k_mem, &from1);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  CHECK(seen.count == 2u && record_instances(&seen) == 2u && record_input_step() == 0u && record_instance_id() == 0x10000u,
+        "divisor 65536: %u records, the last of %u from 0x%x", seen.count, record_instances(&seen), record_instance_id());
   g_regs[REG_STREAM_INSTANCED_TEST] = 0u;
   g_regs[0x703] = 0u;
   /* Vertices shaded on the CPU carry one instance's id: a record each. */
@@ -4238,6 +4374,19 @@ static void test_instances_merged(Raster3d *r) {
     g_regs[REG_SO_ENABLE] = 0u;
     g_regs[REG_SO_BUFFER] = 0u;
   }
+  /* Two inputs over the same bytes, a new element every 1 and every 2. */
+  base_state(RT, false, PS_OFFSET);
+  for (uint32_t w = 0; w < 3u; w++) g_regs[0x704 + w] = g_regs[0x700 + w]; /* stream 1 = stream 0 */
+  g_regs[0x459] |= 1u; /* attribute 1 from stream 1 */
+  g_regs[REG_STREAM_INSTANCED_TEST] = g_regs[REG_STREAM_INSTANCED_TEST + 1u] = 1u;
+  g_regs[0x703] = 1u;
+  g_regs[0x707] = 2u;
+  raster3d_begin_submission(r);
+  for (uint32_t i = 0; i < INSTANCES; i++) draw_methods(i, 3);
+  seen = submit_methods(r, &stream);
+  uint32_t step1;
+  memcpy(&step1, g_seen_data + 4u * (WGSL_DRAW_VS_INPUTS + WGSL_VSI_WORDS + 3u), sizeof(step1));
+  CHECK(seen.count == 1u && record_input_step() == 1u && step1 == 2u, "a divisor each: %u and %u", record_input_step(), step1);
   /* A texture alone does not stop the run; the draw's own target does. */
   for (uint32_t own = 0; own < 2u; own++) {
     g_vs_offset = VS_INSTANCE_OFFSET;
@@ -4287,6 +4436,7 @@ static void test_instances_merged(Raster3d *r) {
   seen = submit_methods(r, &stream);
   CHECK(seen.count == 2u && record_instances(&seen) == 1u && seen.last.targets[0].id != layer0,
         "layers: a record and a target each (%u records, target %x after %x)", seen.count, seen.last.targets[0].id, layer0);
+  r->no_vertex_pool = pool_was_off;
   raster3d_set_gpu(r, NULL);
 }
 

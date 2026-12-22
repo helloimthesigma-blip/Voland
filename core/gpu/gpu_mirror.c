@@ -278,6 +278,16 @@ bool gpu_mirror_owned(uint64_t va, uint64_t bytes, uint32_t *writer) {
   return false;
 }
 
+bool gpu_mirror_uniform(uint64_t va, uint64_t bytes) {
+  uint32_t writer;
+  if (!gpu_mirror_owned(va, bytes, &writer)) return true;
+  const Mirror *m = find(va, bytes);
+  if (!m) return false;
+  for (uint64_t p = (va - m->va) / GPU_MIRROR_PAGE_BYTES; p <= (va + bytes - 1u - m->va) / GPU_MIRROR_PAGE_BYTES; p++)
+    if (!m->gpu_owned[p]) return false;
+  return true;
+}
+
 bool gpu_mirror_resident(uint64_t va, uint64_t bytes, uint32_t *id, uint32_t *offset) {
   if (!bytes) return false;
   const Mirror *m = find(va, bytes);

@@ -86,14 +86,20 @@
  * l, words WGSL_DRAW_VS_INPUTS + 4 l: the byte offset in this buffer of its
  * stream's first copied element, the stride (bits 0-11) | WGSL_VSI_ACTIVE |
  * WGSL_VSI_INSTANCED, the guest's VERTEX_ATTRIB word (offset, size, type,
- * BGRA swap), and the vertex id of the first copied element. Then the
- * instance id. */
+ * BGRA swap), and the vertex id of the first copied element (an instanced
+ * input: see WGSL_VSI_DIVISOR_MASK). Then the instance id, the first
+ * instance's in a record of several. */
 #define WGSL_DRAW_VS_INPUTS (WGSL_DRAW_VIEWPORT + WGSL_VP_WORDS)
 #define WGSL_VSI_WORDS 4u
 #define WGSL_VSI_MAX 16u
 #define WGSL_VSI_STRIDE_MASK 0xfffu
 #define WGSL_VSI_ACTIVE 0x40000000u    /* else the input reads (0, 0, 0, 1) */
-#define WGSL_VSI_INSTANCED 0x80000000u /* one element (the draw's instance) is copied */
+#define WGSL_VSI_INSTANCED 0x80000000u /* the elements of the draw's instances; word 3 says which is whose */
+/* Word 3 of an instanced input: 0 when every instance reads the first
+ * element copied, else instance i of the record reads element
+ * (phase + i) / divisor. */
+#define WGSL_VSI_DIVISOR_MASK 0xffffu
+#define WGSL_VSI_PHASE_SHIFT 16u
 #define WGSL_VSI_RESIDENT 0x20000000u  /* the stream is read from R (a GPU mirror), at word 0's byte offset */
 #define WGSL_DRAW_VS_INSTANCE (WGSL_DRAW_VS_INPUTS + WGSL_VSI_WORDS * WGSL_VSI_MAX)
 /* The layer the draw renders into (raster3d's layered draws): what a pixel

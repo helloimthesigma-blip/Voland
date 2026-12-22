@@ -59,6 +59,10 @@ void gpu_mirror_take(const struct Gpu_Memory *mem, uint64_t va, uint32_t bytes, 
  * old copy. *writer: the program that wrote the first such page (or 0). */
 bool gpu_mirror_owned(uint64_t va, uint64_t bytes, uint32_t *writer);
 
+/* Whether every part of [va, va + bytes) is read from the same place: no
+ * page of it is GPU-owned, or one mirror holds it and all its pages are. */
+bool gpu_mirror_uniform(uint64_t va, uint64_t bytes);
+
 /* Whether [va, va + bytes) has GPU-owned pages, all inside one mirror:
  * readers must use the mirror (its id, and va's offset in it). */
 bool gpu_mirror_resident(uint64_t va, uint64_t bytes, uint32_t *id, uint32_t *offset);
