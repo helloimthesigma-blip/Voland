@@ -2480,9 +2480,15 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
       addr += (uint64_t)off;
       uint64_t old = 0, src = rv == SM_RZ ? 0u : t->r[rv][l];
       if (wide && rv != SM_RZ) src |= (uint64_t)t->r[(rv + 1u) & 0xffu][l] << 32;
-      if (!env->global_read(env->user, addr, &old, wide ? 8u : 4u)) continue;
-      const uint64_t result = sm_atomic(op, size, old, src);
-      (void)env->global_write(env->user, addr, &result, wide ? 8u : 4u);
+      if (env->atomics)
+        while (atomic_flag_test_and_set_explicit(env->atomics, memory_order_acquire)) {} /* held for one read and write */
+      const bool read = env->global_read(env->user, addr, &old, wide ? 8u : 4u);
+      if (read) {
+        const uint64_t result = sm_atomic(op, size, old, src);
+        (void)env->global_write(env->user, addr, &result, wide ? 8u : 4u);
+      }
+      if (env->atomics) atomic_flag_clear_explicit(env->atomics, memory_order_release);
+      if (!read) continue;
       if (!red && rd != SM_RZ) {
         t->r[rd][l] = (uint32_t)old;
         if (wide) t->r[(rd + 1u) & 0xffu][l] = (uint32_t)(old >> 32);

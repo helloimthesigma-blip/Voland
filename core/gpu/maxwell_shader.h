@@ -22,6 +22,7 @@
 #ifndef SWITCH_GPU_MAXWELL_SHADER_H
 #define SWITCH_GPU_MAXWELL_SHADER_H
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -255,6 +256,9 @@ typedef struct Sm_Env {
   void (*texture_batch)(void *user, const Sm_Tex_Request *requests, Sm_Mask lanes, uint32_t (*out)[4]);
   bool (*global_read)(void *user, uint64_t gpu_va, void *out, uint32_t size);
   bool (*global_write)(void *user, uint64_t gpu_va, const void *src, uint32_t size);
+  /* Held over each ATOM and RED when invocations on other host threads
+   * share the global memory; NULL when none do. */
+  atomic_flag *atomics;
   /* SUST, one lane: store to the surface (image) `handle` names, at texel
    * coords (x, y, then the 3D slice or array layer). Formatted (.P):
    * `data` holds the RGBA components `mask` selects, as the shader has

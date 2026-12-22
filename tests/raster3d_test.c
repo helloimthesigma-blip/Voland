@@ -3205,6 +3205,52 @@ static void test_cbuf_past_mapping(Raster3d *r) {
         *(const uint32_t *)(const void *)pixel(RT, false, 10, 10));
 }
 
+/* In GPU mode the workers share a dispatch whose blocks meet in atomics:
+ * every thread adds 1 to one word, and none is lost. */
+#define ATOMIC_BLOCKS 256u
+#define ATOMIC_REPEATS 8u
+static uint64_t RED_ADD_U32(uint32_t v, uint32_t a) { return (0xebf8ull << 48) | GUARD | ((uint64_t)a << 8) | v; }
+static void test_compute_atomics_shared(Raster3d *r) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  uint8_t no_sph[SM_SPH_BYTES];
+  memset(no_sph, 0, sizeof(no_sph));
+  const uint64_t code[] = {MOV32I(6, (uint32_t)COMPUTE_OUT), MOV32I(9, 1), RED_ADD_U32(9, 6), EXIT()};
+  write_program(COMPUTE_CODE, no_sph, code, sizeof(code) / sizeof(code[0]));
+  uint32_t qmd[COMPUTE_QMD_WORDS];
+  memset(qmd, 0, sizeof(qmd));
+  qmd_set(qmd, 256, 32, COMPUTE_CODE + SM_SPH_BYTES);
+  qmd_set(qmd, 384, 32, ATOMIC_BLOCKS);
+  qmd_set(qmd, 416, 16, 1);
+  qmd_set(qmd, 432, 16, 1);
+  qmd_set(qmd, 592, 16, COMPUTE_THREADS);
+  qmd_set(qmd, 608, 16, 1);
+  qmd_set(qmd, 624, 16, 1);
+  Compute_Launch launch;
+  CHECK(compute_qmd_parse(qmd, &launch), "QMD parses");
+  static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+  cregs[COMPUTE_METHOD_PROGRAM_REGION] = (uint32_t)(PROGRAM_REGION >> 32);
+  cregs[COMPUTE_METHOD_PROGRAM_REGION + 1u] = (uint32_t)PROGRAM_REGION;
+  raster3d_set_workers(r, 4u);
+  raster3d_set_gpu(r, &stream);
+  const bool no_gpu_compute = r->no_gpu_compute;
+  r->no_gpu_compute = true;
+  memset(g_gpu + (COMPUTE_OUT - GPU_BASE), 0, 4u);
+  for (uint32_t i = 0; i < ATOMIC_REPEATS; i++) {
+    raster3d_begin_submission(r);
+    raster3d_compute(r, &launch, cregs, &k_mem);
+  }
+  uint32_t total;
+  memcpy(&total, g_gpu + (COMPUTE_OUT - GPU_BASE), sizeof(total));
+  CHECK(total == ATOMIC_REPEATS * ATOMIC_BLOCKS * COMPUTE_THREADS, "no atomic add is lost on 4 workers (%u of %u)", total,
+        ATOMIC_REPEATS * ATOMIC_BLOCKS * COMPUTE_THREADS);
+  r->no_gpu_compute = no_gpu_compute;
+  raster3d_set_gpu(r, NULL);
+  stream_drain(&seen);
+}
+
 static void test_compute(Raster3d *r) {
   uint8_t no_sph[SM_SPH_BYTES];
   memset(no_sph, 0, sizeof(no_sph));
@@ -4127,6 +4173,7 @@ int main(void) {
   test_gpu_depth_copy(&r);
   test_cbuf_past_mapping(&r);
   test_compute(&r);
+  test_compute_atomics_shared(&r);
   test_gpu_compute(&r);
   test_gpu_compute_reads_back(&r);
   test_gpu_compute_lag(&r);

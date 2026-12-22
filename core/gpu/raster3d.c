@@ -9071,6 +9071,7 @@ typedef struct Compute_Worker {
   bool used;
 } Compute_Worker;
 static Compute_Worker g_compute_workers[WORKERS_MAX];
+static atomic_flag g_compute_atomics = ATOMIC_FLAG_INIT;
 
 typedef struct Compute_Job {
   const Sm_Program *program;
@@ -9115,6 +9116,24 @@ static bool program_samples_textures(const Sm_Program *program) {
     if ((op >= SM_OP_TEX && op <= SM_OP_TXD) || op == SM_OP_SUST || op == SM_OP_ATOM || op == SM_OP_RED) return true;
   }
   return false;
+}
+
+static bool program_has_atomics(const Sm_Program *program) {
+  for (uint32_t i = 0; i < program->word_count; i++)
+    if (program->insns[i].op == SM_OP_ATOM || program->insns[i].op == SM_OP_RED) return true;
+  return false;
+}
+
+/* Whether the workers may share a dispatch's blocks. Blocks with atomics
+ * meet in an order that varies from run to run, as on hardware (a list
+ * appended to comes out in another order); the software renderer, whose
+ * output is the same for every worker count, runs those in order. */
+static bool compute_blocks_shared(const Raster3d *r, const Sm_Program *program) {
+  for (uint32_t i = 0; i < program->word_count; i++) {
+    const uint32_t op = program->insns[i].op;
+    if ((op >= SM_OP_TEX && op <= SM_OP_TXD) || op == SM_OP_SUST) return false;
+  }
+  return r->gpu || !program_has_atomics(program);
 }
 
 /* Runs block `b` of the dispatch on `groups`; false on a fault. */
@@ -9236,6 +9255,7 @@ static void compute_task(void *user, uint32_t index, uint32_t count) {
   w->env.shared = w->shared;
   w->env.global_read = compute_read_unlocked;
   w->env.global_write = compute_write_unlocked;
+  w->env.atomics = &g_compute_atomics;
   w->writes.count = 0;
   w->faulted = false;
   w->used = true;
@@ -9866,7 +9886,7 @@ void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t 
   Compute_Job job = {program, launch, env, &r->workers, threads, group_count, blocks, 0};
   bool faulted = false;
   g_cpu_compute_hash = program->hash;
-  if (r->workers.count > 1u && blocks > 1u && group_count <= COMPUTE_WORKER_GROUPS && !program_samples_textures(program)) {
+  if (r->workers.count > 1u && blocks > 1u && group_count <= COMPUTE_WORKER_GROUPS && compute_blocks_shared(r, program)) {
     for (uint32_t i = 0; i < WORKERS_MAX; i++) g_compute_workers[i].used = false;
     workers_run(&r->workers, blocks < r->workers.count ? blocks : r->workers.count, compute_task, &job);
     for (uint32_t i = 0; i < WORKERS_MAX; i++) {
