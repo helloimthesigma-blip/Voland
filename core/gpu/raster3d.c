@@ -9496,10 +9496,20 @@ static void draw_layer(Raster3d *r, const uint32_t *regs, const Raster3d_Binding
   if (viewport) *viewport = draw_output(r->thread, SM_ATTR_VIEWPORT_INDEX, "viewport index", vs);
 }
 
+/* The layer a draw to `layer` lands in, of a target with `count` layers
+ * from `base` on: a layer past the last is layer 0. Pokemon Scarlet's
+ * grading volume has its brightest blue there: instance i draws layer
+ * i + 1 of 32, and the lookup repeats past slice 31. Left out, the
+ * brightest highlights came out black. The pixel program still reads the
+ * number the vertex program wrote. */
+static uint32_t drawn_layer(uint32_t layer, uint32_t base, uint32_t count) {
+  return layer + (base & RT_LAYER_COUNT_MASK) < (count & RT_LAYER_COUNT_MASK) ? layer : 0u;
+}
+
 /* `regs` with every target the draw writes moved to its layer `layer`:
  * the colour targets, and the depth target when the draw tests or writes
  * it (a shadow cascade rendered in one layered pass has no other). False
- * when a target has no such layer: the draw writes nothing. */
+ * when a target has not even its base layer: the draw writes nothing. */
 static bool layer_targets(const uint32_t *regs, uint32_t layer, uint32_t *out) {
   memcpy(out, regs, sizeof(uint32_t) * GPU_3D_REGISTER_WORDS);
   const uint32_t select = regs[REG_CT_SELECT];
@@ -9510,13 +9520,14 @@ static bool layer_targets(const uint32_t *regs, uint32_t layer, uint32_t *out) {
     const uint32_t j = (select >> (4u + 3u * i)) & 7u; /* the RT slot output i writes */
     Surface_Desc d;
     if (!color_target_desc(regs, j, &d)) continue;
-    if (!color_layer(regs, j, layer, &d)) return false;
+    const uint32_t *rt = regs + REG_RT + j * REG_RT_STRIDE;
+    if (!color_layer(regs, j, drawn_layer(layer, rt[RT_WORD_BASE_LAYER], rt[RT_WORD_LAYERS]), &d)) return false;
     va[j] = d.address;
     moved[j] = true;
   }
   Surface_Desc zd;
   if (((regs[REG_DEPTH_TEST] | regs[REG_STENCIL_ENABLE]) & 1u) && zeta_desc(regs, &zd)) {
-    if (!zeta_layer(regs, layer, &zd)) {
+    if (!zeta_layer(regs, drawn_layer(layer, regs[REG_ZT_LAYER], regs[REG_ZT_SIZE_C]), &zd)) {
       static uint32_t logged;
       if (!logged++) log_warn("[gpu] a draw to layer %u: the depth target has %u, nothing is drawn", layer, regs[REG_ZT_SIZE_C] & RT_LAYER_COUNT_MASK);
       return false;

@@ -5366,12 +5366,15 @@ static void test_layered(Raster3d *r) {
     CHECK(rgba_is(p, 255, 0, 0, 255), "volume by MEMORY: slice 1 drawn");
     const uint8_t *q = g_gpu + (VOLUME_RT - GPU_BASE) + 0x10000u;
     CHECK(q[0] == 0 && q[3] == 0, "volume by MEMORY: nothing at ARRAY_PITCH");
+    /* A layer past the last is layer 0; the pixel program still reads the
+     * number written (4: red, where layer 0 itself draws black). */
+    const uint8_t *first = p - slice;
+    CHECK(first[3] == 0, "slice 0: not drawn yet");
+    draw_instance(r, 4);
+    raster3d_flush(r, &k_mem);
+    CHECK(rgba_is(first, 255, 0, 0, 255), "layer 4 of 4: drawn to slice 0 (%u %u %u %u)", first[0], first[1], first[2], first[3]);
+    CHECK((p + slice)[3] == 0, "layer 4 of 4: slice 2 untouched");
   }
-  /* A layer past the array's last: nothing is drawn. */
-  draw_instance(r, 2);
-  raster3d_flush(r, &k_mem);
-  CHECK(rgba_is(pixel(RT, false, 10, 10), 0, 0, 0, 255) && rgba_is(pixel(RT + RT_LAYER_BYTES, false, 10, 10), 255, 0, 0, 255),
-        "layer 2 of 2: no layer is drawn");
 }
 
 /* ---- fixed-function state: clip planes, points, blending, stencil faces ---- */
@@ -6122,12 +6125,13 @@ static void test_target_layers(Raster3d *r) {
   clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
   raster3d_flush(r, &k_mem);
   CHECK(layer_is_blue(1), "base layer 1: a clear's layer 0 too");
-  /* LAYERS counts from the first layer: base 1 + layer 1 of 2 is past it. */
+  /* LAYERS counts from the first layer: base 1 + layer 1 of 2 is past it,
+   * so the draw goes to the view's layer 0, layer 1 of the array. */
   g_regs[0x4b3] = 0;
   g_regs[0x801 + 16u * 1u] = VS_LAYER_OFFSET;
   draw_instance(r, 1);
   raster3d_flush(r, &k_mem);
-  CHECK(layer_is_blue(0) && layer_is_blue(1), "base layer 1, layer 1 of 2: nothing drawn");
+  CHECK(layer_is_blue(0) && !layer_is_blue(1), "base layer 1, layer 1 of 2: the view's layer 0");
   /* SET_RT_LAYER names the layer, or leaves it to the program. */
   layered_state(VS_OFFSET, PS_OFFSET);
   raster3d_begin_submission(r);
