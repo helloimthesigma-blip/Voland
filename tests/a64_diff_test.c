@@ -13,7 +13,7 @@
  * (SIGBUS/SIGSEGV) must be reported the same way by the interpreter, with
  * its state unchanged.
  *
- * The host is ARMv8.4+ (Apple M1 here); the Switch is ARMv8.0. Templates
+ * The host is ARMv8.4+ (Apple M1 to M5); the Switch is ARMv8.0. Templates
  * stay inside ARMv8.0 encodings so "defined on the host" equals "defined
  * on the Switch" for everything generated.
  *
@@ -379,14 +379,20 @@ static void make_load_store_register(Case *c) {
   c->index_regs = REG_BIT(m);
   c->misalign = true;
 }
+/* STGP (memory tagging, ARMv8.5) has the encoding of a 32-bit integer
+ * store pair with opc 01: undefined on the Switch, executed by an M5. */
+static bool is_stgp(uint32_t insn) { return (insn & 0xFE400000u) == 0x68000000u; }
+
 static void make_load_store_pair(Case *c) {
   const uint32_t n = reg();
   uint32_t t, t2;
   do t = reg_or_zr(); while (t == n);
   do t2 = reg_or_zr(); while (t2 == n || t2 == t);
   const uint32_t imm7 = (uint32_t)((int32_t)rnd_below(33) - 16) & 0x7Fu;
-  c->insn = 0x28000000u | (rbits(2) << 30) | (rbits(1) << 26) | (rbits(2) << 23) | (rbits(1) << 22) |
-            (imm7 << 15) | (t2 << 10) | (n << 5) | t;
+  do {
+    c->insn = 0x28000000u | (rbits(2) << 30) | (rbits(1) << 26) | (rbits(2) << 23) | (rbits(1) << 22) |
+              (imm7 << 15) | (t2 << 10) | (n << 5) | t;
+  } while (is_stgp(c->insn));
   c->base_regs = REG_BIT(n);
   c->misalign = true;
 }
@@ -514,12 +520,14 @@ static void make_simd_three_same_fp(Case *c) {
   c->fp = true;
 }
 static void make_simd_two_misc(Case *c) {
-  uint32_t opcode, size;
-  do { /* FRINT32/64 (ARMv8.5): opcode 1111x with size<1> = 0 */
+  uint32_t opcode, size, qu;
+  do { /* Not FRINT32/64 (ARMv8.5): opcode 1111x with size<1> = 0; nor
+        * BFCVTN (ARMv8.6, an M5 has it): U = 0, size 10, opcode 10110 */
     opcode = rbits(5);
     size = rbits(2);
-  } while (opcode >= 0x1E && !(size & 2u));
-  c->insn = 0x0E200800u | q_u() | (size << 22) | (opcode << 12) | (vreg() << 5) | vreg();
+    qu = q_u();
+  } while ((opcode >= 0x1E && !(size & 2u)) || (opcode == 0x16 && size == 2u && !(qu & (1u << 29))));
+  c->insn = 0x0E200800u | qu | (size << 22) | (opcode << 12) | (vreg() << 5) | vreg();
   c->fp = opcode >= 12;
 }
 static void make_simd_across(Case *c) {
