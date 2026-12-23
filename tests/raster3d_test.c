@@ -2998,13 +2998,13 @@ static void test_gpu_vertex_stage(Raster3d *r) {
    * coordinates, y down - the CPU's screen space). Decoded inputs first. */
   r->cpu_vertices = false;
   r->no_vertex_pull = true;
-  g_base_instance = 5u; /* the instance id is 5 + the instance (0) */
+  g_base_instance = 5u; /* moves instanced attributes, not the id */
   Seen_Draw gpu = gpu_draw_once(r, FRONT_CW_REG);
   g_base_instance = 0;
   CHECK(gpu.count == 1 && gpu.last.vs_shader_id != 0, "GPU vertices: a vertex stage is used");
   uint32_t iid;
   memcpy(&iid, g_seen_data + 4u * WGSL_DRAW_VS_INSTANCE, sizeof(iid));
-  CHECK(iid == 5u, "a decoded-input vertex stage reads its draw's instance id (%u), as a pulled one does", iid);
+  CHECK(iid == 0u, "a decoded-input vertex stage reads its draw's instance id (%u), as a pulled one does", iid);
   CHECK(gpu.vertex_shader, "the vertex stage's WGSL is streamed");
   CHECK(gpu.last.cull_mode == GPU_CULL_BACK, "cull mode back (%u)", gpu.last.cull_mode);
   CHECK(gpu.last.front_face == GPU_FRONT_CW, "front face CW on screen -> GPU_FRONT_CW (%u)", gpu.last.front_face);
@@ -5250,12 +5250,13 @@ static void test_instances_merged(Raster3d *r) {
           bound, seen.count, (unsigned long long)(r->gpu_stats.probe_runs - runs));
   }
   g_regs[0x801 + 16u * 5u] = PS_OFFSET;
-  /* The base instance is part of the id; one instance is as before. */
+  /* The base instance is not part of the id: a program that wants it adds
+   * it from the driver's constants. One instance is as before. */
   g_regs[REG_BASE_INSTANCE_TEST] = 7u;
   draw_methods(0, 3);
   seen = submit_methods(r, &stream);
   g_regs[REG_BASE_INSTANCE_TEST] = 0u;
-  CHECK(seen.count == 1u && !(seen.last.flags >> GPU_DRAW_INSTANCES_SHIFT) && record_instance_id() == 7u,
+  CHECK(seen.count == 1u && !(seen.last.flags >> GPU_DRAW_INSTANCES_SHIFT) && record_instance_id() == 0u,
         "one instance: flags 0x%x, id %u", seen.last.flags, record_instance_id());
   /* Another vertex count, an instance that starts over, a state change, a
    * constant buffer load and a host method each end the run. */

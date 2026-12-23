@@ -2590,11 +2590,12 @@ static uint32_t f32_bits(float f) {
   return u;
 }
 
-/* The instance id a shader reads (InstanceId): the draw's instance plus
- * the base instance, as hardware counts it (Vulkan's InstanceIndex).
- * MK8DX draws each slice of its colour-grading LUT as instance 0 with
- * base instance = the slice, and colours the slice from it. */
-static uint32_t shader_instance_id(const Draw_Context *ctx) { return ctx->instance + ctx->regs[REG_BASE_INSTANCE]; }
+/* The instance id a shader reads (InstanceId): the draw's instance alone.
+ * The base instance moves only the instanced attributes; a program that
+ * wants it adds it from the constant buffer the driver keeps it in (every
+ * Pokemon Scarlet program that reads the id does, and looks its scenery up
+ * in a list by the sum). */
+static uint32_t shader_instance_id(const Draw_Context *ctx) { return ctx->instance; }
 
 static void raw_vertices(Draw_Context *ctx, const uint32_t *indices, uint32_t n, Vertex *const *out) {
   const Sm_Header *h = &ctx->vs->header;
