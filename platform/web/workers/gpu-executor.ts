@@ -50,6 +50,7 @@ import {
   BIND_SAMPLER,
   BIND_TEXTURE,
   BUFFER_WRITE_BYTES,
+  BUFFER_WRITE_UNREAD,
   COMPUTE_BYTES,
   parseCompute,
   REC_BUFFER_CREATE,
@@ -659,7 +660,7 @@ export class GpuExecutor {
    * flush them first (writes run on the queue, before the pending encoder). */
   private readonly touched = new Set<GPUTexture>();
   /** Storage buffers mirroring guest memory (BUFFER_CREATE), and those the
-   * unsubmitted commands use: a BUFFER_WRITE to one flushes first. */
+   * unsubmitted commands use: a BUFFER_WRITE to one waits behind them (bufferWrite). */
   private readonly buffers = new Map<number, GPUBuffer>();
   private readonly touchedBuffers = new Set<GPUBuffer>();
   private pendingBufferDestroy: GPUBuffer[] = [];
@@ -1276,7 +1277,8 @@ export class GpuExecutor {
       this.warnOnce(`buffer write ${b.size}`, `buffer write past the end (${offset}+${bytes} of ${b.size})`);
       return;
     }
-    if (this.touchedBuffers.has(b)) {
+    const unread = (v.getUint32(12, true) & BUFFER_WRITE_UNREAD) !== 0; /* none of them reads the bytes it changes */
+    if (this.touchedBuffers.has(b) && !unread) {
       /* Earlier commands read the old contents: the new bytes go in by a
        * copy recorded after them (the vertex pool rewrites a page a few
        * times a frame; a submit for each doubled the submits). */
@@ -1386,6 +1388,10 @@ export class GpuExecutor {
     }
     if (Math.ceil(this.dataUsed / DATA_ALIGN) * DATA_ALIGN + Math.max(data?.byteLength ?? 0, DATA_WINDOW_BYTES) > DATA_BUFFER_BYTES) {
       this.flush();
+      for (const id of textureIds) { /* the new commands sample them (its buffers are noted below) */
+        const t = this.textures.get(id);
+        if (t) this.touched.add(t.texture);
+      }
     }
     const dataOffset = this.stageData(data ?? new Uint8Array(16), DATA_WINDOW_BYTES);
     this.endPass("compute");
@@ -2891,6 +2897,14 @@ export class GpuExecutor {
     if (this.vertexUsed + stride + Math.ceil(vertices.byteLength / 16) * 16 + indexBytes > VERTEX_BUFFER_BYTES ||
         Math.ceil(this.dataUsed / DATA_ALIGN) * DATA_ALIGN + Math.max(data?.byteLength ?? 0, DATA_WINDOW_BYTES) > DATA_BUFFER_BYTES) {
       this.flush();
+      /* The new commands use what this draw reads: a write to it waits behind them. */
+      if (resident) this.touchedBuffers.add(resident);
+      if (pooledIndices) this.touchedBuffers.add(pooledIndices);
+      for (let i = 0; i < windows.length; i++) this.touchedBuffers.add((windows[i] as ScratchWindow).buffer);
+      for (let i = 0; i < textureIds.length; i++) {
+        const t = this.textures.get(textureIds[i] as number);
+        if (t) this.touched.add(t.texture);
+      }
     }
     const dataOffset = this.stageData(data ?? NO_DATA, DATA_WINDOW_BYTES);
     /* Vertices start on a whole vertex, so the buffer stays bound for the
@@ -3287,10 +3301,12 @@ export class GpuExecutor {
     }
     if (this.traceFramePresents > 0) this.traceFramePresents--;
     this.traceFrame = this.traceFramePresents > 0;
-    if (!src || width <= 0 || height <= 0) return;
-    this.materialize(p.id);
-    const target = this.host.presentTarget(width, height);
-    if (!target) return;
+    if (src && width > 0 && height > 0) this.materialize(p.id);
+    const target = src && width > 0 && height > 0 ? this.host.presentTarget(width, height) : null;
+    if (!src || !target) {
+      this.flush(); /* a dropped one submits too: BUFFER_WRITE_UNREAD counts from it */
+      return;
+    }
     this.beginPass("present", [{ view: target.view, loadOp: "clear", storeOp: "store", clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
       null, [target.width, target.height]);
     const pass = this.pass;

@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 27;
+export const GPU_STREAM_VERSION = 28;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -267,7 +267,8 @@ export const BINDING_BYTES = 16;
 export const COPY_BYTES = 44;
 export const PRESENT_BYTES = 24;
 export const COMPUTE_BYTES = 20; /* shader id, grid x/y/z, binding count */
-export const BUFFER_WRITE_BYTES = 12;
+export const BUFFER_WRITE_BYTES = 16; /* id, offset, bytes, flags */
+export const BUFFER_WRITE_UNREAD = 1; /* GPU_BUFFER_WRITE_UNREAD (version 28) */
 
 export interface Compute {
   readonly shaderId: number;

@@ -114,9 +114,9 @@ static bool owned_within(const Mirror *o, uint64_t lo, uint64_t hi) {
 /* Uploads pages [first, first + count) from the guest copy in g_run. */
 static void upload(Gpu_Stream *s, const Mirror *m, uint32_t first, uint32_t count) {
   const uint32_t bytes = count * GPU_MIRROR_PAGE_BYTES;
-  uint8_t *p = gpu_stream_begin(s, GPU_REC_BUFFER_WRITE, 12u + bytes);
-  const uint32_t head[3] = {m->id, first * GPU_MIRROR_PAGE_BYTES, bytes};
-  memcpy(p, head, sizeof(head));
+  const Gpu_Rec_Buffer_Write head = {m->id, first * GPU_MIRROR_PAGE_BYTES, bytes, 0u};
+  uint8_t *p = gpu_stream_begin(s, GPU_REC_BUFFER_WRITE, (uint32_t)sizeof(head) + bytes);
+  memcpy(p, &head, sizeof(head));
   memcpy(p + sizeof(head), g_run, bytes);
   gpu_stream_end(s);
   g_stats.pages_uploaded += count;

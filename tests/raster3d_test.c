@@ -1236,6 +1236,7 @@ typedef struct Seen_Draw {
   /* Stream version 6: compute and the buffers mirroring guest memory. */
   bool compute_shader;
   uint32_t computes, buffer_creates, buffer_writes;
+  uint32_t unread_writes; /* of buffer_writes: GPU_BUFFER_WRITE_UNREAD */
   uint32_t resident_binding;    /* the last draw's BUFFER binding (its buffer id), 0: none */
   uint32_t buffer_slot, buffer_flags; /* ... its binding number and flags (stream version 14) */
   /* Stream version 8: compressed textures uploaded as they are. */
@@ -1358,7 +1359,12 @@ static void stream_drain(Seen_Draw *seen) {
       }
     }
     if (rec.type == GPU_REC_BUFFER_CREATE) seen->buffer_creates++;
-    if (rec.type == GPU_REC_BUFFER_WRITE) seen->buffer_writes++;
+    if (rec.type == GPU_REC_BUFFER_WRITE) {
+      Gpu_Rec_Buffer_Write w;
+      memcpy(&w, rec.payload, sizeof(w));
+      seen->buffer_writes++;
+      if (w.flags & GPU_BUFFER_WRITE_UNREAD) seen->unread_writes++;
+    }
     if (rec.type == GPU_REC_DRAW) {
       memcpy(&seen->last, rec.payload, sizeof(Gpu_Rec_Draw));
       seen->count++;
@@ -1451,6 +1457,7 @@ static uint32_t g_ps_override; /* gpu_draw_topology: this pixel program instead 
 static bool g_draw_twice;      /* gpu_draw_topology: the same draw again */
 static bool g_twice_resubmit;  /* ... in a new submission */
 static uint64_t g_twice_poke;  /* ... after this guest address took 7.0f (0: none) */
+static bool g_twice_present;   /* ... after a present of the target */
 static bool g_twice_noted;     /* ... and the poke reported as a GPU-side write (raster3d_note_gpu_write) */
 static uint32_t g_twice_word;  /* ... this 32-bit word instead of 7.0f (0: the float) */
 static uint32_t g_twice_ps;    /* ... with this pixel program, every channel written (0: the same draw) */
@@ -1518,6 +1525,10 @@ static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_
   else draw_arrays(r, topology, count);
   if (g_draw_twice) {
     if (g_twice_resubmit) raster3d_begin_submission(r);
+    if (g_twice_present) {
+      const int32_t whole[4] = {0, 0, 0, 0};
+      CHECK(raster3d_gpu_present(r, RT, RT_SIZE, RT_SIZE, whole, 0), "a present between the draws");
+    }
     if (g_twice_poke && g_twice_word) put32(g_twice_poke, g_twice_word);
     else if (g_twice_poke) putf(g_twice_poke, 7.0f);
     if (g_twice_poke && g_twice_noted) raster3d_note_gpu_write(r, g_twice_poke, 4u);
@@ -3124,6 +3135,30 @@ static void test_gpu_vertex_stage(Raster3d *r) {
   pooled = gpu_draw_once(r, FRONT_CW_REG);
   CHECK(pooled.count == 2 && pooled.buffer_writes == 2u, "pooled, the page changed: uploaded again (%u writes)",
         pooled.buffer_writes);
+  /* Bytes no draw of the frame read may go in ahead of its draws; bytes
+   * one read may not, nor anything after such a write until the PRESENT. */
+  CHECK(pooled.unread_writes == 2u, "pooled, changed past what was read: unread (%u of %u)", pooled.unread_writes, pooled.buffer_writes);
+  g_twice_poke = VERTICES;
+  g_twice_word = 0x3f000000u; /* 0.5f: not the vertex's own */
+  uint32_t vertex_word;
+  memcpy(&vertex_word, g_gpu + (VERTICES - GPU_BASE), sizeof(vertex_word));
+  pooled = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(pooled.count == 2 && pooled.buffer_writes == 2u && pooled.unread_writes == 1u,
+        "pooled, a byte an earlier draw read changed: in order (%u of %u unread)", pooled.unread_writes, pooled.buffer_writes);
+  g_twice_poke = VERTICES + 32u * 40u;
+  g_twice_word = 0x40000000u;
+  pooled = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(pooled.buffer_writes == 2u && pooled.unread_writes == 0u,
+        "pooled, after a write in order: in order until the present (%u of %u unread)", pooled.unread_writes, pooled.buffer_writes);
+  g_twice_present = true;
+  g_twice_poke = VERTICES;
+  g_twice_word = 0x3e800000u; /* 0.25f */
+  pooled = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(pooled.buffer_writes == 2u && pooled.unread_writes == 1u,
+        "pooled, a byte read before the present changed after it: unread (%u of %u)", pooled.unread_writes, pooled.buffer_writes);
+  g_twice_present = false;
+  memcpy(g_gpu + (VERTICES - GPU_BASE), &vertex_word, sizeof(vertex_word));
+  g_twice_word = 0u;
   g_draw_twice = g_twice_resubmit = false;
   g_twice_poke = 0;
   /* A stream across a 1 MiB boundary is pooled too (both pages). */

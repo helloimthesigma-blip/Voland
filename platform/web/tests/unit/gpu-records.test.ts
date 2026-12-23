@@ -81,6 +81,11 @@ test("the stream version and draw flags match the C headers", async () => {
   for (const [ts, c] of Object.entries(bindings)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
   for (const [ts, c] of Object.entries(readbacks)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
   for (const [ts, c] of Object.entries(flags)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
+  assert.equal(records.BUFFER_WRITE_UNREAD, define("GPU_BUFFER_WRITE_UNREAD"));
+  const write = /typedef struct Gpu_Rec_Buffer_Write \{([\s\S]*?)\} Gpu_Rec_Buffer_Write;/.exec(text)?.[1] ?? "";
+  const words = write.replace(/\/\*[\s\S]*?\*\//g, "").match(/\b(id|offset|bytes|flags)\b/g) ?? [];
+  assert.deepEqual(words, ["id", "offset", "bytes", "flags"]);
+  assert.equal(records.BUFFER_WRITE_BYTES, 4 * words.length);
   assert.equal(records.PS_IMAGE_BINDING, 49); /* WGSL_PS_IMAGE_BINDING, an expression in wgsl.h */
   /* The blend factors by index: one name per GPU_BF_* enumerator, in order. */
   const factors = (/enum \{\s*(GPU_BF_ZERO[\s\S]*?)\};/.exec(text)?.[1] ?? "").replace(/\/\*[\s\S]*?\*\//g, "").match(/GPU_BF_\w+/g) ?? [];

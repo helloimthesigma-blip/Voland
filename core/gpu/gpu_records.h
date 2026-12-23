@@ -30,7 +30,7 @@ enum {
    * dispatches on them (core/gpu/gpu_mirror.h). */
   GPU_REC_BUFFER_CREATE,      /* u32 id, u32 bytes (a multiple of 4) */
   GPU_REC_BUFFER_DESTROY,     /* u32 id */
-  GPU_REC_BUFFER_WRITE,       /* u32 id, u32 offset, u32 bytes, then the bytes (multiples of 4) */
+  GPU_REC_BUFFER_WRITE,       /* Gpu_Rec_Buffer_Write, then the bytes (multiples of 4) */
   GPU_REC_COMPUTE,            /* Gpu_Rec_Compute + bindings */
   /* Version 8: one mip level of a texture, as it is (compressed formats:
    * rows of blocks; the consumer builds no mips for these). */
@@ -367,6 +367,16 @@ typedef struct Gpu_Rec_Binding {
  * ones clockwise: the producer has culled already (cullMode none), the
  * winding only feeds @builtin(front_facing). */
 #define GPU_VERTEX_HEADER_WORDS 4u
+
+/* A BUFFER_WRITE's flag (version 28): no record since the last PRESENT reads
+ * the bytes this write changes, so it may go in ahead of them - the consumer
+ * need not end its render pass to put it in between. */
+#define GPU_BUFFER_WRITE_UNREAD 1u
+
+typedef struct Gpu_Rec_Buffer_Write {
+  uint32_t id, offset, bytes;
+  uint32_t flags; /* GPU_BUFFER_WRITE_* */
+} Gpu_Rec_Buffer_Write;
 
 /* A compute dispatch: shader_id is a SHADER record holding a compute
  * program (gpu/wgsl.h, @compute fn cs); one DATA binding (binding 0, its

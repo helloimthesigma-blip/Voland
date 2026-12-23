@@ -1567,7 +1567,24 @@ typedef struct Vpool_Chunk {
   bool used;
   uint64_t page_hash[VPOOL_PAGES];
   uint32_t page_sync[VPOOL_PAGES]; /* submission + 1 it was last synced in; 0 = never uploaded */
+  /* What draws of the frame `page_frame` (Vpool.frame) read of the slot's
+   * page: the bytes from page_from up to page_to (VPOOL_IN_ORDER: an upload
+   * waits in order behind some of them). */
+  uint32_t page_frame[VPOOL_PAGES];
+  uint16_t page_from[VPOOL_PAGES], page_to[VPOOL_PAGES];
 } Vpool_Chunk;
+
+#define VPOOL_IN_ORDER (VPOOL_PAGE_BYTES + 1u)
+
+/* The last uploads' bytes, to see which ones the next upload to the same
+ * place changes (vpool_unread). */
+#define VPOOL_KEPT_PAGES 512u
+#define VPOOL_KEPT_STEP 61u /* moves each slot's, and each pool's, pages to other entries: the same page of two rarely share one */
+typedef struct Vpool_Kept {
+  uint32_t buffer_id, offset; /* buffer_id 0: none */
+  uint8_t bytes[VPOOL_PAGE_BYTES];
+} Vpool_Kept;
+static Vpool_Kept g_vpool_kept[VPOOL_KEPT_PAGES];
 
 /* Hints from a chunk's address to its slot, checked before use: the scan
  * of every slot on each lookup was 6% of Super Mario Odyssey's GPU thread. */
@@ -1582,6 +1599,7 @@ typedef struct Vpool {
   uint64_t frame_tick;      /* `tick` at this frame's start (vpool_frame) */
   uint64_t draw_tick;       /* `tick` at this draw's start (its first window) */
   uint64_t draw_serial;     /* Raster3d.draw_serial of that draw */
+  uint32_t frame;           /* counts PRESENT records, from 1 */
   uint32_t loads, presents; /* chunks loaded over the last `presents` (vpool_frame) */
   uint32_t frame_used;      /* chunks this frame has used so far */
   uint32_t most_used;       /* the most a frame used over the last `presents` */
@@ -1589,8 +1607,8 @@ typedef struct Vpool {
   uint16_t hint[VPOOL_HINTS]; /* slot + 1, 0: none */
 } Vpool;
 
-static Vpool g_vpool = {VPOOL_BUFFER_ID, VPOOL_CHUNKS, false, 0, 0, 0, 0, 0, 0, 0, 0, {{0}}, {0}};
-static Vpool g_ipool = {IPOOL_BUFFER_ID, IPOOL_CHUNKS, false, 0, 0, 0, 0, 0, 0, 0, 0, {{0}}, {0}};
+static Vpool g_vpool = {.buffer_id = VPOOL_BUFFER_ID, .chunk_count = VPOOL_CHUNKS, .frame = 1u};
+static Vpool g_ipool = {.buffer_id = IPOOL_BUFFER_ID, .chunk_count = IPOOL_CHUNKS, .frame = 1u};
 static int g_vpool_env_off = -1; /* VOLAND_NO_VPOOL; -1: not read yet */
 static uint8_t g_vpool_page[VPOOL_PAGE_BYTES];
 
@@ -1601,6 +1619,59 @@ static void vpool_reset(void) {
     for (uint32_t c = 0; c < pools[k]->chunk_count; c++) pools[k]->chunks[c].used = false;
     memset(pools[k]->hint, 0, sizeof(pools[k]->hint));
   }
+}
+
+/* The entry the bytes at `offset` of `pool`'s buffer are kept in. */
+static Vpool_Kept *vpool_kept(const Vpool *pool, uint32_t offset) {
+  const uint32_t place = 2u * (offset / VPOOL_SLOT_BYTES) + (pool == &g_ipool);
+  return &g_vpool_kept[((offset % VPOOL_SLOT_BYTES) / VPOOL_PAGE_BYTES + place * VPOOL_KEPT_STEP) % VPOOL_KEPT_PAGES];
+}
+
+/* Whether an upload of `now` to `chunk`'s page p, at `offset` of the pool's
+ * buffer, changes no byte that a draw since the last PRESENT read
+ * (GPU_BUFFER_WRITE_UNREAD). A game fills a page of draw data bit by bit, a
+ * submission at a time: each upload only adds to what the draws before it
+ * read. In order, each one splits the consumer's render pass (Pokemon
+ * Scarlet: about 60 a frame, one of them needed). */
+static bool vpool_unread(const Vpool *pool, const Vpool_Chunk *chunk, uint32_t p, uint32_t offset, const uint8_t *now) {
+  if (chunk->page_frame[p] != pool->frame) return true;
+  if (chunk->page_to[p] == VPOOL_IN_ORDER) return false;
+  const Vpool_Kept *kept = vpool_kept(pool, offset);
+  if (kept->buffer_id != pool->buffer_id || kept->offset != offset) return false;
+  const uint32_t from = chunk->page_from[p], to = chunk->page_to[p];
+  return memcmp(kept->bytes + from, now + from, to - from) == 0;
+}
+
+/* Uploads `now` as `chunk`'s page p at `offset` of the pool's buffer. */
+static void vpool_upload(const Vpool *pool, Raster3d *r, Vpool_Chunk *chunk, uint32_t p, uint32_t offset, const uint8_t *now) {
+  const bool unread = vpool_unread(pool, chunk, p, offset, now);
+  const Gpu_Rec_Buffer_Write head = {pool->buffer_id, offset, VPOOL_PAGE_BYTES, unread ? GPU_BUFFER_WRITE_UNREAD : 0u};
+  uint8_t *rec = gpu_stream_begin(r->gpu, GPU_REC_BUFFER_WRITE, (uint32_t)sizeof(head) + VPOOL_PAGE_BYTES);
+  memcpy(rec, &head, sizeof(head));
+  memcpy(rec + sizeof(head), now, VPOOL_PAGE_BYTES);
+  gpu_stream_end(r->gpu);
+  r->gpu_stats.vpool_upload_bytes += VPOOL_PAGE_BYTES;
+  Vpool_Kept *kept = vpool_kept(pool, offset);
+  kept->buffer_id = pool->buffer_id;
+  kept->offset = offset;
+  memcpy(kept->bytes, now, VPOOL_PAGE_BYTES);
+  if (!unread) { /* the consumer puts it in after the records before it: the frame's later ones follow in order too */
+    chunk->page_frame[p] = pool->frame;
+    chunk->page_from[p] = 0u;
+    chunk->page_to[p] = VPOOL_IN_ORDER;
+  }
+}
+
+/* Notes that a draw reads bytes [from, to) of `chunk`'s page p. */
+static void vpool_note_read(const Vpool *pool, Vpool_Chunk *chunk, uint32_t p, uint32_t from, uint32_t to) {
+  if (chunk->page_frame[p] != pool->frame) {
+    chunk->page_frame[p] = pool->frame;
+    chunk->page_from[p] = (uint16_t)from;
+    chunk->page_to[p] = (uint16_t)to;
+    return;
+  }
+  if (from < chunk->page_from[p]) chunk->page_from[p] = (uint16_t)from;
+  if (to > chunk->page_to[p]) chunk->page_to[p] = (uint16_t)to;
 }
 
 /* The offset in `pool`'s buffer of guest [va, va + bytes), synced; false:
@@ -1653,20 +1724,18 @@ static bool vpool_window(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, uint64
   const uint32_t slot = (uint32_t)(chunk - pool->chunks);
   *hint = (uint16_t)(slot + 1u);
   const uint32_t stamp = r->submission + 1u;
-  for (uint64_t p = (va - base) / VPOOL_PAGE_BYTES; p <= (va + bytes - 1u - base) / VPOOL_PAGE_BYTES; p++) {
-    if (chunk->page_sync[p] == stamp) continue;
-    if (!mem->read(mem->user, base + p * VPOOL_PAGE_BYTES, g_vpool_page, VPOOL_PAGE_BYTES)) return false;
-    const uint64_t hash = page_hash(g_vpool_page, VPOOL_PAGE_BYTES);
-    if (!chunk->page_sync[p] || chunk->page_hash[p] != hash) {
-      const uint32_t head[3] = {pool->buffer_id, slot * VPOOL_SLOT_BYTES + (uint32_t)p * VPOOL_PAGE_BYTES, VPOOL_PAGE_BYTES};
-      uint8_t *rec = gpu_stream_begin(r->gpu, GPU_REC_BUFFER_WRITE, (uint32_t)sizeof(head) + VPOOL_PAGE_BYTES);
-      memcpy(rec, head, sizeof(head));
-      memcpy(rec + sizeof(head), g_vpool_page, VPOOL_PAGE_BYTES);
-      gpu_stream_end(r->gpu);
-      r->gpu_stats.vpool_upload_bytes += VPOOL_PAGE_BYTES;
+  const uint32_t first = (uint32_t)(va - base), end = first + (uint32_t)bytes;
+  for (uint32_t p = first / VPOOL_PAGE_BYTES; p <= (end - 1u) / VPOOL_PAGE_BYTES; p++) {
+    const uint32_t at = p * VPOOL_PAGE_BYTES;
+    if (chunk->page_sync[p] != stamp) {
+      if (!mem->read(mem->user, base + at, g_vpool_page, VPOOL_PAGE_BYTES)) return false;
+      const uint64_t hash = page_hash(g_vpool_page, VPOOL_PAGE_BYTES);
+      if (!chunk->page_sync[p] || chunk->page_hash[p] != hash)
+        vpool_upload(pool, r, chunk, p, slot * VPOOL_SLOT_BYTES + at, g_vpool_page);
+      chunk->page_hash[p] = hash;
+      chunk->page_sync[p] = stamp;
     }
-    chunk->page_hash[p] = hash;
-    chunk->page_sync[p] = stamp;
+    vpool_note_read(pool, chunk, p, first > at ? first - at : 0u, end - at < VPOOL_PAGE_BYTES ? end - at : VPOOL_PAGE_BYTES);
   }
   *offset = slot * VPOOL_SLOT_BYTES + (uint32_t)(va - base);
   return true;
@@ -1689,6 +1758,7 @@ static void vpool_frame(Raster3d *r) {
   for (uint32_t k = 0; k < 2u; k++) {
     Vpool *pool = pools[k];
     pool->frame_tick = pool->tick;
+    pool->frame++;
     if (pool->frame_used > pool->most_used) pool->most_used = pool->frame_used;
     pool->frame_used = 0;
     if (++pool->presents < VPOOL_GROW_PRESENTS) continue;

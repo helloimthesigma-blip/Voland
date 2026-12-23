@@ -1,4 +1,4 @@
-# GPU command stream (version 27)
+# GPU command stream (version 28)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -73,7 +73,7 @@ means none.
 | 6 | DRAW | `Gpu_Rec_Draw`, then its bindings, then the vertices |
 | 9 | BUFFER_CREATE | id, bytes (version 6) |
 | 10 | BUFFER_DESTROY | id |
-| 11 | BUFFER_WRITE | id, byte offset, bytes, then the bytes |
+| 11 | BUFFER_WRITE | id, byte offset, bytes, flags (`GPU_BUFFER_WRITE_UNREAD`, version 28), then the bytes |
 | 12 | COMPUTE | `Gpu_Rec_Compute` (shader id, grid x/y/z, binding count), then its bindings |
 | 7 | COPY | source id, destination id, source rect, destination rect, filter, destination layer (version 7), destination mip level (version 12) |
 | 8 | PRESENT | id, rect, flags (1 flip x, 2 flip y) |
@@ -597,6 +597,8 @@ again everything they use. The browser's GPU worker records from there
 server in pieces) into the file layout `tools/replay-gpu-stream.mjs`
 replays - a recording of the browser's own run, with whatever the guest
 read back from the GPU, where a native recording runs without a GPU.
+The file does not name its version: replay a recording with the build that
+made it (before version 28 a BUFFER_WRITE's header was 4 bytes shorter).
 
 ### Readbacks (version 20)
 
@@ -819,7 +821,18 @@ write is read back as vertex streams (269 of 276 MB in a fight).
   Every pulled vertex program declares `R`; the executor binds an empty
   buffer when the draw names none.
 - **Executor.** A BUFFER_WRITE to a buffer the unsubmitted commands use
-  flushes them first, as texture writes do. A COMPUTE record ends the open
+  goes in behind them: the open render pass ends and the bytes are copied
+  in from a staging buffer (a full one: the commands are submitted first).
+  With `GPU_BUFFER_WRITE_UNREAD` (version 28) it is written at once and the
+  pass stays open: no record since the last PRESENT reads the bytes it
+  changes. A PRESENT always submits, also one that is dropped. The producer
+  knows it for the vertex and index pools (raster3d.c, `vpool_unread`): it
+  notes which bytes of each 4 KiB page the frame's draws read, and keeps the
+  last uploads (up to 512) to compare. Games fill a page of draw data over several
+  submissions, so nearly every upload only adds to what was read: in Pokemon
+  Scarlet one of about 100 a frame overlaps, and about 60 render passes a
+  frame were split for the rest. After an upload that does overlap, the
+  page's later ones follow in order too, until the next PRESENT. A COMPUTE record ends the open
   render pass, and its pipeline has an explicit layout: the data with a
   dynamic offset, one storage entry per window, then the textures and
   samplers as a draw's.
