@@ -1,4 +1,4 @@
-# GPU command stream (version 28)
+# GPU command stream (version 29)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -125,6 +125,13 @@ Bindings follow the header:
   `bytes` = 1 (`GPU_BIND_FILTERED`): a SAMPLER binding follows and the
   program samples through it. With it, 4 (`GPU_BIND_CUBE`) and 8
   (`GPU_BIND_CUBE_ARRAY`) say the texture is bound as a cube map (below).
+  `bytes` with 16 (`GPU_BIND_OTHER_GAMMA`, version 29): an 8-bit texture
+  read the other way about sRGB than its format, through a view of the
+  sibling format. The conversion belongs to the texture header, not to the
+  memory: Pokemon Scarlet draws a Pokemon for its Pokedex into an sRGB
+  target and pastes the bytes as they are into the page; decoded, it was
+  much too dark. The producer sets it for render targets only (it creates
+  other textures in the header's own format).
 - **SAMPLER** (kind 3, binding 17 + i): a hardware sampler for texture i
   where that gives the reference's result; its state word is bit 0
   magnification linear, 2 bits per axis u, v, w (0 repeat, 1 mirror, 2

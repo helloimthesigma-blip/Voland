@@ -6,8 +6,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BIND_CUBE, BIND_CUBE_ARRAY, BIND_FILTERED, BIND_STENCIL } from "../../bindings/gpu-records.ts";
-import { FILTER_KEYS, filterOf, hwFiltered, textureLayout } from "../../workers/texture-binding.ts";
+import { BIND_CUBE, BIND_CUBE_ARRAY, BIND_FILTERED, BIND_OTHER_GAMMA, BIND_STENCIL } from "../../bindings/gpu-records.ts";
+import { FILTER_KEYS, filterOf, hwFiltered, siblingFormat, textureLayout } from "../../workers/texture-binding.ts";
 
 test("a binding's flags name its filter and view", () => {
   const cases = [
@@ -33,4 +33,15 @@ test("no two kinds share a pipeline key", () => {
   const keys = Object.values(FILTER_KEYS);
   assert.equal(new Set(keys).size, keys.length);
   assert.ok(keys.every((k) => k < 0));
+});
+
+test("the other gamma is a view, not another kind of filtering", () => {
+  assert.equal(filterOf(BIND_FILTERED | BIND_OTHER_GAMMA), "F");
+  assert.equal(filterOf(BIND_OTHER_GAMMA), "");
+  for (const format of ["rgba8unorm", "bgra8unorm"] as const) {
+    assert.equal(siblingFormat(format), `${format}-srgb`);
+    assert.equal(siblingFormat(`${format}-srgb`), format);
+  }
+  assert.equal(siblingFormat("rgba16float"), null);
+  assert.equal(siblingFormat("bc7-rgba-unorm-srgb"), null);
 });

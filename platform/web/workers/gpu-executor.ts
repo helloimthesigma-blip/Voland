@@ -28,10 +28,11 @@ import type { PassTimer } from "./gpu-pass-timer";
 import { type CacheContents, type PipelineSpec, type ShaderCacheStore, roundBiasSlope, specKey, wgslHash } from "./shader-cache";
 import { lruVictims } from "./pipeline-lru";
 import { SKIP_HISTORY_MASK, skipAllowed } from "./skip-building";
-import { FILTER_KEYS, type Filter, filterOf, hwFiltered, textureLayout } from "./texture-binding";
+import { FILTER_KEYS, type Filter, filterOf, hwFiltered, siblingFormat, textureLayout } from "./texture-binding";
 import { buildsMips, textureLevels } from "./texture-levels";
 import {
   BIND_DATA,
+  BIND_OTHER_GAMMA,
   BIND_STENCIL,
   BIND_BUFFER,
   BIND_IMAGE,
@@ -715,10 +716,13 @@ export class GpuExecutor {
   private readonly dynamicOffset = new Uint32Array(1);
   private readonly scratchTextureIds: number[] = [];
   private readonly scratchFiltered: Filter[] = [];
-  private readonly scratchStencils: boolean[] = [];
+  private readonly scratchFlags: number[] = [];
   /* Depth-stencil textures' stencil-only views, as textures of their own
    * (BIND_STENCIL). */
   private readonly stencilViews = new WeakMap<Tex, Tex>();
+  /* 8-bit textures in their sibling format, sRGB or plain
+   * (BIND_OTHER_GAMMA), likewise. */
+  private readonly gammaViews = new WeakMap<Tex, Tex>();
   /* Textures as cube maps and as arrays of them (BIND_CUBE), likewise. */
   private readonly cubeViews = new WeakMap<Tex, Tex>();
   private readonly cubeArrayViews = new WeakMap<Tex, Tex>();
@@ -1137,12 +1141,17 @@ export class GpuExecutor {
   /* ---- resources ---- */
 
   private makeTex(format: GPUTextureFormat, width: number, height: number, layers: number, render: boolean,
-                  fallback: boolean, levels = 1): Tex {
+                  fallback: boolean, levels = 1, otherGamma = render): Tex {
     /* Mip chains are rendered (buildMips) - except compressed ones, whose
      * levels arrive as they are. */
     const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC |
       (render || (levels > 1 && !isCompressedFormat(format)) ? GPUTextureUsage.RENDER_ATTACHMENT : 0);
-    const texture = this.device.createTexture({ size: [width, height, layers], format, usage, mipLevelCount: levels });
+    /* A binding may read a target, or a copy of one, that way (gammaOf). Not
+     * asked for on other textures: some GPUs compress those less then. */
+    const other = otherGamma ? siblingFormat(format) : null;
+    const texture = this.device.createTexture({
+      size: [width, height, layers], format, usage, mipLevelCount: levels, viewFormats: other ? [other] : [],
+    });
     const aspect: GPUTextureAspect = hasDepth(format) && hasStencil(format) ? "depth-only" : "all";
     return {
       texture, format, width, height, layers, levels, sampleType: sampleTypeOf(format), fallback,
@@ -1309,7 +1318,7 @@ export class GpuExecutor {
     const windows: { binding: number; buffer: GPUBuffer }[] = [];
     const textureIds: number[] = [];
     const filtered: Filter[] = [];
-    const stencils: boolean[] = [];
+    const flags: number[] = []; /* BIND_* of each texture */
     const samplerStates = new Map<number, number>();
     for (let i = 0; i < c.bindingCount; i++) {
       const kind = v.getUint32(at, true);
@@ -1330,7 +1339,7 @@ export class GpuExecutor {
       } else if (kind === BIND_TEXTURE) {
         textureIds.push(id);
         filtered.push(filterOf(bytes));
-        stencils.push((bytes & BIND_STENCIL) !== 0);
+        flags.push(bytes);
       } else if (kind === BIND_SAMPLER) {
         samplerStates.set(binding, id);
       }
@@ -1346,7 +1355,7 @@ export class GpuExecutor {
       if (this.mipsStale.has(t.texture)) this.buildMips(t);
       this.materialize(id);
       this.touched.add(t.texture);
-      const bound = this.boundAs(t, filtered[textures.length] ?? "", stencils[textures.length] ?? false);
+      const bound = this.boundAs(t, filtered[textures.length] ?? "", flags[textures.length] ?? 0);
       if (!bound) return;
       textures.push(bound);
     }
@@ -1747,6 +1756,19 @@ export class GpuExecutor {
     return s;
   }
 
+  /** `t` with the other sRGB conversion (a BIND_OTHER_GAMMA binding): a
+   * view of its sibling format. A texture without one stays itself. */
+  private gammaOf(t: Tex): Tex {
+    const format = siblingFormat(t.format);
+    if (!format) return t;
+    let g = this.gammaViews.get(t);
+    if (!g) {
+      g = { ...t, format, sampleView: t.texture.createView({ dimension: "2d-array", format }) };
+      this.gammaViews.set(t, g);
+    }
+    return g;
+  }
+
   /** `t` as a cube map, or an array of them (a BIND_CUBE binding); null
    * where it has no such view (the producer binds only textures that do:
    * the view would be an error, and the frame's commands lost with it). */
@@ -1756,17 +1778,18 @@ export class GpuExecutor {
     if (!c) {
       if (t.layers < CUBE_FACES || t.width !== t.height) return null;
       c = { ...t, sampleView: t.texture.createView(array
-        ? { dimension: "cube-array", arrayLayerCount: t.layers - t.layers % CUBE_FACES }
-        : { dimension: "cube", arrayLayerCount: CUBE_FACES }) };
+        ? { format: t.format, dimension: "cube-array", arrayLayerCount: t.layers - t.layers % CUBE_FACES }
+        : { format: t.format, dimension: "cube", arrayLayerCount: CUBE_FACES }) };
       views.set(t, c);
     }
     return c;
   }
 
-  /** The view of `t` that `filter` and `stencil` (a binding's flags) ask
-   * for; null: none, said once. */
-  private boundAs(t: Tex, filter: Filter, stencil: boolean): Tex | null {
-    if (filter !== "C" && filter !== "A") return stencil ? this.stencilOf(t) : t;
+  /** The view of `of` that `filter` and the binding's `flags` ask for;
+   * null: none, said once. */
+  private boundAs(of: Tex, filter: Filter, flags: number): Tex | null {
+    const t = (flags & BIND_OTHER_GAMMA) !== 0 ? this.gammaOf(of) : of;
+    if (filter !== "C" && filter !== "A") return (flags & BIND_STENCIL) !== 0 ? this.stencilOf(t) : t;
     const c = this.cubeOf(t, filter === "A");
     if (!c) this.warnOnce(`cube ${t.format} ${t.width}x${t.height}x${t.layers}`,
       `[gpu] skipped: samples a ${t.format} ${t.width}x${t.height} texture of ${t.layers} layers as a cube map`);
@@ -2661,7 +2684,7 @@ export class GpuExecutor {
     this.materialize(id);
     this.touched.add(t.texture);
     if (!s) {
-      s = this.makeTex(t.format, t.width, t.height, t.layers, false, false);
+      s = this.makeTex(t.format, t.width, t.height, t.layers, false, false, 1, true);
       this.shadows.set(key, s);
     }
     this.shadowHolds.set(key, id);
@@ -2721,10 +2744,10 @@ export class GpuExecutor {
     let data: Uint8Array | null = null;
     const textureIds = this.scratchTextureIds, filtered = this.scratchFiltered, samplerStates = this.scratchSamplers;
     const windows = this.scratchWindows;
-    const stencils = this.scratchStencils;
+    const flags = this.scratchFlags;
     textureIds.length = 0;
     filtered.length = 0;
-    stencils.length = 0;
+    flags.length = 0;
     samplerStates.length = 0;
     windows.length = 0;
     let resident: GPUBuffer | undefined;
@@ -2741,7 +2764,7 @@ export class GpuExecutor {
       } else if (kind === BIND_TEXTURE) {
         textureIds.push(texture);
         filtered.push(filterOf(bytes));
-        stencils.push((bytes & BIND_STENCIL) !== 0);
+        flags.push(bytes);
       } else if (kind === BIND_SAMPLER) {
         let k = 0;
         while (k < samplerStates.length && samplerStates[k] !== binding) k += 2;
@@ -2869,7 +2892,7 @@ export class GpuExecutor {
       if (!attached) this.materialize(id);
       this.touched.add(t.texture);
       const sampled = attached ? this.shadowOf(id, t, d.shaderId) : t;
-      const bound = this.boundAs(sampled, filtered[i] ?? "", stencils[i] ?? false);
+      const bound = this.boundAs(sampled, filtered[i] ?? "", flags[i] ?? 0);
       if (!bound) return;
       textures.push(bound);
     }

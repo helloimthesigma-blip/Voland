@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 28;
+export const GPU_STREAM_VERSION = 29;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -215,6 +215,9 @@ export const BIND_STENCIL = 2;
  * "cube-array" view of its whole cube maps. */
 export const BIND_CUBE = 4;
 export const BIND_CUBE_ARRAY = 8;
+/* A TEXTURE binding read the other way about sRGB than its 8-bit texture's
+ * format (version 29): through a view of the sibling format. */
+export const BIND_OTHER_GAMMA = 16;
 /* An image the pixel program stores to (version 27): texture_id its
  * r32uint texture, bytes its bytes per row. */
 export const BIND_IMAGE = 5;

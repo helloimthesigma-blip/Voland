@@ -337,6 +337,10 @@ _Static_assert(sizeof(Gpu_Rec_Draw) % 8u == 0u, "a draw's tail data starts align
 #define GPU_BIND_CUBE 4u
 #define GPU_BIND_CUBE_ARRAY 8u
 #define GPU_CUBE_FACES 6u
+/* A TEXTURE binding read the other way about sRGB than its texture was made
+ * (version 29): an 8-bit sRGB texture through a view of its plain format (the
+ * bytes as they are), a plain one through its sRGB format (decoded). */
+#define GPU_BIND_OTHER_GAMMA 16u
 /* A BUFFER binding (stream version 14) the shader writes: read-write
  * storage (else read-only). */
 #define GPU_BIND_WRITABLE 1u
@@ -358,7 +362,7 @@ _Static_assert(sizeof(Gpu_Rec_Draw) % 8u == 0u, "a draw's tail data starts align
 typedef struct Gpu_Rec_Binding {
   uint32_t kind;
   uint32_t binding;
-  uint32_t bytes;        /* DATA: data bytes that follow; TEXTURE: GPU_BIND_FILTERED, _STENCIL, _CUBE, _CUBE_ARRAY or 0; IMAGE: bytes per row */
+  uint32_t bytes;        /* DATA: data bytes that follow; TEXTURE: GPU_BIND_FILTERED, _STENCIL, _CUBE, _CUBE_ARRAY, _OTHER_GAMMA or 0; IMAGE: bytes per row */
   uint32_t texture_id;   /* TEXTURE, IMAGE: the texture; SAMPLER: its state */
 } Gpu_Rec_Binding;
 

@@ -220,6 +220,9 @@ typedef struct Wgsl_Program_Desc {
   /* Textures bound as their stencil (GPU_BIND_STENCIL): not part of the
    * program, which sees them as uint textures (sample_type). */
   uint32_t stencil_mask;
+  /* Textures read with the other sRGB conversion than their GPU format's
+   * (GPU_BIND_OTHER_GAMMA): not part of the program either. */
+  uint32_t other_gamma_mask;
   /* Bit per texture: not a 3D texture (WGSL_TEXP_3D never set for it), so
    * its samples carry no slice blend - a third of the code otherwise, and
    * of the time the GPU's compiler takes over the pipeline. */

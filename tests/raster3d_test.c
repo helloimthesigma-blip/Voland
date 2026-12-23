@@ -610,7 +610,6 @@ static void texture_state(void) {
   tic[3] = 32u >> 5;                               /* pitch, in 32-byte units */
   tic[4] = (2u - 1u) | (1u << 23);                 /* width-1, 2D */
   tic[5] = (2u - 1u) | (1u << 31);                 /* height-1, normalized */
-  if (g_tic_srgb) tic[4] |= 1u << 22;
   if (g_tic_rt_bl_width) { /* RT_BL's target, block linear, this wide */
     tic[1] = (uint32_t)RT_BL & ~0x1ffu;
     tic[2] = (uint32_t)(RT_BL >> 32) | (3u << 21); /* header version: block linear */
@@ -634,6 +633,7 @@ static void texture_state(void) {
       tic[7] = g_tic_rt_bl_base | ((g_tic_rt_bl_levels - 1u) << 4) | (g_tic_min_lod << 12);
     }
   }
+  if (g_tic_srgb) tic[4] |= 1u << 22;
   if (g_tic_buffer) { /* header version 0 (TEXHEAD_1D): the width - 1 in halves */
     tic[1] = (uint32_t)BUFFER_TEXELS;
     tic[2] = (uint32_t)(BUFFER_TEXELS >> 32);
@@ -2466,6 +2466,47 @@ static void test_gpu_padded_target(Raster3d *r) {
   g_tic_rt_bl_width = RT_SIZE; /* the whole target: the hardware sampler */
   seen = gpu_draw_once(r, FRONT_CW_REG);
   CHECK(seen.count == 1 && seen.samplers == 1u, "whole target: a hardware sampler (%u)", seen.samplers);
+  /* The sRGB conversion is the header's, whatever the target was drawn as. */
+  CHECK(seen.texture_flags == GPU_BIND_FILTERED, "plain target, plain header: read as drawn (flags %x)", seen.texture_flags);
+  g_tic_srgb = true;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.texture_flags == (GPU_BIND_FILTERED | GPU_BIND_OTHER_GAMMA), "plain target, sRGB header: decoded (flags %x)", seen.texture_flags);
+  /* The same target drawn as sRGB (its bytes carried over). */
+  g_gpu_textured = false;
+  g_gpu_rt_bl = true;
+  g_rt_format = 0xD6; /* A8B8G8R8_SRGB */
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  g_rt_format = 0xD5;
+  g_gpu_rt_bl = false;
+  g_gpu_textured = true;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.texture_flags == GPU_BIND_FILTERED, "sRGB target, sRGB header: read as drawn (flags %x)", seen.texture_flags);
+  g_tic_srgb = false;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.texture_flags == (GPU_BIND_FILTERED | GPU_BIND_OTHER_GAMMA), "sRGB target, plain header: its bytes (flags %x)", seen.texture_flags);
+  g_tic_word0 = 0x07u | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) | (2u << 19) | (3u << 22) | (4u << 25) | (7u << 28); /* X8B8G8R8 */
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.texture_flags == (GPU_BIND_FILTERED | GPU_BIND_OTHER_GAMMA), "sRGB target, plain header without alpha: its bytes (flags %x)", seen.texture_flags);
+  /* A target with blue lowest, read as the bytes blue, green, red, alpha put
+   * in order by the header's swizzle: the GPU texture has them in order. */
+  g_gpu_textured = false;
+  g_gpu_rt_bl = true;
+  g_rt_format = 0xCF; /* A8R8G8B8 */
+  (void)gpu_draw_once(r, FRONT_CW_REG);
+  g_rt_format = 0xD5;
+  g_gpu_rt_bl = false;
+  g_gpu_textured = true;
+  g_tic_word0 = 0x08u | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) | (4u << 19) | (3u << 22) | (2u << 25) | (5u << 28); /* B, G, R, A */
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  g_tic_word0 = 0;
+  uint32_t swizzle_word;
+  memcpy(&swizzle_word, g_seen_data + 4u * (WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEXP_SWIZZLE), sizeof(swizzle_word));
+  CHECK(seen.count == 1 && seen.samplers == 1u && swizzle_word == 0x5432u, "blue-lowest target: read in order (swizzle %04x)", swizzle_word);
+  g_gpu_textured = false; /* plain again for what follows */
+  g_gpu_rt_bl = true;
+  (void)gpu_draw_once(r, FRONT_CW_REG);
+  g_gpu_rt_bl = false;
+  g_gpu_textured = true;
   /* A 4x2 texture at the target's base fits one GOB (16 bytes by 2 rows):
    * the target's top-left texels, not guest memory (Tears of the Kingdom's
    * 1x1 view of its 8x1 brightness target). */

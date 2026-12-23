@@ -21,4 +21,15 @@ export function textureLayout(kind: string): GPUTextureBindingLayout {
     ? { sampleType: "float", viewDimension: kind === "C" ? "cube" : kind === "A" ? "cube-array" : "2d-array" }
     : { sampleType: kind as GPUTextureSampleType, viewDimension: "2d-array" };
 }
+/** The 8-bit format that differs from `format` in its sRGB conversion only
+ * (BIND_OTHER_GAMMA); null: it has none. */
+export function siblingFormat(format: GPUTextureFormat): GPUTextureFormat | null {
+  switch (format) {
+    case "rgba8unorm": return "rgba8unorm-srgb";
+    case "rgba8unorm-srgb": return "rgba8unorm";
+    case "bgra8unorm": return "bgra8unorm-srgb";
+    case "bgra8unorm-srgb": return "bgra8unorm";
+    default: return null;
+  }
+}
 export function hwFiltered(kind: string): boolean { return kind === "F" || kind === "C" || kind === "A"; }

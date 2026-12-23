@@ -77,7 +77,7 @@ test("the stream version and draw flags match the C headers", async () => {
     DEVICE_NORM16: "GPU_DEVICE_NORM16", DEVICE_CLIP_DISTANCES: "GPU_DEVICE_CLIP_DISTANCES",
     DEVICE_DUAL_SOURCE: "GPU_DEVICE_DUAL_SOURCE" } as const;
   const bindings = { BIND_FILTERED: "GPU_BIND_FILTERED", BIND_STENCIL: "GPU_BIND_STENCIL", BIND_CUBE: "GPU_BIND_CUBE",
-    BIND_CUBE_ARRAY: "GPU_BIND_CUBE_ARRAY", CUBE_FACES: "GPU_CUBE_FACES", BIND_IMAGE: "GPU_BIND_IMAGE" } as const;
+    BIND_CUBE_ARRAY: "GPU_BIND_CUBE_ARRAY", BIND_OTHER_GAMMA: "GPU_BIND_OTHER_GAMMA", CUBE_FACES: "GPU_CUBE_FACES", BIND_IMAGE: "GPU_BIND_IMAGE" } as const;
   for (const [ts, c] of Object.entries(bindings)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
   for (const [ts, c] of Object.entries(readbacks)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
   for (const [ts, c] of Object.entries(flags)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);

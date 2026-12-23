@@ -7828,6 +7828,39 @@ static bool hw_cubes_wanted(void) {
   return wanted != 0;
 }
 
+#define TEX_FORMAT_X8B8G8R8 0x07u
+/* Whether header `h` reads a target of `gpu_format` the other way about sRGB
+ * than the target was drawn (GPU_BIND_OTHER_GAMMA): the conversion is the
+ * header's, not the memory's. Pokemon Scarlet draws a Pokemon for its Pokedex
+ * into an sRGB target and pastes the plain bytes into the page. */
+static bool reads_other_gamma(uint32_t gpu_format, const Tex_Header *h) {
+  if (h->format != TEX_FORMAT_A8B8G8R8 && h->format != TEX_FORMAT_X8B8G8R8) return false;
+  for (uint32_t c = 0; c < 3u; c++) /* alpha is never converted (tex_decode_texel) */
+    if (h->data_type[c] != TEX_DATA_UNORM) return false;
+  switch (gpu_format) {
+  case GPU_FMT_RGBA8_SRGB: case GPU_FMT_BGRA8_SRGB: return !h->srgb;
+  case GPU_FMT_RGBA8_UNORM: case GPU_FMT_BGRA8_UNORM: return h->srgb;
+  default: return false;
+  }
+}
+
+/* A header's swizzle names stored components, low bits first; a colour
+ * target's GPU texture has the logical ones. Where the format stores them in
+ * another order (A8R8G8B8 has blue lowest; A8 has alpha alone), `swizzle` is
+ * put in terms of the texture's: else red and blue come out swapped. */
+static void swizzle_of_target(uint32_t format, uint8_t swizzle[4]) {
+  const Color_Format *f = color_format(format);
+  if (!f || f->channel[0] == 0u) return; /* red lowest: the same order */
+  for (uint32_t c = 0; c < 4u; c++) {
+    if (swizzle[c] < TEX_SOURCE_R || swizzle[c] > TEX_SOURCE_A) continue;
+    const uint32_t stored = swizzle[c] - TEX_SOURCE_R;
+    const uint32_t channel = stored < f->count ? f->channel[stored] : CH_PAD;
+    swizzle[c] = channel != CH_PAD      ? (uint8_t)(TEX_SOURCE_R + channel)
+                 : stored == 3u ? TEX_SOURCE_ONE_FLOAT /* no alpha there: 1 */
+                                : TEX_SOURCE_ZERO;
+  }
+}
+
 /* Binds texture `handle` (its TIC/TSC from the pools in `regs`) as binding
  * `b`: its GPU texture and sampler, sample type and parameter words in
  * `data`. False when it cannot be bound (no header, an unsupported format). */
@@ -7872,6 +7905,7 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
     if (gathered) layers = tex_layer_count(&h);
     gpu_format = surf->gpu_format;
     if (gpu_format_is_int(surf->gpu_format, &is_signed)) sample_type = is_signed ? WGSL_SAMPLE_SINT : WGSL_SAMPLE_UINT;
+    if (!surf->depth) swizzle_of_target(surf->format, h.swizzle);
     /* A depth-stencil target sampled: which component is its depth and
      * which its stencil. R typed UINT, R is the stencil byte and G the
      * depth, as Z24S8's bits lie (Pokemon Scarlet's lighting reads the
@@ -7960,6 +7994,7 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
   texture_id[b] = id;
   desc->sample_type[b] = (uint8_t)sample_type;
   if (stencil) desc->stencil_mask |= 1u << b;
+  if (surf && reads_other_gamma(gpu_format, &h)) desc->other_gamma_mask |= 1u << b;
   if (h.type != TEX_TYPE_3D) desc->planar_mask |= 1u << b;
   if (folded) desc->folded_mask |= 1u << b;
   uint32_t *p = data + WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * b;
@@ -8031,7 +8066,8 @@ static void gpu_settle_cubes(Raster3d *r, const Gpu_Probe *probe, const Sm_Progr
 /* A TEXTURE binding's flags (Gpu_Rec_Binding.bytes). */
 static uint32_t gpu_texture_flags(const Wgsl_Program_Desc *desc, uint32_t b) {
   return ((desc->hw_sample_mask >> b) & 1u ? GPU_BIND_FILTERED : 0u) | ((desc->stencil_mask >> b) & 1u ? GPU_BIND_STENCIL : 0u) |
-         ((desc->hw_cube_mask >> b) & 1u ? GPU_BIND_CUBE : 0u) | ((desc->cube_array_mask >> b) & 1u ? GPU_BIND_CUBE_ARRAY : 0u);
+         ((desc->hw_cube_mask >> b) & 1u ? GPU_BIND_CUBE : 0u) | ((desc->cube_array_mask >> b) & 1u ? GPU_BIND_CUBE_ARRAY : 0u) |
+         ((desc->other_gamma_mask >> b) & 1u ? GPU_BIND_OTHER_GAMMA : 0u);
 }
 
 /* The draw's textures, shader, constants and constant buffers from the
@@ -8057,6 +8093,7 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
   desc->hw_cube_mask = 0;
   desc->cube_array_mask = 0;
   desc->stencil_mask = 0;
+  desc->other_gamma_mask = 0;
   desc->planar_mask = 0;
   desc->folded_mask = 0;
   uint32_t *data = r->gpu_data;
@@ -10909,6 +10946,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   desc.hw_cube_mask = 0;
   desc.cube_array_mask = 0;
   desc.stencil_mask = 0;
+  desc.other_gamma_mask = 0;
   desc.planar_mask = 0;
   desc.folded_mask = 0;
   uint32_t handles[WGSL_MAX_TEXTURES], texture_id[WGSL_MAX_TEXTURES], sampler_state[WGSL_MAX_TEXTURES];
