@@ -52,3 +52,45 @@ test("another game's state is refused with the reason", async ({ page }) => {
   await page.getByTestId("state-load").first().click();
   await expect(page.getByTestId("state-status")).toContainText("different game", { timeout: 30_000 });
 });
+
+test("states of other versions are deleted together, this version's stay", async ({ page }) => {
+  const demo = readFileSync(new URL("../public/demo/hello.nro", import.meta.url));
+  await page.goto("/");
+  await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("load-input").setInputFiles({ name: "hello.nro", mimeType: "application/octet-stream", buffer: demo });
+  for (let saved = 1; saved <= 3; saved++) {
+    await page.getByTestId("state-save").click();
+    await expect(page.getByTestId("state-entry")).toHaveCount(saved, { timeout: 30_000 });
+  }
+  await expect(page.getByTestId("state-clear-stale")).toHaveCount(0);
+  /* Two of them get another build's key (workers/savestate.ts: a 16-byte
+   * header, then the plan with the key at byte 60). */
+  await page.evaluate(async () => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("savestates");
+    let changed = 0;
+    for await (const [name, handle] of dir.entries()) {
+      if (!name.endsWith(".vstate") || handle.kind !== "file" || changed === 2) continue;
+      const file = await (handle as FileSystemFileHandle).getFile();
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      bytes[16 + 60] ^= 0xff;
+      const writable = await (handle as FileSystemFileHandle).createWritable();
+      await writable.write(bytes);
+      await writable.close();
+      changed++;
+    }
+  });
+  await page.reload();
+  await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("load-input").setInputFiles({ name: "hello.nro", mimeType: "application/octet-stream", buffer: demo });
+  await expect(page.getByTestId("state-stale")).toHaveCount(2, { timeout: 20_000 });
+
+  page.once("dialog", (dialog) => void dialog.dismiss());
+  await page.getByTestId("state-clear-stale").click();
+  await expect(page.getByTestId("state-entry")).toHaveCount(3);
+
+  page.once("dialog", (dialog) => void dialog.accept());
+  await page.getByTestId("state-clear-stale").click();
+  await expect(page.getByTestId("state-entry")).toHaveCount(1);
+  await expect(page.getByTestId("state-stale")).toHaveCount(0);
+  await expect(page.getByTestId("state-clear-stale")).toHaveCount(0);
+});

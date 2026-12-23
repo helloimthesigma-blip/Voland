@@ -34,6 +34,17 @@ function SaveStates(props: SaveStatesProps) {
     setStates((await listStates()).filter((s) => s.titleId === props.titleId));
   };
   onMount(() => void refresh());
+  const stale = (): readonly SavestateInfo[] => states().filter((s) => s.loadable === false);
+  const staleMegabytes = (): string => (stale().reduce((sum, s) => sum + s.bytes, 0) / 2 ** 20).toFixed(0);
+
+  /** Every update leaves the older states behind, hundreds of MB each. */
+  async function onClearStale(): Promise<void> {
+    const old = stale();
+    if (!window.confirm(`Delete ${old.length} save state${old.length === 1 ? "" : "s"} (${staleMegabytes()} MB) made by other versions of Voland? ` +
+      "This cannot be undone. The game's own saves are not affected.")) return;
+    for (const state of old) await deleteState(state.id);
+    await refresh();
+  }
 
   async function onSave(): Promise<void> {
     setBusy("saving");
@@ -60,6 +71,11 @@ function SaveStates(props: SaveStatesProps) {
         <button type="button" data-testid="state-save" disabled={busy() !== null} onClick={() => void onSave()}>
           {busy() === "saving" ? "Saving state…" : "Save state"}
         </button>
+        <Show when={stale().length > 0}>
+          <button type="button" data-testid="state-clear-stale" disabled={busy() !== null} onClick={() => void onClearStale()}>
+            Delete {stale().length} from other versions ({staleMegabytes()} MB)
+          </button>
+        </Show>
       </div>
       <Show when={status()}>
         {(s) => <p class="voland-save-status" classList={{ failed: !s().ok }} data-testid="state-status" role="status">{s().text}</p>}
