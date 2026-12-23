@@ -9,6 +9,7 @@
 #include "gpu/maxwell_shader.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define BITS(w, at, n) ((uint32_t)(((w) >> (at)) & ((1ull << (n)) - 1ull)))
@@ -175,7 +176,7 @@ static const char *const k_names[SM_OP_COUNT] = {
     [SM_OP_ATOMS] = "ATOMS", [SM_OP_ATOMS_CAS] = "ATOMS.CAS", [SM_OP_SULD] = "SULD", [SM_OP_SUATOM] = "SUATOM",
     [SM_OP_CSET] = "CSET", [SM_OP_LEA_HI] = "LEA.HI", [SM_OP_AL2P] = "AL2P", [SM_OP_VMAD] = "VMAD", [SM_OP_SSY] = "SSY",
     [SM_OP_SYNC] = "SYNC", [SM_OP_PBK] = "PBK", [SM_OP_BRK] = "BRK", [SM_OP_PCNT] = "PCNT", [SM_OP_CONT] = "CONT",
-    [SM_OP_CAL] = "CAL", [SM_OP_RET] = "RET", [SM_OP_EXIT] = "EXIT", [SM_OP_KIL] = "KIL",
+    [SM_OP_CAL] = "CAL", [SM_OP_RET] = "RET", [SM_OP_EXIT] = "EXIT", [SM_OP_KIL] = "KIL", [SM_OP_KIL_HELPER] = "KIL",
 };
 
 const char *sm_op_name(Sm_Op op) {
@@ -529,6 +530,53 @@ void sm_header_parse(const uint32_t words[SM_SPH_WORDS], Sm_Header *out) {
 #define IPA_MODE_SHIFT 54u /* IPA's interpolation mode, two bits */
 #define IPA_MODE_MULTIPLY 1u
 
+/* Whether an instruction compares the lanes of a quad: samples at the
+ * automatic level (with or without a bias), its query, FSWZADD, SHFL. */
+#define TEX_LODM_ZERO 1u
+#define TEX_LODM_EXPLICIT 3u
+static bool reads_derivatives(const Sm_Insn *in) {
+  const uint64_t w = in->raw;
+  switch ((Sm_Op)in->op) {
+  case SM_OP_TEXS: { /* the targets without LZ or LL: 2D, 2D DC, 2D array, 3D, cube */
+    const uint32_t target = BITS(w, 53, 4);
+    return target == 1u || target == 4u || target == 7u || target == 10u || target == 12u;
+  }
+  case SM_OP_TEX: case SM_OP_TEX_B: {
+    const uint32_t lodm = in->op == SM_OP_TEX ? BITS(w, 55, 2) : BITS(w, 37, 2);
+    return lodm != TEX_LODM_ZERO && lodm != TEX_LODM_EXPLICIT;
+  }
+  case SM_OP_TMML: case SM_OP_TMML_B: case SM_OP_FSWZADD: case SM_OP_SHFL: return true;
+  default: return false;
+  }
+}
+
+/* VOLAND_KILL_HELPERS=0: every killed lane stops at its KIL (A/B). */
+static bool kill_helpers(void) {
+  static int on = -1;
+  if (on < 0) {
+    const char *v = getenv("VOLAND_KILL_HELPERS");
+    on = !(v && v[0] == '0');
+  }
+  return on != 0;
+}
+
+/* KIL only marks a pixel dead: the hardware keeps its lane going as a
+ * helper. That shows where a later instruction takes a derivative - a
+ * killed neighbour that had stopped would hand the live pixels of its quad
+ * a coordinate it never computed (Pokemon Scarlet's shadow decals drew
+ * dashes along their boxes' edges). Elsewhere the lane stops, which is
+ * cheaper, as it does in a program that writes memory: a helper must not. */
+static void mark_kill_helpers(Sm_Program *p) {
+  if (p->header.stage != SM_STAGE_PIXEL || p->stores_memory || !kill_helpers()) return;
+  bool derivative_after = false;
+  for (uint32_t i = p->word_count; i-- > 0;) {
+    Sm_Insn *in = &p->insns[i];
+    if (reads_derivatives(in)) derivative_after = true;
+    if (derivative_after && in->op == SM_OP_KIL && (in->pred & 7u) != SM_PT && (in->raw & SM_CC_TEST_MASK) == SM_CC_TRUE)
+      in->op = SM_OP_KIL_HELPER;
+  }
+}
+
 void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm_Program *out) {
   out->address = address;
   out->byte_size = size;
@@ -613,6 +661,7 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
     const bool bar_sync = op == SM_OP_BARRIER && ((uint32_t)(out->insns[i].raw >> 48) & SM_LDST_SPACE_MASK) == SM_BAR_OPCODE;
     if (op != SM_OP_SCHED && op != SM_OP_NOP && (op != SM_OP_BARRIER || bar_sync)) following = i;
   }
+  mark_kill_helpers(out);
 }
 
 /* ---- execution helpers -------------------------------------------- */
@@ -3155,6 +3204,13 @@ static Sm_Group_Status run_warps(const Sm_Program *program, const Sm_Env *env, S
       case SM_OP_KIL:
         t->killed |= guard;
         w->mask &= (Sm_Mask)~guard;
+        w->pc = in->next;
+        break;
+      case SM_OP_KIL_HELPER:
+        /* Only quads read their neighbours here (sampling takes level 0),
+         * and nobody is left to read them once every lane is dead. */
+        t->killed |= guard;
+        if (!program->uses_quads || !(w->mask & ~t->killed)) w->mask &= (Sm_Mask)~t->killed;
         w->pc = in->next;
         break;
       default:

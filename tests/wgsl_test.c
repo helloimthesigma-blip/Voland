@@ -1511,6 +1511,27 @@ static void vector_shfl(void) {
   finish(&b, "shfl", false);
 }
 
+/* KIL before a sample at the automatic level: the lane goes on as a helper
+ * (nothing leaves the program at the KIL) and the pixel is discarded at the
+ * end; a pixel that is not killed is as ever. */
+static void vector_kill_helper(bool killed, const char *name) {
+  Builder b;
+  begin(&b);
+  put_varying(0, 0.3f, 0.6f, 0.0f, 0.0f);
+  put_varying(1, killed ? 1.0f : -1.0f, 0.0f, 0.0f, 0.0f);
+  emit(&b, IPA(4, SM_ATTR_GENERIC, 0, (uint32_t)RZ));
+  emit(&b, IPA(6, SM_ATTR_GENERIC + 4u, 0, (uint32_t)RZ));
+  emit(&b, IPA(7, SM_ATTR_GENERIC + 16u, 0, (uint32_t)RZ));
+  emit(&b, FSETP_R(0, 7, RZ, 4)); /* p0 = the second varying > 0 */
+  emit(&b, KIL_P(0));
+  emit(&b, TEXS(0, 2, 4, 6, 1, 4, 0));
+  emit(&b, EXIT());
+  finish(&b, name, true);
+  const char *mark = strstr(g_text, "kd = true;"), *discard = strstr(g_text, "if (kd) { discard; }");
+  CHECK(mark && discard && strstr(mark, "t0_lod(") && strstr(mark, "t0_lod(") < discard);
+  CHECK(strncmp(mark, "kd = true; }", 12) == 0); /* no break beside it */
+}
+
 static void vector_kill(void) {
   Builder b;
   begin(&b);
@@ -1991,6 +2012,8 @@ int main(int argc, char **argv) {
   vector_texture_lod();
   vector_shfl();
   vector_kill();
+  vector_kill_helper(true, "kill_helper");
+  vector_kill_helper(false, "kill_helper_live");
   vector_ldc();
   vector_brx_bundle();
   vector_brx_nested();

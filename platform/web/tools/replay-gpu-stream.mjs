@@ -336,8 +336,8 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
   const ex = new window.GpuExecutor(device, host);
   if (globalThis.TRACE_FRAME) { ex.traceFrame = true; ex.traceFramePresents = 1e9; }
   if (globalThis.PASS_TIMES && device.features.has("timestamp-query")) {
-    ex.timePasses(new window.PassTimer(device));
-    globalThis.PASS_TIMER_ON = true;
+    globalThis.PASS_TIMER_ON = new window.PassTimer(device);
+    ex.timePasses(globalThis.PASS_TIMER_ON);
   }
   /* Records never exceed half the producer's ring; a chunk buffer twice
    * the largest record plus the read size always holds the next one. */
@@ -713,6 +713,8 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
   if (globalThis.PASS_TIMER_ON) {
     await new Promise((resolve) => setTimeout(resolve, 1000)); /* the last timestamps' readbacks */
     console.log(`pass times: ${ex.passTimeReport(false)}`);
+    /* every pass's total: [ms, passes, draws], to compare two replays of one recording */
+    console.log(`pass totals: ${JSON.stringify(Object.fromEntries([...globalThis.PASS_TIMER_ON.totals].map(([k, t]) => [k, [+t.ms.toFixed(3), t.passes, t.draws]])))}`);
   }
   return { records, presents, elapsed, stats: ex.stats, errors, features };
 }, { every, at, dumpTargets });

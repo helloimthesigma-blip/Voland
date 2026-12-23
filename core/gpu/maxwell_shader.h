@@ -163,6 +163,10 @@ typedef enum Sm_Op {
   SM_OP_SUATOM, /* surface atomic (and compare-and-swap) through Sm_Env.surface_atomic */
   SM_OP_CSET, /* a condition-code test into a register */
   SM_OP_LEA_HI, /* Rd = the high word of (Rc:Ra << shift), + B */
+  /* A predicated KIL with a derivative read after it (sm_program_decode
+   * tells it apart): the pixel is dead, but its lane runs on as a helper,
+   * so its quad's other pixels keep a neighbour. No control flow. */
+  SM_OP_KIL_HELPER,
   SM_OP_AL2P, /* attribute address: Ra + imm, for an indexed ALD / AST / IPA */
   SM_OP_VMAD, /* video multiply-add of byte or half parts of Ra, B, plus Rc */
   SM_OP_COUNT

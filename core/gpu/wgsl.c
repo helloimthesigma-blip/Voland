@@ -82,6 +82,7 @@ typedef struct Tr {
   bool uses_local;
   bool indirect;    /* a reachable BRX: every bundle start is a block (find_indirect_blocks) */
   bool straight;    /* no branches or flow stacks: blocks run in order, no dispatch loop */
+  bool kill_helpers;  /* a KIL_HELPER: `kd` is set for a dead pixel, discarded after the program */
   bool straight_live; /* straight: the blocks so far can fall through to the next */
   /* Implicit texture LODs need derivatives in uniform control flow: a
    * straight program before any conditional end, outside predicated
@@ -2593,6 +2594,10 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
     else if (t->vertex) fail(t, "global memory (STG)");
     else if (t->windows) emit_ldg(t, in, pc);
     return;
+  case SM_OP_KIL_HELPER:
+    t->kill_helpers = true;
+    EMIT("kd = true; ");
+    return;
   case SM_OP_LD:
   case SM_OP_ST:
     if (t->compute) emit_gmem(t, in);
@@ -3701,7 +3706,8 @@ static bool writes_predicate(const Sm_Insn *in) {
 static bool writes_no_register(uint16_t op) {
   return op == SM_OP_ISETP || op == SM_OP_FSETP || op == SM_OP_HSETP2 || op == SM_OP_PSETP || op == SM_OP_CSETP ||
          op == SM_OP_R2P || op == SM_OP_STG || op == SM_OP_ST || op == SM_OP_STL || op == SM_OP_AST ||
-         op == SM_OP_RED || op == SM_OP_SUST || op == SM_OP_BARRIER || op == SM_OP_EXIT || op == SM_OP_KIL;
+         op == SM_OP_RED || op == SM_OP_SUST || op == SM_OP_BARRIER || op == SM_OP_EXIT || op == SM_OP_KIL ||
+         op == SM_OP_KIL_HELPER;
 }
 
 /* Whether `in` writes register r: REG_WRITE_NONE, REG_WRITE_ALONE (r is
@@ -4849,6 +4855,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
     if ((t->cbuf_slots >> s) & 1u)
       out_add(&head, "  let cbB%u = D[%uu]; let cbN%u = D[%uu];\n", s, t->cbt + 2u * s, s, t->cbt + 2u * s + 1u);
   if (t->uses_local) out_add(&head, "  var lm: array<u32, %u>;\n", LOCAL_WORDS);
+  if (t->kill_helpers) out_add(&head, "  var kd = false;\n");
   if (t->straight) {
     out_add(&head, "  loop {\n");
   } else if (t->structured) {
@@ -4887,6 +4894,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
   } else if (t->vertex) {
     emit_vertex_epilogue(&head, desc);
   } else {
+    if (t->kill_helpers) out_add(&head, "  if (kd) { discard; }\n");
     emit_outputs(t, &head);
   }
   out_add(&head, "}\n");

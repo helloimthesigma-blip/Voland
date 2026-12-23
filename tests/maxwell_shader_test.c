@@ -1156,6 +1156,55 @@ static void test_derivatives(void) {
   }
 }
 
+/* A killed pixel's lane runs on as a helper where a derivative follows: the
+ * quad's live pixels read a neighbour whose value came after the KIL. The
+ * same program without a derivative stops the lane; so does one that
+ * writes memory; a quad with every pixel dead ends. */
+#define KILLED_LANE 1u
+#define STG_WORD (op_top(0xeed8) | GUARD | (4ull << 48) | ra(4) | rd(1)) /* [r4] = r1 */
+static uint64_t KIL_P0(void) { return op_top(0xe330) | 0xfull; }
+static void kill_quad(bool derivative, bool stores, bool all) {
+  Builder b;
+  begin(&b, SM_STAGE_PIXEL);
+  emit(&b, ALD(0, SM_ATTR_GENERIC, 1));
+  emit(&b, ALD(6, SM_ATTR_GENERIC + 4u, 1));
+  emit(&b, MOV32I(7, 0));
+  emit(&b, FSETP_R(0, 6, 7, 4)); /* p0 = the second component > 0 */
+  emit(&b, KIL_P0());
+  emit(&b, FADD_R(1, 0, 0)); /* computed past the KIL */
+  if (derivative) {
+    emit(&b, SHFL_I(2, 1, 3, 1));
+    emit(&b, FSWZADD(3, 2, 1, 0x99));
+  }
+  if (stores) emit(&b, STG_WORD);
+  emit(&b, EXIT());
+  load(&b);
+  sm_thread_reset(&g_thread, 4);
+  for (uint32_t l = 0; l < 4u; l++) {
+    g_thread.attr_in[SM_ATTR_GENERIC / 4u][l] = (uint32_t)f_bits(3.0f * (float)(l & 1u));
+    g_thread.attr_in[SM_ATTR_GENERIC / 4u + 1u][l] = (uint32_t)f_bits(all || l == KILLED_LANE ? 1.0f : -1.0f);
+    g_thread.r[1][l] = (uint32_t)f_bits(77.0f);
+  }
+}
+
+static void test_kill_helpers(void) {
+  kill_quad(true, false, false);
+  CHECK(run(), "kill in a quad runs");
+  CHECK((g_thread.killed & 0xfu) == 1u << KILLED_LANE, "killed lanes %x", g_thread.killed);
+  CHECK(as_f(g_thread.r[1][KILLED_LANE]) == 6.0f, "the dead lane goes on: %f", (double)as_f(g_thread.r[1][KILLED_LANE]));
+  CHECK(as_f(g_thread.r[3][0]) == 6.0f, "its neighbour's dFdx %f", (double)as_f(g_thread.r[3][0]));
+  kill_quad(true, false, true);
+  CHECK(run(), "a quad of dead pixels runs");
+  CHECK((g_thread.killed & 0xfu) == 0xfu && as_f(g_thread.r[1][0]) == 77.0f, "it ends at the KIL");
+  kill_quad(false, false, false);
+  CHECK(run(), "kill without a derivative runs");
+  CHECK(as_f(g_thread.r[1][KILLED_LANE]) == 77.0f && as_f(g_thread.r[1][0]) == 0.0f, "the dead lane stops");
+  kill_quad(true, true, false); /* decoded only: its store has no memory here */
+  uint32_t kills = 0;
+  for (uint32_t i = 0; i < g_prog.word_count; i++) kills += g_prog.insns[i].op == SM_OP_KIL;
+  CHECK(kills == 1u, "a program that stores keeps the KIL that stops the lane");
+}
+
 /* Control flow honours its condition-code test: EXIT.F and the VTG-
  * culling conditions (FCSM_TR, NVN's vertex prologues) fall through, EXIT
  * (T) ends. VOTE.VTG decodes as a no-op. */
@@ -1733,6 +1782,7 @@ int main(void) {
   test_pixel_ops();
   test_texture_operands();
   test_kill_and_header();
+  test_kill_helpers();
   test_extent();
   test_divergence();
   test_indirect_branch();
