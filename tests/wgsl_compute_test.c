@@ -822,6 +822,75 @@ static void surfaces_untranslated(void) {
   }
 }
 
+/* A pixel program that reduces into an image, as Pokemon Scarlet's
+ * reflection pass does: a KIL on the way, the handle from c2[0x128] through
+ * a register that held something else before. */
+#define IMAGE_HANDLE_SLOT 2u
+#define IMAGE_HANDLE_OFFSET 0x128u
+#define SURED_MAX_TOP (0xeb50ull << 48)
+#define SUST_P_TOP (0xeb20ull << 48)
+static uint32_t image_program(uint64_t store) {
+  const uint64_t code[] = {MOV32I(1, 7), MOV32I(9, 3), ISETP_LT0(9), (0xe330ull << 48) | 0xfull /* @P0 KIL */,
+                           MOV32I(10, 5), MOV32I(11, 6), MOV32I(0, 0x60005u),
+                           (0x4c98ull << 48) | GUARD | (0xfull << 39) | ((uint64_t)IMAGE_HANDLE_SLOT << 34) |
+                               ((uint64_t)(IMAGE_HANDLE_OFFSET / 4u) << 20) | 1u, /* MOV R1, c2[0x128] */
+                           store, EXIT()};
+  build(code, sizeof(code) / sizeof(code[0]));
+  g_prog.header.stage = SM_STAGE_PIXEL;
+  for (uint32_t pc = 0; pc < g_prog.word_count; pc++)
+    if (sm_is_surface_op(g_prog.insns[pc].op)) return pc;
+  CHECK(false);
+  return 0;
+}
+
+static void image_stores(void) {
+  const uint64_t fields = GUARD | (3ull << 33) | (1ull << 39) | (10ull << 8);
+  const uint64_t sured = SURED_MAX_TOP | (2ull << 24) | fields, sust = SUST_P_TOP | (1ull << 20) | fields;
+  const uint64_t stores[2] = {sured, sust};
+  const char *const writes[2] = {"atomicMax(&I0[", "atomicStore(&I0["};
+  char binding[64], width[32], row[32];
+  snprintf(binding, sizeof(binding), "@binding(%u) var<storage, read_write> I0", WGSL_PS_IMAGE_BINDING);
+  Wgsl_Program_Desc desc;
+  for (uint32_t k = 0; k < 2u; k++) {
+    const uint32_t pc = image_program(stores[k]);
+    uint32_t slot = 0, offset = 0;
+    CHECK(wgsl_trace_handle(&g_prog, pc, &slot, &offset) && slot == IMAGE_HANDLE_SLOT && offset == IMAGE_HANDLE_OFFSET);
+    /* Any other pixel program: drawn, the store dropped. */
+    wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+    CHECK(wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+    CHECK(!strstr(g_text, "I0"));
+    const uint64_t plain = wgsl_desc_hash(&desc, &g_prog);
+    desc.image_store = true;
+    CHECK(wgsl_desc_hash(&desc, &g_prog) != plain);
+    for (uint32_t textures = 0; textures < 2u; textures++) {
+      desc.texture_count = textures;
+      CHECK(wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+      snprintf(width, sizeof(width), "ix < D[%uu]", WGSL_DRAW_CONSTANTS_FOR(textures));
+      snprintf(row, sizeof(row), "iy * D[%uu]", WGSL_DRAW_CONSTANTS_FOR(textures) + 2u);
+      const char *store = strstr(g_text, writes[k]), *mark = strstr(g_text, " = true; break;"); /* the KIL */
+      CHECK(strstr(g_text, binding) && strstr(g_text, width) && strstr(g_text, row) && store);
+      CHECK(mark && mark < store && strstr(store, "{ discard; }") && !strstr(g_text, "discard; break;"));
+    }
+  }
+  /* A form that is no word store: not as an image pass. */
+  (void)image_program(sured | (1ull << 20)); /* S32 */
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  CHECK(wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  desc.image_store = true;
+  CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  /* In the other stages SURED does nothing. */
+  const uint64_t alone[] = {MOV32I(10, 5), MOV32I(11, 6), MOV32I(0, 1), MOV32I(1, 2), sured, EXIT()};
+  build(alone, sizeof(alone) / sizeof(alone[0]));
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  desc.stage = SM_STAGE_COMPUTE;
+  desc.block[0] = 32;
+  desc.block[1] = desc.block[2] = 1;
+  CHECK(wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok && !strstr(g_text, "I0"));
+  g_prog.header.stage = SM_STAGE_VERTEX;
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  CHECK(wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok && !strstr(g_text, "I0"));
+}
+
 static void structural(void) {
   reset_inputs(4);
   const uint64_t code[] = {S2R(0, SR_TID_X), EXIT()};
@@ -1386,6 +1455,7 @@ int main(int argc, char **argv) {
   vector_cas();
   vector_ldc_segment();
   surfaces_untranslated();
+  image_stores();
   for (int i = 2; i + 1 < argc && !strcmp(argv[i], "capture"); i += 2) capture_vector(argv[i + 1], (uint32_t)(i - 2) / 2u);
   for (int i = 2; i + 2 < argc && strcmp(argv[i], "capture"); i += 4) {
     const uint32_t shared_bytes = i + 3 < argc ? (uint32_t)atoi(argv[i + 3]) : 0u;

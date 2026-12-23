@@ -150,6 +150,12 @@
  * version 14): buffer k of the vertex / pixel program bound here + k. */
 #define WGSL_VS_WINDOW_BINDING_BASE (WGSL_POOL_BINDING + 1u)
 #define WGSL_PS_WINDOW_BINDING_BASE (WGSL_VS_WINDOW_BINDING_BASE + WGSL_MAX_GLOBALS)
+/* An image pass (desc->image_store): after the texture parameters, the
+ * image's width, height and words per row; its texels are buffer I0. */
+#define WGSL_DRAW_IMAGE_PARAMS(textures) WGSL_DRAW_CONSTANTS_FOR(textures)
+#define WGSL_IMAGE_WORDS 3u
+#define WGSL_PS_IMAGE_BINDING (WGSL_PS_WINDOW_BINDING_BASE + WGSL_MAX_GLOBALS)
+_Static_assert(WGSL_PS_IMAGE_BINDING == 49u, "PS_IMAGE_BINDING in platform/web/bindings/gpu-records.ts");
 #define WGSL_CS_MAX_INVOCATIONS 256u   /* WebGPU's default maxComputeInvocationsPerWorkgroup */
 #define WGSL_CS_MAX_SHARED_BYTES 16384u /* its default maxComputeWorkgroupStorageSize */
 #define WGSL_VERTEX_ID_LOCATION 0u /* vertex input: vec4<u32>(vertex id, instance id, 0, 0) */
@@ -281,6 +287,9 @@ typedef struct Wgsl_Program_Desc {
    * hold its base (low, high), size and byte offset in its mirror. A pixel
    * program's STGs then store there (read-write); else they are dropped. */
   bool global_windows;
+  /* A pixel program whose SUSTs and SUREDs, all sm_image_store forms on one
+   * image, go to I0; else they are dropped. */
+  bool image_store;
   /* BRX jump tables as the bound constant buffers hold them
    * (wgsl_resolve_brx): the words each BRX can reach (bundle starts
    * already moved on to their first instruction); the structured

@@ -161,6 +161,7 @@ typedef enum Sm_Op {
   SM_OP_ATOMS_CAS, /* shared-memory compare-and-swap, as ATOM_CAS */
   SM_OP_SULD, /* surface load, .P or .D, through Sm_Env.surface_load */
   SM_OP_SUATOM, /* surface atomic (and compare-and-swap) through Sm_Env.surface_atomic */
+  SM_OP_SURED, /* surface reduction: SUATOM without a result, through Sm_Env.surface_atomic */
   SM_OP_CSET, /* a condition-code test into a register */
   SM_OP_LEA_HI, /* Rd = the high word of (Rc:Ra << shift), + B */
   /* A predicated KIL with a derivative read after it (sm_program_decode
@@ -235,12 +236,12 @@ typedef struct Sm_Program {
    * texture handle comes from a register, not from the texture constant
    * buffer at an index the instruction names. */
   bool uses_bindless_textures;
-  /* Writes memory (STG, ST, ATOM, RED, SUST, SUATOM): a pixel program with
+  /* Writes memory (STG, ST, ATOM, RED, SUST, SUATOM, SURED): a pixel program with
    * no target to draw into still has an effect. */
   bool stores_memory;
   bool global_atomics; /* ATOM, RED, ATOM.CAS */
-  bool uses_surfaces;  /* SUST, SULD, SUATOM: images through texture headers */
-  bool loads_surfaces; /* SULD, SUATOM */
+  bool uses_surfaces;  /* SUST, SULD, SUATOM, SURED: images through texture headers */
+  bool loads_surfaces; /* SULD, SUATOM, SURED */
   /* Writes a[0x64] (layer) or a[0x68] (viewport index): which target
    * layer, or which viewport and scissor, its primitives go to. A viewport
    * index stored from RZ alone is 0, as if never written: not counted. */
@@ -264,7 +265,9 @@ static inline bool sm_texture_pcs_complete(const Sm_Program *p) { return p->text
 static inline bool sm_is_texture_op(uint16_t op) { return op >= SM_OP_TEX && op <= SM_OP_TXD; }
 static inline bool sm_is_global_atomic(uint16_t op) { return op == SM_OP_ATOM || op == SM_OP_RED || op == SM_OP_ATOM_CAS; }
 static inline bool sm_is_shared_atomic(uint16_t op) { return op == SM_OP_ATOMS || op == SM_OP_ATOMS_CAS; }
-static inline bool sm_is_surface_op(uint16_t op) { return op == SM_OP_SUST || op == SM_OP_SULD || op == SM_OP_SUATOM; }
+static inline bool sm_is_surface_op(uint16_t op) {
+  return op == SM_OP_SUST || op == SM_OP_SULD || op == SM_OP_SUATOM || op == SM_OP_SURED;
+}
 /* The control instructions that test a condition code beside their
  * predicate, in the word's low bits. */
 #define SM_CC_TEST_MASK 0x1fu
@@ -289,9 +292,11 @@ static inline bool sm_ldc_segmented(uint64_t raw) {
 static inline bool sm_is_bindless_texture_op(uint16_t op) {
   return op == SM_OP_TEX_B || (op >= SM_OP_TLD_B && op <= SM_OP_TXD_B);
 }
+#define SM_SURFACE_HANDLE_SHIFT 39u /* SUST, SULD, SUATOM, SURED: the handle's register */
 /* The register a bindless texture instruction's handle is in: Rb, but Ra
- * of TXD.B and TXQ.B. */
+ * of TXD.B and TXQ.B; and a surface instruction's. */
 static inline uint32_t sm_bindless_handle_reg(const Sm_Insn *in) {
+  if (sm_is_surface_op(in->op)) return (uint32_t)(in->raw >> SM_SURFACE_HANDLE_SHIFT) & SM_RZ;
   const uint32_t shift = in->op == SM_OP_TXD_B || in->op == SM_OP_TXQ_B ? SM_REG_A_SHIFT : SM_REG_B_SHIFT;
   return (uint32_t)(in->raw >> shift) & SM_RZ;
 }
@@ -421,6 +426,13 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
 /* The handle of a surface instruction that names it in the texture constant
  * buffer; false when it comes from a register. */
 bool sm_surface_bound_handle(const Sm_Env *env, const Sm_Insn *in, uint32_t *handle);
+/* A store or reduction of one 32-bit word in a 2D image whose handle is in
+ * a register: what a GPU image pass can do. op: SM_ATOM_EXCH for SUST, else
+ * SURED's; coords, data: the first registers. False: another form. */
+typedef struct Sm_Image_Store {
+  uint32_t op, coords, data;
+} Sm_Image_Store;
+bool sm_image_store(const Sm_Insn *in, Sm_Image_Store *out);
 
 /* Bytes of a program worth reading: stops after the self-branch the
  * compiler appends past the last EXIT, or at `size`. Returns SPH + code. */

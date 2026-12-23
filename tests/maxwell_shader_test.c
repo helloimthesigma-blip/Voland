@@ -1049,10 +1049,56 @@ static void test_surfaces(void) {
         "SUATOM.ADD.U64 bound");
   (void)surface_run(op_top(0xeac0) | GUARD | SURF_2D | rc(3) | rb(8) | ra(4) | rd(20));
   CHECK(g_surface.op == SM_ATOM_CAS && g_surface.compare == 0xa0u && g_surface.src == 0xa1u, "SUATOM.CAS");
+  /* SURED.MAX.U32: SUATOM without a result, the value in Rd. */
+  const uint32_t untouched = surface_run(op_top(0xeb50) | GUARD | SURF_2D | (2ull << 24) | rc(3) | ra(4) | rd(8));
+  CHECK(g_surface.handle == 0x777u && g_surface.op == SM_ATOM_MAX && g_surface.size == SM_ATOM_U32 && g_surface.target == 6u &&
+            g_surface.coords[0] == 0x40u && g_surface.coords[1] == 0x41u && g_surface.src == 0xa0u,
+        "SURED.MAX.U32");
+  CHECK(untouched == 0xeeeeeeeeu && g_thread.r[8][0] == 0xa0u && g_prog.stores_memory && g_prog.loads_surfaces,
+        "SURED writes no register");
+}
+
+/* sm_image_store: the stores a GPU image pass can make (Pokemon Scarlet's
+ * reflection passes hold the first two words), and forms it cannot. */
+static void test_image_store_forms(void) {
+  const uint64_t sured = op_top(0xeb50) | GUARD | SURF_2D | (2ull << 24) | rc(3) | ra(4) | rd(8);
+  const uint64_t sust = op_top(0xeb20) | GUARD | SURF_2D | rc(3) | ra(4) | rd(8);
+  const struct {
+    const char *name;
+    uint64_t word;
+    bool ok;
+    Sm_Image_Store want;
+  } forms[] = {
+      {"SURED.MAX of a game", 0xeb50008602070a00ull, true, {SM_ATOM_MAX, 10, 0}},
+      {"SUST.D of a game", 0xeb20010600f70004ull, true, {SM_ATOM_EXCH, 0, 4}},
+      {"SUST.D of 32 bits", sust | SURF_RAW | (4ull << 20), true, {SM_ATOM_EXCH, 4, 8}},
+      {"SUST.D of 64 bits", sust | SURF_RAW | (5ull << 20), false, {0, 0, 0}},
+      {"SUST.P without R", sust | (0xeull << 20), false, {0, 0, 0}},
+      {"a bound handle", (sust & ~(0xffull << 39)) | (1ull << 20) | SURF_BOUND(5), false, {0, 0, 0}},
+      {"a byte offset", sured | SURF_BYTE_X, false, {0, 0, 0}},
+      {"SURED.INC", (sured & ~(7ull << 24)) | (3ull << 24), false, {0, 0, 0}},
+      {"SURED.S32", sured | (1ull << 20), false, {0, 0, 0}},
+      {"a 1D image", (sured & ~(7ull << 33)), false, {0, 0, 0}},
+      {"coordinates in RZ", sured | ra(0xff), false, {0, 0, 0}},
+  };
+  for (uint32_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+    Builder b;
+    begin(&b, SM_STAGE_PIXEL);
+    emit(&b, forms[i].word);
+    emit(&b, EXIT());
+    load(&b);
+    uint32_t at = 0;
+    while (at < g_prog.word_count && !sm_is_surface_op(g_prog.insns[at].op)) at++;
+    CHECK(at < g_prog.word_count, "%s decodes", forms[i].name);
+    Sm_Image_Store got = {0, 0, 0};
+    CHECK(sm_image_store(&g_prog.insns[at], &got) == forms[i].ok, "%s: %s", forms[i].name, forms[i].ok ? "taken" : "refused");
+    CHECK(!forms[i].ok || !memcmp(&got, &forms[i].want, sizeof(got)), "%s: op %u, coordinates R%u, data R%u", forms[i].name,
+          got.op, got.coords, got.data);
+  }
 }
 
 /* Quad helper lanes (Sm_Thread.helpers) store nothing: STG, ATOM, RED,
- * ATOM.CAS, SUST and SUATOM run for the covered lanes only. A helper's
+ * ATOM.CAS, SUST, SUATOM and SURED run for the covered lanes only. A helper's
  * atomic answers 0, its compare-and-swap the compared value. Lanes 1 and 2
  * of four are covered. */
 #define HELPER_LANES 0x9u
@@ -1093,12 +1139,13 @@ static void test_helper_lanes(void) {
   CHECK(g_thread.r[10][0] == 0u && g_thread.r[10][1] == 2u * HELPER_VALUE && g_thread.r[10][2] == 3u * HELPER_VALUE &&
             g_thread.r[10][3] == 0u,
         "ATOM's old values: %u %u %u %u", g_thread.r[10][0], g_thread.r[10][1], g_thread.r[10][2], g_thread.r[10][3]);
-  const uint64_t surface[4] = {op_top(0xeb20) | GUARD | ra(4) | rd(8) | SURF_2D | (0xfull << 20) | rc(3),
+  const uint64_t surface[5] = {op_top(0xeb20) | GUARD | ra(4) | rd(8) | SURF_2D | (0xfull << 20) | rc(3),
                                op_top(0xeb00) | GUARD | ra(4) | rd(20) | SURF_2D | (1ull << 20) | rc(3),
                                op_top(0xea60) | GUARD | SURF_2D | rc(3) | rb(8) | ra(4) | rd(20),
-                               op_top(0xeac0) | GUARD | SURF_2D | rc(3) | rb(8) | ra(4) | rd(20)};
-  const uint32_t calls[4] = {2u, 4u, 2u, 2u}, answer[4] = {0u, 0x80f0f080u, 0u, HELPER_COMPARE};
-  for (uint32_t i = 0; i < 4u; i++) { /* SUST, SULD (it stores nothing: every lane), SUATOM.ADD, SUATOM.CAS */
+                               op_top(0xeac0) | GUARD | SURF_2D | rc(3) | rb(8) | ra(4) | rd(20),
+                               op_top(0xeb50) | GUARD | SURF_2D | (2ull << 24) | rc(3) | ra(4) | rd(8)};
+  const uint32_t calls[5] = {2u, 4u, 2u, 2u, 2u}, answer[5] = {0u, 0x80f0f080u, 0u, HELPER_COMPARE, 0u};
+  for (uint32_t i = 0; i < 5u; i++) { /* SUST, SULD (it stores nothing: every lane), SUATOM.ADD, SUATOM.CAS, SURED */
     begin(&b, SM_STAGE_PIXEL);
     emit(&b, MOV32I(8, HELPER_COMPARE));
     emit(&b, surface[i]);
@@ -1798,6 +1845,7 @@ int main(void) {
   test_global_cas();
   test_surfaces();
   test_helper_lanes();
+  test_image_store_forms();
   test_derivatives();
   test_conditional_exit();
   test_fset_cc_branch();

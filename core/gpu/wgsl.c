@@ -104,6 +104,7 @@ typedef struct Tr {
   Wgsl_Globals globals; /* a vertex program's storage buffers (LDG) */
   bool uses_globals;
   bool windows;       /* draws: global memory in GPU mirrors W<k> (desc->global_windows) */
+  bool uses_image;    /* an image pass stores to I0 (desc->image_store) */
   bool leader[SM_MAX_WORDS];
   bool reached[SM_MAX_WORDS];
   bool structured;    /* branches as if / loop (Sc, below), not the dispatch loop */
@@ -1737,6 +1738,26 @@ static const char *native_atomic(uint32_t op, uint32_t size) {
   }
 }
 
+/* An image pass's store or reduction: outside the image nothing happens
+ * (the unsigned compare drops negative positions too), as in the
+ * interpreter's tex_texel_address. */
+static void emit_image_store(Tr *t, const Sm_Insn *in) {
+  Sm_Image_Store f;
+  if (!sm_image_store(in, &f)) {
+    fail(t, "%s of another form", sm_op_name((Sm_Op)in->op));
+    return;
+  }
+  const char *op = f.op == SM_ATOM_EXCH ? "atomicStore" : native_atomic(f.op, SM_ATOM_U32);
+  if (!op) {
+    fail(t, "%s without a WGSL atomic", sm_op_name((Sm_Op)in->op));
+    return;
+  }
+  const uint32_t at = WGSL_DRAW_IMAGE_PARAMS(t->d->texture_count);
+  t->uses_image = true;
+  EMIT("{ let ix = %s; let iy = %s; if (ix < D[%uu] && iy < D[%uu]) { %s(&I0[iy * D[%uu] + ix], %s); } } ",
+       reg(t, f.coords).s, reg(t, f.coords + 1u).s, at, at + 1u, op, at + 2u, reg(t, f.data).s);
+}
+
 /* ATOMS / ATOMS.CAS on 32-bit words: Rd takes the old value, 0 out of
  * range (nothing is written then), as the interpreter. WGSL's own atomics
  * where it has the operation, else a compare-exchange loop (satomic). */
@@ -2558,17 +2579,21 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
     else fail(t, "AST in a pixel program");
     return;
   case SM_OP_LDG: if (t->compute) emit_gmem(t, in); else emit_ldg(t, in, pc); return;
+  case SM_OP_SURED: /* the GPU has it in image passes only; else it is dropped */
+    if (t->d->image_store) emit_image_store(t, in);
+    return;
   case SM_OP_SUST:
   case SM_OP_SULD:
   case SM_OP_SUATOM:
     /* The CPU path goes through texture headers. A pixel program still
      * draws, without its images: stores are dropped, as untraced global
-     * ones, and loads read 0. */
+     * ones, and loads read 0. An image pass's stores go to its buffer. */
     if (t->compute || t->vertex) {
       fail(t, "surface access (%s)", sm_op_name((Sm_Op)in->op));
       return;
     }
     if (in->op != SM_OP_SUST) emit_surface_zero(t, in);
+    else if (t->d->image_store) emit_image_store(t, in);
     return;
   case SM_OP_ATOMS:
   case SM_OP_ATOMS_CAS:
@@ -2798,7 +2823,12 @@ static void emit_flow_push(Tr *t, const Sm_Insn *in) {
 static bool emit_straight_end(Tr *t, const Sm_Insn *in) {
   const Ex g = control_guard(in);
   const bool always = !strcmp(g.s, "true");
-  const char *leave = in->op == SM_OP_KIL && !t->vertex ? "discard; break;" : "break;";
+  /* An image pass holds no `discard` in its loop: Apple's compiler has
+   * drawn nothing from such a loop (structured flow, below), and here an
+   * empty image would be the only sign. */
+  const bool kill = in->op == SM_OP_KIL && !t->vertex, held = kill && t->d->image_store;
+  if (held) t->kill_helpers = true;
+  const char *leave = held ? "kd = true; break;" : kill ? "discard; break;" : "break;";
   if (!always) t->uniform_flow = false;
   if (always) EMIT("%s ", leave);
   else EMIT("if (%s) { %s } ", g.s, leave);
@@ -3707,7 +3737,7 @@ static bool writes_no_register(uint16_t op) {
   return op == SM_OP_ISETP || op == SM_OP_FSETP || op == SM_OP_HSETP2 || op == SM_OP_PSETP || op == SM_OP_CSETP ||
          op == SM_OP_R2P || op == SM_OP_STG || op == SM_OP_ST || op == SM_OP_STL || op == SM_OP_AST ||
          op == SM_OP_RED || op == SM_OP_SUST || op == SM_OP_BARRIER || op == SM_OP_EXIT || op == SM_OP_KIL ||
-         op == SM_OP_KIL_HELPER;
+         op == SM_OP_KIL_HELPER || op == SM_OP_SURED;
 }
 
 /* Whether `in` writes register r: REG_WRITE_NONE, REG_WRITE_ALONE (r is
@@ -4782,6 +4812,8 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
   if (!t->vertex && !t->compute) out_add(&head, "%s", k_quad);
   if (t->uses_globals && !t->compute && !t->windows) out_add(&head, "%s", k_gword);
   if (t->uses_globals && t->windows) emit_window_head(t, &head);
+  if (t->uses_image)
+    out_add(&head, "@group(0) @binding(%u) var<storage, read_write> I0: array<atomic<u32>>;\n", WGSL_PS_IMAGE_BINDING);
   bool cubes = false;
   for (uint32_t i = 0; i < desc->texture_count && i < WGSL_MAX_TEXTURES; i++)
     cubes |= ((t->textures_used >> i) & 1u) && hw_cube(desc, i);
@@ -5176,6 +5208,7 @@ uint64_t wgsl_desc_hash(const Wgsl_Program_Desc *desc, const Sm_Program *program
     MIX(&desc->subgroups, sizeof(desc->subgroups));
   }
   if (desc->stage != SM_STAGE_COMPUTE) MIX(&desc->global_windows, sizeof(desc->global_windows));
+  if (desc->image_store) MIX(&desc->image_store, sizeof(desc->image_store));
   if (desc->brx_known) {
     MIX(&desc->brx_count, sizeof(desc->brx_count));
     MIX(desc->brx_pc, sizeof(desc->brx_pc[0]) * desc->brx_count);

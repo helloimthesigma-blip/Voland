@@ -1,4 +1,4 @@
-# GPU command stream (version 26)
+# GPU command stream (version 27)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -130,6 +130,10 @@ Bindings follow the header:
   magnification linear, 2 bits per axis u, v, w (0 repeat, 1 mirror, 2
   clamp to edge) from bit 1, bit 7 minification linear and bit 8 linear
   between mip levels.
+- **IMAGE** (kind 5, binding 49, version 27): the image an image pass's
+  pixel program stores to (below). `texture_id` is an `r32uint` render
+  texture of one layer and level; `bytes` its bytes per row in the buffer
+  the program sees, a multiple of 256.
 
 ### Mip levels (version 2)
 
@@ -539,6 +543,49 @@ At Tears of the Kingdom's Gerudo Town, 99% of the strip indices were
 Each strip index used to become about three u32 list indices in the
 stream.
 
+### Image passes (version 27)
+
+A pass without colour or depth output whose pixel program stores 32-bit
+words in one image: SUST, or SURED (a reduction without a result, such as
+the maximum). Pokemon Scarlet makes its water reflections this way: it
+clears a 480x270 image, then each pixel's program works out where that
+pixel is mirrored and reduces its own position into the texel there, and a
+later pass draws the pixel each texel names. The reduction samples depth,
+which only the GPU has, so it cannot run on the CPU.
+
+WebGPU has no atomics on storage textures. A buffer stands in for the
+image: before the draw the consumer copies the texture into it, the
+program updates it as `I0: array<atomic<u32>>` (binding 49), and after the
+draw it is copied back. The draw has a render pass of its own, its colour
+targets bound with an empty write mask, and is never skipped while its
+pipeline builds. After the texture parameters the constants hold the
+image's width, height and words per row (`WGSL_DRAW_IMAGE_PARAMS`); a store
+outside the image does nothing. A KIL in such a program marks the pixel
+and the `discard` follows its loop.
+
+The producer takes such a pass when
+- every image instruction names the same image, its handle a word of a
+  constant buffer (`wgsl_trace_handle`), and nothing else is stored or
+  read from global memory;
+- the image is 2D, 32-bit uint, of one level and layer, at most 2048 a side
+  and 960x540 texels in all, as is the area drawn;
+- the draw is one instance, and none of its colour targets is the image.
+
+A pass that only stores (SUST) goes to the GPU where a SURED pass keeps the
+image there already; else the CPU shades it, as guest memory may be what
+reads it. The CPU's stores to an image GPU passes reduce into read its
+texels back first. A pass the GPU cannot take goes one of three ways:
+- its only stores are SUREDs: skipped, since the CPU would reduce over
+  stale depth;
+- it also has SUST, SULD or SUATOM: shaded on the CPU, reductions
+  included;
+- it also stores to global memory: drawn on the GPU without the reduction,
+  or on the CPU if its buffers do not fit in mirrors.
+
+In colour draws, vertex and compute programs on the GPU, SURED does
+nothing. `VOLAND_IMAGE_PASSES=0`
+(`?env=VOLAND_IMAGE_PASSES=0`) turns image passes off.
+
 ### Recording marks (version 17)
 
 MARK is a record the consumer skips. `raster3d_gpu_record` asks for
@@ -737,7 +784,8 @@ write is read back as vertex streams (269 of 276 MB in a fight).
   Shared memory (LDS/STS) is `var<workgroup>`, of `atomic<u32>` when the
   program has shared atomics (ATOMS, ATOMS.CAS; the 64-bit ones stay on
   the CPU). Warp votes and shuffles need 32-lane subgroups, else the CPU
-  runs them. Surface instructions (SUST, SULD, SUATOM), bindless textures
+  runs them. Surface instructions (SUST, SULD, SUATOM; SURED is
+  dropped), bindless textures
   (TEX.B, ...) and TMML stay on the CPU path.
 - **Textures.** A program's texture instructions bind as a draw's do:
   their handles come from the texture constant buffer (the static probe),

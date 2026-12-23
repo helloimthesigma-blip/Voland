@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 26;
+export const GPU_STREAM_VERSION = 27;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -215,6 +215,11 @@ export const BIND_STENCIL = 2;
  * "cube-array" view of its whole cube maps. */
 export const BIND_CUBE = 4;
 export const BIND_CUBE_ARRAY = 8;
+/* An image the pixel program stores to (version 27): texture_id its
+ * r32uint texture, bytes its bytes per row. */
+export const BIND_IMAGE = 5;
+/* core/gpu/wgsl.h WGSL_PS_IMAGE_BINDING. */
+export const PS_IMAGE_BINDING = 49;
 export const CUBE_FACES = 6;
 /* A BUFFER binding's bytes word: the shader writes it (read-write storage). */
 export const BIND_WRITABLE = 1;

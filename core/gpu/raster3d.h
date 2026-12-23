@@ -194,6 +194,13 @@ typedef struct Raster3d_Program {
   uint8_t handle_slot[RASTER_PROGRAM_HANDLES];
   uint16_t handle_pc[RASTER_PROGRAM_HANDLES];
   uint32_t handle_offset[RASTER_PROGRAM_HANDLES];
+  /* Its image instructions (program_image), once per decode: RASTER_IMAGE_*
+   * state and, for ONE, the constant-buffer word of the image's handle. */
+  uint8_t image_state, image_slot;
+  uint32_t image_offset;
+  bool image_reduces;      /* it has a SURED */
+  bool image_other_access; /* ... a SUST, SULD or SUATOM */
+  bool image_other_stores; /* ... a store other than SURED: SUST, SUATOM, STG, ST, a global atomic */
   bool stores_traced; /* a pixel program's every STG address traced to a buffer (window mode can store) */
   /* Its bytes' fast content hash (program_get): a later submission
    * re-reads program.byte_size bytes once and compares this instead of
@@ -263,6 +270,7 @@ typedef struct Raster3d_Gpu_Surface {
   uint32_t guest_epoch; /* 1 + the frame (texture_epoch) whose texels guest memory was last given; 0: never */
   uint64_t guest_hash;  /* a small target's guest bytes when last bound (small_targets_send) */
   uint32_t last_frame;  /* texture_epoch when last drawn or read (budget eviction: idle frames) */
+  bool image_reduced;   /* a SURED pass reduces into it on the GPU: plain image stores to it go there too */
 } Raster3d_Gpu_Surface;
 
 /* A small colour target's texels on their way back to guest memory

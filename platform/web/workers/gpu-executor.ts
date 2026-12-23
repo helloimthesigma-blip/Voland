@@ -34,7 +34,9 @@ import {
   BIND_DATA,
   BIND_STENCIL,
   BIND_BUFFER,
+  BIND_IMAGE,
   BIND_WRITABLE,
+  PS_IMAGE_BINDING,
   PS_WINDOW_BINDING_BASE,
   VS_RESIDENT_BINDING,
   POOL_BINDING,
@@ -661,7 +663,7 @@ export class GpuExecutor {
   private readonly buffers = new Map<number, GPUBuffer>();
   private readonly touchedBuffers = new Set<GPUBuffer>();
   private pendingBufferDestroy: GPUBuffer[] = [];
-  private reinterpretBuffer: GPUBuffer | null = null; /* textureReinterpret's staging, grown as needed */
+  private reinterpretBuffer: GPUBuffer | null = null; /* copyBuffer's, grown as needed */
   /* readbackLater: copies encoded but not submitted, and free buffers. */
   private laterBatches: LaterBatch[] = [];
   private readonly laterFree: GPUBuffer[] = [];
@@ -1439,17 +1441,25 @@ export class GpuExecutor {
     this.endPass("copy");
     const bytesPerRow = Math.ceil((src.width * texelBytes(src.format)) / COPY_ROW_ALIGN) * COPY_ROW_ALIGN;
     const size = bytesPerRow * src.height;
-    if (!this.reinterpretBuffer || this.reinterpretBuffer.size < size) {
-      if (this.reinterpretBuffer) this.pendingBufferDestroy.push(this.reinterpretBuffer);
-      this.reinterpretBuffer = this.device.createBuffer({ size, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
-    }
-    const buffer = this.reinterpretBuffer;
+    const buffer = this.copyBuffer(size);
     const encoder = this.ensureEncoder();
     encoder.copyTextureToBuffer({ texture: src.texture }, { buffer, bytesPerRow }, [src.width, src.height, 1]);
     encoder.copyBufferToTexture({ buffer, bytesPerRow }, { texture: dst.texture }, [src.width, src.height, 1]);
     this.touched.add(src.texture);
     this.touched.add(dst.texture);
     this.stats.copies++;
+  }
+
+  /** The buffer texels pass through between two textures, or while a
+   * program stores to an image: at least `size` bytes. */
+  private copyBuffer(size: number): GPUBuffer {
+    if (!this.reinterpretBuffer || this.reinterpretBuffer.size < size) {
+      if (this.reinterpretBuffer) this.pendingBufferDestroy.push(this.reinterpretBuffer);
+      this.reinterpretBuffer = this.device.createBuffer({
+        size, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST | GPUBufferUsage.STORAGE,
+      });
+    }
+    return this.reinterpretBuffer;
   }
 
   private textureWrite(v: DataView, payload: Uint8Array): void {
@@ -1791,6 +1801,8 @@ export class GpuExecutor {
         filtered.push(filterOf(bytes));
       } else if (kind === BIND_BUFFER && binding !== VS_RESIDENT_BINDING) {
         windows.push({ binding, writable: (bytes & BIND_WRITABLE) !== 0 });
+      } else if (kind === BIND_IMAGE) {
+        windows.push({ binding, writable: true });
       }
     }
     const attachment = (id: number): GPUTextureFormat | null => {
@@ -2104,8 +2116,9 @@ export class GpuExecutor {
     return a;
   }
 
-  /** A pass rendering into these attachments (loading their contents). */
-  private passFor(colorIds: readonly number[], depthId: number): GPURenderPassEncoder | null {
+  /** A pass rendering into these attachments (loading their contents).
+   * `drawn` false: an image pass's, which writes none of them. */
+  private passFor(colorIds: readonly number[], depthId: number, drawn = true): GPURenderPassEncoder | null {
     if (this.pass && this.passColorIds && this.passDepthId === depthId && sameNumbers(this.passColorIds, colorIds)) return this.pass;
     const key = `${colorIds.join(",")}|${depthId}`;
     if (this.pass && this.passKey === key) return this.pass;
@@ -2162,7 +2175,7 @@ export class GpuExecutor {
     this.passColorIds = colorIds.slice();
     this.passDepthId = depthId;
     this.passProxy = proxy;
-    if (this.skipBuilding) {
+    if (this.skipBuilding && drawn) {
       for (const id of colorIds) this.noteDrawn(id);
       this.noteDrawn(depthId);
     }
@@ -2450,19 +2463,22 @@ export class GpuExecutor {
       hit.made.used = ++this.pipelineUses;
       return hit.made;
     }
+    /* An image pass is never skipped: without the clear, a reduction runs
+     * over last frame's image, and its targets' history says nothing of it. */
+    const skips = this.skipBuilding !== 0 && !windows.some((w) => w.binding === PS_IMAGE_BINDING);
     const spec = this.drawSpec(d, textures, filtered, colorFormats, depth, windows);
     const key = specKey(spec);
     if (this.refusedPipelines.has(key)) return null;
     const pending = this.aheadPending.get(key);
     if (pending) { /* being built (scanAhead): the caller waits rather than have it built twice */
-      if (this.skipBuilding && this.drawRedrawn(d, depth)) {
+      if (skips && this.drawRedrawn(d, depth)) {
         this.noteSkipped(d, depth);
         return null;
       }
       this.awaiting = pending;
       return null;
     }
-    if (this.skipBuilding && !this.pipelines.has(key) && this.drawRedrawn(d, depth)) {
+    if (skips && !this.pipelines.has(key) && this.drawRedrawn(d, depth)) {
       const wgsl = this.shaderHashes.get(d.shaderId);
       const vsWgsl = d.vsShaderId ? this.shaderHashes.get(d.vsShaderId) : "";
       if (wgsl !== undefined && vsWgsl !== undefined) {
@@ -2706,6 +2722,7 @@ export class GpuExecutor {
     samplerStates.length = 0;
     windows.length = 0;
     let resident: GPUBuffer | undefined;
+    let image: Tex | undefined, imageBuffer: GPUBuffer | undefined, imageId = 0, imageRow = 0;
     for (let i = 0; i < d.bindingCount; i++) {
       const kind = v.getUint32(at, true);
       const binding = v.getUint32(at + 4, true);
@@ -2737,6 +2754,22 @@ export class GpuExecutor {
           w.writable = (bytes & BIND_WRITABLE) !== 0;
           windows.push(w);
         }
+      } else if (kind === BIND_IMAGE) {
+        const t = this.textures.get(texture);
+        if (!t || t.fallback || t.format !== "r32uint" || bytes % COPY_ROW_ALIGN !== 0 || bytes < t.width * texelBytes(t.format)) {
+          this.warnOnce(`image ${texture}`, `draw stores to unusable image ${texture}`);
+          return;
+        }
+        image = t;
+        imageId = texture;
+        imageRow = bytes;
+        imageBuffer = this.copyBuffer(bytes * t.height);
+        const w = this.windowPool[windows.length] ?? { binding: 0, buffer: imageBuffer, writable: true };
+        this.windowPool[windows.length] = w;
+        w.binding = binding;
+        w.buffer = imageBuffer;
+        w.writable = true;
+        windows.push(w);
       }
     }
     if (this.traceFrame) {
@@ -2884,6 +2917,13 @@ export class GpuExecutor {
         return;
       }
     }
+    if (image && imageBuffer) { /* version 27: its texels into the buffer the program stores to */
+      this.materialize(imageId);
+      this.endPass("image");
+      this.ensureEncoder().copyTextureToBuffer({ texture: image.texture }, { buffer: imageBuffer, bytesPerRow: imageRow },
+        [image.width, image.height, 1]);
+      this.touched.add(image.texture);
+    }
     /* Storage this draw writes that the open pass reads, or reads that it
      * writes: a new pass. */
     if (this.pass) {
@@ -2895,7 +2935,7 @@ export class GpuExecutor {
       }
       if (conflict) this.endPass("storage");
     }
-    const pass = this.passFor(colorIds, depthId);
+    const pass = this.passFor(colorIds, depthId, !image);
     if (!pass) return;
     this.passTimer?.draw(d.shaderId);
     for (let i = 0; i < windows.length; i++) {
@@ -2903,7 +2943,10 @@ export class GpuExecutor {
       this.passBuffers.set(w.buffer, w.writable || (this.passBuffers.get(w.buffer) ?? false));
     }
     if (second) this.passBuffers.set(second, this.passBuffers.get(second) ?? false);
-    if (!this.scissor(pass, d.scissor)) return;
+    if (!this.scissor(pass, d.scissor)) {
+      if (image) this.endPass("image"); /* its targets were not noted as drawn: no other draw joins it */
+      return;
+    }
     /* The bind group, found by a signature of what it binds. */
     const sig = this.signature;
     sig.length = 0;
@@ -2985,6 +3028,14 @@ export class GpuExecutor {
       pass.draw(d.vertexCount, 1, firstVertex);
     }
     this.stats.draws++;
+    if (image && imageBuffer) { /* and back: the pass ends here, so the next draw sees the texture */
+      this.endPass("image");
+      this.ensureEncoder().copyBufferToTexture({ buffer: imageBuffer, bytesPerRow: imageRow }, { texture: image.texture },
+        [image.width, image.height, 1]);
+      this.touched.add(image.texture);
+      if (this.shadowHolds.size) this.releaseShadowHolds(imageId, "image store");
+      this.stats.copies += 2;
+    }
   }
 
   private clear(c: Clear): void {

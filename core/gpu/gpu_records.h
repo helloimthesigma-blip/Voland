@@ -340,6 +340,13 @@ _Static_assert(sizeof(Gpu_Rec_Draw) % 8u == 0u, "a draw's tail data starts align
 /* A BUFFER binding (stream version 14) the shader writes: read-write
  * storage (else read-only). */
 #define GPU_BIND_WRITABLE 1u
+/* An image the pixel program stores to (version 27): `texture_id` a 32-bit
+ * uint render texture of one layer and level, `bytes` its bytes per row in
+ * the storage buffer the program sees (a multiple of GPU_IMAGE_ROW_ALIGN).
+ * The consumer copies the texture there before the draw and back after it;
+ * the draw has a render pass of its own. */
+#define GPU_BIND_IMAGE 5u
+#define GPU_IMAGE_ROW_ALIGN 256u
 /* Sampler state: bit 0 magnification linear (else nearest), then 2 bits per
  * axis u, v, w: 0 repeat, 1 mirror-repeat, 2 clamp-to-edge; bit 7
  * minification linear, bit 8 linear between mip levels (version 2). */
@@ -351,8 +358,8 @@ _Static_assert(sizeof(Gpu_Rec_Draw) % 8u == 0u, "a draw's tail data starts align
 typedef struct Gpu_Rec_Binding {
   uint32_t kind;
   uint32_t binding;
-  uint32_t bytes;        /* DATA: data bytes that follow; TEXTURE: GPU_BIND_FILTERED, _STENCIL, _CUBE, _CUBE_ARRAY or 0 */
-  uint32_t texture_id;   /* TEXTURE: the texture; SAMPLER: its state */
+  uint32_t bytes;        /* DATA: data bytes that follow; TEXTURE: GPU_BIND_FILTERED, _STENCIL, _CUBE, _CUBE_ARRAY or 0; IMAGE: bytes per row */
+  uint32_t texture_id;   /* TEXTURE, IMAGE: the texture; SAMPLER: its state */
 } Gpu_Rec_Binding;
 
 /* Vertex: x, y (WebGPU NDC), z, 1/w (f32), then varying_count x 4 u32.

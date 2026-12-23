@@ -249,6 +249,9 @@ static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); 
 #define RASTER_HANDLES_UNKNOWN 0u /* Raster3d_Program.handles_state */
 #define RASTER_HANDLES_TRACED 1u  /* every bindless handle is a constant-buffer word */
 #define RASTER_HANDLES_REFUSED 2u /* one is not: the draw's first triangle is shaded for them */
+#define RASTER_IMAGE_UNKNOWN 0u /* Raster3d_Program.image_state */
+#define RASTER_IMAGE_NONE 1u
+#define RASTER_IMAGE_ONE 2u /* every image instruction stores a word in one image, its handle a constant-buffer word */
 #define GPU_DATA_STORAGE                                                                                           \
   (((size_t)WGSL_DRAW_CONSTANT_WORDS + (size_t)2u * SM_CBUF_SLOTS * (CBUF_SLOT_BYTES / 4u) + 2u) * 4u +            \
    GPU_GLOBAL_BYTES + 2u * 4u * WGSL_MAX_GLOBALS * 4u)
@@ -1272,6 +1275,7 @@ static const Sm_Program *program_get(Raster3d *r, uint64_t address, const Gpu_Me
   program_index_note(r, slot, false);
   slot->globals_state = RASTER_GLOBALS_UNKNOWN;
   slot->handles_state = RASTER_HANDLES_UNKNOWN;
+  slot->image_state = RASTER_IMAGE_UNKNOWN;
   slot->desc_ready = false;
   if (r->on_program_decoded) r->on_program_decoded(r->on_program_user, &slot->program);
   slot->valid = true;
@@ -1282,8 +1286,8 @@ static const Sm_Program *program_get(Raster3d *r, uint64_t address, const Gpu_Me
   if (r->gpu && slot->program.uses_surfaces && slot->program.header.stage == SM_STAGE_PIXEL) {
     static uint32_t surfaces_logged;
     if (surfaces_logged++ < SURFACE_LOG_LIMIT)
-      log_warn("[gpu] pixel program %llx uses surfaces (SUST, SULD, SUATOM): drawn on the GPU, its stores are dropped and "
-               "its loads read 0; without colour or depth output it runs on the CPU", (unsigned long long)address);
+      log_warn("[gpu] pixel program %llx uses surfaces (SUST, SULD, SUATOM, SURED): drawn on the GPU, its stores are dropped "
+               "and its loads read 0; without colour or depth output it is an image pass or runs on the CPU", (unsigned long long)address);
   }
   return &slot->program;
 }
@@ -1708,6 +1712,14 @@ static void vpool_frame(Raster3d *r) {
 
 #define RT_FORMAT_A8B8G8R8_UNORM 0xD5u
 #define TEX_FORMAT_A8B8G8R8 0x08u
+#define RT_FORMAT_R32_UINT 0xE4u
+#define TEX_FORMAT_R32 0x0Fu
+/* An image pass on the GPU: at most this many texels, in the image and in
+ * the area it draws, and this many a side. Scene-sized fragment stores
+ * faulted an M1's GPU once (GPU_COLOUR_STORES_MAX_SIDE); Pokemon Scarlet's
+ * reflections are 480x270. */
+#define GPU_IMAGE_PASS_MAX_TEXELS (960u * 540u)
+#define GPU_IMAGE_PASS_MAX_SIDE 2048u
 
 /* Render-to-texture without the round trip: a texture that is exactly a
  * render target the renderer holds (same address and size, RGBA8 unorm
@@ -2297,6 +2309,7 @@ static void surface_bands_join(uint32_t count);
 static void draw_surfaces_begin(Raster3d *r, const Gpu_Memory *mem);
 static void draw_surfaces_end(Raster3d *r, const Gpu_Memory *mem);
 static void draw_surfaces_read_back(const Draw_Context *ctx, const Sm_Program *program);
+static const Tex_Header *surface_header(const Draw_Context *ctx, uint32_t handle);
 
 /* Binds the constant buffers `program` reads from `group`. */
 /* What each stage's constant-buffer slot holds in r->cbuf_data: the bytes
@@ -2748,6 +2761,8 @@ typedef struct Raster_State {
    * shaded on the CPU in GPU mode too (setup_state). */
   bool stores_only;
   bool stores_cpu; /* GPU mode: a stores-only draw its mirrors cannot take, shaded on the CPU */
+  bool image_pass; /* GPU mode: a stores-only draw storing to `image` on the GPU */
+  Surface_Desc image;
   Raster3d_Surface *depth;
   bool depth_test, depth_write;
   uint32_t depth_func;
@@ -2969,6 +2984,13 @@ static void output_rgba8_blend(const Target *tg, const uint32_t color[4], uint8_
 
 static bool stores_only_draws(void) {
   const char *v = getenv("VOLAND_STORES_ONLY_DRAWS");
+  return !v || strcmp(v, "0") != 0;
+}
+
+/* VOLAND_IMAGE_PASSES=0: no image passes on the GPU. Read on each call, so
+ * that a loaded state sees the switch. */
+static bool image_passes(void) {
+  const char *v = getenv("VOLAND_IMAGE_PASSES");
   return !v || strcmp(v, "0") != 0;
 }
 
@@ -6085,6 +6107,24 @@ static Raster3d_Gpu_Surface *gpu_surface_at(Raster3d *r, uint64_t address, uint3
   return best ? gpu_surface_touch(r, best) : NULL;
 }
 
+/* The surface of a colour target a draw only attaches, every channel
+ * masked: one that is there, not marked as written (gpu_surface_at takes
+ * the last one written, and this target's registers may name memory used
+ * for something else since). A new one counts as never drawn into. */
+static Raster3d_Gpu_Surface *gpu_surface_attach(Raster3d *r, const Surface_Desc *d, const Gpu_Memory *mem) {
+  Raster3d_Gpu_Surface *best = NULL;
+  for (uint32_t at = r->gpu_surface_head[surface_bucket(d->address)]; at; at = r->gpu_surface_next[at - 1u]) {
+    Raster3d_Gpu_Surface *s = &r->gpu_surfaces[at - 1u];
+    if (s->in_use && !s->depth && s->address == d->address && s->width == d->width && s->height == d->height &&
+        (!best || s->written > best->written))
+      best = s;
+  }
+  if (best) return gpu_surface_touch(r, best);
+  best = gpu_surface_get(r, d, mem, true);
+  best->written = best->changed = 0;
+  return best;
+}
+
 /* Mip levels for a texture's GPU copy: the guest's count, within the
  * full chain, for float 2D (array) textures - the consumer builds them
  * from level 0 (gpu_records.h). Integer, cube and 3D textures: level 0. */
@@ -6479,6 +6519,7 @@ typedef struct Gpu_Draw {
    * or the pixel program stores (stores-only draws). window_id[stage][k]:
    * buffer k's mirror; the pixel program's STGs write its own. */
   bool vs_windows, ps_windows, ps_window_writes;
+  uint32_t image_id, image_row_bytes; /* an image pass's image (0: none) */
   uint32_t window_id[2][WGSL_MAX_GLOBALS];
   Wgsl_Program_Desc desc;
   Wgsl_Program_Desc vs_desc;
@@ -6766,6 +6807,37 @@ static const Raster3d_Program *program_globals(const Sm_Program *program) {
     }
   }
   return p->globals_state == RASTER_GLOBALS_NONE ? NULL : p;
+}
+
+/* What `program`'s image instructions are, worked out at its first
+ * stores-only draw (one thread prepares draws). */
+static Raster3d_Program *program_image(const Sm_Program *program) {
+  Raster3d_Program *p = (Raster3d_Program *)((uint8_t *)(uintptr_t)program - offsetof(Raster3d_Program, program));
+  if (p->image_state != RASTER_IMAGE_UNKNOWN) return p;
+  p->image_reduces = p->image_other_access = false;
+  p->image_other_stores = program->global_atomics;
+  bool one = !wgsl_reads_globals(program) && !program->global_atomics, found = false;
+  for (uint32_t pc = 0; pc < program->word_count; pc++) {
+    const Sm_Insn *in = &program->insns[pc];
+    if (in->op == SM_OP_STG || in->op == SM_OP_ST || in->op == SM_OP_SUST || in->op == SM_OP_SUATOM) p->image_other_stores = true;
+    if (!sm_is_surface_op(in->op)) continue;
+    if (in->op == SM_OP_SURED) p->image_reduces = true;
+    else p->image_other_access = true;
+    Sm_Image_Store store;
+    uint32_t slot = 0, offset = 0;
+    if (!sm_image_store(in, &store) || !wgsl_trace_handle(program, pc, &slot, &offset) ||
+        (found && (slot != p->image_slot || offset != p->image_offset))) {
+      one = false;
+      continue;
+    }
+    p->image_slot = (uint8_t)slot;
+    p->image_offset = offset;
+    found = true;
+  }
+  p->image_state = one && found ? RASTER_IMAGE_ONE : RASTER_IMAGE_NONE;
+  log_info("[gpu] pixel program %llx stores to an image: %s", (unsigned long long)program->address,
+           p->image_state == RASTER_IMAGE_ONE ? "can be a GPU image pass" : "not a form a GPU image pass has");
+  return p;
 }
 
 /* Each storage buffer the vertex program reads: NVN's descriptor in the
@@ -7279,6 +7351,21 @@ static void gpu_choose_vertex_stage(Draw_Context *ctx, Raster_State *rs, const R
   }
 }
 
+/* The image's bytes drawn since as a target of another format (a clear, say):
+ * its own older surface goes, and gpu_surface_get carries the newer texels over. */
+static void image_view_supersede(Raster3d *r, const Surface_Desc *d) {
+  const Raster3d_Gpu_Surface *newest = gpu_surface_at(r, d->address, 0);
+  if (!newest || newest->format == d->format || !surface_same_bytes(newest, d)) return;
+  for (uint32_t at = r->gpu_surface_head[surface_bucket(d->address)]; at; at = r->gpu_surface_next[at - 1u]) {
+    const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[at - 1u];
+    if (s->in_use && !s->depth && s->address == d->address && s->format == d->format && s->width == d->width &&
+        s->height == d->height) {
+      gpu_surface_drop(r, at - 1u);
+      return;
+    }
+  }
+}
+
 static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, const Raster3d_Draw *draw) {
   Raster3d *r = ctx->r;
   Gpu_Draw *g = &g_gpu_draw;
@@ -7291,17 +7378,24 @@ static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, const Raster3d_D
     if (!rs->targets[i].surface && !rs->stores_only && !rs->targets[i].unexported_mask) continue;
     Surface_Desc d;
     if (!color_target_desc(regs, (select >> (4u + 3u * i)) & 7u, &d)) continue;
+    if (rs->image_pass && d.address == rs->image.address) { /* one view would drop the other's texture */
+      static bool logged;
+      if (!logged) log_warn("[gpu] image pass %llx: its image at 0x%llx is also its colour target",
+                            (unsigned long long)ctx->ps->address, (unsigned long long)d.address);
+      logged = true;
+      return false;
+    }
     if (g->width && (d.width != g->width || d.height != g->height)) {
       log_debug("[gpu] draw target %u is %ux%u, not %ux%u: left out", i, d.width, d.height, g->width, g->height);
       continue;
     }
-    Raster3d_Gpu_Surface *s = gpu_surface_get(r, &d, ctx->mem, true);
+    Raster3d_Gpu_Surface *s = rs->image_pass ? gpu_surface_attach(r, &d, ctx->mem) : gpu_surface_get(r, &d, ctx->mem, true);
     g->width = d.width;
     g->height = d.height;
     g->target_id[i] = s->id;
     g->target_format[i] = s->gpu_format;
     g->target_no_alpha[i] = format_lacks_alpha(d.format);
-    g->target_unexported[i] = !rs->targets[i].surface && rs->targets[i].unexported_mask;
+    g->target_unexported[i] = !rs->image_pass && !rs->targets[i].surface && rs->targets[i].unexported_mask;
   }
   if (rs->depth) {
     Surface_Desc zd;
@@ -7324,6 +7418,14 @@ static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, const Raster3d_D
     }
   }
   if (!g->width) return false;
+  if (rs->image_pass) { /* loaded: texels the draw does not store to stay */
+    image_view_supersede(r, &rs->image);
+    Raster3d_Gpu_Surface *s = gpu_surface_get(r, &rs->image, ctx->mem, true);
+    if (program_image(ctx->ps)->image_reduces) s->image_reduced = true;
+    g->image_id = s->id;
+    g->image_row_bytes =
+        (rs->image.width * rs->image.bytes_per_pixel + GPU_IMAGE_ROW_ALIGN - 1u) & ~(GPU_IMAGE_ROW_ALIGN - 1u);
+  }
   /* Varying locations: each generic vector the pixel program reads. */
   memset(g->varying_index, 0xff, sizeof(g->varying_index));
   for (uint32_t i = 0; i < rs->varyings.count; i++) g->varying_index[rs->varyings.word[i]] = (uint8_t)i;
@@ -7515,6 +7617,43 @@ static uint32_t cbuf_word(const Sm_Env *env, uint32_t slot, uint32_t offset) {
   if (slot < SM_CBUF_SLOTS && env->cbuf[slot] && offset + sizeof(word) <= env->cbuf_size[slot])
     memcpy(&word, env->cbuf[slot] + offset, sizeof(word));
   return word;
+}
+
+/* The image of an image pass as a colour target; false: not one. */
+static bool gpu_image_desc(const Draw_Context *ctx, const Raster3d_Program *p, const Raster3d_Draw *draw, const Rect *clip,
+                           Surface_Desc *d) {
+  if (p->image_state != RASTER_IMAGE_ONE || !image_passes()) return false;
+  if (draw->instance || draw->instances > 1u) return false; /* each instance would copy the image twice */
+  const Tex_Header *h = surface_header(ctx, cbuf_word(&ctx->env[1], p->image_slot, p->image_offset));
+  if (!h || !h->address || h->format != TEX_FORMAT_R32 || h->data_type[0] != TEX_DATA_UINT || h->levels != 1u ||
+      h->depth != 1u || (h->type != TEX_TYPE_2D && h->type != TEX_TYPE_2D_NO_MIPMAP) ||
+      (h->layout != TEX_LAYOUT_BLOCK_LINEAR && h->layout != TEX_LAYOUT_PITCH))
+    return false;
+  if (h->width > GPU_IMAGE_PASS_MAX_SIDE || h->height > GPU_IMAGE_PASS_MAX_SIDE ||
+      (uint64_t)h->width * h->height > GPU_IMAGE_PASS_MAX_TEXELS ||
+      (uint64_t)(clip->x1 - clip->x0) * (uint64_t)(clip->y1 - clip->y0) > GPU_IMAGE_PASS_MAX_TEXELS)
+    return false;
+  memset(d, 0, sizeof(*d));
+  d->address = h->address;
+  d->width = h->width;
+  d->height = h->height;
+  d->format = RT_FORMAT_R32_UINT;
+  d->bytes_per_pixel = sizeof(uint32_t);
+  d->block_linear = h->layout == TEX_LAYOUT_BLOCK_LINEAR;
+  if (d->block_linear) {
+    d->block_height_log2 = h->block_height_log2;
+    d->block_depth_log2 = h->block_depth_log2;
+  } else {
+    d->pitch = h->pitch;
+    if (d->pitch < d->width * d->bytes_per_pixel) return false; /* rows would overlap when written back */
+  }
+  if (surface_guest_bytes(d) > RASTER_MAX_SURFACE_BYTES) return false;
+  if (p->image_reduces) return true;
+  /* A plain store reaches guest memory from the CPU, where the guest and
+   * views of other formats read it: on the GPU only where a SURED pass
+   * keeps the image there already. */
+  const Raster3d_Gpu_Surface *s = gpu_surface_at(ctx->r, d->address, d->width);
+  return s && s->image_reduced && s->format == d->format && s->width == d->width && s->height == d->height;
 }
 
 static void probe_add(Gpu_Probe *probe, uint32_t pc, uint32_t handle, bool vertex) {
@@ -7906,10 +8045,11 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
   /* Stores: a stores-only draw's, or a small colour draw's (GPU_COLOUR_STORES_MAX_SIDE). */
   const bool colour_stores = !rs->stores_only && ctx->ps->stores_memory && g->width <= GPU_COLOUR_STORES_MAX_SIDE &&
                              g->height <= GPU_COLOUR_STORES_MAX_SIDE && gpu_stores_fit(ctx);
-  if (!gpu_plan_pixel_globals(ctx, g, rs->stores_only || colour_stores)) return false;
+  if (!gpu_plan_pixel_globals(ctx, g, (rs->stores_only && !rs->image_pass) || colour_stores)) return false;
   if (ctx->ps->stores_memory) log_pixel_stores(ctx, g, rs->stores_only, colour_stores);
   /* The shader. */
   desc->global_windows = g->ps_windows;
+  desc->image_store = rs->image_pass;
   g->ps_window_writes = wgsl_window_writes(ctx->ps, desc);
   g->shader_id = gpu_shader_for(r, ctx->ps, desc);
   if (g->shader_id == GPU_SHADER_FAILED) return false;
@@ -7940,6 +8080,11 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
   /* Constant buffers and global memory go to the pool (stream version 9).
    * The constants end with the textures bound (WGSL_DRAW_CONSTANTS_FOR). */
   uint32_t words = WGSL_DRAW_CONSTANTS_FOR(g->texture_count);
+  if (rs->image_pass) { /* WGSL_DRAW_IMAGE_PARAMS, WGSL_IMAGE_WORDS words */
+    data[words++] = rs->image.width;
+    data[words++] = rs->image.height;
+    data[words++] = g->image_row_bytes / (uint32_t)sizeof(uint32_t);
+  }
   uint32_t *scratch = data + words;
   gpu_pool_reserve(r);
   const Sm_Env *penv = &ctx->env[1];
@@ -8078,6 +8223,7 @@ static void gpu_emit_record(Raster_State *rs) {
   const uint32_t vs_windows = g->vs_mode && g->vs_windows ? g->global_count : 0u;
   const uint32_t ps_windows = g->ps_windows ? g->ps_global_count : 0u;
   bindings += vs_windows + ps_windows;
+  if (g->image_id) bindings++;
   const uint64_t data_bytes = (uint64_t)g->data_words * 4u + pull_bytes;
   const uint64_t bytes = sizeof(Gpu_Rec_Draw) + sizeof(Gpu_Rec_Binding) * bindings + data_bytes + g->vertex_bytes +
                          (uint64_t)carried_indices * sizeof(uint32_t);
@@ -8235,6 +8381,11 @@ static void gpu_emit_record(Raster_State *rs) {
                                 ps && g->ps_window_writes ? GPU_BIND_WRITABLE : 0u, g->window_id[ps ? 1 : 0][i]};
     memcpy(p, &wb, sizeof(wb));
     p += sizeof(wb);
+  }
+  if (g->image_id) {
+    const Gpu_Rec_Binding ib = {GPU_BIND_IMAGE, WGSL_PS_IMAGE_BINDING, g->image_row_bytes, g->image_id};
+    memcpy(p, &ib, sizeof(ib));
+    p += sizeof(ib);
   }
   for (uint32_t i = 0; i < g->texture_count; i++) {
     const bool hw = (g->desc.hw_sample_mask >> i) & 1u;
@@ -9338,7 +9489,8 @@ static void stream_out_write(const Gpu_Memory *mem, const Stream_Out_Buffers *to
 static bool program_writes_memory(const Sm_Program *program) {
   for (uint32_t i = 0; i < program->word_count; i++) {
     const uint32_t op = program->insns[i].op;
-    if (op == SM_OP_ST || op == SM_OP_STG || sm_is_global_atomic((uint16_t)op) || op == SM_OP_SUST || op == SM_OP_SUATOM)
+    if (op == SM_OP_ST || op == SM_OP_STG || sm_is_global_atomic((uint16_t)op) || op == SM_OP_SUST || op == SM_OP_SUATOM ||
+        op == SM_OP_SURED)
       return true;
   }
   return false;
@@ -9749,17 +9901,29 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
   /* GPU mode: a stores-only draw stores into its buffers' mirrors on the
    * GPU (what it samples was drawn there); one they cannot take is shaded
    * on the CPU, its texture reads perhaps stale. */
-  /* Image stores go through guest memory: shaded on the CPU too. */
-  rs.stores_cpu = r->gpu && rs.stores_only && (ctx->ps->uses_surfaces || !gpu_stores_fit(ctx));
+  /* Image stores go through guest memory, shaded on the CPU too, but for
+   * those an image pass can take (gpu_image_desc). SURED alone does not
+   * send a pass to the CPU: what it samples was drawn on the GPU, so its
+   * other stores go to their mirrors without it. */
+  Raster3d_Program *image = r->gpu && rs.stores_only && ctx->ps->uses_surfaces ? program_image(ctx->ps) : NULL;
+  const bool only_reduces = image && image->image_reduces && !image->image_other_stores;
+  rs.image_pass = image && gpu_image_desc(ctx, image, draw, &rs.clip, &rs.image);
+  rs.stores_cpu = r->gpu && rs.stores_only && !rs.image_pass &&
+                  (only_reduces || (image && image->image_other_access) || !gpu_stores_fit(ctx));
   if (r->gpu && !rs.stores_cpu && !gpu_draw_begin(ctx, &rs, draw)) {
     if (!rs.stores_only) {
       r->stats.skipped_draws++;
       return 1;
     }
     rs.stores_cpu = true;
+    rs.image_pass = false;
+  }
+  if (rs.stores_cpu && only_reduces) { /* on the CPU it would reduce over stale depth */
+    r->stats.skipped_draws++;
+    return 1;
   }
   if (rs.stores_cpu) r->gpu_stats.cpu_store_draws++;
-  if (rs.stores_cpu && ctx->ps->loads_surfaces) draw_surfaces_read_back(ctx, ctx->ps);
+  if (rs.stores_cpu && ctx->ps->uses_surfaces) draw_surfaces_read_back(ctx, ctx->ps);
   rs.span_ok = span_state_ok(&rs);
   rs.row_begin = INT64_MIN;
   rs.row_end = INT64_MAX;
@@ -9863,6 +10027,9 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
   assemble_end(&rs, &cache, &as);
   flush_triangles(&rs);
   if (r->gpu) made = gpu_draw_end(&rs, wanted);
+  /* It did not translate or bind: the CPU (or the skip) from the next draw
+   * on. `prepared`: not merely culled whole. */
+  if (rs.image_pass && g_gpu_draw.dead && g_gpu_draw.prepared) image->image_state = RASTER_IMAGE_NONE;
   if (surfaces) draw_surfaces_end(r, mem);
   r->stats.draws += made - 1u;
   if (r->trace_draws) {
@@ -10035,6 +10202,17 @@ static _Thread_local Surface_Header t_surface_headers[SURFACE_HEADERS]; /* read 
 static _Thread_local bool t_stores_alone; /* a band of a program that stores to surfaces and does not read them */
 static Compute_Writes g_band_writes[WORKERS_MAX]; /* each band thread's stores (surface_bands_join) */
 static bool g_cpu_compute_loads; /* the dispatch running here loads from surfaces, in GPU mode */
+static bool g_cpu_compute_stores; /* ... or only stores to them */
+
+/* An image that GPU image passes reduce into is newer there than in guest
+ * memory, and what the CPU stores to it sends whole rows of guest memory
+ * up: those texels come back first. Any other image, guest memory has. */
+static void reduced_image_read_back(const Draw_Context *ctx, const Tex_Header *h) {
+  Raster3d_Gpu_Surface *s = gpu_surface_at(ctx->r, h->address, h->width);
+  if (!s || !s->image_reduced || s->read_back == s->written) return; /* (read back since it was last drawn into) */
+  gpu_surface_refresh(ctx->r, s, ctx->mem); /* what the CPU wrote since; a stale target is not read back */
+  read_back_now(ctx->r, ctx->mem, h->address, tex_read_bytes(h));
+}
 static uint32_t g_surface_epoch = 1; /* counts draws and dispatches: headers are read again in each */
 
 /* A draw or dispatch starts: none of its writes noted yet. */
@@ -10076,6 +10254,7 @@ static const Tex_Header *surface_header(const Draw_Context *ctx, uint32_t handle
    * now, before the dispatch's own stores, as the textures it samples. */
   const uint64_t image_bytes = tex_read_bytes(&s->header);
   if (g_cpu_compute_loads && image_bytes) compute_read_back(ctx->r, ctx->mem, s->header.address, image_bytes);
+  else if (g_cpu_compute_stores && image_bytes) reduced_image_read_back(ctx, &s->header);
   s->pool = pool;
   s->handle = handle;
   s->epoch = g_surface_epoch;
@@ -10185,11 +10364,17 @@ static void draw_surfaces_begin(Raster3d *r, const Gpu_Memory *mem) {
 static void draw_surfaces_read_back(const Draw_Context *ctx, const Sm_Program *program) {
   for (uint32_t pc = 0; pc < program->word_count; pc++) {
     const Sm_Insn *in = &program->insns[pc];
-    uint32_t handle;
-    if ((in->op != SM_OP_SULD && in->op != SM_OP_SUATOM) || !sm_surface_bound_handle(&ctx->env[1], in, &handle)) continue;
+    if (!sm_is_surface_op(in->op)) continue;
+    uint32_t handle, slot, offset;
+    if (!sm_surface_bound_handle(&ctx->env[1], in, &handle)) {
+      if (!wgsl_trace_handle(program, pc, &slot, &offset)) continue;
+      handle = cbuf_word(&ctx->env[1], slot, offset);
+    }
     const Tex_Header *h = surface_header(ctx, handle);
     const uint64_t bytes = h ? tex_read_bytes(h) : 0u;
-    if (bytes) read_back_now(ctx->r, ctx->mem, h->address, bytes);
+    if (!bytes) continue;
+    if (in->op == SM_OP_SUST) reduced_image_read_back(ctx, h);
+    else read_back_now(ctx->r, ctx->mem, h->address, bytes);
   }
 }
 
@@ -10243,13 +10428,21 @@ static bool compute_write_unlocked(void *user, uint64_t va, const void *src, uin
 
 /* What keeps a compute program off the GPU among its instructions, or NULL. */
 static const char *program_cpu_only_reason(const Sm_Program *program) {
-  bool tex = false, bindless = false;
+  bool tex = false, bindless = false, surfaces = false, reduces = false;
   for (uint32_t i = 0; i < program->word_count; i++) {
     const uint32_t op = program->insns[i].op;
     if (op >= SM_OP_TEX && op <= SM_OP_TXD) tex = true;
     if (sm_is_bindless_texture_op((uint16_t)op)) bindless = true;
+    if (op == SM_OP_SURED) reduces = true;
+    else if (sm_is_surface_op((uint16_t)op)) surfaces = true;
   }
-  if (program->uses_surfaces) return "it uses surfaces (SUST, SULD, SUATOM)";
+  if (surfaces) return "it uses surfaces (SUST, SULD, SUATOM)";
+  static bool logged;
+  if (reduces && !logged) {
+    logged = true;
+    log_warn("[gpu] compute program %llx reduces into an image (SURED): on the GPU that does nothing",
+             (unsigned long long)program->address);
+  }
   if (bindless) return "it samples bindless textures (TEX.B, ...)";
   (void)tex; /* plain sampling binds the textures (compute_on_gpu) */
   return NULL;
@@ -10818,7 +11011,7 @@ static bool compute_memoizable(const Sm_Program *p) {
   for (uint32_t pc = 0; pc < p->word_count; pc++) {
     const Sm_Insn *in = &p->insns[pc];
     if (in->op == SM_OP_LDG || in->op == SM_OP_LD || sm_is_global_atomic(in->op)) return false;
-    if (in->op == SM_OP_SULD || in->op == SM_OP_SUATOM) return false; /* the key does not hash the images it reads */
+    if (in->op == SM_OP_SULD || in->op == SM_OP_SUATOM || in->op == SM_OP_SURED) return false; /* the key does not hash the images it reads */
     if (in->op == SM_OP_S2R || in->op == SM_OP_CS2R) {
       const uint32_t id = (uint32_t)(in->raw >> 20) & 0xffu;
       if (id >= SR_CLOCK_FIRST && id <= SR_CLOCK_LAST) return false;
@@ -11033,6 +11226,7 @@ void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t 
   bool faulted = false;
   g_cpu_compute_hash = program->hash;
   g_cpu_compute_loads = r->gpu && program->loads_surfaces;
+  g_cpu_compute_stores = r->gpu && program->uses_surfaces;
   if (r->workers.count > 1u && blocks > 1u && group_count <= COMPUTE_WORKER_GROUPS && compute_blocks_shared(r, program)) {
     for (uint32_t i = 0; i < WORKERS_MAX; i++) g_compute_workers[i].used = false;
     workers_run(&r->workers, blocks < r->workers.count ? blocks : r->workers.count, compute_task, &job);
@@ -11048,7 +11242,7 @@ void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t 
     for (uint32_t b = 0; b < blocks && !faulted; b++) faulted = !compute_block(&job, env, b, groups, states);
   }
   g_cpu_compute_hash = 0;
-  g_cpu_compute_loads = false;
+  g_cpu_compute_loads = g_cpu_compute_stores = false;
   if (r->gpu) compute_note_targets(r, &ctx.resolver, prof);
   if (profiling) {
     g_read_windows = NULL;

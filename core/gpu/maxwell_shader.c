@@ -122,6 +122,7 @@ static const Op_Pattern k_patterns[] = {
     {0xffe0, 0xeb20, SM_OP_SUST, R, 0}, {0xffe0, 0xeb00, SM_OP_SULD, R, 0}, /* bit 52: .P or .D */
     {0xffe0, 0xea60, SM_OP_SUATOM, R, 0}, {0xffe0, 0xeac0, SM_OP_SUATOM, R, 0}, /* and .CAS, handle in a register */
     {0xffc0, 0xea00, SM_OP_SUATOM, R, 0}, {0xffc0, 0xea80, SM_OP_SUATOM, R, 0}, /* and .CAS, bound handle */
+    {0xfff8, 0xeb50, SM_OP_SURED, R, 0}, /* .D, handle in a register: the only form met in a game */
     {0xfff8, 0xebf8, SM_OP_RED, R, 0}, {0xff00, 0xed00, SM_OP_ATOM, R, 0}, {0xfff0, 0xeef0, SM_OP_ATOM_CAS, R, 0},
     {0xff00, 0xec00, SM_OP_ATOMS, R, 0}, {0xffe0, 0xee40, SM_OP_ATOMS_CAS, R, 0},
     {0xfe00, 0x3a00, SM_OP_VMNMX, R, 0}, /* B is Rb with bit 50, else imm16 */
@@ -174,6 +175,7 @@ static const char *const k_names[SM_OP_COUNT] = {
     [SM_OP_TXQ] = "TXQ", [SM_OP_TMML] = "TMML", [SM_OP_TXD] = "TXD", [SM_OP_BRA] = "BRA", [SM_OP_ATOM] = "ATOM", [SM_OP_RED] = "RED", [SM_OP_LEA] = "LEA", [SM_OP_SUST] = "SUST", [SM_OP_SHF] = "SHF", [SM_OP_BRX] = "BRX", [SM_OP_VMNMX] = "VMNMX", [SM_OP_ATOM_CAS] = "ATOM.CAS",
     [SM_OP_TLD_B] = "TLD.B", [SM_OP_TLD4_B] = "TLD4.B", [SM_OP_TXQ_B] = "TXQ.B", [SM_OP_TMML_B] = "TMML.B", [SM_OP_TXD_B] = "TXD.B",
     [SM_OP_ATOMS] = "ATOMS", [SM_OP_ATOMS_CAS] = "ATOMS.CAS", [SM_OP_SULD] = "SULD", [SM_OP_SUATOM] = "SUATOM",
+    [SM_OP_SURED] = "SURED",
     [SM_OP_CSET] = "CSET", [SM_OP_LEA_HI] = "LEA.HI", [SM_OP_AL2P] = "AL2P", [SM_OP_VMAD] = "VMAD", [SM_OP_SSY] = "SSY",
     [SM_OP_SYNC] = "SYNC", [SM_OP_PBK] = "PBK", [SM_OP_BRK] = "BRK", [SM_OP_PCNT] = "PCNT", [SM_OP_CONT] = "CONT",
     [SM_OP_CAL] = "CAL", [SM_OP_RET] = "RET", [SM_OP_EXIT] = "EXIT", [SM_OP_KIL] = "KIL", [SM_OP_KIL_HELPER] = "KIL",
@@ -623,11 +625,11 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
     if (in->op == SM_OP_FSWZADD || in->op == SM_OP_SHFL) out->uses_quads = true;
     if (sm_is_bindless_texture_op(in->op)) out->uses_bindless_textures = true;
     if (in->op == SM_OP_STG || in->op == SM_OP_ST || sm_is_global_atomic(in->op) || in->op == SM_OP_SUST ||
-        in->op == SM_OP_SUATOM)
+        in->op == SM_OP_SUATOM || in->op == SM_OP_SURED)
       out->stores_memory = true;
     if (sm_is_global_atomic(in->op)) out->global_atomics = true;
     if (sm_is_surface_op(in->op)) out->uses_surfaces = true;
-    if (in->op == SM_OP_SULD || in->op == SM_OP_SUATOM) out->loads_surfaces = true;
+    if (in->op == SM_OP_SULD || in->op == SM_OP_SUATOM || in->op == SM_OP_SURED) out->loads_surfaces = true;
     if (in->op == SM_OP_AST) {
       const uint32_t base = BITS(w, 20, 10), end = base + 4u * (BITS(w, 47, 2) + 1u);
       if (base <= SM_ATTR_LAYER && SM_ATTR_LAYER < end) out->writes_layer = true;
@@ -1261,6 +1263,10 @@ static uint32_t texture_handle(const Sm_Env *env, uint32_t index) {
 #define SUATOM_CAS_BIT 55u
 #define SURFACE_TARGET(w) (BITS(w, 33, 3) * 2u)
 #define SURFACE_TARGET_1D_ARRAY 4u
+#define SURFACE_TARGET_2D 6u
+/* SURED: SUST's fields, the value in Rd.., and RED's size and operation. */
+#define SURED_SIZE_BIT 20u
+#define SURED_OP_BIT 24u
 
 /* The fields SUST and SULD share: RGBA mask, or raw size (u8, s8, u16,
  * s16, b32, b64, b128), at 20. */
@@ -1300,6 +1306,26 @@ static bool surface_bound(const Sm_Insn *in) {
 bool sm_surface_bound_handle(const Sm_Env *env, const Sm_Insn *in, uint32_t *handle) {
   if (!surface_bound(in)) return false;
   *handle = texture_handle(env, BITS(in->raw, 36, 13));
+  return true;
+}
+
+bool sm_image_store(const Sm_Insn *in, Sm_Image_Store *out) {
+  const uint64_t w = in->raw;
+  if ((in->op != SM_OP_SUST && in->op != SM_OP_SURED) || surface_bound(in) || SURFACE_TARGET(w) != SURFACE_TARGET_2D ||
+      REG_A(w) == SM_RZ)
+    return false;
+  if (in->op == SM_OP_SUST) {
+    const Surface_Fields f = surface_fields(w);
+    if ((f.target & SM_SURFACE_BYTE_X) || (f.raw ? f.raw_bytes != sizeof(uint32_t) : !(f.mask & 1u))) return false;
+    out->op = SM_ATOM_EXCH;
+  } else {
+    out->op = BITS(w, SURED_OP_BIT, 3);
+    if (BIT(w, SURFACE_BYTE_X_BIT) || BITS(w, SURED_SIZE_BIT, 3) != SM_ATOM_U32 || out->op == SM_ATOM_INC ||
+        out->op == SM_ATOM_DEC) /* WGSL has no such atomic */
+      return false;
+  }
+  out->coords = REG_A(w);
+  out->data = REG_D(w);
   return true;
 }
 
@@ -2965,6 +2991,21 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
       const uint64_t old = env->surface_atomic(env->user, surface_handle(env, t, w, bound, l), target, xyz, op, size,
                                                cas ? atomic_operand(t, rb, 1, wide, l) : first, first);
       atomic_result(t, REG_D(w), wide, old, l);
+    }
+    return;
+  }
+  case SM_OP_SURED: { /* SUATOM without a result; the value is in Rd.. */
+    if (!env->surface_atomic) return;
+    const bool bound = surface_bound(in);
+    const uint32_t op = BITS(w, SURED_OP_BIT, 3), size = BITS(w, SURED_SIZE_BIT, 3), rv = REG_D(w);
+    const bool wide = size == SM_ATOM_U64 || size == SM_ATOM_S64 || size == SM_ATOM_SD64;
+    const uint32_t target = SURFACE_TARGET(w) | (BIT(w, SURFACE_BYTE_X_BIT) ? SM_SURFACE_BYTE_X : 0u);
+    m = atomic_lanes(t, m, SM_RZ, rv, false, wide);
+    FOR_LANES(m) {
+      uint32_t xyz[3];
+      surface_coords(t, w, l, xyz);
+      const uint64_t v = atomic_operand(t, rv, 0, wide, l);
+      (void)env->surface_atomic(env->user, surface_handle(env, t, w, bound, l), target, xyz, op, size, v, v);
     }
     return;
   }

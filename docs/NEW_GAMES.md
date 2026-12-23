@@ -36,7 +36,7 @@ speed, CPU backend, GPU and browser. Usually it says what is missing:
 | `svcBreak reason=0x80000007`, then `reason=0x0` | the game's own code threw an exception and aborted |
 | `untranslatedGpuDraws` > 0 | shaders the WGSL translator could not handle (draws skipped) |
 | `textureMisses` > 0 | texture formats or sizes the decoder does not support |
-| Pokemon Scarlet | 2026-12-22: new game through the opening, the first battle and catch, menus, boxes and the Pokedex, to the Inlet Grotto; 17-19 fps outdoors on a quiet M1 at full game speed (measured while it drew at 832x467; at 1280x720, its own size since, it ran as fast in a comparison). Images its shaders write for screen-space reflections are not drawn (SURED). Untested past the grotto |
+| Pokemon Scarlet | 2026-12-22: new game through the opening, the first battle and catch, menus, boxes and the Pokedex, to the beach below the lighthouse and the Inlet Grotto; 17-19 fps outdoors on a quiet M1 at full game speed (measured while it drew at 832x467; at 1280x720, its own size since, it ran as fast in a comparison). Its screen-space reflections are gathered on the GPU since stream version 27. At the beach they mirror about a height of 49.23, the number the game sends from its title screen on, while the ground there is at about 27, so few of them land on the water; whether a console gets the same number is not known. Untested past the grotto |
 
 Natively, `voland-cli run GAME.nca` prints the same lines. Two
 environment variables help: `VOLAND_BACKTRACE=1` adds per-thread
@@ -68,9 +68,11 @@ titles).
   headers are rebuilt from the picture setup and NVDEC's probability
   tables). The native CLI has no VP9 decoder: VOLAND_VIDEO_PATTERN=1
   stands in a test picture there.
-- **Shader instructions not decoded:** SURED; the warning lists
-  every distinct opcode a program lacks.
-- **Images in shaders** (SUST, SULD, SUATOM) run on the CPU. A pixel
+- **Shader instructions not decoded:** the warning lists every distinct
+  opcode a program lacks. SURED is known with its handle in a register.
+- **Images in shaders** (SUST, SULD, SUATOM) run on the CPU, but for
+  passes that reduce into one small image (SURED,
+  docs/GPU_COMMAND_STREAM.md "Image passes"). A pixel
   program that also draws keeps drawing on the GPU without them: its
   stores are dropped and its loads read 0 (a warning names it). One
   without colour or depth output runs on the CPU; images it loads from by

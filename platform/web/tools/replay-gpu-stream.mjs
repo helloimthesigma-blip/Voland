@@ -237,7 +237,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
     return (1 + m / (1 << mbits)) * 2 ** (e - 15);
   };
   const byte = (v) => (Number.isFinite(v) ? Math.max(0, Math.min(255, Math.round(v * 255))) : v > 0 ? 255 : 0);
-  const TEXEL_BYTES = { "rgba8unorm": 4, "rgba8unorm-srgb": 4, "bgra8unorm": 4, "rgb10a2unorm": 4, "rgba16float": 8, "rgba16unorm": 8, "r16unorm": 2, "rg11b10ufloat": 4, "r16float": 2, "rgba32float": 16, "r32float": 4, "r8unorm": 1, "rg8unorm": 2 };
+  const TEXEL_BYTES = { "rgba8unorm": 4, "rgba8unorm-srgb": 4, "bgra8unorm": 4, "rgb10a2unorm": 4, "rgba16float": 8, "rgba16unorm": 8, "r16unorm": 2, "rg11b10ufloat": 4, "r16float": 2, "rgba32float": 16, "r32float": 4, "r32uint": 4, "r8unorm": 1, "rg8unorm": 2 };
   /* Every RGBA8 and float render target, as it is now. */
   const dumpAll = (index) => {
     for (const [id, t] of ex.textures) {
@@ -273,6 +273,8 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
               else if (t.format === "r16float") { const v = half(dv.getUint16(at, true)); c = [v, v, v, 1]; }
               else if (t.format === "r16unorm") { const v = dv.getUint16(at, true) / 65535; c = [v, v, v, 1]; }
               else if (t.format === "rgba32float") c = [0, 4, 8, 12].map((k) => dv.getFloat32(at + k, true));
+              else if (t.format === "r8unorm") { const v = dv.getUint8(at) / 255; c = [v, v, v, 1]; }
+              else if (t.format === "rg8unorm") c = [dv.getUint8(at) / 255, dv.getUint8(at + 1) / 255, 0, 1];
               else if (t.format === "r32float") { const v = dv.getFloat32(at, true); c = [v, v, v, 1]; }
               else { const w = dv.getUint32(at, true); c = [small(w & 2047, 6), small((w >> 11) & 2047, 6), small(w >>> 22, 5), 1]; }
               for (let k = 0; k < 4; k++) out[o + k] = byte(c[k]);
@@ -515,7 +517,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
           const kind = dv.getUint32(at, true), binding = dv.getUint32(at + 4, true), bytes = dv.getUint32(at + 8, true), id = dv.getUint32(at + 12, true);
           at += 16;
           if (kind === 1) { at += bytes; continue; }
-          bound.push(`${["", "data", "tex", "smp", "buf"][kind] ?? kind}${id}@${binding}${kind === 4 && bytes & 1 ? "w" : ""}`);
+          bound.push(`${["", "data", "tex", "smp", "buf", "img"][kind] ?? kind}${id}@${binding}${kind === 4 && bytes & 1 ? "w" : ""}`);
         }
         console.log(`dispatch record ${records} shader ${dv.getUint32(0, true)} grid ${[4, 8, 12].map((o) => dv.getUint32(o, true)).join("x")} ${bound.join(" ")}`);
       }

@@ -1253,6 +1253,8 @@ typedef struct Seen_Draw {
   Gpu_Rec_Texture_Write last_write;
   uint32_t write_layers;         /* bit per TEXTURE_WRITE destination layer */
   uint8_t first_write_bytes[16]; /* the first TEXTURE_WRITE's first texels */
+  uint32_t image_id, image_slot, image_row_bytes; /* the last draw's IMAGE binding (stream version 27), 0: none */
+  uint32_t sampled_id; /* ... its last TEXTURE binding's texture */
   uint32_t samplers; /* the last draw's hardware samplers (GPU_BIND_SAMPLER) */
   uint32_t compute_samplers, compute_texture_flags; /* the dispatches', the last one's */
   uint32_t sampler_state, texture_flags; /* ... the last one's state, its last texture binding's GPU_BIND_* flags */
@@ -1369,6 +1371,7 @@ static void stream_drain(Seen_Draw *seen) {
       memcpy(g_seen_data, rec.payload + sizeof(Gpu_Rec_Draw) + sizeof(data), seen->data_bytes);
       seen->resident_binding = 0;
       seen->samplers = seen->sampler_state = seen->texture_flags = 0;
+      seen->image_id = seen->image_slot = seen->image_row_bytes = seen->sampled_id = 0;
       const uint8_t *b = rec.payload + sizeof(Gpu_Rec_Draw) + sizeof(data) + data.bytes;
       for (uint32_t i = 1; i < seen->last.binding_count; i++, b += sizeof(Gpu_Rec_Binding)) {
         Gpu_Rec_Binding other;
@@ -1378,7 +1381,15 @@ static void stream_drain(Seen_Draw *seen) {
           seen->buffer_slot = other.binding;
           seen->buffer_flags = other.bytes;
         }
-        if (other.kind == GPU_BIND_TEXTURE) seen->texture_flags = other.bytes;
+        if (other.kind == GPU_BIND_TEXTURE) {
+          seen->texture_flags = other.bytes;
+          seen->sampled_id = other.texture_id;
+        }
+        if (other.kind == GPU_BIND_IMAGE) {
+          seen->image_id = other.texture_id;
+          seen->image_slot = other.binding;
+          seen->image_row_bytes = other.bytes;
+        }
         if (other.kind == GPU_BIND_SAMPLER) {
           seen->samplers++;
           seen->sampler_state = other.texture_id;
@@ -3983,6 +3994,237 @@ static void test_pixel_surface_reads_back(Raster3d *r) {
   raster3d_set_gpu(r, NULL);
 }
 
+/* Image passes (stream version 27): a pass without output that stores to an
+ * image through a handle in the constant buffer. Pokemon Scarlet clears its
+ * reflections with SUST and gathers them with SURED.MAX; the GPU makes the
+ * reductions, and the plain stores to an image that has them. */
+#define PS_IMAGE_SUST_OFFSET 0x266a00u  /* SUST.D IMAGE_CLEARED to texel (3, 2) of the image the handle c[0][4] names */
+#define PS_IMAGE_LARGE_OFFSET 0x266c00u /* SURED.MAX IMAGE_LARGE there */
+#define PS_IMAGE_SMALL_OFFSET 0x266e00u /* SURED.MAX IMAGE_SMALL there */
+#define PS_IMAGE_STG_OFFSET 0x267000u   /* SURED.MAX, and STORED_WORD to the storage buffer */
+#define SURED_TOP 0xeb50ull
+#define SURED_MAX_U32 (2u << 4)
+#define IMAGE_CLEARED 0x11u
+#define IMAGE_LARGE 0x30005u
+#define IMAGE_SMALL 0x20007u
+#define IMAGE_X 3u
+#define IMAGE_Y 2u
+#define IMAGE_FULL_MASK 0x1111u
+static uint32_t g_image_tic[8];     /* image_pass_draw: header 1, once image_header has made it */
+static bool g_image_tic_set;
+static uint64_t g_image_rt;         /* ... RT0 (0: RT) */
+static uint32_t g_image_instances;  /* ... this many instances in one record (0: one) */
+static uint32_t g_image_ct_write;   /* ... CT_WRITE(0) */
+static Seen_Draw g_image_seen;
+static Gpu_Stream g_image_stream;
+
+/* One draw of `ps` with image 1 at IMAGE_A; r keeps its GPU state between them. */
+static const Seen_Draw *image_pass_draw(Raster3d *r, uint32_t ps) {
+  memset(&g_image_seen, 0, sizeof(g_image_seen));
+  base_state(g_image_rt ? g_image_rt : RT, false, ps);
+  texture_state();
+  image_header(1, IMAGE_A);
+  if (g_image_tic_set) memcpy(g_gpu + (TIC_POOL - GPU_BASE) + sizeof(g_image_tic), g_image_tic, sizeof(g_image_tic));
+  put32(CBUF + 4u, 1u);
+  g_regs[0x680] = g_image_ct_write;
+  vertex(0, -1.0f, -1.0f, 1, 0, 0, 1);
+  vertex(1, 1.0f, -1.0f, 1, 0, 0, 1);
+  vertex(2, -1.0f, 1.0f, 1, 0, 0, 1);
+  raster3d_begin_submission(r);
+  Raster3d_Draw d;
+  memset(&d, 0, sizeof(d));
+  d.kind = RASTER_DRAW_ARRAYS;
+  d.topology = 4u;
+  d.count = 3u;
+  d.instances = g_image_instances;
+  raster3d_draw(r, g_regs, &g_bindings, &k_mem, &d);
+  raster3d_flush(r, &k_mem);
+  if (r->gpu) {
+    gpu_stream_publish(&g_image_stream);
+    stream_drain(&g_image_seen);
+  }
+  return &g_image_seen;
+}
+
+static const Raster3d_Gpu_Surface *gpu_surface_of(const Raster3d *r, uint64_t address) {
+  const Raster3d_Gpu_Surface *best = NULL;
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) {
+    const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
+    if (s->in_use && s->address == address && (!best || s->written > best->written)) best = s;
+  }
+  return best;
+}
+
+static void test_image_passes(Raster3d *r) {
+  uint8_t sph[SM_SPH_BYTES];
+  memcpy(sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + PS_TEX_OFFSET, sizeof(sph));
+  const uint64_t sured = SURFACE(SURED_TOP, 0, 4, 6, SURED_MAX_U32);
+  const struct {
+    uint32_t at, value;
+    uint64_t store;
+  } programs[] = {{PS_IMAGE_SUST_OFFSET, IMAGE_CLEARED, SURFACE(SUST_TOP | SURFACE_RAW, 0, 4, 6, SURFACE_B32)},
+                  {PS_IMAGE_LARGE_OFFSET, IMAGE_LARGE, sured},
+                  {PS_IMAGE_SMALL_OFFSET, IMAGE_SMALL, sured}};
+  for (uint32_t i = 0; i < 3u; i++) {
+    const uint64_t code[] = {MOV32I(4, IMAGE_X), MOV32I(5, IMAGE_Y), MOV_C0(6, 4), MOV32I(0, programs[i].value), programs[i].store, EXIT()};
+    write_program(programs[i].at, sph, code, sizeof(code) / sizeof(code[0]));
+  }
+  const uint64_t stg_e32 = (0xeed8ull << 48) | (4ull << 48) | (1ull << 45) | GUARD | (8ull << 8) | 0u; /* STG.E [R8] = R0 */
+  const uint64_t both[] = {MOV32I(4, IMAGE_X), MOV32I(5, IMAGE_Y), MOV_C0(6, 4), MOV32I(12, 0), IADD_C_CC(8, 12, SSBO_DESC),
+                           IADD_C_X(9, SSBO_DESC + 4u), MOV32I(0, STORED_WORD), sured, stg_e32, EXIT()};
+  write_program(PS_IMAGE_STG_OFFSET, sph, both, sizeof(both) / sizeof(both[0]));
+  put32(CBUF + SSBO_DESC, (uint32_t)SSBO);
+  put32(CBUF + SSBO_DESC + 4u, (uint32_t)(SSBO >> 32));
+  put32(CBUF + SSBO_DESC + 8u, 16u);
+  memset(g_gpu + (IMAGE_A - GPU_BASE), 0, IMAGE_ROW_BYTES * IMAGE_HEIGHT);
+
+  /* The software renderer: the larger value stays. */
+  image_pass_draw(r, PS_IMAGE_SUST_OFFSET);
+  CHECK(image_word(IMAGE_A, IMAGE_X, IMAGE_Y) == IMAGE_CLEARED, "software: SUST.D (%x)", image_word(IMAGE_A, IMAGE_X, IMAGE_Y));
+  image_pass_draw(r, PS_IMAGE_LARGE_OFFSET);
+  image_pass_draw(r, PS_IMAGE_SMALL_OFFSET);
+  CHECK(image_word(IMAGE_A, IMAGE_X, IMAGE_Y) == IMAGE_LARGE, "software: SURED.MAX (%x)", image_word(IMAGE_A, IMAGE_X, IMAGE_Y));
+
+  gpu_stream_init(&g_image_stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &g_image_seen);
+  raster3d_set_gpu(r, &g_image_stream);
+  uint64_t cpu = r->gpu_stats.cpu_store_draws;
+  const Seen_Draw *seen = image_pass_draw(r, PS_IMAGE_SUST_OFFSET);
+  CHECK(seen->count == 0 && r->gpu_stats.cpu_store_draws == cpu + 1u && image_word(IMAGE_A, IMAGE_X, IMAGE_Y) == IMAGE_CLEARED,
+        "a SUST pass no reduction shares an image with: on the CPU (%u draws, %x)", seen->count,
+        image_word(IMAGE_A, IMAGE_X, IMAGE_Y));
+  /* RT0 as a colour draw leaves it. */
+  g_image_ct_write = IMAGE_FULL_MASK;
+  seen = image_pass_draw(r, PS_OFFSET);
+  g_image_ct_write = 0;
+  const Raster3d_Gpu_Surface *rt = gpu_surface_of(r, RT);
+  CHECK(seen->count == 1u && rt, "a colour draw into RT");
+  const uint32_t rt_id = rt->id, rt_written = rt->written, rt_changed = rt->changed;
+  cpu = r->gpu_stats.cpu_store_draws;
+  seen = image_pass_draw(r, PS_IMAGE_LARGE_OFFSET);
+  const uint32_t image_id = seen->image_id;
+  uint32_t params[WGSL_IMAGE_WORDS];
+  memcpy(params, g_seen_data + 4u * WGSL_DRAW_IMAGE_PARAMS(0u), sizeof(params));
+  CHECK(seen->count == 1u && r->gpu_stats.cpu_store_draws == cpu && image_id && seen->image_slot == WGSL_PS_IMAGE_BINDING &&
+            seen->image_row_bytes == GPU_IMAGE_ROW_ALIGN,
+        "a SURED pass is a GPU draw with its image (%u draws, image %u, binding %u, %u bytes a row)", seen->count, image_id,
+        seen->image_slot, seen->image_row_bytes);
+  CHECK(params[0] == IMAGE_WIDTH && params[1] == IMAGE_HEIGHT && params[2] == IMAGE_ROW_BYTES / 4u, "the image's words: %u %u %u",
+        params[0], params[1], params[2]);
+  CHECK(seen->last.target_count == 1u && seen->last.targets[0].id == rt_id && !seen->last.targets[0].write_mask,
+        "its target stays, masked");
+  CHECK(seen->texture_writes && seen->last_write.id == image_id && image_word(IMAGE_A, IMAGE_X, IMAGE_Y) == IMAGE_CLEARED,
+        "the guest's texels go up first, and guest memory stays as it was");
+  rt = gpu_surface_of(r, RT);
+  CHECK(rt && rt->id == rt_id && rt->written == rt_written && rt->changed == rt_changed, "RT0 does not look drawn into");
+  seen = image_pass_draw(r, PS_IMAGE_SUST_OFFSET);
+  CHECK(seen->count == 1u && seen->image_id == image_id && !seen->texture_writes && r->gpu_stats.cpu_store_draws == cpu,
+        "a SUST pass on that image is on the GPU too (%u draws, image %u)", seen->count, seen->image_id);
+  /* Sampled: the texture the passes stored to. */
+  g_image_ct_write = IMAGE_FULL_MASK;
+  image_header(0, IMAGE_A);
+  uint32_t header[8];
+  memcpy(header, g_gpu + (TIC_POOL - GPU_BASE), sizeof(header));
+  g_tic_word0 = 0;
+  memset(&g_image_seen, 0, sizeof(g_image_seen));
+  base_state(RT_BL, true, PS_TEX_OFFSET);
+  texture_state();
+  memcpy(g_gpu + (TIC_POOL - GPU_BASE), header, sizeof(header));
+  raster3d_begin_submission(r);
+  draw_arrays(r, 4, 3);
+  raster3d_flush(r, &k_mem);
+  gpu_stream_publish(&g_image_stream);
+  stream_drain(&g_image_seen);
+  g_image_ct_write = 0;
+  CHECK(g_image_seen.count == 1u && g_image_seen.sampled_id == image_id, "a draw samples the image itself (texture %u, image %u)",
+        g_image_seen.sampled_id, image_id);
+  /* The CPU writes the image: it goes up again before the next pass. */
+  raster3d_sync_range(r, &k_mem, IMAGE_A, IMAGE_ROW_BYTES * IMAGE_HEIGHT, true);
+  seen = image_pass_draw(r, PS_IMAGE_LARGE_OFFSET);
+  CHECK(seen->count == 1u && seen->texture_writes && seen->last_write.id == seen->image_id, "a CPU write goes up again");
+  /* What an image pass is not: a SURED pass is skipped, never shaded over
+   * what guest memory last held. */
+  uint32_t tic[8];
+  memcpy(tic, g_gpu + (TIC_POOL - GPU_BASE) + sizeof(tic), sizeof(tic));
+  const struct {
+    const char *name;
+    uint32_t word, value;
+    uint32_t pitch_units; /* TIC word 3 */
+  } refused[] = {{"over the texel limit", 4, 1023u | (1u << 23), 4096u >> 5},
+                 {"over 2048 wide", 4, 2048u | (1u << 23), 8224u >> 5},
+                 {"a pitch under a row", 4, tic[4], 128u >> 5},
+                 {"a float format", 0, (tic[0] & ~(0xfffu << 7)) | (7u << 7) | (7u << 10) | (7u << 13) | (7u << 16), tic[3]}};
+  for (uint32_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+    memcpy(g_image_tic, tic, sizeof(tic));
+    g_image_tic[refused[i].word] = refused[i].value;
+    g_image_tic[3] = refused[i].pitch_units;
+    if (i == 0) g_image_tic[5] = 511u | (1u << 31); /* 1024 x 512 */
+    g_image_tic_set = true;
+    const uint64_t skipped = r->stats.skipped_draws;
+    seen = image_pass_draw(r, PS_IMAGE_LARGE_OFFSET);
+    CHECK(seen->count == 0u && r->stats.skipped_draws == skipped + 1u && r->gpu_stats.cpu_store_draws == cpu, "%s: skipped (%u draws)",
+          refused[i].name, seen->count);
+  }
+  g_image_tic_set = false;
+  g_image_instances = 2u;
+  uint64_t skipped = r->stats.skipped_draws;
+  seen = image_pass_draw(r, PS_IMAGE_LARGE_OFFSET);
+  g_image_instances = 0;
+  CHECK(seen->count == 0u && r->stats.skipped_draws > skipped, "two instances: skipped (%u draws)", seen->count);
+  g_image_rt = IMAGE_A; /* the image is also the colour target */
+  skipped = r->stats.skipped_draws;
+  seen = image_pass_draw(r, PS_IMAGE_LARGE_OFFSET);
+  CHECK(seen->count == 0u && r->stats.skipped_draws == skipped + 1u, "RT0 at the image: a SURED pass is skipped");
+  cpu = r->gpu_stats.cpu_store_draws;
+  seen = image_pass_draw(r, PS_IMAGE_SUST_OFFSET);
+  CHECK(seen->count == 0u && r->gpu_stats.cpu_store_draws == cpu + 1u, "... and a SUST pass runs on the CPU");
+  g_image_rt = 0;
+  /* With the switch off, as before image passes; a program that also stores
+   * to a buffer keeps its GPU draw either way. */
+  for (uint32_t off = 0; off < 2u; off++) {
+    if (off) setenv("VOLAND_IMAGE_PASSES", "0", 1);
+    cpu = r->gpu_stats.cpu_store_draws;
+    seen = image_pass_draw(r, PS_IMAGE_STG_OFFSET);
+    CHECK(seen->count == 1u && !seen->image_id && seen->buffer_slot == WGSL_PS_WINDOW_BINDING_BASE &&
+              seen->buffer_flags == GPU_BIND_WRITABLE && r->gpu_stats.cpu_store_draws == cpu,
+          "SURED with a STG: drawn, its buffer writable (switch %u, %u draws, image %u)", !off, seen->count, seen->image_id);
+  }
+  skipped = r->stats.skipped_draws;
+  seen = image_pass_draw(r, PS_IMAGE_LARGE_OFFSET);
+  CHECK(seen->count == 0u && r->stats.skipped_draws == skipped + 1u && r->gpu_stats.cpu_store_draws == cpu, "switched off: SURED skipped");
+  seen = image_pass_draw(r, PS_IMAGE_SUST_OFFSET);
+  CHECK(seen->count == 0u && r->gpu_stats.cpu_store_draws == cpu + 1u, "switched off: SUST on the CPU");
+  unsetenv("VOLAND_IMAGE_PASSES");
+  raster3d_set_gpu(r, NULL);
+  /* A CPU store to an image the GPU reduced into: its texels come back first. */
+  static Gpu_Stream stream;
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, readback_consumer, NULL);
+  const uint32_t features = GPU_CONSUMER_READBACK;
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, &stream);
+  base_state(RT, false, PS_IMAGE_LARGE_OFFSET);
+  texture_state();
+  image_header(1, IMAGE_A);
+  put32(CBUF + 4u, 1u);
+  g_regs[0x680] = 0;
+  raster3d_begin_submission(r);
+  draw_arrays(r, 4, 3);
+  memset(g_gpu + (IMAGE_A - GPU_BASE), 0, IMAGE_ROW_BYTES * IMAGE_HEIGHT); /* what guest memory held before */
+  g_regs[0x801 + 16u * 5u] = PS_IMAGE_SUST_OFFSET;
+  Raster3d_Draw d;
+  memset(&d, 0, sizeof(d));
+  d.kind = RASTER_DRAW_ARRAYS;
+  d.topology = 4u;
+  d.count = 3u;
+  d.instances = 2u; /* no image pass */
+  const uint32_t before = g_readbacks;
+  raster3d_draw(r, g_regs, &g_bindings, &k_mem, &d);
+  CHECK(g_readbacks == before + 1u && image_word(IMAGE_A, 0, 0) != 0u && image_word(IMAGE_A, IMAGE_X, IMAGE_Y) == IMAGE_CLEARED,
+        "a CPU store beside reductions: %u readbacks, texel (0, 0) %x, the stored one %x", g_readbacks - before,
+        image_word(IMAGE_A, 0, 0), image_word(IMAGE_A, IMAGE_X, IMAGE_Y));
+  raster3d_flush(r, &k_mem);
+  raster3d_set_gpu(r, NULL);
+}
+
 static void test_compute(Raster3d *r) {
   uint8_t no_sph[SM_SPH_BYTES];
   memset(no_sph, 0, sizeof(no_sph));
@@ -6415,6 +6657,7 @@ int main(void) {
   test_pixel_stores_on_workers(&r);
   test_pixel_counts(&r);
   test_pixel_surface_reads_back(&r);
+  test_image_passes(&r);
   test_compute_atomics_shared(&r);
   test_gpu_compute(&r);
   test_gpu_compute_cube(&r);
