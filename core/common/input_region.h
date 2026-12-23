@@ -28,7 +28,8 @@
  * derives them from the axes, so a writer leaves them 0. Bits 28/29
  * carry Home and Capture, which are not npad buttons on Horizon (they
  * reach the system applet, not the game); the hid: writer masks them
- * out of npad state. Bit 30 is Shake: not a button but a motion gesture
+ * out of npad state. The page itself acts on Capture (it takes the
+ * picture and tells am, emulator_capture_button). Bit 30 is Shake: not a button but a motion gesture
  * for players without a motion sensor - while it is held the hid: writer
  * reports the controller's six-axis sensor being shaken.
  *

@@ -518,3 +518,19 @@
   font-family: ui-monospace, monospace;
   font-size: 12px;
 }
+
+/* The Capture button's note, over the game (also fullscreen). */
+.voland-capture-note {
+  position: fixed;
+  inset: auto auto 6vh 50%;
+  transform: translateX(-50%);
+  max-width: min(90vw, 60ch);
+  margin: 0;
+  padding: 8px 14px;
+  border: 1px solid #3a3f5c;
+  border-radius: 8px;
+  background: rgba(20, 22, 34, 0.92);
+  color: #e6e6ea;
+  font-size: 14px;
+  pointer-events: none;
+}

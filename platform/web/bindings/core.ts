@@ -140,6 +140,13 @@ export interface SwitchCoreExports {
    * by U+001F and returns 1 (0 = none); respond with UTF-8 text. */
   readonly _emulator_text_request_ffi: (out: bigint, max: number) => number;
   readonly _emulator_text_respond_ffi: (text: bigint, accepted: number) => void;
+  /** The Capture button was pressed (`paused`: the title cannot act on it now): 0 the page saves the screen, 1 the
+   * title saves its own photo, 2 the title allows no pictures now. */
+  readonly _emulator_capture_button_ffi: (paused: number) => number;
+  /** The page saved the picture on screen. */
+  readonly _emulator_capture_saved_ffi: () => void;
+  /** The page took the picture itself: a press the title has not read yet is taken back. */
+  readonly _emulator_capture_withdraw_ffi: () => void;
   /* Emscripten's own wrappers: under MEMORY64 they exchange pointers
    * as JS numbers (unlike the uint64_t parameters above). */
   readonly _malloc: (size: number) => number;
@@ -148,6 +155,10 @@ export interface SwitchCoreExports {
 
 /* Guest svcOutputDebugString hook: text at `address` in linear memory. */
 export type GuestOutputHook = (address: number, length: number) => void;
+
+/* A photo the title saves to its album: packed RGBA8 at `address`, valid
+ * during the call only (0: the title asks for the picture on screen). */
+export type AlbumPhotoHook = (address: number, width: number, height: number) => void;
 
 /**
  * Synchronous read hook the core calls while loading (byte_source.h

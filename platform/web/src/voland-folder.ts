@@ -23,6 +23,7 @@
  * up, and save backups into saves/ when those are turned on. Like a game folder (game-folder.ts), still-encrypted NCAs
  * are counted and left out; Voland never decrypts (§1.6).
  */
+import { safeFileName } from "./file-name.ts";
 import { type NcaInfo, classifyNcaHeader } from "./game-folder.ts";
 
 export const GAMES_DIR = "games";
@@ -447,13 +448,6 @@ export interface TidyMove {
   readonly to: readonly string[];
 }
 
-/** A folder name made from a game's name (no path separators or
- * characters Windows refuses). Pure. */
-function folderName(name: string): string {
-  const cleaned = name.replace(/[\/\\:*?"<>|\u0000-\u001f]/g, " ").replace(/\s+/g, " ").trim().replace(/\.+$/, "");
-  return cleaned.length > 0 ? cleaned.slice(0, 100) : "Game";
-}
-
 /** What "Tidy up" moves: each game not yet in a games/<name>/ folder goes
  * to games/<its name>/ (the name the library knows for its title id, else
  * the scan's), with its update, DLC and control NCAs; firmware NCAs outside
@@ -465,7 +459,7 @@ export function tidyPlan(scan: FolderScan, names: Readonly<Record<string, string
   for (const game of scan.games) {
     if (game.dir !== null) continue;
     const titleId = game.programId.toString(16).toUpperCase().padStart(16, "0");
-    let dir = folderName(names[titleId] ?? game.name);
+    let dir = safeFileName(names[titleId] ?? game.name);
     if (taken.has(dir.toLowerCase())) dir = `${dir} (${titleId})`;
     taken.add(dir.toLowerCase());
     for (const file of [game.program, ...game.extras]) moves.push({ from: file, to: [GAMES_DIR, dir] });

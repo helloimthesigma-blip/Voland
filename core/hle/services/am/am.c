@@ -30,6 +30,35 @@ void am_push_message(Am_State *s, HLE_Context *c, uint32_t message) {
   if (s->message_event) hle_signal_event(c, s->message_event);
 }
 
+/* Queues `message` unless it is waiting already. */
+static void push_once(Am_State *s, HLE_Context *c, uint32_t message) {
+  for (uint32_t i = 0; i < s->message_count; i++)
+    if (s->messages[(s->message_head + i) % AM_MESSAGE_QUEUE] == message) return;
+  am_push_message(s, c, message);
+}
+
+Am_Capture am_capture_button(Am_State *s, HLE_Context *c, bool paused) {
+  if (s->capture_message_wanted && !paused) {
+    push_once(s, c, AM_MESSAGE_CAPTURE_BUTTON_SHORT_PRESSED);
+    return AM_CAPTURE_GAME;
+  }
+  return s->screenshot_permission == AM_SCREENSHOT_PERMISSION_DISABLE ? AM_CAPTURE_REFUSED : AM_CAPTURE_SCREEN;
+}
+
+void am_capture_saved(Am_State *s, HLE_Context *c) {
+  if (s->album_taken_wanted) push_once(s, c, AM_MESSAGE_ALBUM_SCREENSHOT_TAKEN);
+}
+
+void am_capture_withdraw(Am_State *s) {
+  uint32_t kept = 0;
+  for (uint32_t i = 0; i < s->message_count; i++) {
+    const uint32_t message = s->messages[(s->message_head + i) % AM_MESSAGE_QUEUE];
+    if (message != AM_MESSAGE_CAPTURE_BUTTON_SHORT_PRESSED) s->messages[(s->message_head + kept++) % AM_MESSAGE_QUEUE] = message;
+  }
+  s->message_count = kept;
+  if (!kept && s->message_event) s->message_event->signaled = false;
+}
+
 static HLE_ServiceResult cmd_get_event_handle(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                               IPC_Response *res) {
   (void)req;
@@ -56,6 +85,52 @@ static HLE_ServiceResult cmd_receive_message(HLE_Context *c, Service_Object *sel
 /* ------------------------------------------------------------------ */
 /* Small value commands.                                               */
 /* ------------------------------------------------------------------ */
+
+static HLE_ServiceResult cmd_set_screenshot_permission(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                       IPC_Response *res) {
+  (void)c;
+  (void)res;
+  (void)ipc_request_read_u32(req, 0, &state_of(self)->screenshot_permission);
+  return HLE_RESULT_SUCCESS;
+}
+
+/* A flag a title sets with one byte. */
+static bool read_flag(const IPC_Request *req, bool before) {
+  uint8_t value = before;
+  (void)ipc_request_read_bytes(req, 0, &value, sizeof(value));
+  return value != 0;
+}
+
+static HLE_ServiceResult cmd_set_capture_message(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                 IPC_Response *res) {
+  (void)c;
+  (void)res;
+  Am_State *s = state_of(self);
+  const bool wanted = read_flag(req, s->capture_message_wanted);
+  if (wanted != s->capture_message_wanted)
+    log_info("[am] the title %s the Capture button itself", wanted ? "handles" : "no longer handles");
+  s->capture_message_wanted = wanted;
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_set_album_notification(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                    IPC_Response *res) {
+  (void)c;
+  (void)res;
+  Am_State *s = state_of(self);
+  s->album_taken_wanted = read_flag(req, s->album_taken_wanted);
+  return HLE_RESULT_SUCCESS;
+}
+
+/* The title's own shutter: the host saves the picture on screen. */
+static HLE_ServiceResult cmd_save_current_screenshot(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                     IPC_Response *res) {
+  (void)self;
+  (void)req;
+  (void)res;
+  if (c->album_photo) c->album_photo(c->album_userdata, NULL, 0, 0);
+  return HLE_RESULT_SUCCESS;
+}
 
 #define AM_VALUE_COMMAND(fn, push, value)                                                              \
   static HLE_ServiceResult fn(HLE_Context *c, Service_Object *self, const IPC_Request *req,          \
@@ -1029,7 +1104,7 @@ static const Service_Command k_self_controller_commands[] = {
     {3, service_cmd_ok, "EnterFatalSection_stub"},
     {4, service_cmd_ok, "LeaveFatalSection_stub"},
     {9, cmd_launchable_event, "GetLibraryAppletLaunchableEvent"},
-    {10, service_cmd_ok, "SetScreenShotPermission_stub"},
+    {10, cmd_set_screenshot_permission, "SetScreenShotPermission"},
     {11, service_cmd_ok, "SetOperationModeChangedNotification_stub"},
     {12, service_cmd_ok, "SetPerformanceModeChangedNotification_stub"},
     {13, service_cmd_ok, "SetFocusHandlingMode_stub"},
@@ -1037,7 +1112,7 @@ static const Service_Command k_self_controller_commands[] = {
     {15, service_cmd_ok, "SetScreenShotAppletIdentityInfo_stub"},
     {16, service_cmd_ok, "SetOutOfFocusSuspendingEnabled_stub"},
     {17, service_cmd_ok, "SetControllerFirmwareUpdateSection_stub"},
-    {18, service_cmd_ok, "SetRequiresCaptureButtonShortPressedMessage_stub"},
+    {18, cmd_set_capture_message, "SetRequiresCaptureButtonShortPressedMessage"},
     {19, service_cmd_ok, "SetAlbumImageOrientation_stub"},
     {20, service_cmd_ok, "SetDesirableKeyboardLayout_stub"},
     {40, cmd_create_layer, "CreateManagedDisplayLayer"},
@@ -1062,8 +1137,9 @@ static const Service_Command k_self_controller_commands[] = {
     {80, service_cmd_ok, "SetWirelessPriorityMode_stub"},
     {90, service_cmd_out_u64_zero, "GetAccumulatedSuspendedTickValue"},
     {91, cmd_suspended_tick_event, "GetAccumulatedSuspendedTickChangedEvent"},
-    {100, service_cmd_ok, "SetAlbumImageTakenNotificationEnabled_stub"},
+    {100, cmd_set_album_notification, "SetAlbumImageTakenNotificationEnabled"},
     {110, service_cmd_ok, "SetApplicationAlbumUserData_stub"},
+    {120, cmd_save_current_screenshot, "SaveCurrentScreenshot"},
     {130, service_cmd_ok, "SetRecordVolumeMuted_stub"},
 };
 

@@ -41,6 +41,7 @@ const PAD_BUTTON_LABELS: readonly string[] = [
   "LB / L1", "RB / R1", "LT / L2", "RT / R2",
   "Select / View", "Start / Menu", "Left stick press", "Right stick press",
   "D-pad ↑", "D-pad ↓", "D-pad ←", "D-pad →", "Home / Guide",
+  "Capture / Touchpad",
 ];
 
 export function padButtonLabel(index: number): string {

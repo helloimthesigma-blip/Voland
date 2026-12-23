@@ -2589,6 +2589,149 @@ static void test_acc(void) {
   (void)call_ex(functions, 1, &kind, sizeof(kind), NULL, AM_RESULT_NO_DATA_IN_CHANNEL);
 }
 
+/* ------------------------------------------------------------------ */
+/* The Capture button and the album (am.h, social.h).                  */
+/* ------------------------------------------------------------------ */
+
+#define PHOTO_WIDTH 1280u
+#define PHOTO_HEIGHT 720u
+#define PHOTO_BYTES (PHOTO_WIDTH * PHOTO_HEIGHT * 4u)
+#define PHOTO_HEAP_BYTES ((uint64_t)4 * 1024 * 1024)
+
+typedef struct Photo_Seen {
+  uint32_t calls;
+  bool screen; /* the last call asked for the picture on screen */
+  uint32_t width, height, first, last;
+} Photo_Seen;
+
+static void record_photo(void *userdata, const uint8_t *rgba, uint32_t width, uint32_t height) {
+  Photo_Seen *seen = userdata;
+  seen->calls++;
+  seen->screen = rgba == NULL;
+  seen->width = width;
+  seen->height = height;
+  if (!rgba) return;
+  seen->first = test_le32(rgba);
+  seen->last = test_le32(rgba + ((size_t)width * height - 1u) * 4u);
+}
+
+static uint32_t drain_messages(uint32_t getter, uint32_t wanted) {
+  uint32_t found = 0;
+  while (g_emu.am.message_count) found += test_le32(call(getter, 1, NULL, 0, NULL).data) == wanted;
+  (void)call_ex(getter, 1, NULL, 0, NULL, AM_RESULT_NO_MESSAGES);
+  return found;
+}
+
+static void test_capture_button(void) {
+  const uint32_t oe = service("appletOE");
+  const uint64_t reserved = 0;
+  const uint32_t proxy = object(oe, 0, &reserved, sizeof(reserved));
+  const uint32_t getter = object(proxy, 0, NULL, 0);
+  const uint32_t self = object(proxy, 1, NULL, 0);
+  (void)drain_messages(getter, 0);
+
+  /* A title that asked for nothing: the host saves the screen. */
+  CHECK(am_capture_button(&g_emu.am, &g_emu.hle, false) == AM_CAPTURE_SCREEN);
+  am_capture_saved(&g_emu.am, &g_emu.hle);
+  CHECK(g_emu.am.message_count == 0);
+
+  /* SetRequiresCaptureButtonShortPressedMessage: the title is told, once
+   * however often it is pressed, and other messages still fit. */
+  uint8_t on = 1, off = 0;
+  (void)call(self, 18, &on, sizeof(on), NULL);
+  for (uint32_t i = 0; i < AM_MESSAGE_QUEUE + 2u; i++) CHECK(am_capture_button(&g_emu.am, &g_emu.hle, false) == AM_CAPTURE_GAME);
+  CHECK(g_emu.am.message_count == 1);
+  CHECK(!g_emu.program_loaded && emulator_capture_button(&g_emu, false) == AM_CAPTURE_SCREEN); /* nobody to tell */
+  am_push_message(&g_emu.am, &g_emu.hle, AM_MESSAGE_FOCUS_STATE_CHANGED);
+  CHECK(g_emu.am.message_count == 2);
+  CHECK(drain_messages(getter, AM_MESSAGE_CAPTURE_BUTTON_SHORT_PRESSED) == 1);
+  /* Taken back unread; what else waits keeps its order. */
+  am_push_message(&g_emu.am, &g_emu.hle, AM_MESSAGE_ALBUM_SCREENSHOT_TAKEN);
+  CHECK(am_capture_button(&g_emu.am, &g_emu.hle, false) == AM_CAPTURE_GAME);
+  CHECK(g_emu.am.message_count == 2);
+  am_capture_withdraw(&g_emu.am);
+  CHECK(g_emu.am.message_count == 1);
+  CHECK(drain_messages(getter, AM_MESSAGE_ALBUM_SCREENSHOT_TAKEN) == 1);
+  am_capture_withdraw(&g_emu.am); /* nothing left: no change */
+  CHECK(am_capture_button(&g_emu.am, &g_emu.hle, true) == AM_CAPTURE_SCREEN); /* paused: it is not told */
+  CHECK(g_emu.am.message_count == 0);
+
+  /* SetScreenShotPermission(Disable) refuses, unless the title takes the
+   * press itself. */
+  const uint32_t disable = AM_SCREENSHOT_PERMISSION_DISABLE, inherit = 0;
+  (void)call(self, 10, &disable, sizeof(disable), NULL);
+  CHECK(am_capture_button(&g_emu.am, &g_emu.hle, false) == AM_CAPTURE_GAME);
+  CHECK(am_capture_button(&g_emu.am, &g_emu.hle, true) == AM_CAPTURE_REFUSED);
+  (void)call(self, 18, &off, sizeof(off), NULL);
+  CHECK(drain_messages(getter, AM_MESSAGE_CAPTURE_BUTTON_SHORT_PRESSED) == 1);
+  CHECK(am_capture_button(&g_emu.am, &g_emu.hle, false) == AM_CAPTURE_REFUSED);
+  CHECK(g_emu.am.message_count == 0);
+  (void)call(self, 10, &inherit, sizeof(inherit), NULL);
+  CHECK(am_capture_button(&g_emu.am, &g_emu.hle, false) == AM_CAPTURE_SCREEN);
+
+  /* SetAlbumImageTakenNotificationEnabled: told once a picture is saved. */
+  (void)call(self, 100, &on, sizeof(on), NULL);
+  am_capture_saved(&g_emu.am, &g_emu.hle);
+  am_capture_saved(&g_emu.am, &g_emu.hle);
+  CHECK(drain_messages(getter, AM_MESSAGE_ALBUM_SCREENSHOT_TAKEN) == 1);
+  (void)call(self, 100, &off, sizeof(off), NULL);
+
+  /* SaveCurrentScreenshot: the host is asked for the screen. */
+  Photo_Seen seen = {0};
+  (void)call(self, 120, NULL, 0, NULL); /* no hook: accepted */
+  emulator_set_album_output(&g_emu, record_photo, &seen);
+  (void)call(self, 120, NULL, 0, NULL);
+  CHECK(seen.calls == 1 && seen.screen);
+  emulator_set_album_output(&g_emu, NULL, NULL);
+}
+
+static void test_album_photo(void) {
+  /* svcSetHeapSize: the picture does not fit the scratch area. */
+  CPU_Register_File *regs = g_emu.cpu_backend->get_register_file(g_emu.cpu_state);
+  regs->x[1] = PHOTO_HEAP_BYTES;
+  hle_on_svc(g_emu.cpu_state, 0x01, &g_emu.hle);
+  CHECK(regs->x[0] == 0);
+  const uint64_t picture = regs->x[1];
+  CHECK_OK(vmm_write32(g_emu.vmm, picture, 0x44332211u));
+  CHECK_OK(vmm_write32(g_emu.vmm, picture + PHOTO_BYTES - 4u, 0x88776655u));
+
+  const uint32_t caps = service("caps:su");
+  Photo_Seen seen = {0};
+  Test_Ipc_Message m;
+  memset(&m, 0, sizeof(m));
+  m.sends[0] = (Test_Ipc_Buffer){picture, PHOTO_BYTES, 0};
+  m.send_count = 1;
+  (void)call(caps, 203, NULL, 0, &m); /* no hook: accepted */
+  emulator_set_album_output(&g_emu, record_photo, &seen);
+  Test_Ipc_Reply r = call(caps, 203, NULL, 0, &m);
+  CHECK(seen.calls == 1 && !seen.screen && seen.width == PHOTO_WIDTH && seen.height == PHOTO_HEIGHT);
+  CHECK(seen.first == 0x44332211u && seen.last == 0x88776655u);
+  uint8_t entry[0x20];
+  memcpy(entry, r.data, sizeof(entry));
+  CHECK(test_le32(entry) == PHOTO_BYTES && test_le32(entry + 8) != 0);
+  const Time_Calendar now = time_to_calendar(time_local_now(&g_emu.time, &g_emu.hle));
+  CHECK((entry[0x10] | entry[0x11] << 8) == now.year && entry[0x12] == now.month && entry[0x13] == now.day &&
+        entry[0x14] == now.hour);
+  CHECK(entry[0x18] == 1 && entry[0x19] == 0 && entry[0x1F] == 1);
+
+  /* Ex1 and Ex2 send a small buffer first; each picture has its own id. */
+  m.sends[0] = (Test_Ipc_Buffer){SCRATCH(0xD000), 0x400, 0};
+  m.sends[1] = (Test_Ipc_Buffer){picture, PHOTO_BYTES, 0};
+  m.send_count = 2;
+  r = call(caps, 205, NULL, 0, &m);
+  CHECK(seen.calls == 2 && seen.first == 0x44332211u && test_le32(r.data + 8) != test_le32(entry + 8));
+  (void)call(caps, 210, NULL, 0, &m);
+  CHECK(seen.calls == 3 && seen.last == 0x88776655u);
+
+  /* Too small, or not readable: an error, and no picture. */
+  m.sends[1].size = PHOTO_BYTES - 1u;
+  (void)call_ex(caps, 203, NULL, 0, &m, HLE_RESULT_INVALID_SIZE);
+  m.sends[1] = (Test_Ipc_Buffer){picture + PHOTO_HEAP_BYTES - PHOTO_BYTES / 2u, PHOTO_BYTES, 0};
+  (void)call_ex(caps, 203, NULL, 0, &m, HLE_RESULT_INVALID_POINTER);
+  CHECK(seen.calls == 3);
+  emulator_set_album_output(&g_emu, NULL, NULL);
+}
+
 int main(void) {
   ipc_fixture_boot(&g_emu);
   g_scratch = g_emu.process.main_thread_stack.base + 0x10000;
@@ -2626,6 +2769,8 @@ int main(void) {
   test_mii_edit_append();
   test_web_applet_closes();
   test_acc();
+  test_capture_button();
+  test_album_photo();
   emulator_destroy(&g_emu);
   printf("[services_test] passed\n");
   return 0;

@@ -44,6 +44,7 @@ export const CONTROLS: readonly Control[] = [
   button("StickL", "Left stick click", InputButton.StickL),
   button("StickR", "Right stick click", InputButton.StickR),
   button("Home", "Home", InputButton.Home),
+  button("Capture", "Capture (take a picture)", InputButton.Capture),
   button("Shake", "Shake (motion)", InputButton.Shake),
 ];
 
@@ -64,7 +65,7 @@ export const DEFAULT_KEY_BINDINGS: KeyBindings = {
   DpadUp: ["ArrowUp"], DpadDown: ["ArrowDown"], DpadLeft: ["ArrowLeft"], DpadRight: ["ArrowRight"],
   LStickUp: ["KeyW"], LStickDown: ["KeyS"], LStickLeft: ["KeyA"], LStickRight: ["KeyD"],
   RStickUp: ["KeyI"], RStickDown: ["KeyK"], RStickLeft: ["KeyJ"], RStickRight: ["KeyL"],
-  StickL: ["KeyF"], StickR: ["KeyN"], Home: [], Shake: ["KeyG"],
+  StickL: ["KeyF"], StickR: ["KeyN"], Home: [], Capture: ["KeyP"], Shake: ["KeyG"],
 };
 
 /* Standard Gamepad layout is positional (Xbox-style: 0 = bottom face);
@@ -74,7 +75,7 @@ export const DEFAULT_PAD_BINDINGS: PadBindings = {
   L: [4], R: [5], ZL: [6], ZR: [7],
   Minus: [8], Plus: [9], StickL: [10], StickR: [11],
   DpadUp: [12], DpadDown: [13], DpadLeft: [14], DpadRight: [15],
-  Home: [16], Shake: [17], /* 17: a Pro Controller's Capture, a PlayStation pad's touchpad */
+  Home: [16], Capture: [17], Shake: [], /* 17: a Pro Controller's Capture, a PlayStation pad's touchpad */
 };
 
 export const DEFAULT_BINDINGS: Bindings = { keyboard: DEFAULT_KEY_BINDINGS, gamepad: DEFAULT_PAD_BINDINGS };
@@ -107,6 +108,21 @@ export function clearPadButton(bindings: Bindings, controlId: string): Bindings 
   return { ...bindings, gamepad: { ...bindings.gamepad, [controlId]: [] } };
 }
 
+/** Bindings stored before there was a Capture control get its defaults, as
+ * far as nothing else uses them. The pad's Capture button was Shake's then,
+ * and moves if it still was. Pure. */
+function withCapture(bindings: Bindings): Bindings {
+  const taken = <T>(table: Readonly<Record<string, readonly T[]>>, value: T): boolean =>
+    Object.entries(table).some(([id, values]) => id !== "Capture" && values.includes(value));
+  const [padButton] = DEFAULT_PAD_BINDINGS["Capture"] ?? [];
+  const shake = bindings.gamepad["Shake"] ?? [];
+  const gamepad = shake.length === 1 && shake[0] === padButton ? { ...bindings.gamepad, Shake: [] } : bindings.gamepad;
+  return {
+    keyboard: { ...bindings.keyboard, Capture: (DEFAULT_KEY_BINDINGS["Capture"] ?? []).filter((c) => !taken(bindings.keyboard, c)) },
+    gamepad: { ...gamepad, Capture: (DEFAULT_PAD_BINDINGS["Capture"] ?? []).filter((i) => !taken(gamepad, i)) },
+  };
+}
+
 /** Keeps only well-formed entries for known controls; missing controls get
  * their defaults (so bindings saved by an older version still load). Pure. */
 export function sanitizeBindings(value: unknown): Bindings {
@@ -128,5 +144,6 @@ export function sanitizeBindings(value: unknown): Bindings {
       ? p.filter((i): i is number => Number.isInteger(i) && i >= 0 && i < 64)
       : (DEFAULT_PAD_BINDINGS[control.id] ?? []);
   }
-  return { keyboard, gamepad };
+  const stored = "Capture" in keys || "Capture" in pads;
+  return stored ? { keyboard, gamepad } : withCapture({ keyboard, gamepad });
 }

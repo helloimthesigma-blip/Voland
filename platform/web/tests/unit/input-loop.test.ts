@@ -4,7 +4,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { applyMinimumHold, type HoldState, minimumHoldMs } from "../../src/input/input-loop.ts";
+import { bindKey, DEFAULT_BINDINGS } from "../../src/input/bindings.ts";
+import { DISCONNECTED, InputButton } from "../../src/input/input-region.ts";
+import { applyMinimumHold, type HoldState, minimumHoldMs, captureDown, SeenPresses } from "../../src/input/input-loop.ts";
 
 test("minimumHoldMs is two guest frames, bounded", () => {
   assert.equal(minimumHoldMs(10), 200);
@@ -32,4 +34,47 @@ test("applyMinimumHold: presses at once, short taps held, long holds released at
   assert.equal(r.buttons, 0);
   r = applyMinimumHold(r.state, A, 1501, 200); /* a re-press after release counts anew */
   assert.equal(r.buttons, A);
+});
+
+test("captureDown: any controller's button, or the key beside a connected controller", () => {
+  const pad = { ...DISCONNECTED, connected: true };
+  const down = { ...pad, buttons: InputButton.Capture | InputButton.A };
+  const none = new Set<string>();
+  assert.equal(captureDown([pad, pad], none, DEFAULT_BINDINGS), false);
+  assert.equal(captureDown([pad, down], none, DEFAULT_BINDINGS), true);
+  assert.equal(captureDown([{ ...pad, buttons: InputButton.A }], none, DEFAULT_BINDINGS), false);
+  assert.equal(captureDown([pad], new Set(["KeyP"]), DEFAULT_BINDINGS), true);
+  assert.equal(captureDown([pad], new Set(["KeyP"]), bindKey(DEFAULT_BINDINGS, "Capture", "KeyB")), false);
+});
+
+test("SeenPresses: a tap between two reads is held until one has seen it", () => {
+  const keys = new SeenPresses<string, number>();
+  const held = (): string[] => [...keys.held.keys()];
+  keys.press("A", 1);
+  keys.release("A");
+  assert.deepEqual(held(), ["A"]);
+  keys.read();
+  assert.deepEqual(held(), []);
+  /* Seen once: released at once. */
+  keys.press("B", 1);
+  keys.read();
+  keys.release("B");
+  assert.deepEqual(held(), []);
+  /* Pressed again before the read: still down after it. */
+  keys.press("C", 1);
+  keys.release("C");
+  keys.press("C", 2);
+  keys.read();
+  assert.deepEqual([held(), keys.held.get("C")], [["C"], 2]);
+  /* A mouse moving on after a quick click does not hold it down. */
+  keys.press("D", 1);
+  keys.move("D", 2);
+  keys.release("D");
+  keys.move("D", 3);
+  assert.equal(keys.held.get("D"), 2);
+  keys.read();
+  keys.move("D", 4);
+  assert.equal(keys.held.has("D"), false);
+  keys.clear(); /* the page lost focus */
+  assert.deepEqual(held(), []);
 });

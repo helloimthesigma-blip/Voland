@@ -46,6 +46,8 @@ so you can rerun them with your own game files.
 - **Mods, updates and DLC.** Drop in mod folders, .zip or .7z archives: replaced game files
   (LayeredFS), IPS and pchtxt patches, replacement executables, Atmosphere
   cheats you can toggle while playing, and decrypted game-update and DLC NCAs. Voland ships no mods; see [docs/MODS.md](docs/MODS.md).
+- **Pictures.** "Take picture", key P or the controller's Capture button saves the game's
+  screen to your downloads.
 - **Remappable controls.** Keyboard or any standard gamepad, rebound from the
   controls panel.
 - **Docked or handheld, per game.** Docked games draw at a higher resolution

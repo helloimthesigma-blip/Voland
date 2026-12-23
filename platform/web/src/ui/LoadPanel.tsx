@@ -19,6 +19,7 @@ import type { SavestateInfo } from "@bindings/protocol";
 import { latestState, listStates, loadState } from "../savestates";
 import { subscribeAutoStates } from "../autostate";
 import { memoryUseOf, memoryWarning } from "../memory-guard";
+import { takePicture } from "../captures";
 import { setCurrentGame } from "../game-settings";
 import { titleNames } from "../saves";
 import FilesPanel from "./FilesPanel";
@@ -416,6 +417,12 @@ function LoadPanel(props: LoadPanelProps) {
                     onClick={() => props.setPaused(guest().runState === "running")}
                   >
                     {guest().runState === "paused" ? "Resume" : "Pause"}
+                  </button>
+                </Show>
+                <Show when={guest().runState !== "idle"}>
+                  <button type="button" data-testid="capture" onClick={() => void takePicture()}
+                          title="Saves a picture of the game to your downloads (key P, or the controller's Capture button)">
+                    Take picture
                   </button>
                 </Show>
                 <button type="button" data-testid="fullscreen" onClick={enterFullscreen}>

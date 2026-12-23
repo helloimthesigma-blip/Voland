@@ -19,6 +19,7 @@ import ModsPanel from "./ModsPanel";
 import ControlsLegend from "./ControlsLegend";
 import AmiiboPanel, { type AmiiboReader } from "./AmiiboPanel";
 import TextInputDialog from "./TextInputDialog";
+import CaptureNote from "./CaptureNote";
 import LoadPanel from "./LoadPanel";
 import DockedSetting from "./DockedSetting";
 import LanguageSetting from "./LanguageSetting";
@@ -111,6 +112,7 @@ function App(props: AppProps) {
                      systemFiles={props.systemFiles} setPaused={props.setPaused} gpuAdapter={props.adapterLabel}
                      libraryMount={libraryMount} advancedMount={advancedMount} />
           <TextInputDialog respond={props.respondText} />
+          <CaptureNote />
 
           <nav class="voland-tabs" role="tablist">
             <For each={TABS}>

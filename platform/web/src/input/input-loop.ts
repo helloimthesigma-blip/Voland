@@ -13,6 +13,8 @@
  * Short taps: a press shows at once, but its release waits until the
  * press has lasted a minimum hold (two guest frames at the measured frame
  * rate), so a tap between two of the game's input reads still registers.
+ * A key or touch released before this pump has read it once stays down
+ * until it has (SeenPresses): a busy machine draws few animation frames.
  */
 import { applyMouseMotion, startMouseMotion } from "./motion.ts";
 import {
@@ -30,6 +32,7 @@ import {
 import {
   type ControllerState,
   DISCONNECTED,
+  InputButton,
   INPUT_REGION_SLOT_COUNT,
   INPUT_TOUCH_HEIGHT,
   INPUT_TOUCH_WIDTH,
@@ -97,6 +100,8 @@ export interface InputLoopOptions {
   /** The phone's own vibrator: player 1's rumble plays on it when their
    * controller has no rumble motor (null/absent: never). */
   readonly phoneVibrator?: PhoneVibrator | null;
+  /** The Capture button went down on any controller. */
+  readonly onCapture?: () => void;
   /** Diagnostics: while true, every controller reads as unplugged. */
   readonly unplugged?: () => boolean;
 }
@@ -139,6 +144,57 @@ export function collectSlotStates(
   });
 }
 
+/** What is held down (keys, touches), by id. A release only takes effect
+ * once the press has been read (`read()`), so no tap is lost between two
+ * reads. */
+export class SeenPresses<Id, Value> {
+  private readonly down = new Map<Id, Value>();
+  private readonly unread = new Set<Id>();
+  private readonly released = new Set<Id>();
+
+  get held(): ReadonlyMap<Id, Value> {
+    return this.down;
+  }
+
+  /** `id` went down (again). */
+  press(id: Id, value: Value): void {
+    if (!this.down.has(id)) this.unread.add(id);
+    this.released.delete(id);
+    this.down.set(id, value);
+  }
+
+  /** A held `id` has a new value (a touch moved); a released one stays as it was. */
+  move(id: Id, value: Value): void {
+    if (this.down.has(id) && !this.released.has(id)) this.down.set(id, value);
+  }
+
+  release(id: Id): void {
+    if (this.unread.has(id)) this.released.add(id);
+    else this.down.delete(id);
+  }
+
+  /** Everything held has been read: releases that waited for it happen. */
+  read(): void {
+    this.released.forEach((id) => this.down.delete(id));
+    this.released.clear();
+    this.unread.clear();
+  }
+
+  clear(): void {
+    this.down.clear();
+    this.unread.clear();
+    this.released.clear();
+  }
+}
+
+/** Whether the Capture button is down: on any controller, or its key,
+ * which counts beside a connected controller too (the page takes the
+ * picture, so no slot has to carry it). Pure. */
+export function captureDown(states: readonly ControllerState[], pressedKeys: ReadonlySet<string>, bindings: Bindings): boolean {
+  return states.some((state) => (state.buttons & InputButton.Capture) !== 0) ||
+    (bindings.keyboard["Capture"] ?? []).some((code) => pressedKeys.has(code));
+}
+
 function isTextEntry(target: EventTarget | null): boolean {
   return target instanceof HTMLElement &&
     (target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA");
@@ -150,7 +206,7 @@ export function startInputLoop(options: InputLoopOptions): () => void {
   const readRumble = createRumbleReader(options.buffer, options.regionBase);
   let rumble: readonly RumbleSlotState[] = Array.from({ length: INPUT_REGION_SLOT_COUNT }, () => RUMBLE_IDLE);
   let phoneRumble: PhoneRumbleState = PHONE_RUMBLE_IDLE;
-  const pressedKeys = new Set<string>();
+  const keys = new SeenPresses<string, true>();
   const keyboardActive = true;
   let previous: readonly ControllerState[] = Array.from({ length: INPUT_REGION_SLOT_COUNT }, () => DISCONNECTED);
   let frame = 0;
@@ -159,37 +215,37 @@ export function startInputLoop(options: InputLoopOptions): () => void {
 
   const onKeyDown = (event: KeyboardEvent): void => {
     if (isTextEntry(event.target) || !isMappedKey(event.code, currentBindings().keyboard)) return;
-    pressedKeys.add(event.code);
+    /* A repeat is no press: the key just bound to Capture is still down. */
+    if (!event.repeat || !(currentBindings().keyboard["Capture"] ?? []).includes(event.code)) keys.press(event.code, true);
     event.preventDefault();
   };
   const onKeyUp = (event: KeyboardEvent): void => {
-    pressedKeys.delete(event.code);
+    keys.release(event.code);
   };
-  const onBlur = (): void => pressedKeys.clear(); // no stuck keys after alt-tab
+  const onBlur = (): void => keys.clear(); // no stuck keys after alt-tab
 
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("keyup", onKeyUp);
   window.addEventListener("blur", onBlur);
 
   // Touch screen: pointers pressed on the screen, in press order.
-  const pointers = new Map<number, TouchPoint>();
+  const pointers = new SeenPresses<number, TouchPoint>();
   const target = options.touchTarget;
   const onPointer = (event: PointerEvent): void => {
     if (!target) return;
     if (event.type === "pointerdown" && event.button !== 0) return;
-    if (event.type !== "pointerdown" && !pointers.has(event.pointerId)) return;
     const point = mapPointerToTouch(event.clientX, event.clientY, target.getBoundingClientRect());
     if (event.type === "pointerdown") {
       if (!point) return;
       target.setPointerCapture(event.pointerId);
-      pointers.set(event.pointerId, point);
+      pointers.press(event.pointerId, point);
       event.preventDefault();
     } else if (point) {
-      pointers.set(event.pointerId, point);
+      pointers.move(event.pointerId, point);
     }
   };
   const onPointerEnd = (event: PointerEvent): void => {
-    pointers.delete(event.pointerId);
+    pointers.release(event.pointerId);
   };
   if (target) {
     target.style.touchAction = "none"; // no browser panning/zoom over the screen
@@ -202,6 +258,8 @@ export function startInputLoop(options: InputLoopOptions): () => void {
   // Motion: right mouse button held on the screen turns the first controller.
   const mouseMotion = target ? startMouseMotion(target) : null;
   let lastTick = performance.now();
+  let captureWasDown = false;
+  let lastBindings = currentBindings();
 
   const tick = (): void => {
     const now = performance.now();
@@ -211,7 +269,10 @@ export function startInputLoop(options: InputLoopOptions): () => void {
     const holdMs = minimumHoldMs(options.guestFps?.() ?? 0);
     const unplugged = options.unplugged?.() ?? false;
     const gamepads = options.getGamepads();
-    const states = collectSlotStates(gamepads, keyboardActive, pressedKeys, currentBindings()).map((state, slot) => {
+    const bindings = currentBindings();
+    const pressedKeys = new Set(keys.held.keys());
+    keys.read();
+    const states = collectSlotStates(gamepads, keyboardActive, pressedKeys, bindings).map((state, slot) => {
       if (unplugged) return DISCONNECTED;
       const held = applyMinimumHold(holds[slot] ?? new Map(), state.buttons, now, holdMs);
       holds[slot] = held.state;
@@ -225,8 +286,14 @@ export function startInputLoop(options: InputLoopOptions): () => void {
         options.onConnectionChange({ slot, connected: state.connected, profileId: state.profileId });
       }
     });
+    /* A press under the same bindings: the button being bound to Capture is still down. */
+    const capture = !unplugged && captureDown(states, pressedKeys, bindings);
+    if (capture && !captureWasDown && bindings === lastBindings) options.onCapture?.();
+    captureWasDown = capture;
+    lastBindings = bindings;
     previous = states;
-    writer.writeTouch(Array.from(pointers.values()));
+    writer.writeTouch(Array.from(pointers.held.values()));
+    pointers.read();
     // Rumble the title asked for (hid SendVibrationValue), on the slot's pad.
     const rumbleOn = options.rumble?.() ?? true;
     rumble = rumble.map((slotState, slot) => {

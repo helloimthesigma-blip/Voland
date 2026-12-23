@@ -15,7 +15,7 @@ function RumbleSetting() {
     <label class="voland-setting" data-testid="rumble">
       <span>Rumble</span>
       <input type="checkbox" checked={on()} onChange={(e) => choose(e.currentTarget.checked)} />
-      <small>Lets games vibrate your controller (gamepads with motors, in Chrome and Edge). Motion: hold Shake (G, or the pad's Capture/touchpad button) to shake the controller; hold the right mouse button on the game and move the mouse to tilt it (motion aiming).</small>
+      <small>Lets games vibrate your controller (gamepads with motors, in Chrome and Edge). Motion: hold Shake (G) to shake the controller; hold the right mouse button on the game and move the mouse to tilt it (motion aiming).</small>
     </label>
   );
 }

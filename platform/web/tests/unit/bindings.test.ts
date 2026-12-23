@@ -54,3 +54,18 @@ test("stored bindings are sanitized; missing controls get defaults", () => {
   assert.deepEqual(sanitizeBindings("garbage"), sanitizeBindings({}));
   assert.deepEqual(sanitizeBindings({}).keyboard, DEFAULT_BINDINGS.keyboard);
 });
+
+test("Capture: key P and the pad's Capture button; bindings stored before it had one", () => {
+  const capturePad = { ...pad([]), buttons: Array.from({ length: 18 }, (_, i) => ({ pressed: i === 17 })) };
+  assert.equal(mapKeyboard(new Set(["KeyP"]), DEFAULT_BINDINGS.keyboard).buttons, InputButton.Capture);
+  assert.equal(mapStandardGamepad(capturePad, DEFAULT_BINDINGS.gamepad).buttons, InputButton.Capture);
+  /* The pad's button was Shake's: it moves. */
+  const old = sanitizeBindings({ keyboard: { Shake: ["KeyG"] }, gamepad: { Shake: [17] } });
+  assert.deepEqual([old.keyboard["Capture"], old.gamepad["Capture"], old.gamepad["Shake"]], [["KeyP"], [17], []]);
+  /* What the player gave another control stays there. */
+  const used = sanitizeBindings({ keyboard: { A: ["KeyP"] }, gamepad: { A: [17], Shake: [3] } });
+  assert.deepEqual([used.keyboard["Capture"], used.gamepad["Capture"], used.gamepad["Shake"]], [[], [], [3]]);
+  /* A later choice is kept. */
+  const own = sanitizeBindings({ keyboard: { Capture: [] }, gamepad: { Capture: [], Shake: [17] } });
+  assert.deepEqual([own.keyboard["Capture"], own.gamepad["Capture"], own.gamepad["Shake"]], [[], [], [17]]);
+});

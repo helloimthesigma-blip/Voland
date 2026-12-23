@@ -17,6 +17,13 @@
  * (Console, Boost, 1920x1080) with HLE_Context.docked.
  * PopLaunchParameter has no data except the preselected user.
  *
+ * The Capture button (am_capture_button): a title that asked for it
+ * (ISelfController 18) gets message 90 and saves its own photo through
+ * caps:su; any other title's screen is the host's to save, unless the title
+ * forbade it (ISelfController 10). One that asked to be told
+ * (ISelfController 100) gets message 92 once the picture is saved
+ * (am_capture_saved).
+ *
  * Library applets: storages a title pushes (PushInData, including
  * transfer-memory storages) are kept by the applet; Start runs it. The
  * software keyboard (0x11) becomes a pending text request the host
@@ -47,6 +54,9 @@
 #define AM_MESSAGE_OPERATION_MODE_CHANGED 30u
 #define AM_MESSAGE_PERFORMANCE_MODE_CHANGED 31u
 #define AM_MESSAGE_EXIT_REQUESTED 4u
+#define AM_MESSAGE_CAPTURE_BUTTON_SHORT_PRESSED 90u
+#define AM_MESSAGE_ALBUM_SCREENSHOT_TAKEN 92u
+#define AM_SCREENSHOT_PERMISSION_DISABLE 2u /* SetScreenShotPermission: 0 inherit, 1 enable */
 #define AM_FOCUS_IN_FOCUS 1u
 #define AM_FOCUS_OUT_OF_FOCUS 2u /* a library applet is in front */
 #define AM_OPERATION_MODE_HANDHELD 0u
@@ -111,6 +121,13 @@ typedef struct Am_Text_Request {
   bool password;
 } Am_Text_Request;
 
+/* What a press of the Capture button means. */
+typedef enum Am_Capture {
+  AM_CAPTURE_SCREEN = 0,  /* the host saves the picture on screen */
+  AM_CAPTURE_GAME = 1,    /* the title was told, and saves its own photo */
+  AM_CAPTURE_REFUSED = 2, /* the title allows no pictures now */
+} Am_Capture;
+
 struct Social_State;
 
 typedef struct Am_State {
@@ -149,6 +166,9 @@ typedef struct Am_State {
   bool exit_locked;
   bool launched; /* the first proxy open queued FocusStateChanged */
   bool mode_read; /* the title asked its operation or performance mode: emulator_set_docked waits for a restart */
+  uint32_t screenshot_permission; /* SetScreenShotPermission */
+  bool capture_message_wanted;    /* SetRequiresCaptureButtonShortPressedMessage */
+  bool album_taken_wanted;        /* SetAlbumImageTakenNotificationEnabled */
   bool preselected_user_popped; /* PopLaunchParameter(PreselectedUser) is one-shot */
 
   Am_Storage storages[AM_STORAGE_CAPACITY];
@@ -175,5 +195,15 @@ void am_controller_available(Am_State *state, HLE_Context *context);
 
 /* Queues an applet message and signals the message event. */
 void am_push_message(Am_State *state, HLE_Context *context, uint32_t message);
+
+/* The player pressed the Capture button. Each message is queued at most
+ * once, so presses a title never reads cannot fill the queue. `paused`:
+ * the title is not told (it would take its photo when it goes on). */
+Am_Capture am_capture_button(Am_State *state, HLE_Context *context, bool paused);
+/* The host saved the picture on screen. */
+void am_capture_saved(Am_State *state, HLE_Context *context);
+/* The host gave up waiting for the title's photo and saved the screen: a
+ * press the title has not read yet is taken off the queue. */
+void am_capture_withdraw(Am_State *state);
 
 #endif /* SWITCH_HLE_SERVICES_AM_AM_H */

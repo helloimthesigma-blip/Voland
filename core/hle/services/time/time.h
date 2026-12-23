@@ -57,6 +57,8 @@ typedef struct Time_State {
  * host's at boot; 0 headless) - games such as Animal Crossing show local
  * time from the calendar conversions. */
 void time_init(Time_State *state, Shared_Memory_Pool *pool, int64_t rtc_at_boot, int32_t utc_offset);
+/* The console's clock now: POSIX seconds in the device location's time. */
+int64_t time_local_now(const Time_State *state, const HLE_Context *context);
 Error time_register(Time_State *state, SM_Registry *registry);
 
 /* Proleptic-Gregorian conversions (UTC), exposed for tests. */

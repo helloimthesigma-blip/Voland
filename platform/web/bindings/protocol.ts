@@ -17,6 +17,7 @@
  */
 import type { LoadFailure, RunState, SystemFileOutcome } from "./load";
 import type { MemoryLayout } from "./layout";
+import type { RawPicture } from "./picture";
 import type { SpawnWorkerRequest } from "../workers/page-worker";
 
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
@@ -80,6 +81,12 @@ export type MainToCPUMessage =
   | { readonly type: "resume" }
   /* The player's answer to a text-input-request (software keyboard). */
   | { readonly type: "text-input-response"; readonly text: string; readonly accepted: boolean }
+  /* The Capture button (src/captures.ts), one per press: what does it mean
+   * to the title (capture-answer)? And: the picture on screen was saved. */
+  | { readonly type: "capture-button" }
+  /** No photo of the title's own came: it need not take one any more. */
+  | { readonly type: "capture-withdraw" }
+  | { readonly type: "capture-saved" }
   /* Frame skip, a user setting: rasterise one of every frames + 1 frames. */
   | { readonly type: "set-frame-skip"; readonly frames: number }
   /* Docked or handheld, a user setting: the operation mode titles see. */
@@ -213,7 +220,12 @@ export type CPUToMainMessage =
    * happen at guest pace, never per frame (§6). */
   | { readonly type: "guest-output"; readonly text: string }
   | { readonly type: "run-state"; readonly state: RunState; readonly detail: string }
-  | { readonly type: "text-input-request"; readonly request: TextInputRequest };
+  | { readonly type: "text-input-request"; readonly request: TextInputRequest }
+  /* screen: the page saves the picture on screen; game: the title was told
+   * and saves its own photo; refused: the title allows none now. */
+  | { readonly type: "capture-answer"; readonly answer: "screen" | "game" | "refused" }
+  /* A photo the title saves to its album (null: it asks for the picture on screen). */
+  | { readonly type: "game-photo"; readonly picture: RawPicture | null };
 
 /** A GPU surface (core/gpu/raster3d.h Raster3d_Writeback). */
 export interface GpuReadbackSurface {
@@ -274,7 +286,9 @@ export type MainToGPUMessage =
   | { readonly type: "debug-gpu-record"; readonly presents: number; readonly url: string }
   /* Save states: read back these surfaces after running the stream up to
    * `after` (gpu-readback-request, relayed). */
-  | { readonly type: "gpu-readback"; readonly after: number; readonly surfaces: readonly GpuReadbackSurface[] };
+  | { readonly type: "gpu-readback"; readonly after: number; readonly surfaces: readonly GpuReadbackSurface[] }
+  /* The Capture button: copy the newest picture (captured). */
+  | { readonly type: "capture" };
 
 export interface DebugTargetImage {
   readonly id: number;
@@ -302,4 +316,6 @@ export type GPUToMainMessage =
   | { readonly type: "debug-shown-frames"; readonly report: string }
   | { readonly type: "debug-gpu-recorded"; readonly bytes: number; readonly error: string }
   /* Rows of width * bytesPerPixel per surface, in request order (null: unreadable). */
-  | { readonly type: "gpu-readback"; readonly pixels: readonly (ArrayBuffer | null)[] };
+  | { readonly type: "gpu-readback"; readonly pixels: readonly (ArrayBuffer | null)[] }
+  /* The picture asked for (null: there is none, or it could not be read). */
+  | { readonly type: "captured"; readonly picture: RawPicture | null };

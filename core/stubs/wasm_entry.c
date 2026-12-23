@@ -111,6 +111,9 @@ EXPORT int emulator_sd_clear_ffi(void);
 EXPORT double emulator_sd_generation_ffi(void);
 EXPORT int emulator_text_request_ffi(uint64_t out, double max);
 EXPORT void emulator_text_respond_ffi(uint64_t text, int accepted);
+EXPORT int emulator_capture_button_ffi(int paused);
+EXPORT void emulator_capture_saved_ffi(void);
+EXPORT void emulator_capture_withdraw_ffi(void);
 EXPORT double emulator_sd_manifest_ffi(uint64_t out, double max);
 EXPORT double emulator_sd_read_file_ffi(uint64_t path, uint64_t out, double max);
 EXPORT double emulator_save_commits_ffi(void);
@@ -182,6 +185,40 @@ static void forward_guest_output(void *userdata, const char *text, size_t length
   (void)userdata;
   Output_Call call = {text, (uint64_t)length};
   parallel_on_driver(output_on_driver, &call);
+}
+
+/* The Capture button (§12): the CPU worker takes the photos a title saves
+ * to its album. Address 0: the title asks for the picture on screen. */
+#ifdef __EMSCRIPTEN__
+EM_JS(void, voland_host_album_photo, (const uint8_t *rgba, uint32_t width, uint32_t height), {
+  const sink = Module["volandAlbumPhoto"];
+  if (typeof sink === "function") sink(Number(rgba), width, height);
+})
+#else
+static void voland_host_album_photo(const uint8_t *rgba, uint32_t width, uint32_t height)
+{
+  (void)rgba;
+  (void)width;
+  (void)height;
+}
+#endif
+
+typedef struct Photo_Call {
+  const uint8_t *rgba;
+  uint32_t width, height;
+} Photo_Call;
+
+static void photo_on_driver(void *arg)
+{
+  const Photo_Call *call = arg;
+  voland_host_album_photo(call->rgba, call->width, call->height);
+}
+
+static void forward_album_photo(void *userdata, const uint8_t *rgba, uint32_t width, uint32_t height)
+{
+  (void)userdata;
+  Photo_Call call = {rgba, width, height};
+  parallel_on_driver(photo_on_driver, &call);
 }
 
 #ifdef __EMSCRIPTEN__
@@ -396,6 +433,7 @@ EXPORT int emulator_create_ffi(void)
     return 0;
   }
   emulator_set_debug_output(&g_emulator, forward_guest_output, NULL);
+  emulator_set_album_output(&g_emulator, forward_album_photo, NULL);
   /* The display shows Voland's test card until a guest presents (§6). */
   framebuffer_reset();
   (void)framebuffer_publish_test_card(BOOT_FRAME_WIDTH, BOOT_FRAME_HEIGHT);
@@ -1028,6 +1066,24 @@ EXPORT int emulator_text_request_ffi(uint64_t out, double max)
 EXPORT void emulator_text_respond_ffi(uint64_t text, int accepted)
 {
   if (g_initialised) emulator_text_respond(&g_emulator, text ? (const char *)(uintptr_t)text : "", accepted != 0);
+}
+
+/* The player pressed the Capture button: an Am_Capture. */
+EXPORT int emulator_capture_button_ffi(int paused)
+{
+  return g_initialised ? (int)emulator_capture_button(&g_emulator, paused != 0) : (int)AM_CAPTURE_SCREEN;
+}
+
+/* The page saved the picture on screen. */
+EXPORT void emulator_capture_saved_ffi(void)
+{
+  if (g_initialised) emulator_capture_saved(&g_emulator);
+}
+
+/* The title took no photo of its own in time: the page saved the screen. */
+EXPORT void emulator_capture_withdraw_ffi(void)
+{
+  if (g_initialised) emulator_capture_withdraw(&g_emulator);
 }
 
 /* Empties the SD card; returns a Result code. */

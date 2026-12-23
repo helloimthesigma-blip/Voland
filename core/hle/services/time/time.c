@@ -116,6 +116,8 @@ static uint64_t now_ticks(const HLE_Context *c) { return c->scheduler ? c->sched
 static int64_t steady_seconds(const HLE_Context *c) { return (int64_t)(now_ticks(c) / TIME_TICKS_PER_SECOND); }
 static int64_t current_time(const Time_State *s, const HLE_Context *c) { return s->rtc_at_boot + steady_seconds(c); }
 
+int64_t time_local_now(const Time_State *s, const HLE_Context *c) { return current_time(s, c) + s->utc_offset; }
+
 static void encode_steady_point(uint8_t out[TIME_STEADY_POINT_BYTES], int64_t seconds) {
   wr64(out, (uint64_t)seconds);
   memcpy(out + 8, k_source_id, TIME_UUID_BYTES);

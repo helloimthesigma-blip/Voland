@@ -51,6 +51,7 @@ import {
   REC_READBACK,
 } from "@bindings/gpu-records";
 import { type MemoryLayout, toByteOffset } from "@bindings/layout";
+import type { RawPicture } from "@bindings/picture";
 import type { GPUToMainMessage, GpuReadbackSurface, MainToGPUMessage } from "@bindings/protocol";
 import { GpuExecutor } from "./gpu-executor";
 import { PassTimer } from "./gpu-pass-timer";
@@ -317,6 +318,10 @@ const SHOWN_BUCKETS_MS = [24, 40, 60, 100, 250]; /* as tools/perf.mjs */
 const SHOWN_GAP_MS = 50;
 const TICK_MISSED_RATIO = 1.5; /* a tick more than this many refreshes after the last one: a refresh skipped */
 
+/* The newest picture the game presented, for the Capture button. Its
+ * texture is drawn over only within a present, which ends by setting this. */
+let latestPicture: GPUTexture | null = null;
+
 class FramePacer {
   private readonly held: (GPUTexture | null)[] = new Array<GPUTexture | null>(PACE_HELD).fill(null);
   private readonly waiting: number[] = [];
@@ -381,6 +386,7 @@ class FramePacer {
   /** A present was drawn and submitted. */
   presented(): void {
     this.presents++;
+    latestPicture = this.paced ? this.held[this.drawing] ?? null : null; /* the canvas keeps nothing to copy */
     const now = performance.now();
     if (this.lastArrival) {
       const interval = now - this.lastArrival;
@@ -573,6 +579,34 @@ function watchDevice(device: GPUDevice): DeviceWatchdog {
   return watchdog;
 }
 
+let deviceWatchdog: DeviceWatchdog | null = null;
+let captureDevice: GPUDevice | null = null;
+
+const COPY_ROW_ALIGN = 256; /* WebGPU's for texture to buffer copies */
+const PICTURE_TEXEL_BYTES = 4; /* RGBA8 and BGRA8 */
+
+/** The newest picture's texels, or null (nothing shown yet, a stalled device). */
+async function capturePicture(device: GPUDevice): Promise<RawPicture | null> {
+  const texture = latestPicture;
+  if (!texture || deviceWatchdog?.stalled) return null;
+  const { width, height } = texture;
+  const bytesPerRow = Math.ceil((width * PICTURE_TEXEL_BYTES) / COPY_ROW_ALIGN) * COPY_ROW_ALIGN;
+  device.pushErrorScope("validation");
+  const buffer = device.createBuffer({ size: bytesPerRow * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const encoder = device.createCommandEncoder();
+  encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow }, [width, height]);
+  device.queue.submit([encoder.finish()]);
+  const failed = device.popErrorScope();
+  try {
+    const error = await failed;
+    if (error) throw new Error(error.message);
+    await buffer.mapAsync(GPUMapMode.READ);
+    return { pixels: buffer.getMappedRange().slice(0), width, height, bytesPerRow, bgra: texture.format.startsWith("bgra") };
+  } finally {
+    buffer.destroy();
+  }
+}
+
 async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, headerBase: number): Promise<void> {
   const buffer = memory.buffer;
   const words = new Int32Array(buffer, headerBase, 16);
@@ -602,6 +636,7 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
   });
   activeExecutor = executor;
   const watchdog = watchDevice(renderer.device);
+  deviceWatchdog = watchdog;
   Atomics.or(words, OFF_CONSUMER / 4, CONSUMER_READBACK | CONSUMER_READBACK_LATER); /* this consumer answers READBACK records */
   if (gpuTime && renderer.device.features.has("timestamp-query")) {
     executor.timePasses(new PassTimer(renderer.device));
@@ -730,7 +765,7 @@ function present(renderer: Renderer, buffer: ArrayBufferLike, regionBase: number
     renderer.texture = device.createTexture({
       size: { width: frame.width, height: frame.height },
       format: "rgba8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
     });
     renderer.bindGroup = device.createBindGroup({
       layout: renderer.pipeline.getBindGroupLayout(0),
@@ -745,6 +780,7 @@ function present(renderer: Renderer, buffer: ArrayBufferLike, regionBase: number
   const pixels = new Uint8Array(buffer, regionBase + frame.pixelOffset, frame.stride * frame.height);
   device.queue.writeTexture({ texture: renderer.texture }, pixels,
     { bytesPerRow: frame.stride, rowsPerImage: frame.height }, { width: frame.width, height: frame.height });
+  latestPicture = renderer.texture;
 
   const encoder = device.createCommandEncoder();
   const pass = encoder.beginRenderPass({
@@ -896,6 +932,7 @@ async function init(canvas: OffscreenCanvas, memory: WebAssembly.Memory, layout:
         device.limits.maxVertexAttributes >= WIDE_VARYINGS_LIMIT ? DEVICE_WIDE_VARYINGS : 0),
   };
   self.postMessage(ready);
+  captureDevice = device;
 
   consumeFrames(renderer, memory, regionBase).catch((e: unknown) => {
     log("error", `frame consumer stopped: ${e instanceof Error ? e.message : String(e)}`);
@@ -952,6 +989,16 @@ self.addEventListener("message", (event: MessageEvent<MainToGPUMessage>) => {
       log("error", `save state readback: ${e instanceof Error ? e.message : String(e)}`);
       const reply: GPUToMainMessage = { type: "gpu-readback", pixels: [] };
       self.postMessage(reply);
+    });
+    return;
+  }
+  if (event.data.type === "capture") {
+    const reply = (picture: RawPicture | null): void =>
+      self.postMessage({ type: "captured", picture } satisfies GPUToMainMessage, picture ? [picture.pixels] : []);
+    if (!captureDevice) reply(null);
+    else capturePicture(captureDevice).then(reply, (e: unknown) => {
+      log("warn", `capture: ${e instanceof Error ? e.message : String(e)}`);
+      reply(null);
     });
     return;
   }

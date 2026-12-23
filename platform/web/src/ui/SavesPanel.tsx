@@ -12,6 +12,7 @@ import {
   putSaveFile, removeSavePath, sortedSaveEntries, writeSaveArchive,
 } from "@bindings/save-archive";
 import { writeTar } from "@workers/save-store";
+import { downloadBlob } from "../download";
 import { deleteSave, exportFileName, exportSaves, importSaves, listSaves, putSave, titleNames } from "../saves";
 
 interface SaveView {
@@ -47,12 +48,7 @@ function toView(save: StoredSave, names: Readonly<Record<string, string>>): Save
 }
 
 function download(bytes: Uint8Array, fileName: string, type = "application/octet-stream"): void {
-  const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type }));
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = fileName;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  downloadBlob(new Blob([new Uint8Array(bytes)], { type }), fileName);
 }
 
 function baseName(path: string): string {

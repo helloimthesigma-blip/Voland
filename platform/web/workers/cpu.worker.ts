@@ -13,7 +13,7 @@
  * alive.
  */
 
-import type { CpuBackendId, GameFileReadHook, GuestOutputHook, ModFileReadHook, SwitchCoreExports } from "@bindings/core";
+import type { AlbumPhotoHook, CpuBackendId, GameFileReadHook, GuestOutputHook, ModFileReadHook, SwitchCoreExports } from "@bindings/core";
 import { enabledModFiles } from "./mod-store";
 import { FeedFolder, type StatusSample, statusLine } from "./log-feed";
 import { CPU_BACKEND_DISPLAY_NAMES, backendVersionString } from "@bindings/core";
@@ -51,6 +51,7 @@ interface CoreModuleOptions {
   readonly volandReadGameFile: GameFileReadHook;
   readonly volandReadModFile: ModFileReadHook;
   readonly volandGuestOutput:  GuestOutputHook;
+  readonly volandAlbumPhoto:   AlbumPhotoHook;
 }
 type CoreModuleFactory = (options: CoreModuleOptions) => Promise<SwitchCoreExports>;
 
@@ -256,6 +257,25 @@ const guestOutput: GuestOutputHook = (address, length) => {
   const msg: CPUToMainMessage = { type: "guest-output", text: new TextDecoder().decode(bytes) };
   self.postMessage(msg);
 };
+
+/* The Capture button's core half (src/captures.ts). A title's photo is
+ * copied and posted at once: the core waits for this call. */
+const PHOTO_TEXEL_BYTES = 4;
+const albumPhoto: AlbumPhotoHook = (address, width, height) => {
+  if (!coreMemory) return;
+  if (!address) {
+    self.postMessage({ type: "game-photo", picture: null } satisfies CPUToMainMessage);
+    return;
+  }
+  const bytesPerRow = width * PHOTO_TEXEL_BYTES;
+  const pixels = new ArrayBuffer(bytesPerRow * height);
+  new Uint8Array(pixels).set(new Uint8Array(coreMemory.buffer, address, pixels.byteLength));
+  const picture = { pixels, width, height, bytesPerRow, bgra: false };
+  self.postMessage({ type: "game-photo", picture } satisfies CPUToMainMessage, [pixels]);
+};
+
+/** Am_Capture (am.h), by value. */
+const CAPTURE_ANSWERS = ["screen", "game", "refused"] as const;
 
 /* ------------------------------------------------------------------ */
 /* Run loop (§7): scheduler slices in ~12ms bursts, then yield so      */
@@ -638,7 +658,7 @@ async function loadCoreModule(memory: WebAssembly.Memory): Promise<SwitchCoreExp
   /* The core's threads, now and later (page-worker.ts). */
   const threads = pageWorkerClass((message, transfer) => self.postMessage(message satisfies CPUToMainMessage, transfer));
   Object.defineProperty(self, "Worker", { value: threads, configurable: true, writable: true });
-  return factory({ wasmMemory: memory, volandReadGameFile: readGameFile, volandReadModFile: readModFile, volandGuestOutput: guestOutput });
+  return factory({ wasmMemory: memory, volandReadGameFile: readGameFile, volandReadModFile: readModFile, volandGuestOutput: guestOutput, volandAlbumPhoto: albumPhoto });
 }
 
 /** ?aslr=0 (set-aslr): load programs without address-space randomisation. */
@@ -1664,6 +1684,24 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
       withCString(msg.text, (pointer) => sdCore._emulator_text_respond_ffi(pointer, msg.accepted ? 1 : 0));
     }
     textRequestShown = false;
+    return;
+  }
+
+  if (msg.type === "capture-button") {
+    /* While a save state copies the guest, as when paused: the title is not
+     * told (a queued message would change it), but may still have refused. */
+    const answer = core && running ? CAPTURE_ANSWERS[core._emulator_capture_button_ffi(paused || stateBusy ? 1 : 0)] : undefined;
+    self.postMessage({ type: "capture-answer", answer: answer ?? "screen" } satisfies CPUToMainMessage);
+    return;
+  }
+
+  if (msg.type === "capture-withdraw") {
+    if (core && running && !stateBusy) core._emulator_capture_withdraw_ffi();
+    return;
+  }
+
+  if (msg.type === "capture-saved") {
+    if (core && running && !stateBusy) core._emulator_capture_saved_ffi();
     return;
   }
 

@@ -3,6 +3,7 @@
 #include "common/log.h"
 #include "hle/kernel/scheduler.h"
 #include "hle/services/service_util.h"
+#include "hle/services/time/time.h"
 
 #include <string.h>
 
@@ -190,21 +191,68 @@ static const Service_Command k_bcat_storage_commands[] = {
 
 #define CAPS_ALBUM_ENTRY_BYTES 0x20u
 
-static HLE_ServiceResult cmd_caps_entry(HLE_Context *c, Service_Object *self, const IPC_Request *req,
-                                        IPC_Response *res) {
-  (void)c;
-  (void)self;
-  (void)req;
-  for (uint32_t i = 0; i < CAPS_ALBUM_ENTRY_BYTES / 8u; i++) (void)ipc_response_push_u64(res, 0);
+/* ApplicationAlbumEntry: what a title gets for a saved picture. */
+#define CAPS_ENTRY_SIZE 0x00u
+#define CAPS_ENTRY_ID 0x08u
+#define CAPS_ENTRY_YEAR 0x10u /* u16, then month, day, hour, minute, second: u8 each */
+#define CAPS_ENTRY_MONTH 0x12u
+#define CAPS_ENTRY_DAY 0x13u
+#define CAPS_ENTRY_HOUR 0x14u
+#define CAPS_ENTRY_MINUTE 0x15u
+#define CAPS_ENTRY_SECOND 0x16u
+#define CAPS_ENTRY_DATE_ID 0x17u /* tells pictures of one second apart */
+#define CAPS_ENTRY_STORAGE 0x18u
+#define CAPS_ENTRY_VALID 0x1Fu
+#define CAPS_STORAGE_SD 1u
+#define CAPS_IMAGE_WIDTH 1280u
+#define CAPS_IMAGE_HEIGHT 720u
+#define CAPS_IMAGE_BYTES (CAPS_IMAGE_WIDTH * CAPS_IMAGE_HEIGHT * 4u)
+
+/* SaveScreenShot*: the picture is the first send buffer large enough for
+ * one (Ex1 and Ex2 send user data or a user list before it). */
+static HLE_ServiceResult cmd_save_screenshot(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                             IPC_Response *res) {
+  /* Services run one at a time (the kernel lock); outside Social_State so
+   * that save states do not carry it. */
+  static uint8_t image[CAPS_IMAGE_BYTES];
+  Social_State *s = state_of(self);
+  const IPC_Buffer *source = NULL;
+  for (uint32_t i = 0; i < req->send_count && !source; i++)
+    if (req->sends[i].size >= CAPS_IMAGE_BYTES) source = &req->sends[i];
+  if (!source) {
+    log_warn("[caps] a picture to save came without 1280x720 RGBA8 pixels");
+    return HLE_RESULT_INVALID_SIZE;
+  }
+  if (!error_is_ok(vmm_read_block(c->vmm, source->gva, image, sizeof(image)))) return HLE_RESULT_INVALID_POINTER;
+  if (c->album_photo) c->album_photo(c->album_userdata, image, CAPS_IMAGE_WIDTH, CAPS_IMAGE_HEIGHT);
+  if (++s->album_id == 0) s->album_id = 1;
+  uint8_t entry[CAPS_ALBUM_ENTRY_BYTES] = {0};
+  const uint64_t size = CAPS_IMAGE_BYTES, id = s->album_id;
+  memcpy(entry + CAPS_ENTRY_SIZE, &size, sizeof(size));
+  memcpy(entry + CAPS_ENTRY_ID, &id, sizeof(id));
+  if (s->time) {
+    const Time_Calendar now = time_to_calendar(time_local_now(s->time, c));
+    const uint16_t year = (uint16_t)now.year;
+    memcpy(entry + CAPS_ENTRY_YEAR, &year, sizeof(year));
+    entry[CAPS_ENTRY_MONTH] = (uint8_t)now.month;
+    entry[CAPS_ENTRY_DAY] = (uint8_t)now.day;
+    entry[CAPS_ENTRY_HOUR] = (uint8_t)now.hour;
+    entry[CAPS_ENTRY_MINUTE] = (uint8_t)now.minute;
+    entry[CAPS_ENTRY_SECOND] = (uint8_t)now.second;
+  }
+  entry[CAPS_ENTRY_DATE_ID] = s->album_id;
+  entry[CAPS_ENTRY_STORAGE] = CAPS_STORAGE_SD;
+  entry[CAPS_ENTRY_VALID] = 1;
+  (void)ipc_response_push_bytes(res, entry, sizeof(entry));
   return HLE_RESULT_SUCCESS;
 }
 
 static const Service_Command k_caps_su_commands[] = {
     {32, service_cmd_ok, "SetShimLibraryVersion"},
-    {201, cmd_caps_entry, "SaveScreenShot"},
-    {203, cmd_caps_entry, "SaveScreenShotEx0"},
-    {205, cmd_caps_entry, "SaveScreenShotEx1"},
-    {210, cmd_caps_entry, "SaveScreenShotEx2"},
+    {201, cmd_save_screenshot, "SaveScreenShot"},
+    {203, cmd_save_screenshot, "SaveScreenShotEx0"},
+    {205, cmd_save_screenshot, "SaveScreenShotEx1"},
+    {210, cmd_save_screenshot, "SaveScreenShotEx2"},
 };
 
 static const Service_Command k_caps_u_commands[] = {
@@ -489,6 +537,8 @@ static const Service_Command k_mii_database_commands[] = {
 };
 
 /* ------------------------------------------------------------------ */
+
+void social_set_time(Social_State *s, const struct Time_State *time) { s->time = time; }
 
 void social_init(Social_State *s) {
   memset(s, 0, sizeof(*s));

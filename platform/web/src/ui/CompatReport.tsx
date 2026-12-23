@@ -5,6 +5,7 @@
  */
 import { Show, createSignal } from "solid-js";
 import { formatReport, requestCoreReport } from "../compat-report";
+import { downloadBlob } from "../download";
 import { getGuestConsole } from "../guest-console";
 import { titleNames } from "../saves";
 
@@ -42,12 +43,7 @@ function CompatReport(props: CompatReportProps) {
   function download(): void {
     const body = text();
     if (!body) return;
-    const url = URL.createObjectURL(new Blob([body], { type: "text/plain" }));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `voland-report-${props.titleId}.txt`;
-    link.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    downloadBlob(new Blob([body], { type: "text/plain" }), `voland-report-${props.titleId}.txt`);
   }
 
   return (

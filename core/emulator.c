@@ -507,6 +507,7 @@ static void reset_process_services(Emulator* emulator) {
   social_user_mii(owner);
   nfp_set_owner(&emulator->nfp, owner);
   am_set_social(&emulator->am, &emulator->social);
+  social_set_time(&emulator->social, &emulator->time);
   hwopus_init(&emulator->hwopus);
   audout_init(&emulator->audout);
   if (emulator->audren) audren_init(emulator->audren);
@@ -2352,6 +2353,24 @@ void emulator_set_utc_offset(Emulator* emulator, int32_t seconds_east) {
   if (!emulator) return;
   emulator->utc_offset = seconds_east;
   if (!emulator->program_loaded) emulator->time.utc_offset = seconds_east;
+}
+
+Am_Capture emulator_capture_button(Emulator* emulator, bool paused) {
+  return emulator && emulator->program_loaded ? am_capture_button(&emulator->am, &emulator->hle, paused) : AM_CAPTURE_SCREEN;
+}
+
+void emulator_capture_saved(Emulator* emulator) {
+  if (emulator && emulator->program_loaded) am_capture_saved(&emulator->am, &emulator->hle);
+}
+
+void emulator_capture_withdraw(Emulator* emulator) {
+  if (emulator && emulator->program_loaded) am_capture_withdraw(&emulator->am);
+}
+
+void emulator_set_album_output(Emulator* emulator, HLE_Album_Photo_Fn fn, void* userdata) {
+  if (!emulator) return;
+  emulator->hle.album_photo = fn;
+  emulator->hle.album_userdata = userdata;
 }
 
 void emulator_set_debug_output(Emulator* emulator, HLE_Debug_Output_Fn fn, void* userdata) {

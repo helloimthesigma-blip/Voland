@@ -41,6 +41,12 @@ typedef struct Kernel_Event Kernel_Event;
 /* Where svcOutputDebugString text goes (the platform's console/log). */
 typedef void (*HLE_Debug_Output_Fn)(void *userdata, const char *text, size_t length);
 
+/* A picture a title saves to the album (caps:su SaveScreenShot*): `height`
+ * rows of `width` RGBA8 texels, no padding, valid during the call only.
+ * `rgba` NULL: the title asks for the picture on screen
+ * (ISelfController SaveCurrentScreenshot). */
+typedef void (*HLE_Album_Photo_Fn)(void *userdata, const uint8_t *rgba, uint32_t width, uint32_t height);
+
 /* Switch OS result codes (subset relevant to Phase 0). Horizon Result
  * encoding: (description << 9) | module. Module 1 is the kernel - these
  * constants are genuine kernel results, e.g. 0xE401 = (114 << 9) | 1.
@@ -122,6 +128,8 @@ struct HLE_Context
   Transfer_Memory_Pool *transfer_memory; /* transfer_memory.h; set by the Emulator */
   HLE_Debug_Output_Fn debug_output; /* optional */
   void *debug_userdata;
+  HLE_Album_Photo_Fn album_photo; /* optional */
+  void *album_userdata;
   uint64_t svc_call_count;
   uint64_t svc_counts[HLE_SVC_COUNT]; /* per-SVC diagnostics (voland-cli --svc-stats) */
   uint32_t bad_range_logs;          /* InvalidMemoryRange results logged (hle.c) */

@@ -20,6 +20,7 @@ import type { MainToVideoMessage, VideoToMainMessage } from "@bindings/video";
 import { handleSavesMessage, registerSavesWorker, rememberTitleName } from "./saves";
 import { handleSavestateMessage, registerSavestateWorker } from "./savestates";
 import { startAutoStates } from "./autostate";
+import { handleCaptureMessage, registerCaptureWorkers, takePicture } from "./captures";
 import { recordMemoryUse } from "./memory-guard";
 import { memoryFailureMessage } from "./device-support";
 import { handleModsMessage, registerModsWorker } from "./mods";
@@ -264,6 +265,7 @@ async function boot(): Promise<BootResult | null> {
   registerModsWorker(cpuWorker);
   registerReportWorker(cpuWorker);
   const gpuWorker = new Worker(new URL("../workers/gpu.worker.ts", import.meta.url), { type: "module" });
+  registerCaptureWorkers(gpuWorker, cpuWorker);
 
   type Slot = "pending" | "ready" | "failed";
   let cpuSlot: Slot = "pending";
@@ -347,6 +349,8 @@ async function boot(): Promise<BootResult | null> {
         recordMemoryUse(msg.titleId, msg.guestRamBytes);
       } else if (handleSavestateMessage(msg)) {
         /* save-state replies (src/savestates.ts) */
+      } else if (handleCaptureMessage(msg)) {
+        /* the Capture button (src/captures.ts) */
       } else if (handleModsMessage(msg)) {
         /* applied mods and cheats (src/mods.ts) */
       } else if (msg.type === "system-file-added") {
@@ -410,6 +414,7 @@ async function boot(): Promise<BootResult | null> {
 
   const gpuReady = new Promise<void>((resolve) => {
     attachWorkerLogRelay<GPUToMainMessage>("gpu", gpuWorker, msg => {
+      if (handleCaptureMessage(msg)) return;
       if (msg.type === "debug-targets") {
         debugTargetsResolve?.(msg.targets);
         debugTargetsResolve = null;
@@ -602,6 +607,7 @@ async function boot(): Promise<BootResult | null> {
       guestFps: () => window.__VOLAND_STATS__?.fps ?? 0,
       bindings: getBindings,
       rumble: rumbleEnabled,
+      onCapture: () => { void takePicture(); },
       phoneVibrator: phoneVibrator(),
       unplugged: () => performance.now() < unpluggedUntil,
       onConnectionChange: (change) => {

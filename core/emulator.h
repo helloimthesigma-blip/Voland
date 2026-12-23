@@ -479,6 +479,18 @@ void emulator_set_program_path(Emulator *emulator, const char *sd_path);
  * at the next program load. */
 void emulator_set_shared_font(Emulator *emulator, const uint8_t *ttf, uint32_t size);
 
+/* The player pressed the Capture button; the host saved the picture on
+ * screen (am.h). Between runs, on the thread that runs the emulator, like
+ * emulator_text_respond. `paused`: the host is not running the program.
+ * With no program loaded: AM_CAPTURE_SCREEN. */
+Am_Capture emulator_capture_button(Emulator *emulator, bool paused);
+void emulator_capture_saved(Emulator *emulator);
+/* Takes back a press the program has not read yet (am_capture_withdraw). */
+void emulator_capture_withdraw(Emulator *emulator);
+
+/* Routes the photos a title saves to the album (HLE_Album_Photo_Fn). */
+void emulator_set_album_output(Emulator *emulator, HLE_Album_Photo_Fn fn, void *userdata);
+
 /* Routes svcOutputDebugString text to the platform. */
 void emulator_set_debug_output(Emulator *emulator, HLE_Debug_Output_Fn fn, void *userdata);
 
