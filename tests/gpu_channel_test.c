@@ -144,7 +144,7 @@ static void test_arguments_entry(void) {
   CHECK(gpu_channel_capture(&k_mem, entries, 2, captured, 5));
   args[2] = 0x2222;
   memcpy(g_mem + (ARGS_VA - MEM_BASE), args, sizeof(args));
-  gpu_channel_submit_words(&g_channel, &k_mem, entries, 2, captured);
+  gpu_channel_submit_words(&g_channel, &k_mem, entries, 2, captured, false);
   memcpy(&released, g_mem + (ARGS_TARGET - MEM_BASE), 4);
   CHECK(released == 0x2222);
   args[2] = 0x3333;
@@ -159,6 +159,24 @@ static void test_arguments_entry(void) {
   gpu_channel_submit(&g_channel, &k_mem, again, 2);
   memcpy(&released, g_mem + (ARGS_TARGET - MEM_BASE), 4);
   CHECK(released == 0x4444);
+  /* nvdrv hands a long submission over in pieces, cut between any two
+   * entries: here between the header and its data. The method waits. */
+  args[2] = 0x5555;
+  memcpy(g_mem + (PB_VA - MEM_BASE), &head, sizeof(head));
+  memcpy(g_mem + (ARGS_VA - MEM_BASE), args, sizeof(args));
+  gpu_channel_submit_words(&g_channel, &k_mem, entries, 1, NULL, true);
+  gpu_channel_submit_words(&g_channel, &k_mem, entries + 1, 1, NULL, false);
+  memcpy(&released, g_mem + (ARGS_TARGET - MEM_BASE), 4);
+  CHECK(released == 0x5555);
+  /* What a whole submission leaves unfinished does not reach the next: the
+   * arguments alone are no method (nothing is released). */
+  args[2] = 0x6666;
+  memcpy(g_mem + (ARGS_VA - MEM_BASE), args, sizeof(args));
+  gpu_channel_submit(&g_channel, &k_mem, entries, 1);
+  CHECK(g_channel.decoder.remaining == 0);
+  gpu_channel_submit(&g_channel, &k_mem, entries + 1, 1);
+  memcpy(&released, g_mem + (ARGS_TARGET - MEM_BASE), 4);
+  CHECK(released == 0x5555);
 }
 
 /* The older header forms: secondary opcode 0 (tertiary 0, count at 28:18,
@@ -410,6 +428,15 @@ static void test_mme(void) {
   submit();                                              /* end of submission runs macro 1 */
   CHECK(g_channel.engine3d[0xD00] == 100 && g_channel.engine3d[0xD01] == 4);
   CHECK(g_channel.engine3d[0xD02] == 101 && g_channel.mme_runs == 2 && g_channel.mme_faults == 0);
+
+  /* The same call cut by nvdrv after half its data: it runs once, whole. */
+  const uint32_t cut_call[6] = {(5u << 29) | (5u << 16) | (2u << 13) | 0xE00, 4, 1, 2, 3, 5};
+  memcpy(g_mem + (PB_VA - MEM_BASE), cut_call, sizeof(cut_call));
+  const uint64_t halves[2] = {PB_VA | (3ull << 42), (PB_VA + 12u) | (3ull << 42)};
+  gpu_channel_submit_words(&g_channel, &k_mem, halves, 1, NULL, true);
+  CHECK(g_channel.mme_runs == 2);
+  gpu_channel_submit_words(&g_channel, &k_mem, halves + 1, 1, NULL, false);
+  CHECK(g_channel.mme_runs == 3 && g_channel.engine3d[0xD00] == 11 && g_channel.engine3d[0xD01] == 4);
 
   /* A counted fill loop whose exit-flagged send sits in a taken branch's
    * delay slot (deko3d's FillRegisters): every iteration must send.

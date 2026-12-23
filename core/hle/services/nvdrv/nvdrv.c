@@ -759,7 +759,8 @@ static void gpfifo_run(void *user, const void *payload, uint32_t bytes) {
   gpu_channel_submit_words(call.channel, &memory, entries, call.count,
                            call.captured ? (const uint32_t *)(const void *)((const uint8_t *)payload + sizeof(call) +
                                                                              (size_t)call.count * 8u)
-                                         : NULL);
+                                         : NULL,
+                           !call.last);
   t_submit_promised = false;
   if (call.last && s->renderer) raster3d_fence(s->renderer, &memory);
   /* Whatever the commands did, the promise is kept. */

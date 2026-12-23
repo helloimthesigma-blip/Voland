@@ -5222,7 +5222,7 @@ static Seen_Draw submit_methods(Raster3d *r, Gpu_Stream *stream) {
   Gpu_Memory mem = k_mem;
   mem.renderer = r;
   const uint64_t entry = (uint64_t)g_instance_count << 42;
-  gpu_channel_submit_words(&g_instance_channel, &mem, &entry, 1, g_instance_words);
+  gpu_channel_submit_words(&g_instance_channel, &mem, &entry, 1, g_instance_words, false);
   gpu_stream_publish(stream);
   stream_drain(&seen);
   g_instance_count = 0;

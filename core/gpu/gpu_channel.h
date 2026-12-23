@@ -91,7 +91,17 @@ typedef struct Gpu_Memory {
   uint64_t (*extent)(void *user, uint64_t gpu_va);
 } Gpu_Memory;
 
+/* Where the pushbuffer decoder is: a method whose header was read and that
+ * still lacks `remaining` data words. */
+typedef struct Gpu_Decoder {
+  uint32_t method;
+  uint32_t subchannel;
+  uint32_t remaining;
+  uint32_t op;
+} Gpu_Decoder;
+
 typedef struct Gpu_Channel {
+  Gpu_Decoder decoder;                       /* kept between the pieces of one submission */
   uint32_t subchannel_class[GPU_SUBCHANNELS];
   uint32_t host[0x40];                       /* host method registers */
   uint32_t dma[GPU_DMA_REGISTER_WORDS];      /* B0B5 registers, by word address */
@@ -148,9 +158,12 @@ void gpu_channel_submit(Gpu_Channel *channel, const Gpu_Memory *memory, const ui
 /* The same, decoding `captured` - every entry's words, consecutively, as
  * gpu_channel_capture read them - instead of reading guest memory now: the
  * asynchronous GPU thread runs a submission after the guest may have
- * reused its command memory (docs/ASYNC_GPU.md "Captured commands"). */
+ * reused its command memory (docs/ASYNC_GPU.md "Captured commands").
+ * `more`: another piece of the same submission follows (nvdrv cuts a long
+ * one between any two entries), so a method or macro call these entries
+ * leave unfinished waits for the rest of its data. */
 void gpu_channel_submit_words(Gpu_Channel *channel, const Gpu_Memory *memory, const uint64_t *entries, uint32_t count,
-                              const uint32_t *captured);
+                              const uint32_t *captured, bool more);
 /* A GPFIFO entry's length in words; the entries' words into `out` (false:
  * more than `capacity` words, or unreadable). */
 uint32_t gpu_channel_entry_words(uint64_t entry);

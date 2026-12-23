@@ -1306,16 +1306,9 @@ void gpu_channel_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t subchan
 /* Pushbuffer decode.                                                  */
 /* ------------------------------------------------------------------ */
 
-typedef struct Decoder {
-  uint32_t method;
-  uint32_t subchannel;
-  uint32_t remaining;
-  uint32_t op;
-} Decoder;
-
 /* Decodes one pushbuffer word; false once an END_PB_SEGMENT control entry
  * ends the segment (nothing after it in that GPFIFO entry is decoded). */
-static bool decode_word(Gpu_Channel *ch, const Gpu_Memory *mem, Decoder *d, uint32_t word) {
+static bool decode_word(Gpu_Channel *ch, const Gpu_Memory *mem, Gpu_Decoder *d, uint32_t word) {
   if (d->remaining) {
     gpu_channel_method(ch, mem, d->subchannel, d->method, word);
     d->remaining--;
@@ -1367,11 +1360,11 @@ bool gpu_channel_capture(const Gpu_Memory *mem, const uint64_t *entries, uint32_
  * memory chunk (its header and part of its data stay behind) and writes it
  * again, whole - so longer than what was lacking - at the start of the
  * next one. */
-static bool entry_is_arguments(const Decoder *d, uint32_t words) { return d->remaining && words == d->remaining; }
+static bool entry_is_arguments(const Gpu_Decoder *d, uint32_t words) { return d->remaining && words == d->remaining; }
 
 /* Arguments are read when their turn comes, not when they were captured:
  * a dispatch earlier in the same submission may have just written them. */
-static void submit_arguments(Gpu_Channel *ch, const Gpu_Memory *mem, Decoder *d, uint64_t va, uint32_t words) {
+static void submit_arguments(Gpu_Channel *ch, const Gpu_Memory *mem, Gpu_Decoder *d, uint64_t va, uint32_t words) {
   constant_buffer_flush(ch, mem);
   held_flush(ch, mem);
   if (mem->renderer) raster3d_cpu_reads(mem->renderer, va, (uint64_t)words * 4u);
@@ -1387,22 +1380,21 @@ static void submit_arguments(Gpu_Channel *ch, const Gpu_Memory *mem, Decoder *d,
 }
 
 void gpu_channel_submit_words(Gpu_Channel *ch, const Gpu_Memory *mem, const uint64_t *entries, uint32_t count,
-                              const uint32_t *captured) {
+                              const uint32_t *captured, bool more) {
   if (mem->renderer) raster3d_begin_submission(mem->renderer);
   const uint32_t *next = captured;
-  Decoder d;
-  memset(&d, 0, sizeof(d));
+  Gpu_Decoder *d = &ch->decoder; /* as the submission's last piece left it */
   for (uint32_t i = 0; i < count; i++) {
     const uint64_t va = entries[i] & GP_VA_MASK;
     const uint32_t words = gpu_channel_entry_words(entries[i]);
-    if (entry_is_arguments(&d, words)) {
-      submit_arguments(ch, mem, &d, va, words);
+    if (entry_is_arguments(d, words)) {
+      submit_arguments(ch, mem, d, va, words);
       if (captured) next += words;
       continue;
     }
-    memset(&d, 0, sizeof(d));
+    memset(d, 0, sizeof(*d));
     if (captured) {
-      for (uint32_t w = 0; w < words && decode_word(ch, mem, &d, next[w]); w++) {}
+      for (uint32_t w = 0; w < words && decode_word(ch, mem, d, next[w]); w++) {}
       next += words;
       continue;
     }
@@ -1414,17 +1406,20 @@ void gpu_channel_submit_words(Gpu_Channel *ch, const Gpu_Memory *mem, const uint
         break;
       }
       bool live = true;
-      for (uint32_t w = 0; w < n && live; w++) live = decode_word(ch, mem, &d, ch->fetch[w]);
+      for (uint32_t w = 0; w < n && live; w++) live = decode_word(ch, mem, d, ch->fetch[w]);
       if (!live) break; /* END_PB_SEGMENT: the rest of this entry is not decoded */
       at += n;
     }
   }
-  gpu_channel_flush_macro(ch, mem);
+  if (!more) {
+    gpu_channel_flush_macro(ch, mem);
+    memset(d, 0, sizeof(*d));
+  }
   constant_buffer_flush(ch, mem);
   held_flush(ch, mem);
   if (mem->renderer) raster3d_flush(mem->renderer, mem);
 }
 
 void gpu_channel_submit(Gpu_Channel *ch, const Gpu_Memory *mem, const uint64_t *entries, uint32_t count) {
-  gpu_channel_submit_words(ch, mem, entries, count, NULL);
+  gpu_channel_submit_words(ch, mem, entries, count, NULL, false);
 }
