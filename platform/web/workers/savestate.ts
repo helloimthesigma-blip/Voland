@@ -18,6 +18,9 @@
  * The plan's addresses identify the session layout: a state only loads
  * where every range sits at the same address with the same capacity (the
  * same build, the same game, a fresh page load reaching the same layout).
+ * Ranges hold pointers to the core's constants and functions too, which
+ * another build may have elsewhere with every range in place: the plan
+ * also carries the build's coreBuildKey.
  * Reads and writes use synchronous access handles while the machine is
  * frozen between slices, so what is stored is one consistent instant.
  */
@@ -43,6 +46,9 @@ const RANGE_ADDRESS = 0;
 const RANGE_LENGTH = 8;
 const RANGE_CAPACITY = 16;
 const RANGE_KIND = 24;
+const RANGE_RESERVED = 28;
+/* The first range's reserved word (0 from the core): the build key. */
+const PLAN_BUILD_KEY = PLAN_RANGES + RANGE_RESERVED;
 export const PLAN_MAX_RANGES = 12;
 /* core/emulator.h Savestate_Kind: the ranges at static addresses, which
  * only the build decides (emulator_savestate_identity holds just these). */
@@ -65,7 +71,10 @@ export interface Plan {
   readonly emulatorBytes: number;
   readonly virtualTicks: number;
   readonly ranges: readonly PlanRange[];
-  /** The plan's bytes as the core wrote them (stored verbatim). */
+  /** The coreBuildKey of the build whose plan it is; 0: not known (states
+   * from before 2026-12-23). */
+  readonly buildKey: number;
+  /** The plan's bytes as the core wrote them, with buildKey (stored verbatim). */
   readonly raw: Uint8Array;
 }
 
@@ -89,8 +98,49 @@ export function parsePlan(bytes: Uint8Array): Plan {
     emulatorBytes: Number(v.getBigUint64(PLAN_EMULATOR_BYTES, true)),
     virtualTicks: Number(v.getBigUint64(PLAN_VIRTUAL_TICKS, true)),
     ranges,
+    buildKey: v.getUint32(PLAN_BUILD_KEY, true),
     raw: bytes.slice(),
   };
+}
+
+/** `bytes` (a plan as the core wrote it) with the build's key in it. Pure. */
+export function withBuildKey(bytes: Uint8Array, key: number): Uint8Array {
+  const keyed = bytes.slice();
+  new DataView(keyed.buffer).setUint32(PLAN_BUILD_KEY, key, true);
+  return keyed;
+}
+
+const WASM_PREAMBLE_BYTES = 8;
+const WASM_ELEMENT_SECTION = 9;
+const WASM_DATA_SECTION = 11;
+const LEB_BITS = 7;
+const LEB_MAX_BYTES = 5;
+const FNV_OFFSET = 0x811c9dc5;
+const FNV_PRIME = 0x01000193;
+
+/** A 32-bit key of what a core module puts where: its function table
+ * (element section) and constants (data section). Builds that differ in
+ * neither can load each other's states. 0: not a wasm module. Pure. */
+export function coreBuildKey(wasm: Uint8Array): number {
+  let key = FNV_OFFSET, found = false;
+  let at = WASM_PREAMBLE_BYTES;
+  while (at < wasm.byteLength) {
+    const id = wasm[at++] ?? 0;
+    let size = 0, more = true;
+    for (let i = 0; more; i++) {
+      const byte = wasm[at++];
+      if (byte === undefined || i === LEB_MAX_BYTES) return 0;
+      size += (byte & 0x7f) * 2 ** (LEB_BITS * i);
+      more = byte >= 0x80;
+    }
+    if (at + size > wasm.byteLength) return 0;
+    if (id === WASM_ELEMENT_SECTION || id === WASM_DATA_SECTION) {
+      found = true;
+      for (let i = at; i < at + size; i++) key = Math.imul(key ^ (wasm[i] ?? 0), FNV_PRIME) >>> 0;
+    }
+    at += size;
+  }
+  return found ? key || 1 : 0;
 }
 
 /** Why a state made under plan `stored` can never load into this build
@@ -99,6 +149,7 @@ export function parsePlan(bytes: Uint8Array): Plan {
 export function buildMismatch(stored: Plan, now: Plan): string | null {
   const DIFFERENT = "it was made by a different version of Voland";
   if (stored.version !== now.version || stored.emulatorBytes !== now.emulatorBytes) return DIFFERENT;
+  if (stored.buildKey && now.buildKey && stored.buildKey !== now.buildKey) return DIFFERENT;
   for (const mine of now.ranges) {
     if (!BUILD_RANGE_KINDS.has(mine.kind)) continue;
     const theirs = stored.ranges.find((r) => r.kind === mine.kind);

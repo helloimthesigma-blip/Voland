@@ -7,8 +7,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  CHUNK_BYTES, type ChunkCodec, PLAN_BYTES, STORED_PLAN_END, buildMismatch, newStateId, parsePlan, parseStoredPlan, planMismatch,
-  readState, readStoredPlan, writeState,
+  CHUNK_BYTES, type ChunkCodec, PLAN_BYTES, STORED_PLAN_END, buildMismatch, coreBuildKey, newStateId, parsePlan, parseStoredPlan,
+  planMismatch, readState, readStoredPlan, withBuildKey, writeState,
 } from "../../workers/savestate.ts";
 
 function planBytes(program: bigint, ranges: readonly (readonly [number, number, number, number])[]): Uint8Array {
@@ -149,6 +149,37 @@ test("a build's identity tells which stored states it can never load", () => {
   assert.match(planMismatch(stored, identity(1, 600008)) ?? "", /different version of Voland/);
   /* A full plan of this build whose session ranges differ: not a build mismatch (planMismatch decides). */
   assert.equal(buildMismatch(stored, parsePlan(planBytes(1n, [RANGES[0], [0x200000000, 0x2000_0000, 0x1_0000_0000, 5]]))), null);
+});
+
+/* A module of these sections: [id, contents]. */
+function wasmModule(sections: readonly (readonly [number, readonly number[]])[]): Uint8Array {
+  const leb = (n: number): number[] => (n < 0x80 ? [n] : [(n & 0x7f) | 0x80, ...leb(n >>> 7)]);
+  return Uint8Array.from([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, ...sections.flatMap(([id, bytes]) => [id, ...leb(bytes.length), ...bytes])]);
+}
+
+test("a core's build key follows its function table and constants, not its code", () => {
+  const long = Array.from({ length: 300 }, (_, i) => i & 0xff);
+  const key = (table: readonly number[], code: readonly number[], data: readonly number[]): number =>
+    coreBuildKey(wasmModule([[1, [9]], [9, table], [10, code], [11, data]]));
+  const base = key([1, 2], long, [5, 6]);
+  assert.notEqual(base, 0);
+  assert.equal(key([1, 2], [...long, 7], [5, 6]), base);
+  assert.notEqual(key([2, 1], long, [5, 6]), base);
+  assert.notEqual(key([1, 2], long, [5, 7]), base);
+  assert.equal(coreBuildKey(wasmModule([[1, [9]]])), 0);
+  assert.equal(coreBuildKey(wasmModule([[11, long]]).subarray(0, 100)), 0); /* cut short */
+  assert.equal(coreBuildKey(new Uint8Array(0)), 0);
+});
+
+test("a state of a build with other constants is refused, one without a key is checked by layout", () => {
+  const plan = (key: number): ReturnType<typeof parsePlan> => parsePlan(withBuildKey(planBytes(1n, RANGES), key));
+  assert.equal(plan(7).buildKey, 7);
+  assert.equal(plan(0xffffffff).buildKey, 0xffffffff);
+  assert.deepEqual(plan(7).ranges, plan(0).ranges);
+  assert.match(planMismatch(plan(7), plan(8)) ?? "", /different version of Voland/);
+  assert.equal(planMismatch(plan(7), plan(7)), null);
+  assert.equal(planMismatch(plan(0), plan(8)), null);
+  assert.equal(planMismatch(plan(7), plan(0)), null);
 });
 
 test("a state file's head holds its plan", () => {

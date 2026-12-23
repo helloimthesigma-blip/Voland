@@ -25,9 +25,9 @@ import { clearSdFiles, diffManifests, parseManifest, persistSdFile, removeSdFile
 import { isSaveName, loadSaveArchives, readTar, removeSaveArchive, saveNameOfTar, storeSaveArchive, tarNameOfSave, writeTar } from "./save-store";
 import { writeSaveArchive } from "@bindings/save-archive";
 import {
-  CHUNK_BYTES, type ChunkCodec, PLAN_BYTES, createStateFile, deleteState, listStates, newStateId, openStateFile,
+  CHUNK_BYTES, type ChunkCodec, PLAN_BYTES, coreBuildKey, createStateFile, deleteState, listStates, newStateId, openStateFile,
   parsePlan, planMismatch,
-  readState, readStoredPlan, stateInfo, writeState, writeStateInfo,
+  readState, readStoredPlan, stateInfo, withBuildKey, writeState, writeStateInfo,
 } from "./savestate";
 import { pageWorkerClass } from "./page-worker";
 import { parseTextInputRequest } from "./text-input";
@@ -57,6 +57,7 @@ type CoreModuleFactory = (options: CoreModuleOptions) => Promise<SwitchCoreExpor
 /* Under the app's base path (vite.config.ts `base`), so a build served
  * from a subdirectory (e.g. a GitHub Pages project site) finds its files. */
 const CORE_MODULE_URL = `${import.meta.env.BASE_URL}core/switch_core.js`;
+const CORE_WASM_URL = `${import.meta.env.BASE_URL}core/switch_core.wasm`;
 
 /* pl:u's system font (§1.6: an openly licensed font - Noto Sans, SIL OFL
  * 1.1, see public/fonts/OFL.txt - never Nintendo's). */
@@ -1173,9 +1174,21 @@ function compatReport(): CPUToMainMessage {
   };
 }
 
-function corePlan(address: number): ReturnType<typeof parsePlan> | null {
+/** The running core's coreBuildKey, read once it has loaded (its module
+ * comes from the HTTP cache again); 0 while or if that is not known. */
+let buildKey: Promise<number> = Promise.resolve(0);
+async function readBuildKey(): Promise<number> {
+  try {
+    const response = await fetch(new URL(CORE_WASM_URL, self.location.origin).href, { cache: "force-cache" });
+    return response.ok ? coreBuildKey(new Uint8Array(await response.arrayBuffer())) : 0;
+  } catch {
+    return 0; /* offline and not cached: states are checked by their layout alone */
+  }
+}
+
+function corePlan(address: number, key: number): ReturnType<typeof parsePlan> | null {
   if (!coreMemory || address === 0) return null;
-  return parsePlan(new Uint8Array(coreMemory.buffer, address, PLAN_BYTES).slice());
+  return parsePlan(withBuildKey(new Uint8Array(coreMemory.buffer, address, PLAN_BYTES).slice(), key));
 }
 
 function coreErrorMessage(): string {
@@ -1196,9 +1209,10 @@ async function saveState(auto: boolean): Promise<CPUToMainMessage> {
   let file: FileSystemSyncAccessHandle | null = null;
   try {
     file = await createStateFile(id); /* before freezing: opening is asynchronous */
+    const key = await buildKey;
     const started = performance.now();
     await writebackGpuSurfaces(core, coreMemory);
-    const plan = corePlan(core._emulator_savestate_begin_save_ffi());
+    const plan = corePlan(core._emulator_savestate_begin_save_ffi(), key);
     if (!plan) throw new Error(coreErrorMessage());
     let bytes = 0;
     try {
@@ -1342,8 +1356,9 @@ async function loadState(id: string): Promise<CPUToMainMessage> {
     file = await openStateFile(id);
     const stored = readStoredPlan(file);
     if (!stored) return { type: "state-loaded", ok: false, error: "the state file is damaged" };
+    const key = await buildKey;
     const started = performance.now();
-    const now = corePlan(core._emulator_savestate_begin_restore_ffi());
+    const now = corePlan(core._emulator_savestate_begin_restore_ffi(), key);
     if (!now) return { type: "state-loaded", ok: false, error: coreErrorMessage() };
     const mismatch = planMismatch(stored, now);
     if (mismatch) {
@@ -1490,6 +1505,8 @@ async function init(memory: WebAssembly.Memory): Promise<void> {
     return;
   }
 
+  buildKey = readBuildKey();
+
   if (core._emulator_create_ffi() === 0) {
     const err: CPUToMainMessage = { type: "error", message: "emulator_create_ffi failed" };
     self.postMessage(err);
@@ -1611,8 +1628,7 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   }
   if (msg.type === "list-states") {
     /* This build's identity marks the states it cannot load (before a game runs too). */
-    const identity = core ? corePlan(core._emulator_savestate_identity_ffi()) : null;
-    void listStates(identity).then((states) => self.postMessage({ type: "states-listed", states } satisfies CPUToMainMessage))
+    void buildKey.then((key) => listStates(core ? corePlan(core._emulator_savestate_identity_ffi(), key) : null)).then((states) => self.postMessage({ type: "states-listed", states } satisfies CPUToMainMessage))
       .catch(() => self.postMessage({ type: "states-listed", states: [] } satisfies CPUToMainMessage));
     return;
   }
