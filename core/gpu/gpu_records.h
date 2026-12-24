@@ -28,7 +28,7 @@ enum {
   GPU_REC_PRESENT,            /* Gpu_Rec_Present */
   /* Version 6: storage buffers that mirror guest GPU memory, and compute
    * dispatches on them (core/gpu/gpu_mirror.h). */
-  GPU_REC_BUFFER_CREATE,      /* u32 id, u32 bytes (a multiple of 4) */
+  GPU_REC_BUFFER_CREATE,      /* u32 id, u32 bytes (a multiple of 4); an id that exists (version 30): remade with what it held */
   GPU_REC_BUFFER_DESTROY,     /* u32 id */
   GPU_REC_BUFFER_WRITE,       /* Gpu_Rec_Buffer_Write, then the bytes (multiples of 4) */
   GPU_REC_COMPUTE,            /* Gpu_Rec_Compute + bindings */
@@ -385,7 +385,9 @@ typedef struct Gpu_Rec_Buffer_Write {
 /* A compute dispatch: shader_id is a SHADER record holding a compute
  * program (gpu/wgsl.h, @compute fn cs); one DATA binding (binding 0, its
  * bytes inline as a draw's), then BUFFER bindings for its global-memory
- * windows. Ordered with draws as the stream orders them. */
+ * windows. Ordered with draws as the stream orders them. Version 30: a
+ * program that declares the constant pool (P) is bound it, as a draw's is -
+ * a vertex program that streams its outputs out (WGSL_SO_VERTICES). */
 typedef struct Gpu_Rec_Compute {
   uint32_t shader_id;
   uint32_t grid[3];

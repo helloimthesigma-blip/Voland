@@ -129,6 +129,11 @@ static uint64_t SHFL_RR(uint32_t d, uint32_t a, uint32_t b, uint32_t c, uint32_t
   return op_top(0xef10) | GUARD | ((uint64_t)pd << 48) | rc(c) | ((uint64_t)mode << 30) | rb(b) | ra(a) | rd(d);
 }
 
+/* LDG.E Rd, [Ra]: 32 bits of global memory at the address in Ra, Ra+1. */
+static uint64_t LDG_E32(uint32_t d, uint32_t a) {
+  return op_top(0xeed0) | GUARD | (4ull << 48) | (1ull << 45) | ra(a) | rd(d);
+}
+
 #define BUILDER_WORDS 1024u /* room for brx_nested's ~200 bundles */
 typedef struct Builder {
   uint8_t bytes[SM_SPH_BYTES + 8u * BUILDER_WORDS];
@@ -1816,6 +1821,65 @@ static void structural(void) {
   CHECK(wide != wgsl_desc_hash(&desc, &g_prog));
 }
 
+/* The stream-output form (Wgsl_Program_Desc.stream_out): a compute program
+ * over the pool it pulls its streams from, storing the words asked for. What
+ * it computes is compared on WebGPU by tools/stream-out-vectors.mjs. */
+static void stream_out_form(void) {
+  Builder b;
+  begin(&b);
+  const uint32_t sph0 = ((uint32_t)SM_STAGE_VERTEX << 10) | (3u << 5) | 1u;
+  memcpy(b.bytes, &sph0, 4);
+  emit(&b, EXIT());
+  sm_program_decode(b.bytes, SM_SPH_BYTES + 8u * b.words, 0, &g_prog);
+  Wgsl_Program_Desc desc;
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  desc.vertex_pull = true;
+  const uint64_t drawn = wgsl_desc_hash(&desc, &g_prog);
+  /* Words of the form say nothing while it is off: a draw's key stays the one the shader caches hold. */
+  desc.so_comps[0] = 2u;
+  desc.so_word[0] = SM_ATTR_GENERIC / 4u;
+  desc.so_word[1] = SM_ATTR_GENERIC / 4u + 3u;
+  CHECK(wgsl_desc_hash(&desc, &g_prog) == drawn);
+  desc.stream_out = true;
+  const uint64_t streamed = wgsl_desc_hash(&desc, &g_prog);
+  CHECK(streamed != drawn);
+  Wgsl_Result r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+  CHECK(r.ok && strstr(g_text, "fn cs(@builtin(global_invocation_id)") && strstr(g_text, "var<storage, read_write> R: array<u32>;"));
+  CHECK(strstr(g_text, "@vertex") == NULL && strstr(g_text, "VOut") == NULL && strstr(g_text, "vin.") == NULL);
+  char want[64];
+  snprintf(want, sizeof(want), "R[i + 1u] = aout[%uu];", SM_ATTR_GENERIC / 4u + 3u);
+  CHECK(strstr(g_text, want) != NULL && strstr(g_text, "R[i + 2u]") == NULL);
+  snprintf(want, sizeof(want), "aout[%uu] = 0x3f800000u;", SM_ATTR_GENERIC / 4u + 3u);
+  CHECK(strstr(g_text, want) != NULL); /* a w never written reads as 1 */
+  /* Another word, or the words split over two buffers, is another shader. */
+  desc.so_word[1]--;
+  CHECK(wgsl_desc_hash(&desc, &g_prog) != streamed);
+  desc.so_word[1]++;
+  desc.so_comps[0] = desc.so_comps[1] = 1u;
+  CHECK(wgsl_desc_hash(&desc, &g_prog) != streamed);
+  /* Refused: no words, too many, streams that are not pulled, global memory. */
+  desc.so_comps[0] = desc.so_comps[1] = 0;
+  CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  desc.so_comps[0] = WGSL_SO_MAX_WORDS;
+  desc.so_comps[1] = 1u;
+  CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  desc.so_comps[0] = 2u;
+  desc.so_comps[1] = 0;
+  desc.vertex_pull = false;
+  CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  begin(&b);
+  memcpy(b.bytes, &sph0, 4);
+  emit(&b, LDG_E32(4, 2));
+  emit(&b, EXIT());
+  sm_program_decode(b.bytes, SM_SPH_BYTES + 8u * b.words, 0, &g_prog);
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  desc.vertex_pull = desc.stream_out = true;
+  desc.so_comps[0] = 1u;
+  desc.so_word[0] = SM_ATTR_GENERIC / 4u;
+  r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+  CHECK(!r.ok && strstr(r.reason, "global memory") != NULL);
+}
+
 /* Level selection (the WebGPU renderer's mip chains): TEXS 2D picks its
  * level from derivatives in uniform control flow, LZ takes level 0, LL
  * its register; a predicated sample has no derivatives (level 0). */
@@ -1987,6 +2051,7 @@ int main(int argc, char **argv) {
   vector_i2i_abs_neg();
   vector_alu();
   vector_alu_cbuf();
+  stream_out_form();
   vertex_pull_vectors();
   vector_branches();
   CHECK(strstr(g_text, "switch (pc)") == NULL); /* if / loop, not the dispatch loop */

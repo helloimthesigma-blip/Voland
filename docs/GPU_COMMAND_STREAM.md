@@ -1,4 +1,4 @@
-# GPU command stream (version 29)
+# GPU command stream (version 30)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -71,7 +71,7 @@ means none.
 | 4 | SHADER | id, byte count, WGSL text (padded) |
 | 5 | CLEAR | colour id, colour write mask, colour[4] (f32 bits or integers), depth id, flags (1 colour, 2 depth, 4 stencil), depth (f32), stencil, stencil mask, rect x, y, w, h |
 | 6 | DRAW | `Gpu_Rec_Draw`, then its bindings, then the vertices |
-| 9 | BUFFER_CREATE | id, bytes (version 6) |
+| 9 | BUFFER_CREATE | id, bytes (version 6). An id that exists is made again with what it held, up to the smaller size (version 30: a vertex pool that grew) |
 | 10 | BUFFER_DESTROY | id |
 | 11 | BUFFER_WRITE | id, byte offset, bytes, flags (`GPU_BUFFER_WRITE_UNREAD`, version 28), then the bytes |
 | 12 | COMPUTE | `Gpu_Rec_Compute` (shader id, grid x/y/z, binding count), then its bindings |
@@ -835,7 +835,7 @@ write is read back as vertex streams (269 of 276 MB in a fight).
   changes. A PRESENT always submits, also one that is dropped. The producer
   knows it for the vertex and index pools (raster3d.c, `vpool_unread`): it
   notes which bytes of each 4 KiB page the frame's draws read, and keeps the
-  last uploads (up to 512) to compare. Games fill a page of draw data over several
+  last uploads (up to 512) to compare; a page a dispatch streamed vertices into always goes in order. Games fill a page of draw data over several
   submissions, so nearly every upload only adds to what was read: in Pokemon
   Scarlet one of about 100 a frame overlaps, and about 60 render passes a
   frame were split for the rest. After an upload that does overlap, the
@@ -843,7 +843,23 @@ write is read back as vertex streams (269 of 276 MB in a fight).
   render pass, and its pipeline has an explicit layout: the data with a
   dynamic offset, one storage entry per window, then the textures and
   samplers as a draw's.
+- **Stream output (version 30).** A draw's transform feedback is a COMPUTE
+  record too: its vertex program in the stream-output form
+  (`core/gpu/wgsl.h`, `WGSL_SO_VERTICES`), one invocation a vertex. Two
+  bindings: the data (a draw's layout; the global-memory table's words hold
+  the vertex count, the first id, and for each buffer its stride and up to
+  two places) and the vertex pool, read-write at `WGSL_CS_WINDOW_BINDING_BASE`
+  and named `R`: the program pulls its streams from it and stores the
+  outputs into it. A buffer has two places when it lies in two of the pool's
+  overlapping slots; a store outside a place's words is dropped. The
+  constant buffers come from the constant pool, which the executor binds to
+  a compute program that declares `P`. Dispatches that follow each other
+  share a compute pass, and a bind group while their buffers are the same:
+  Pokemon Scarlet sends hundreds a frame.
 - **Checks.**
+  - `tests/raster3d_test` writes the records of stream-output draws and the
+    vertices the interpreter makes of them (`VOLAND_SO_VECTORS=DIR`);
+    `tools/stream-out-vectors.mjs` runs the records on WebGPU and compares.
   - `tests/wgsl_compute_test` writes vectors, both synthetic (global
     memory, wide accesses, shared memory across a barrier) and, locally,
     dispatches captured from a title (`VOLAND_COMPUTE_CAPTURE`). A

@@ -156,6 +156,26 @@
 #define WGSL_IMAGE_WORDS 3u
 #define WGSL_PS_IMAGE_BINDING (WGSL_PS_WINDOW_BINDING_BASE + WGSL_MAX_GLOBALS)
 _Static_assert(WGSL_PS_IMAGE_BINDING == 49u, "PS_IMAGE_BINDING in platform/web/bindings/gpu-records.ts");
+/* Stream output on the GPU (Wgsl_Program_Desc.stream_out): a pulled vertex
+ * program as a compute program, one invocation a vertex, its outputs stored
+ * into the buffer it also pulls its streams from (R, at
+ * WGSL_CS_WINDOW_BINDING_BASE, read-write). Words WGSL_SO_VERTICES and
+ * WGSL_SO_FIRST: how many vertices, and the first one's id. Then for each
+ * buffer b, at WGSL_SO_BUFFER(b): the words from one vertex to the next, and
+ * WGSL_SO_PLACES places the outputs go to - the word index in R the first
+ * vertex has there, and the words [low, high) of R that place owns (a store
+ * outside is dropped; low = high: no such place). They take the room of the
+ * global-memory table, which such a program has no use for. */
+#define WGSL_SO_BUFFERS 4u
+#define WGSL_SO_MAX_WORDS 32u /* a vertex's words over all buffers */
+#define WGSL_SO_PLACES 2u
+#define WGSL_SO_PLACE_WORDS 3u
+#define WGSL_SO_VERTICES WGSL_DRAW_GLOBALS
+#define WGSL_SO_FIRST (WGSL_SO_VERTICES + 1u)
+#define WGSL_SO_BUFFER_WORDS (1u + WGSL_SO_PLACES * WGSL_SO_PLACE_WORDS)
+#define WGSL_SO_BUFFER(b) (WGSL_SO_FIRST + 1u + WGSL_SO_BUFFER_WORDS * (b))
+#define WGSL_SO_WORKGROUP 64u
+_Static_assert(WGSL_SO_BUFFER(WGSL_SO_BUFFERS) <= WGSL_DRAW_TEXTURE_PARAMS, "the stream-output words fit the global-memory table");
 #define WGSL_CS_MAX_INVOCATIONS 256u   /* WebGPU's default maxComputeInvocationsPerWorkgroup */
 #define WGSL_CS_MAX_SHARED_BYTES 16384u /* its default maxComputeWorkgroupStorageSize */
 #define WGSL_VERTEX_ID_LOCATION 0u /* vertex input: vec4<u32>(vertex id, instance id, 0, 0) */
@@ -275,6 +295,12 @@ typedef struct Wgsl_Program_Desc {
   uint32_t input_count;
   uint16_t output_word[WGSL_MAX_VARYINGS][4];
   uint8_t perspective[WGSL_MAX_VARYINGS];
+  /* Vertex programs, pulled: the stream-output form (WGSL_SO_VERTICES). A
+   * vertex stores so_comps[b] words to buffer b: the attribute words
+   * so_word, the buffers' one after another. */
+  bool stream_out;
+  uint8_t so_comps[WGSL_SO_BUFFERS];
+  uint8_t so_word[WGSL_SO_MAX_WORDS];
   /* Compute programs: the block (workgroup) size, the block's shared
    * memory, and how many global-memory windows are bound. */
   uint16_t block[3];

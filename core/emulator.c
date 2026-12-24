@@ -1289,6 +1289,22 @@ static void report_stream(Emulator* emulator) {
            (unsigned long long)(now->merged_instances - was->merged_instances),
            (unsigned long long)(now->merge_refused_stream - was->merge_refused_stream),
            (unsigned long long)(now->merge_refused_other - was->merge_refused_other));
+  if (now->stream_out_dispatches != was->stream_out_dispatches || now->stream_out_cpu[0] != was->stream_out_cpu[0] ||
+      now->stream_out_cpu[1] != was->stream_out_cpu[1] || now->stream_out_cpu[2] != was->stream_out_cpu[2] ||
+      now->stream_out_cpu[3] != was->stream_out_cpu[3] || now->stream_out_cpu[4] != was->stream_out_cpu[4] ||
+      now->stream_out_cpu[5] != was->stream_out_cpu[5])
+    log_info("[gpu] stream output: %llu draws on the GPU; on the CPU for their primitives %llu, program %llu, buffers %llu, vertex "
+             "pool %llu, first time %llu, readers %llu; pages the guest changed %llu, loaded without the vertices %llu, stale streams %llu",
+             (unsigned long long)(now->stream_out_dispatches - was->stream_out_dispatches),
+             (unsigned long long)(now->stream_out_cpu[0] - was->stream_out_cpu[0]),
+             (unsigned long long)(now->stream_out_cpu[1] - was->stream_out_cpu[1]),
+             (unsigned long long)(now->stream_out_cpu[2] - was->stream_out_cpu[2]),
+             (unsigned long long)(now->stream_out_cpu[3] - was->stream_out_cpu[3]),
+             (unsigned long long)(now->stream_out_cpu[4] - was->stream_out_cpu[4]),
+             (unsigned long long)(now->stream_out_cpu[5] - was->stream_out_cpu[5]),
+             (unsigned long long)(now->stream_out_pages_changed - was->stream_out_pages_changed),
+             (unsigned long long)(now->stream_out_pages_lost - was->stream_out_pages_lost),
+             (unsigned long long)(now->stream_out_stale - was->stream_out_stale));
   log_info("[gpu] stream detail (MiB): textures %llu uploads %.1f (hashed new %llu unsampled %llu changed %llu "
            "periodic %llu forced %llu stripes %llu), surfaces %.1f; draw data %.1f pulled %.1f vertices %.1f indices %.1f (pooled %.1f); "
            "pool %.1f written %.1f reused; surfaces created %llu, draws %llu, vertices on the CPU: topology %llu bindless %llu globals %llu "

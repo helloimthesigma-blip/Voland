@@ -1269,9 +1269,22 @@ static uint8_t g_seen_data[SEEN_DATA_BYTES];
 static uint8_t g_seen_pool[GPU_POOL_BYTES]; /* what the POOL_WRITEs built */
 static uint32_t g_pool_writes_since_draw;
 
+/* The last COMPUTE record and its data; every record as it came, for
+ * tools/stream-out-vectors.mjs (g_record_file: u32 type, u32 bytes, payload). */
+static Gpu_Rec_Compute g_seen_compute;
+static uint32_t g_seen_compute_data[WGSL_DRAW_CONSTANT_WORDS];
+static uint32_t g_seen_compute_buffer;
+static Gpu_Rec_Buffer_Write g_seen_buffer_write;
+static FILE *g_record_file;
+
 static void stream_drain(Seen_Draw *seen) {
   Gpu_Stream_Record rec;
   while (gpu_stream_read(g_stream_header, &rec)) {
+    if (g_record_file) {
+      const uint32_t head[2] = {rec.type, (uint32_t)rec.payload_bytes};
+      fwrite(head, sizeof(head), 1, g_record_file);
+      fwrite(rec.payload, rec.payload_bytes, 1, g_record_file);
+    }
     if (rec.type == GPU_REC_TEXTURE_CREATE) {
       Gpu_Rec_Texture_Create c;
       memcpy(&c, rec.payload, sizeof(c));
@@ -1349,10 +1362,15 @@ static void stream_drain(Seen_Draw *seen) {
       seen->computes++;
       Gpu_Rec_Compute compute;
       memcpy(&compute, rec.payload, sizeof(compute));
+      g_seen_compute = compute;
       const uint8_t *b = rec.payload + sizeof(compute);
       for (uint32_t i = 0; i < compute.binding_count; i++) {
         Gpu_Rec_Binding binding;
         memcpy(&binding, b, sizeof(binding));
+        if (binding.kind == GPU_BIND_DATA)
+          memcpy(g_seen_compute_data, b + sizeof(binding),
+                 binding.bytes < sizeof(g_seen_compute_data) ? binding.bytes : sizeof(g_seen_compute_data));
+        if (binding.kind == GPU_BIND_BUFFER) g_seen_compute_buffer = binding.texture_id;
         b += sizeof(binding) + (binding.kind == GPU_BIND_DATA ? binding.bytes : 0u);
         if (binding.kind == GPU_BIND_TEXTURE) seen->compute_texture_flags = binding.bytes;
         if (binding.kind == GPU_BIND_SAMPLER) seen->compute_samplers++;
@@ -1363,6 +1381,7 @@ static void stream_drain(Seen_Draw *seen) {
       Gpu_Rec_Buffer_Write w;
       memcpy(&w, rec.payload, sizeof(w));
       seen->buffer_writes++;
+      g_seen_buffer_write = w;
       if (w.flags & GPU_BUFFER_WRITE_UNREAD) seen->unread_writes++;
     }
     if (rec.type == GPU_REC_DRAW) {
@@ -6623,6 +6642,412 @@ static void test_gpu_viewport_merge(Raster3d *r) {
   raster3d_set_gpu(r, NULL);
 }
 
+/* Stream output as a dispatch (version 30): the vertex program runs on the
+ * GPU over the vertex pool, guest memory keeps its bytes, later draws read
+ * the vertices from the pool, and what the guest changes beside them goes up
+ * alone. The records go to VOLAND_SO_VECTORS (a directory) with the vertices
+ * the interpreter makes of the same draws: tools/stream-out-vectors.mjs runs
+ * them on WebGPU and compares. */
+#define SO_GPU_POINTS 100u
+#define SO_GPU_FIRST 3u
+#define SO_GPU_OUT0 (GPU_BASE + 0x1ffe04u) /* 508 bytes, then across a chunk's end: two places */
+#define SO_GPU_OUT1 (GPU_BASE + 0x260104u)
+#define SO_GPU_STRIDE0 12u
+#define SO_GPU_STRIDE1 20u
+#define SO_GPU_CBUF_WORD 0x20u
+#define SO_GPU_VS 0x3c00u
+#define SO_GPU_SHORT 60u          /* vertices of a shorter stream output: past the first page */
+#define SO_GPU_PAGES_VA (GPU_BASE + 0x200000u)
+#define SO_GPU_PAGES 0x10u       /* pages to stream into, one after another */
+#define SO_GPU_KEEP_FRAMES 9u    /* past raster3d.c's VPOOL_OUT_KEEP_FRAMES */
+static void so_gpu_draw_points(Raster3d *r, uint32_t points) {
+  Raster3d_Draw d;
+  memset(&d, 0, sizeof(d));
+  d.kind = RASTER_DRAW_ARRAYS;
+  d.first = SO_GPU_FIRST;
+  d.count = points; /* topology 0: points */
+  raster3d_draw(r, g_regs, &g_bindings, &k_mem, &d);
+}
+
+static void so_gpu_draw(Raster3d *r) { so_gpu_draw_points(r, SO_GPU_POINTS); }
+
+static void so_gpu_submit(Raster3d *r, Gpu_Stream *stream, Seen_Draw *seen) {
+  memset(seen, 0, sizeof(*seen));
+  gpu_stream_publish(stream);
+  stream_drain(seen);
+  raster3d_begin_submission(r);
+}
+
+static void so_vector(FILE *f, const char *what, uint32_t offset, uint64_t va, uint32_t bytes, bool last) {
+  fprintf(f, "{\"what\":\"%s\",\"offset\":%u,\"words\":[", what, offset);
+  for (uint32_t i = 0; i < bytes / 4u; i++) fprintf(f, "%s%u", i ? "," : "", so_word(va + 4u * i));
+  fprintf(f, "]}%s\n", last ? "" : ",");
+}
+
+static void test_stream_out_gpu(Raster3d *r) {
+  static uint8_t saved[GPU_BYTES];
+  memcpy(saved, g_gpu, sizeof(saved));
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  const char *dir = getenv("VOLAND_SO_VECTORS");
+  char path[1024];
+  if (dir) {
+    snprintf(path, sizeof(path), "%s/stream_out.bin", dir);
+    g_record_file = fopen(path, "wb");
+    CHECK(g_record_file != NULL, "stream out vectors: %s", path);
+  }
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  const bool pool_was_off = r->no_vertex_pool, cpu_vertices = r->cpu_vertices, no_pull = r->no_vertex_pull;
+  r->no_vertex_pool = r->cpu_vertices = r->no_vertex_pull = false;
+  raster3d_set_gpu(r, &stream);
+  r->stream_out_cpu = false;
+  r->stream_out_at_once = true;
+  /* Position and generic 0 pass through, a constant added to generic 0.x;
+   * generic 1.x is the vertex id, its .w never written (reads 1). */
+  uint8_t sph[SM_SPH_BYTES];
+  memset(sph, 0, sizeof(sph));
+  const uint32_t sph0 = (1u << 10) | (3u << 5) | 1u;
+  memcpy(sph, &sph0, 4);
+  sph[0x18] = 0xff; /* inputs: generic 0 and 1 */
+  sph[0x35] = 0xf0; /* outputs: position */
+  sph[0x36] = 0x1f; /* outputs: generic 0, generic 1.x */
+  const uint64_t code[] = {ALD(0, 0x80, 4), AST(0, 0x70, 4), ALD(4, 0x90, 4), MOV_C0(8, SO_GPU_CBUF_WORD), IADD_R(4, 4, 8, false),
+                           AST(4, 0x80, 4), ALD(9, 0x2fc, 1), AST(9, 0x90, 1), EXIT()};
+  write_program(SO_GPU_VS, sph, code, sizeof(code) / sizeof(code[0]));
+  base_state(RT, false, PS_OFFSET);
+  texture_state();
+  g_regs[0x801 + 16u * 1u] = SO_GPU_VS;
+  put32(CBUF + SO_GPU_CBUF_WORD, 0x100u);
+  for (uint32_t i = 0; i < SO_GPU_FIRST + SO_GPU_POINTS; i++)
+    vertex(i, (float)i, 10.0f + (float)i, 100.0f + (float)i, 200.0f + (float)i, 300.0f + (float)i, 400.0f + (float)i);
+  const uint8_t colour_xyz[] = {0x20, 0x21, 0x22}, mixed[] = {0x24, 0x27, 0x1d}; /* id, unwritten w, position .y */
+  const uint32_t bytes0 = SO_GPU_POINTS * SO_GPU_STRIDE0, bytes1 = (SO_GPU_POINTS - 1u) * SO_GPU_STRIDE1 + 12u;
+  so_fill(SO_GPU_OUT0, bytes0 / 4u);
+  so_fill(SO_GPU_OUT1, SO_GPU_POINTS * SO_GPU_STRIDE1 / 4u);
+  so_buffer(0, SO_GPU_OUT0, bytes0, 0, 3, SO_GPU_STRIDE0, colour_xyz);
+  so_buffer(1, SO_GPU_OUT1 - 8u, 0x1000u, 8, 3, SO_GPU_STRIDE1, mixed);
+  g_regs[REG_SO_ENABLE] = 1u;
+  raster3d_begin_submission(r);
+  /* A draw from the end of the first chunk loads its slot, with the page of
+   * buffer 1 (the next chunk's) in its tail. The guest changes that page
+   * before a dispatch first writes there: every slot has the change. */
+  g_regs[REG_SO_ENABLE] = 0u;
+  g_regs[0x801 + 16u * 1u] = g_vs_offset;
+  const uint32_t stream_regs[3] = {g_regs[0x700], g_regs[0x701], g_regs[0x702]};
+  const uint32_t attribs[2] = {g_regs[0x458], g_regs[0x459]};
+  g_regs[0x700] = 0xffcu | (1u << 12);
+  g_regs[0x701] = (uint32_t)((GPU_BASE + 0x1ff000u) >> 32);
+  g_regs[0x702] = (uint32_t)(GPU_BASE + 0x1ff000u);
+  g_regs[0x458] = g_regs[0x459] = (0x02u << 21) | (7u << 27);
+  draw_arrays(r, 4, 0x63u); /* 99 vertices 4 KiB apart: up to 0x261e74 */
+  so_gpu_submit(r, &stream, &seen);
+  put32(SO_GPU_OUT1 - 0x40u, 0x77777777u);
+  g_regs[0x700] = stream_regs[0];
+  g_regs[0x701] = stream_regs[1];
+  g_regs[0x702] = stream_regs[2];
+  g_regs[0x458] = attribs[0];
+  g_regs[0x459] = attribs[1];
+  g_regs[REG_SO_ENABLE] = 1u;
+  g_regs[0x801 + 16u * 1u] = SO_GPU_VS;
+  Raster3d_Gpu_Stats before = r->gpu_stats;
+  const uint64_t shaded = r->stats.stream_out_shaded;
+  so_gpu_draw(r);
+  so_gpu_submit(r, &stream, &seen);
+  const uint32_t *w0 = g_seen_compute_data + WGSL_SO_BUFFER(0), *w1 = g_seen_compute_data + WGSL_SO_BUFFER(1);
+  CHECK(seen.computes == 1u && r->gpu_stats.stream_out_dispatches - before.stream_out_dispatches == 1u &&
+            r->stats.stream_out_shaded == shaded,
+        "stream out on the GPU: %u dispatches", seen.computes);
+  CHECK(g_seen_compute.grid[0] == 2u && g_seen_compute.grid[1] == 1u && g_seen_compute.binding_count == 2u && g_seen_compute_buffer != 0u,
+        "stream out on the GPU: %u workgroups for %u vertices, buffer %x", g_seen_compute.grid[0], SO_GPU_POINTS, g_seen_compute_buffer);
+  CHECK(g_seen_compute_data[WGSL_SO_VERTICES] == SO_GPU_POINTS && g_seen_compute_data[WGSL_SO_FIRST] == SO_GPU_FIRST,
+        "stream out on the GPU: vertices %u from %u", g_seen_compute_data[WGSL_SO_VERTICES], g_seen_compute_data[WGSL_SO_FIRST]);
+  CHECK(w0[0] == 3u && w0[1] == w0[2] && w0[3] - w0[2] == bytes0 / 4u && w0[5] < w0[6] && w0[5] - w0[4] == 0x1fcu / 4u &&
+            w0[6] - w0[5] == bytes0 / 4u - 0x1fcu / 4u,
+        "stream out on the GPU: a buffer across a chunk's end has two places (%u: %u %u %u, %u %u %u)", w0[0], w0[1], w0[2], w0[3],
+        w0[4], w0[5], w0[6]);
+  CHECK(w1[0] == 5u && w1[1] == w1[2] && w1[3] - w1[2] == bytes1 / 4u, "stream out on the GPU: a strided buffer (%u: %u %u %u)", w1[0],
+        w1[1], w1[2], w1[3]);
+  CHECK(so_word(SO_GPU_OUT0) == SO_SENTINEL && so_word(SO_GPU_OUT1) == SO_SENTINEL, "stream out on the GPU: guest memory keeps its bytes");
+  const uint32_t place0 = w0[1], place1 = w1[1], tail = w0[5], before1 = w1[4];
+  CHECK(w1[5] < w1[6], "stream out on the GPU: buffer 1 is in the slot before too");
+  /* Again next frame: nothing is uploaded, the vertices are not lost. */
+  before = r->gpu_stats;
+  so_gpu_draw(r);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(seen.computes == 1u && seen.buffer_writes == 0u, "stream out on the GPU: again, %u uploads", seen.buffer_writes);
+  /* A draw reading the vertices finds them in the pool, where the dispatch put them. */
+  g_regs[REG_SO_ENABLE] = 0u;
+  g_regs[0x801 + 16u * 1u] = g_vs_offset;
+  g_regs[0x700] = SO_GPU_STRIDE0 | (1u << 12);
+  g_regs[0x701] = (uint32_t)(SO_GPU_OUT0 >> 32);
+  g_regs[0x702] = (uint32_t)SO_GPU_OUT0;
+  g_regs[0x458] = g_regs[0x459] = (0x02u << 21) | (7u << 27); /* xyz32f */
+  draw_arrays(r, 4 /* triangles */, 3);
+  so_gpu_submit(r, &stream, &seen);
+  uint32_t vsi[WGSL_VSI_WORDS];
+  memcpy(vsi, g_seen_data + 4u * WGSL_DRAW_VS_INPUTS, sizeof(vsi));
+  CHECK(seen.count == 1u && (vsi[1] & WGSL_VSI_RESIDENT) && vsi[0] == place0 * 4u && seen.buffer_writes == 0u &&
+            seen.resident_binding == g_seen_compute_buffer,
+        "stream out on the GPU: read back from %u, written at %u, %u uploads", vsi[0], place0 * 4u, seen.buffer_writes);
+  /* The guest writes just before the vertices, in their page: those bytes alone go up. */
+  put32(SO_GPU_OUT0 - 8u, 0x12345678u);
+  put32(SO_GPU_OUT0 - 4u, 0x9abcdef0u);
+  draw_arrays(r, 4, 3);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(seen.buffer_writes == 1u && g_seen_buffer_write.offset == place0 * 4u - 8u && g_seen_buffer_write.bytes == 8u &&
+            !(g_seen_buffer_write.flags & GPU_BUFFER_WRITE_UNREAD),
+        "stream out on the GPU: %u uploads beside the vertices, %u bytes at %u", seen.buffer_writes, g_seen_buffer_write.bytes,
+        g_seen_buffer_write.offset);
+  CHECK(r->gpu_stats.stream_out_pages_changed - before.stream_out_pages_changed == 1u &&
+            r->gpu_stats.stream_out_pages_lost == before.stream_out_pages_lost && r->gpu_stats.stream_out_stale == before.stream_out_stale,
+        "stream out on the GPU: no vertices lost");
+  /* The guest writes between the vertices of the strided buffer: its words go up, the vertices around them stay. */
+  before = r->gpu_stats;
+  for (uint32_t i = 0; i + 1u < SO_GPU_POINTS; i++) put32(SO_GPU_OUT1 + i * SO_GPU_STRIDE1 + 12u, 0x51000000u + i);
+  put32(SO_GPU_OUT1 + SO_GPU_POINTS * SO_GPU_STRIDE1, 0x52000000u);
+  g_regs[0x700] = SO_GPU_STRIDE1 | (1u << 12);
+  g_regs[0x701] = (uint32_t)(SO_GPU_OUT1 >> 32);
+  g_regs[0x702] = (uint32_t)SO_GPU_OUT1;
+  draw_arrays(r, 4, 99);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(seen.buffer_writes == 2u * SO_GPU_POINTS && /* the page is in two slots */
+            g_seen_buffer_write.bytes == 4u && r->gpu_stats.stream_out_stale == before.stream_out_stale,
+        "stream out on the GPU: %u uploads between the vertices, %u bytes the last", seen.buffer_writes, g_seen_buffer_write.bytes);
+  if (g_record_file) fclose(g_record_file);
+  g_record_file = NULL;
+  /* The same draw on the CPU: guest memory gets the vertices, and the pool
+   * them too, though a dispatch wrote those pages before. */
+  base_state(RT, false, PS_OFFSET);
+  texture_state();
+  g_regs[0x801 + 16u * 1u] = SO_GPU_VS;
+  g_regs[REG_SO_ENABLE] = 1u;
+  so_buffer(0, SO_GPU_OUT0, bytes0, 0, 3, SO_GPU_STRIDE0, colour_xyz);
+  so_buffer(1, SO_GPU_OUT1 - 8u, 0x1000u, 8, 3, SO_GPU_STRIDE1, mixed);
+  r->stream_out_cpu = true;
+  so_gpu_draw(r);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(seen.computes == 0u && so_word(SO_GPU_OUT0) == 0x42ce0100u && so_word(SO_GPU_OUT1) == SO_GPU_FIRST &&
+            so_word(SO_GPU_OUT1 + 4u) == ONE_F32,
+        "stream out off the GPU: the CPU writes (%x %x %x)", so_word(SO_GPU_OUT0), so_word(SO_GPU_OUT1), so_word(SO_GPU_OUT1 + 4u));
+  r->stream_out_cpu = false;
+  if (dir) {
+    snprintf(path, sizeof(path), "%s/stream_out.json", dir);
+    FILE *f = fopen(path, "w");
+    CHECK(f != NULL, "stream out vectors: %s", path);
+    fprintf(f, "{\"buffer\":%u,\"pool_bytes\":%u,\"expected\":[\n", g_seen_compute_buffer, GPU_POOL_BYTES);
+    so_vector(f, "packed, after the guest wrote beside it", place0 - 2u, SO_GPU_OUT0 - 8u, bytes0 + 8u, false);
+    so_vector(f, "its end in the next chunk's slot", tail, SO_GPU_OUT0 + 0x1fcu, bytes0 - 0x1fcu, false);
+    so_vector(f, "strided, the guest's words in the gaps", place1, SO_GPU_OUT1, bytes1, false);
+    so_vector(f, "the same in the slot before, with what the guest wrote ahead of it", before1 - 16u, SO_GPU_OUT1 - 0x40u, bytes1 + 0x40u,
+              true);
+    fprintf(f, "]}\n");
+    fclose(f);
+  }
+  g_regs[REG_SO_ENABLE] = 0u;
+  g_regs[0x801 + 16u * 1u] = g_vs_offset;
+  g_regs[0x700] = SO_GPU_STRIDE0 | (1u << 12);
+  g_regs[0x701] = (uint32_t)(SO_GPU_OUT0 >> 32);
+  g_regs[0x702] = (uint32_t)SO_GPU_OUT0;
+  g_regs[0x458] = g_regs[0x459] = (0x02u << 21) | (7u << 27);
+  draw_arrays(r, 4, SO_GPU_POINTS - 1u);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(seen.buffer_writes >= 1u && r->gpu_stats.stream_out_pages_changed > before.stream_out_pages_changed + 1u,
+        "stream out off the GPU: the vertices go up (%u uploads)", seen.buffer_writes);
+  /* Both buffers on the GPU again, then on the CPU with the same vertices
+   * the guest's copy holds by now: they still go up, in this submission. */
+  base_state(RT, false, PS_OFFSET);
+  texture_state();
+  g_regs[0x801 + 16u * 1u] = SO_GPU_VS;
+  g_regs[REG_SO_ENABLE] = 1u;
+  so_buffer(0, SO_GPU_OUT0, bytes0, 0, 3, SO_GPU_STRIDE0, colour_xyz);
+  so_buffer(1, SO_GPU_OUT1 - 8u, 0x1000u, 8, 3, SO_GPU_STRIDE1, mixed);
+  so_gpu_draw(r);
+  r->stream_out_cpu = true;
+  so_gpu_draw(r);
+  r->stream_out_cpu = false;
+  g_regs[REG_SO_ENABLE] = 0u;
+  g_regs[0x801 + 16u * 1u] = g_vs_offset;
+  g_regs[0x700] = SO_GPU_STRIDE0 | (1u << 12);
+  g_regs[0x701] = (uint32_t)(SO_GPU_OUT0 >> 32);
+  g_regs[0x702] = (uint32_t)SO_GPU_OUT0;
+  g_regs[0x458] = g_regs[0x459] = (0x02u << 21) | (7u << 27);
+  draw_arrays(r, 4, SO_GPU_POINTS - 1u);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(seen.computes == 1u && seen.buffer_writes >= 1u && g_seen_buffer_write.offset + g_seen_buffer_write.bytes > place0 * 4u,
+        "stream out off the GPU after on: %u dispatches, %u uploads", seen.computes, seen.buffer_writes);
+  /* A copy reads streamed-out vertices: the guest's are old. The program goes back to the CPU. */
+  g_regs[REG_SO_ENABLE] = 1u;
+  g_regs[0x801 + 16u * 1u] = SO_GPU_VS;
+  so_gpu_draw(r);
+  before = r->gpu_stats;
+  raster3d_gpu_read_back(r, &k_mem, SO_GPU_OUT0 - 8u, 8u);
+  CHECK(r->gpu_stats.stream_out_stale == before.stream_out_stale, "stream out: a copy of the bytes beside the vertices is no reader of them");
+  so_gpu_draw(r);
+  CHECK(r->gpu_stats.stream_out_dispatches - before.stream_out_dispatches == 1u, "stream out: still on the GPU");
+  so_fill(SO_GPU_OUT1, SO_GPU_POINTS * SO_GPU_STRIDE1 / 4u); /* SO_SENTINEL */
+  raster3d_gpu_read_back(r, &k_mem, SO_GPU_OUT1, bytes1);
+  CHECK(r->gpu_stats.stream_out_stale == before.stream_out_stale, "stream out: what the guest wrote over is the guest's");
+  raster3d_gpu_read_back(r, &k_mem, SO_GPU_OUT0 + 16u, 8u);
+  CHECK(r->gpu_stats.stream_out_stale - before.stream_out_stale == 1u, "stream out: a copy of the vertices is seen");
+  before = r->gpu_stats;
+  so_gpu_draw(r);
+  CHECK(r->gpu_stats.stream_out_dispatches == before.stream_out_dispatches && r->gpu_stats.stream_out_cpu[5] - before.stream_out_cpu[5] == 1u &&
+            so_word(SO_GPU_OUT1) == SO_GPU_FIRST,
+        "stream out: a program whose vertices are copied runs on the CPU");
+  so_gpu_submit(r, &stream, &seen);
+  /* The guest puts other data where vertices were streamed out, some of it
+   * the very words that were there before: all of it is the guest's. */
+  raster3d_set_gpu(r, &stream); /* forgets the program above */
+  r->stream_out_cpu = false;
+  so_fill(SO_GPU_OUT0, bytes0 / 4u);
+  g_regs[0x458] = (0x02u << 21) | (7u << 27);
+  g_regs[0x700] = SO_GPU_STRIDE1 | (1u << 12);
+  g_regs[0x701] = (uint32_t)(SO_GPU_OUT1 >> 32);
+  g_regs[0x702] = (uint32_t)SO_GPU_OUT1;
+  so_gpu_draw(r);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(seen.computes == 1u, "stream out: on the GPU after a reset");
+  put32(SO_GPU_OUT0 + 0x200u, 1u); /* the other words again: SO_SENTINEL */
+  uint64_t uploaded = r->gpu_stats.vpool_upload_bytes;
+  g_regs[REG_SO_ENABLE] = 0u;
+  g_regs[0x801 + 16u * 1u] = g_vs_offset;
+  g_regs[0x700] = SO_GPU_STRIDE0 | (1u << 12);
+  g_regs[0x701] = (uint32_t)(SO_GPU_OUT0 >> 32);
+  g_regs[0x702] = (uint32_t)SO_GPU_OUT0;
+  g_regs[0x459] = g_regs[0x458];
+  draw_arrays(r, 4, SO_GPU_POINTS - 1u);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(r->gpu_stats.vpool_upload_bytes - uploaded >= bytes0, "stream out: memory the guest uses again goes up whole, %llu bytes",
+        (unsigned long long)(r->gpu_stats.vpool_upload_bytes - uploaded));
+  /* The same with only the buffer's first page changed: the rest of the
+   * buffer, past the page's end, holds the words it held before, and is the
+   * guest's all the same. */
+  g_regs[REG_SO_ENABLE] = 1u;
+  g_regs[0x801 + 16u * 1u] = SO_GPU_VS;
+  g_regs[0x459] = attribs[1];
+  so_gpu_draw(r);
+  so_gpu_submit(r, &stream, &seen);
+  put32(SO_GPU_OUT0 + 4u, 2u);
+  CHECK((SO_GPU_OUT0 ^ (SO_GPU_OUT0 + bytes0)) >> 12u, "stream out: buffer 0 is in two pages");
+  uploaded = r->gpu_stats.vpool_upload_bytes;
+  g_regs[REG_SO_ENABLE] = 0u;
+  g_regs[0x801 + 16u * 1u] = g_vs_offset;
+  g_regs[0x459] = g_regs[0x458];
+  draw_arrays(r, 4, 3); /* of the first page alone */
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(r->gpu_stats.vpool_upload_bytes - uploaded >= bytes0, "stream out: a buffer the guest uses again goes up in all its pages, %llu bytes",
+        (unsigned long long)(r->gpu_stats.vpool_upload_bytes - uploaded));
+  /* A shorter one at the same address: what the guest writes into the rest of the old one leaves its vertices alone. */
+  g_regs[REG_SO_ENABLE] = 1u;
+  g_regs[0x801 + 16u * 1u] = SO_GPU_VS;
+  g_regs[0x459] = attribs[1];
+  so_fill(SO_GPU_OUT0, bytes0 / 4u);
+  before = r->gpu_stats;
+  so_gpu_draw(r);
+  so_gpu_submit(r, &stream, &seen);
+  so_gpu_draw_points(r, SO_GPU_SHORT);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(r->gpu_stats.stream_out_dispatches - before.stream_out_dispatches == 2u, "stream out: a longer and a shorter one, %llu dispatches",
+        (unsigned long long)(r->gpu_stats.stream_out_dispatches - before.stream_out_dispatches));
+  put32(SO_GPU_OUT0 + SO_GPU_SHORT * SO_GPU_STRIDE0, 3u);
+  before = r->gpu_stats;
+  g_regs[REG_SO_ENABLE] = 0u;
+  g_regs[0x801 + 16u * 1u] = g_vs_offset;
+  g_regs[0x459] = g_regs[0x458];
+  draw_arrays(r, 4, 99); /* of both pages */
+  so_gpu_submit(r, &stream, &seen);
+  uploaded = r->gpu_stats.vpool_upload_bytes - before.vpool_upload_bytes;
+  /* Both slots of the pages may have them. */
+  CHECK(uploaded >= bytes0 - SO_GPU_SHORT * SO_GPU_STRIDE0 && uploaded <= 2u * (bytes0 - SO_GPU_SHORT * SO_GPU_STRIDE0),
+        "stream out: the rest of a longer buffer goes up alone, %llu bytes", (unsigned long long)uploaded);
+  /* A page whose entry another one takes is loaded again: nothing tells its
+   * vertices from the guest's words any more. Page after page, with room for
+   * a few, frames apart. */
+  r->stream_out_one_set = true;
+  raster3d_set_gpu(r, &stream);
+  r->stream_out_cpu = false;
+  const int32_t whole[4] = {0, 0, RT_SIZE, RT_SIZE};
+  const uint64_t lost = r->gpu_stats.stream_out_pages_lost;
+  g_regs[0x801 + 16u * 1u] = SO_GPU_VS;
+  g_regs[0x459] = attribs[1];
+  g_regs[REG_SO_ENABLE] = 1u;
+  g_regs[REG_SO_BUFFER + 8u] = 0u; /* buffer 0 alone */
+  uint64_t taken = 0, first_page = 0;
+  for (uint32_t k = 0; k < SO_GPU_PAGES && !taken; k++) {
+    const uint64_t at = SO_GPU_PAGES_VA + (uint64_t)k * 0x1000u;
+    so_fill(at, bytes0 / 4u);
+    so_buffer(0, at, bytes0, 0, 3, SO_GPU_STRIDE0, colour_xyz);
+    so_gpu_draw(r);
+    for (uint32_t f = 0; f < SO_GPU_KEEP_FRAMES; f++) raster3d_gpu_present(r, RT, RT_SIZE, RT_SIZE, whole, 0);
+    so_gpu_submit(r, &stream, &seen);
+    if (r->gpu_stats.stream_out_pages_lost != lost) taken = at;
+    else if (!first_page) first_page = at;
+  }
+  CHECK(taken != 0, "stream out: a page's entry goes to another page");
+  g_regs[REG_SO_ENABLE] = 0u;
+  g_regs[0x801 + 16u * 1u] = g_vs_offset;
+  g_regs[0x459] = g_regs[0x458];
+  uint32_t reloaded = 0;
+  for (uint64_t at = first_page; at < taken; at += 0x1000u) {
+    g_regs[0x701] = (uint32_t)(at >> 32);
+    g_regs[0x702] = (uint32_t)at;
+    draw_arrays(r, 4, 3);
+    so_gpu_submit(r, &stream, &seen);
+    if (seen.buffer_writes && g_seen_buffer_write.bytes == 0x1000u) reloaded++;
+  }
+  CHECK(reloaded == 1u, "stream out: %u pages loaded again of the one whose entry went", reloaded);
+  r->stream_out_one_set = false;
+  raster3d_set_gpu(r, &stream);
+  r->stream_out_cpu = false;
+  base_state(RT, false, PS_OFFSET);
+  texture_state();
+  g_regs[REG_SO_ENABLE] = 1u;
+  g_regs[0x801 + 16u * 1u] = SO_GPU_VS;
+  so_buffer(0, SO_GPU_OUT0, bytes0, 0, 3, SO_GPU_STRIDE0, colour_xyz);
+  /* A buffer's first stream output is the CPU's: guest memory has what the
+   * game may write only once. The next frame's is the GPU's, and one after a
+   * long while is a first one again. */
+  r->stream_out_at_once = false;
+  static const struct { uint32_t presents, dispatches; } turns[] = {{0, 0}, {1, 1}, {1, 1}, {SO_GPU_KEEP_FRAMES, 0}, {2, 1}};
+  for (uint32_t k = 0; k < sizeof(turns) / sizeof(turns[0]); k++) {
+    for (uint32_t f = 0; f < turns[k].presents; f++) raster3d_gpu_present(r, RT, RT_SIZE, RT_SIZE, whole, 0);
+    before = r->gpu_stats;
+    so_fill(SO_GPU_OUT0, bytes0 / 4u);
+    so_gpu_draw(r);
+    CHECK(r->gpu_stats.stream_out_dispatches - before.stream_out_dispatches == turns[k].dispatches &&
+              (so_word(SO_GPU_OUT0) == SO_SENTINEL) == (turns[k].dispatches != 0u),
+          "stream out: turn %u is the %s's", k, turns[k].dispatches ? "GPU" : "CPU");
+    so_gpu_submit(r, &stream, &seen);
+  }
+  /* A first one that reads what a dispatch wrote is the GPU's: guest memory has old vertices. */
+  before = r->gpu_stats;
+  g_regs[0x700] = SO_GPU_STRIDE0 | (1u << 12);
+  g_regs[0x701] = (uint32_t)(SO_GPU_OUT0 >> 32);
+  g_regs[0x702] = (uint32_t)SO_GPU_OUT0;
+  g_regs[0x458] = g_regs[0x459] = (0x02u << 21) | (7u << 27); /* xyz32f */
+  so_buffer(0, SO_GPU_PAGES_VA + SO_GPU_PAGES * 0x1000u, bytes0, 0, 3, SO_GPU_STRIDE0, colour_xyz);
+  so_gpu_draw(r);
+  CHECK(r->gpu_stats.stream_out_dispatches - before.stream_out_dispatches == 1u && r->gpu_stats.stream_out_stale == before.stream_out_stale,
+        "stream out: a first one from a dispatch's vertices is the GPU's");
+  so_gpu_submit(r, &stream, &seen);
+  base_state(RT, false, PS_OFFSET);
+  texture_state();
+  g_regs[0x801 + 16u * 1u] = SO_GPU_VS;
+  so_buffer(0, SO_GPU_OUT0, bytes0, 0, 3, SO_GPU_STRIDE0, colour_xyz);
+  /* What the GPU form does not do stays on the CPU: a strip streams out as triangles. */
+  before = r->gpu_stats;
+  g_regs[REG_SO_ENABLE] = 1u;
+  draw_arrays(r, 5, 4);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(seen.computes == 0u && r->gpu_stats.stream_out_cpu[0] - before.stream_out_cpu[0] == 1u, "stream out: a strip runs on the CPU");
+  r->no_vertex_pool = pool_was_off;
+  r->cpu_vertices = cpu_vertices;
+  r->no_vertex_pull = no_pull;
+  raster3d_set_gpu(r, NULL);
+  memcpy(g_gpu, saved, sizeof(saved));
+}
+
 static void test_viewport_index(Raster3d *r) {
   uint8_t sph[SM_SPH_BYTES];
   memset(sph, 0, sizeof(sph));
@@ -6696,6 +7121,7 @@ int main(void) {
   test_depth_clamp(&r);
   test_stream_out(&r);
   test_stream_out_shared(&r);
+  test_stream_out_gpu(&r);
   test_layered(&r);
   test_target_layers(&r);
   test_viewport_index(&r);

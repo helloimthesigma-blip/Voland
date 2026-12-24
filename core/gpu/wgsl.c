@@ -4366,6 +4366,29 @@ static void emit_vertex_io(Out *o, const Wgsl_Program_Desc *d) {
   emit_vout(o, d);
 }
 
+/* The stream-output form's declarations and entry point: one invocation a
+ * vertex, R (the buffer its streams are in) also written. */
+static void emit_stream_out_head(Out *o) {
+  out_add(o, "@group(0) @binding(%u) var<storage, read_write> R: array<u32>;\n", WGSL_CS_WINDOW_BINDING_BASE);
+  out_add(o, "%s", k_vertex_pull);
+  out_add(o, "@compute @workgroup_size(%u)\nfn cs(@builtin(global_invocation_id) gid: vec3<u32>) {\n", WGSL_SO_WORKGROUP);
+  out_add(o, "  if (gid.x >= D[%uu]) { return; }\n", WGSL_SO_VERTICES);
+  out_add(o, "  let vid = D[%uu] + gid.x; let iid = D[%uu];\n", WGSL_SO_FIRST, WGSL_DRAW_VS_INSTANCE);
+}
+
+static void emit_stream_out_epilogue(Out *o, const Wgsl_Program_Desc *d) {
+  for (uint32_t b = 0, w = 0; b < WGSL_SO_BUFFERS; w += d->so_comps[b++]) {
+    if (!d->so_comps[b]) continue;
+    const uint32_t at = WGSL_SO_BUFFER(b);
+    out_add(o, "  for (var k = 0u; k < %uu; k++) {\n    let q = %uu + %uu * k; let i = D[q] + gid.x * D[%uu]; let lo = D[q + 1u]; "
+               "let hi = D[q + 2u];\n",
+            WGSL_SO_PLACES, at + 1u, WGSL_SO_PLACE_WORDS, at);
+    for (uint32_t c = 0; c < d->so_comps[b]; c++)
+      out_add(o, "    if (i + %uu >= lo && i + %uu < hi) { R[i + %uu] = aout[%uu]; }\n", c, c, c, (uint32_t)d->so_word[w + c]);
+    out_add(o, "  }\n");
+  }
+}
+
 static void emit_vertex_epilogue(Out *o, const Wgsl_Program_Desc *d) {
   const uint32_t vp = WGSL_DRAW_VIEWPORT, pw = SM_ATTR_POSITION / 4u;
   out_add(o, "  var o: VOut;\n");
@@ -4742,6 +4765,13 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
         sm_is_bindless_texture_op(op) || op == SM_OP_TMML)
       fail(t, "%s in a vertex program", sm_op_name((Sm_Op)op));
   }
+  if (desc->stream_out) {
+    uint32_t words = 0;
+    for (uint32_t b = 0; b < WGSL_SO_BUFFERS; b++) words += desc->so_comps[b];
+    if (!t->vertex || !desc->vertex_pull) fail(t, "stream output of a program that is not a pulled vertex program");
+    else if (!words || words > WGSL_SO_MAX_WORDS) fail(t, "%u words streamed out a vertex", words);
+    else if (t->globals.count || wgsl_reads_globals(program)) fail(t, "stream output of a program reading global memory");
+  }
   if (desc->varying_count > WGSL_MAX_VARYINGS) fail(t, "%u varyings", desc->varying_count);
   if (desc->dual_source && (desc->target_count != 1u || desc->target_int_mask)) fail(t, "dual-source blending of %u targets", desc->target_count);
   if (desc->target_count > WGSL_MAX_TARGETS) fail(t, "%u targets", desc->target_count);
@@ -4835,8 +4865,11 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
     emit_compute_head(t, &head);
   } else if (t->vertex) {
     /* A pulled record may make several instances (GPU_DRAW_INSTANCES_SHIFT). */
-    emit_vertex_io(&head, desc);
-    if (desc->vertex_pull)
+    if (desc->stream_out) emit_stream_out_head(&head);
+    else emit_vertex_io(&head, desc);
+    if (desc->stream_out) {
+      /* The entry point is open. */
+    } else if (desc->vertex_pull)
       out_add(&head, "@vertex fn vs(vin: VIn) -> VOut {\n  let vid = vin.vi; let iid = D[%uu] + vin.ii;\n", WGSL_DRAW_VS_INSTANCE);
     else
       out_add(&head, "@vertex fn vs(vin: VIn) -> VOut {\n  let vid = vin.ids.x; let iid = vin.ids.y;\n");
@@ -4855,11 +4888,17 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
         if (word >= SM_ATTR_GENERIC / 4u && word < SM_ATTR_GENERIC / 4u + 4u * SM_ATTR_GENERIC_COUNT && (word & 3u) == 3u)
           out_add(&head, "  aout[%uu] = 0x3f800000u;\n", word);
       }
+    for (uint32_t i = 0; desc->stream_out && i < WGSL_SO_MAX_WORDS; i++) { /* likewise */
+      const uint8_t word = desc->so_word[i];
+      if (word >= SM_ATTR_GENERIC / 4u && word < SM_ATTR_GENERIC / 4u + 4u * SM_ATTR_GENERIC_COUNT && (word & 3u) == 3u)
+        out_add(&head, "  aout[%uu] = 0x3f800000u;\n", (uint32_t)word);
+    }
     for (uint32_t v = 0; v < SM_ATTR_GENERIC_COUNT; v++) {
       const uint8_t loc = desc->input_location[v];
       if (loc == 0xffu || loc >= desc->input_count) continue;
       if (desc->vertex_pull) {
-        out_add(&head, "  { let a = vfetch(%uu, vid, vin.ii);", WGSL_DRAW_VS_INPUTS + WGSL_VSI_WORDS * loc);
+        out_add(&head, "  { let a = vfetch(%uu, vid, %s);", WGSL_DRAW_VS_INPUTS + WGSL_VSI_WORDS * loc,
+                desc->stream_out ? "0u" : "vin.ii");
         for (uint32_t c = 0; c < 4u; c++) out_add(&head, " ain[%uu] = a[%u];", SM_ATTR_GENERIC / 4u + 4u * v + c, c);
         out_add(&head, " }\n");
       } else {
@@ -4923,6 +4962,8 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
     out_add(&head, "  if (bar) { atomicAdd(&cs_wait, 1u); }\n  workgroupBarrier();\n"
                    "  if (lidx == 0u) { cs_count = atomicExchange(&cs_wait, 0u); }\n"
                    "  if (workgroupUniformLoad(&cs_count) == 0u) { break; }\n  }\n");
+  } else if (desc->stream_out) {
+    emit_stream_out_epilogue(&head, desc);
   } else if (t->vertex) {
     emit_vertex_epilogue(&head, desc);
   } else {
@@ -5200,6 +5241,11 @@ uint64_t wgsl_desc_hash(const Wgsl_Program_Desc *desc, const Sm_Program *program
     MIX(&desc->input_count, sizeof(desc->input_count));
     MIX(desc->output_word, sizeof(desc->output_word));
     MIX(desc->perspective, sizeof(desc->perspective));
+    if (desc->stream_out) { /* only where set: other descriptors keep their hash */
+      MIX(&desc->stream_out, sizeof(desc->stream_out));
+      MIX(desc->so_comps, sizeof(desc->so_comps));
+      MIX(desc->so_word, sizeof(desc->so_word));
+    }
   }
   if (desc->stage == SM_STAGE_COMPUTE) { /* the bindings and workgroup the translation declares */
     MIX(&desc->window_count, sizeof(desc->window_count));

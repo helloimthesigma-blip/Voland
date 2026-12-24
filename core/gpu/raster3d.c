@@ -1572,6 +1572,7 @@ typedef struct Vpool_Chunk {
    * waits in order behind some of them). */
   uint32_t page_frame[VPOOL_PAGES];
   uint16_t page_from[VPOOL_PAGES], page_to[VPOOL_PAGES];
+  uint32_t out_frame; /* the last frame a dispatch wrote vertices into the slot (vpool_out); 0: none has */
 } Vpool_Chunk;
 
 #define VPOOL_IN_ORDER (VPOOL_PAGE_BYTES + 1u)
@@ -1612,7 +1613,179 @@ static Vpool g_ipool = {.buffer_id = IPOOL_BUFFER_ID, .chunk_count = IPOOL_CHUNK
 static int g_vpool_env_off = -1; /* VOLAND_NO_VPOOL; -1: not read yet */
 static uint8_t g_vpool_page[VPOOL_PAGE_BYTES];
 
+/* Pages of the vertex pool a stream-output dispatch wrote (vpool_out): for
+ * the words in `written` the pool holds the vertices, and guest memory what
+ * it held before. `shadow` is the guest's copy as last seen. A word that
+ * differs from it the guest wrote since: those go up alone, and are the
+ * guest's again. A game's stream-output buffers share pages with each other
+ * and with what the CPU writes, so each word names its buffer: when the
+ * guest changed one word of a buffer, it uses the memory for something else,
+ * and what it wrote over the rest of it may equal what was there (zeros). */
+#define VPOOL_PAGE_WORDS (VPOOL_PAGE_BYTES / 4u)
+#define VPOOL_OUT_WAYS 8u
+#define VPOOL_OUT_SETS 512u /* with its ways, 16 MiB of pages: Pokemon Scarlet's classroom streams into 3.6 */
+#define VPOOL_OUT_SET_SHIFT 55u /* the top 9 bits of a page number times the multiplier (2^64 / the golden ratio) */
+#define VPOOL_OUT_SET_MUL 0x9e3779b97f4a7c15ull
+_Static_assert(VPOOL_OUT_SETS == 1u << (64u - VPOOL_OUT_SET_SHIFT), "the shift leaves a set's index");
+#define VPOOL_OUT_PIN_FRAMES 600u /* a slot written this lately is not reused: its vertices exist nowhere else */
+/* An entry of a page written or drawn from this lately is not reused. An
+ * older one is, when its set is full: after a change of scene the pages of
+ * the one before would keep the new one's vertices on the CPU (Pokemon
+ * Scarlet's cafeteria after its classroom). Nothing knows its vertices from
+ * the guest's words then: its next use loads the guest's copy. */
+#define VPOOL_OUT_KEEP_FRAMES 8u
+#define VPOOL_OUT_GAP_WORDS 16u   /* fewer unchanged words between two changed runs go up with them, if the pool's are not newer */
+#define VPOOL_OUT_LIVE_FRAMES 2u  /* a page not written for longer is no reason to stream out on the CPU: its memory may be reused */
+#define VPOOL_OUT_BUFFERS 32u     /* buffers told apart in a page: a mask has a bit for each */
+#define VPOOL_SYNC_OLD UINT32_MAX /* page_sync of an uploaded page to be compared again, whatever the submission */
+#define VPOOL_PAGE_SLOTS 2u       /* a page can be in its own chunk's slot and in the one before's */
+typedef struct Vpool_Out_Page {
+  uint64_t va, hash; /* va 0: none */
+  uint32_t frame; /* Vpool.frame of the last dispatch into it */
+  uint32_t frame_used; /* ... or draw from it */
+  bool recheck;   /* compare the words though the hash is the same */
+  uint8_t buffers; /* the next of buffer_va to use */
+  uint32_t give;  /* buffers to hand back to the guest: in g_vpool_out_queue (vpool_out_changed) */
+  uint32_t shadow[VPOOL_PAGE_WORDS];
+  uint32_t written[VPOOL_PAGE_WORDS / 32u];
+  uint8_t buffer_of[VPOOL_PAGE_WORDS]; /* of a written word: its buffer's place in the two below */
+  uint64_t buffer_va[VPOOL_OUT_BUFFERS];
+  /* A shorter one, or one of another stride, at the same address is another buffer: the rest of the old one is not its. */
+  uint32_t buffer_bytes[VPOOL_OUT_BUFFERS], buffer_stride[VPOOL_OUT_BUFFERS];
+  uint32_t buffer_writer[VPOOL_OUT_BUFFERS]; /* the hash of the vertex program that wrote it last */
+} Vpool_Out_Page;
+static Vpool_Out_Page g_vpool_out[VPOOL_OUT_SETS * VPOOL_OUT_WAYS];
+static uint32_t g_vpool_out_count; /* entries in use */
+static Vpool_Out_Page *g_vpool_out_queue[VPOOL_OUT_SETS * VPOOL_OUT_WAYS]; /* each entry at most once */
+static uint64_t g_vpool_out_mul = VPOOL_OUT_SET_MUL; /* 0: every page is in the first set (Raster3d.stream_out_one_set) */
+
+/* Vertex programs whose stream output stays on the CPU: something other
+ * than a pooled vertex stream read what they wrote (stream_out_elsewhere). */
+#define STREAM_OUT_CPU_PROGRAMS 64u
+#define STREAM_OUT_CPU_FRAMES 600u /* how long, when the reader was itself only on the CPU for want of room in the pool */
+typedef struct Stream_Out_Cpu_Program {
+  uint32_t hash;
+  uint32_t until; /* Vpool.frame; 0: for good */
+} Stream_Out_Cpu_Program;
+static Stream_Out_Cpu_Program g_stream_out_cpu_program[STREAM_OUT_CPU_PROGRAMS];
+static uint32_t g_stream_out_cpu_programs;
+
+/* The buffers stream output went to lately. One not written in the frames
+ * before (a body's shape made once at a load, say, that the skinning then
+ * reads every frame) goes through the CPU, into guest memory: were its
+ * vertices only in the pool, losing them there would lose them for good.
+ * Unless its own vertices are only there: the CPU would read old ones.
+ * What a dispatch writes is what the game writes again within frames. */
+#define STREAM_OUT_AGAIN_FRAMES 8u
+#define STREAM_OUT_AGAIN_WAYS 8u /* a classroom full of bodies streams into thousands of buffers */
+#define STREAM_OUT_AGAIN_SETS 4096u
+#define STREAM_OUT_AGAIN_SHIFT 52u /* the top 12 bits of an address times VPOOL_OUT_SET_MUL */
+_Static_assert(STREAM_OUT_AGAIN_SETS == 1u << (64u - STREAM_OUT_AGAIN_SHIFT), "the shift leaves a set's index");
+typedef struct Stream_Out_Again {
+  uint64_t va; /* 0: none */
+  uint32_t frame; /* Vpool.frame of the last stream output to it */
+  bool again;     /* ... which had one in the frames before it */
+} Stream_Out_Again;
+static Stream_Out_Again g_stream_out_again[STREAM_OUT_AGAIN_SETS * STREAM_OUT_AGAIN_WAYS];
+
+/* Notes a stream output to the buffer at `va`; whether the game writes it every few frames. */
+static bool stream_out_again(uint64_t va) {
+  Stream_Out_Again *set = &g_stream_out_again[((va * VPOOL_OUT_SET_MUL) >> STREAM_OUT_AGAIN_SHIFT) * STREAM_OUT_AGAIN_WAYS];
+  Stream_Out_Again *e = NULL;
+  for (uint32_t w = 0; w < STREAM_OUT_AGAIN_WAYS && !e; w++)
+    if (set[w].va == va) e = &set[w];
+  if (!e) {
+    e = &set[0];
+    for (uint32_t w = 1; w < STREAM_OUT_AGAIN_WAYS && e->va; w++)
+      if (!set[w].va || (int32_t)(set[w].frame - e->frame) < 0) e = &set[w];
+    *e = (Stream_Out_Again){va, g_vpool.frame, false};
+    return false;
+  }
+  if (e->frame != g_vpool.frame) e->again = g_vpool.frame - e->frame <= STREAM_OUT_AGAIN_FRAMES;
+  e->frame = g_vpool.frame;
+  return e->again;
+}
+
+static Vpool_Out_Page *vpool_out_set(uint64_t page_va) {
+  return &g_vpool_out[((page_va / VPOOL_PAGE_BYTES * g_vpool_out_mul) >> VPOOL_OUT_SET_SHIFT) * VPOOL_OUT_WAYS];
+}
+
+static Vpool_Out_Page *vpool_out_page(uint64_t page_va) {
+  if (!g_vpool_out_count || !page_va) return NULL;
+  Vpool_Out_Page *set = vpool_out_set(page_va);
+  for (uint32_t w = 0; w < VPOOL_OUT_WAYS; w++)
+    if (set[w].va == page_va) return &set[w];
+  return NULL;
+}
+
+/* Whether the pool's copy of any of the page's words [from, to) is newer than the guest's. */
+static bool vpool_out_written(const Vpool_Out_Page *own, uint32_t from, uint32_t to) {
+  for (uint32_t w = from; w < to; w++) {
+    if (!(w % 32u) && to - w >= 32u) {
+      if (own->written[w / 32u]) return true;
+      w += 31u;
+    } else if ((own->written[w / 32u] >> (w % 32u)) & 1u) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/* The buffers (a mask) the guest has written into since: `now` is its copy of the page. */
+static uint32_t vpool_out_reused(const Vpool_Out_Page *own, const uint32_t *now) {
+  uint32_t reused = 0;
+  for (uint32_t w = 0; w < VPOOL_PAGE_WORDS; w++)
+    if (now[w] != own->shadow[w] && ((own->written[w / 32u] >> (w % 32u)) & 1u)) reused |= 1u << own->buffer_of[w];
+  return reused;
+}
+
+/* Whether a dispatch wrote vertices in [va, va + bytes) that the guest has
+ * not written over: the CPU would read an old copy. `live`: in the last
+ * VPOOL_OUT_LIVE_FRAMES frames only. `writer`: the hash of the vertex
+ * program. */
+static bool vpool_out_page_owns(const Gpu_Memory *mem, const Vpool_Out_Page *own, uint64_t va, uint64_t bytes, bool live, uint32_t *writer) {
+  static uint32_t now[VPOOL_PAGE_WORDS];
+  const uint64_t page = own->va;
+  if (live && g_vpool.frame - own->frame > VPOOL_OUT_LIVE_FRAMES) return false;
+  const uint32_t from = va > page ? (uint32_t)(va - page) / 4u : 0u;
+  const uint32_t to = va + bytes < page + VPOOL_PAGE_BYTES ? (uint32_t)(va + bytes - page + 3u) / 4u : VPOOL_PAGE_WORDS;
+  if (!vpool_out_written(own, from, to) || !mem->read(mem->user, page, now, VPOOL_PAGE_BYTES)) return false;
+  const uint32_t reused = vpool_out_reused(own, now);
+  for (uint32_t w = from; w < to; w++) {
+    if (!((own->written[w / 32u] >> (w % 32u)) & 1u) || ((reused >> own->buffer_of[w]) & 1u)) continue;
+    *writer = own->buffer_writer[own->buffer_of[w]];
+    return true;
+  }
+  return false;
+}
+
+static bool vpool_out_owns(const Gpu_Memory *mem, uint64_t va, uint64_t bytes, bool live, uint32_t *writer) {
+  if (!g_vpool_out_count || !bytes) return false;
+  const uint32_t entries = VPOOL_OUT_SETS * VPOOL_OUT_WAYS;
+  const uint64_t first = va & ~(uint64_t)(VPOOL_PAGE_BYTES - 1u);
+  if (bytes / VPOOL_PAGE_BYTES > entries) { /* a compute program's window can have any size */
+    for (uint32_t i = 0; i < entries; i++) {
+      const Vpool_Out_Page *own = &g_vpool_out[i];
+      if (own->va >= first && own->va && own->va < va + bytes && vpool_out_page_owns(mem, own, va, bytes, live, writer)) return true;
+    }
+    return false;
+  }
+  for (uint64_t page = first; page < va + bytes; page += VPOOL_PAGE_BYTES) {
+    const Vpool_Out_Page *own = vpool_out_page(page);
+    if (own && vpool_out_page_owns(mem, own, va, bytes, live, writer)) return true;
+  }
+  return false;
+}
+
+static void vpool_out_reset(void) {
+  for (uint32_t i = 0; g_vpool_out_count && i < VPOOL_OUT_SETS * VPOOL_OUT_WAYS; i++) g_vpool_out[i].va = 0;
+  g_vpool_out_count = 0;
+  g_stream_out_cpu_programs = 0;
+  memset(g_stream_out_again, 0, sizeof(g_stream_out_again));
+}
+
 static void vpool_reset(void) {
+  vpool_out_reset();
   Vpool *pools[2] = {&g_vpool, &g_ipool};
   for (uint32_t k = 0; k < 2u; k++) {
     pools[k]->created = false;
@@ -1674,13 +1847,182 @@ static void vpool_note_read(const Vpool *pool, Vpool_Chunk *chunk, uint32_t p, u
   if (to > chunk->page_to[p]) chunk->page_to[p] = (uint16_t)to;
 }
 
-/* The offset in `pool`'s buffer of guest [va, va + bytes), synced; false:
- * read it inline. */
-static bool vpool_window(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, uint64_t va, uint64_t bytes, uint32_t *offset) {
+/* The slot of `pool` holding the chunk at `base` (1 MiB aligned), or NULL. */
+static Vpool_Chunk *vpool_loaded(Vpool *pool, uint64_t base) {
+  uint16_t *hint = &pool->hint[(base / VPOOL_CHUNK_BYTES) % VPOOL_HINTS];
+  if (*hint && pool->chunks[*hint - 1u].used && pool->chunks[*hint - 1u].va == base) return &pool->chunks[*hint - 1u];
+  for (uint32_t c = 0; c < pool->chunk_count; c++)
+    if (pool->chunks[c].used && pool->chunks[c].va == base) {
+      *hint = (uint16_t)(c + 1u);
+      return &pool->chunks[c];
+    }
+  return NULL;
+}
+
+/* Slot k (of VPOOL_PAGE_SLOTS) of the vertex pool that holds the guest page
+ * at `page_va`, as its page *p; NULL: not loaded. */
+static Vpool_Chunk *vpool_page_slot(uint64_t page_va, uint32_t k, uint32_t *p) {
+  const uint64_t chunk_va = (page_va & ~(uint64_t)(VPOOL_CHUNK_BYTES - 1u)) - (uint64_t)k * VPOOL_CHUNK_BYTES;
+  if (page_va - chunk_va >= VPOOL_SLOT_BYTES) return NULL;
+  *p = (uint32_t)(page_va - chunk_va) / VPOOL_PAGE_BYTES;
+  return vpool_loaded(&g_vpool, chunk_va);
+}
+
+static uint32_t vpool_offset(const Vpool *pool, const Vpool_Chunk *chunk, uint32_t p) {
+  return (uint32_t)(chunk - pool->chunks) * VPOOL_SLOT_BYTES + p * VPOOL_PAGE_BYTES;
+}
+
+/* An upload into page p of `chunk` goes in after the records before it: the frame's later ones follow in order too. */
+static void vpool_in_order(const Vpool *pool, Vpool_Chunk *chunk, uint32_t p) {
+  chunk->page_frame[p] = pool->frame;
+  chunk->page_from[p] = 0u;
+  chunk->page_to[p] = VPOOL_IN_ORDER;
+}
+
+/* Words [from, to) of `now`, the guest's page at `page_va`, into every slot
+ * of the vertex pool that holds the page. */
+static void vpool_out_upload(Raster3d *r, uint64_t page_va, const uint32_t *now, uint32_t from, uint32_t to) {
+  for (uint32_t k = 0; k < VPOOL_PAGE_SLOTS; k++) {
+    uint32_t p = 0;
+    Vpool_Chunk *chunk = vpool_page_slot(page_va, k, &p);
+    if (!chunk || !chunk->page_sync[p]) continue;
+    const uint32_t at = vpool_offset(&g_vpool, chunk, p);
+    const bool unread = chunk->page_frame[p] != g_vpool.frame ||
+                        (chunk->page_to[p] != VPOOL_IN_ORDER && (to * 4u <= chunk->page_from[p] || from * 4u >= chunk->page_to[p]));
+    const Gpu_Rec_Buffer_Write head = {g_vpool.buffer_id, at + from * 4u, (to - from) * 4u, unread ? GPU_BUFFER_WRITE_UNREAD : 0u};
+    const uint32_t bytes = (uint32_t)sizeof(head) + head.bytes;
+    uint8_t *rec = gpu_stream_begin(r->gpu, GPU_REC_BUFFER_WRITE, (bytes + 7u) & ~7u);
+    memcpy(rec, &head, sizeof(head));
+    memcpy(rec + sizeof(head), now + from, head.bytes);
+    memset(rec + bytes, 0, ((bytes + 7u) & ~7u) - bytes);
+    gpu_stream_end(r->gpu);
+    r->gpu_stats.vpool_upload_bytes += head.bytes;
+    if (!unread) vpool_in_order(&g_vpool, chunk, p);
+    Vpool_Kept *kept = vpool_kept(&g_vpool, at);
+    if (kept->buffer_id == g_vpool.buffer_id && kept->offset == at) memcpy(kept->bytes + from * 4u, now + from, head.bytes);
+  }
+}
+
+/* The page's place for buffer `of` of the page `from`, as a mask; 0: none of its words are vertices of it. */
+static uint32_t vpool_out_holds(const Vpool_Out_Page *own, const Vpool_Out_Page *from, uint32_t of) {
+  for (uint32_t b = 0; b < VPOOL_OUT_BUFFERS; b++) {
+    if (own->buffer_va[b] != from->buffer_va[of] || own->buffer_bytes[b] != from->buffer_bytes[of] ||
+        own->buffer_stride[b] != from->buffer_stride[of])
+      continue;
+    for (uint32_t w = 0; w < VPOOL_PAGE_WORDS; w++)
+      if (own->buffer_of[w] == b && ((own->written[w / 32u] >> (w % 32u)) & 1u)) return 1u << b;
+  }
+  return 0;
+}
+
+/* The guest's copy of a page dispatches wrote is `words` (its hash `hash`):
+ * what the guest changed since goes up, and all of a buffer it wrote into,
+ * or that `give` has. A page with no vertices left is an ordinary one again.
+ * Returns the buffers handed back. */
+static uint32_t vpool_out_give(Raster3d *r, Vpool_Out_Page *own, const uint32_t *words, uint64_t hash) {
+  const uint32_t n = VPOOL_PAGE_WORDS;
+  const uint64_t page_va = own->va;
+  const uint32_t reused = own->give | vpool_out_reused(own, words);
+  own->give = 0;
+  uint32_t from = n, to = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    const bool back = ((own->written[i / 32u] >> (i % 32u)) & 1u) && ((reused >> own->buffer_of[i]) & 1u);
+    if (!back && words[i] == own->shadow[i]) continue;
+    if (from < n && (i - to > VPOOL_OUT_GAP_WORDS || vpool_out_written(own, to, i))) {
+      vpool_out_upload(r, page_va, words, from, to);
+      from = n;
+    }
+    own->written[i / 32u] &= ~(1u << (i % 32u));
+    if (from == n) from = i;
+    to = i + 1u;
+  }
+  if (from < n) {
+    vpool_out_upload(r, page_va, words, from, to);
+    r->gpu_stats.stream_out_pages_changed++;
+  }
+  memcpy(own->shadow, words, sizeof(own->shadow));
+  own->hash = hash;
+  own->recheck = false;
+  if (!vpool_out_written(own, 0, n)) {
+    for (uint32_t k = 0; k < VPOOL_PAGE_SLOTS; k++) {
+      uint32_t p = 0;
+      Vpool_Chunk *chunk = vpool_page_slot(page_va, k, &p);
+      if (chunk && chunk->page_sync[p]) chunk->page_hash[p] = hash;
+    }
+    if (own->frame != g_vpool.frame) {
+      own->va = 0;
+      g_vpool_out_count--;
+    }
+  }
+  return reused;
+}
+
+/* The guest changed the page: it gets its words back, and the buffers it
+ * wrote into in their other pages too. Those may show other buffers changed,
+ * and so on: a queue, for the web's stack is small. */
+static void vpool_out_changed(Raster3d *r, const Gpu_Memory *mem, Vpool_Out_Page *own) {
+  static uint32_t words[VPOOL_PAGE_WORDS];
+  const uint32_t size = VPOOL_OUT_SETS * VPOOL_OUT_WAYS;
+  uint32_t head = 0, waiting = 1;
+  g_vpool_out_queue[0] = own;
+  while (waiting) {
+    Vpool_Out_Page *e = g_vpool_out_queue[head];
+    head = (head + 1u) % size;
+    waiting--;
+    if (!mem->read(mem->user, e->va, words, VPOOL_PAGE_BYTES)) {
+      e->give = 0;
+      continue;
+    }
+    const uint32_t gone = vpool_out_give(r, e, words, page_hash((const uint8_t *)words, VPOOL_PAGE_BYTES));
+    for (uint32_t b = 0; b < VPOOL_OUT_BUFFERS; b++) { /* e's buffers keep their names, in use or not */
+      if (!((gone >> b) & 1u)) continue;
+      const uint64_t end = e->buffer_va[b] + e->buffer_bytes[b];
+      for (uint64_t page = e->buffer_va[b] & ~(uint64_t)(VPOOL_PAGE_BYTES - 1u); page < end; page += VPOOL_PAGE_BYTES) {
+        Vpool_Out_Page *other = vpool_out_page(page);
+        const uint32_t held = other ? vpool_out_holds(other, e, b) : 0u;
+        if (!held) continue;
+        if (!other->give) g_vpool_out_queue[(head + waiting++) % size] = other;
+        other->give |= held;
+      }
+    }
+  }
+}
+
+/* Page p of `chunk` as guest memory has it now, but for the vertices
+ * dispatches wrote into it. False: the guest's page cannot be read. */
+static bool vpool_sync_page(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, Vpool_Chunk *chunk, uint32_t p) {
+  const uint32_t stamp = r->submission + 1u;
+  if (chunk->page_sync[p] == stamp) return true;
+  const uint64_t page_va = chunk->va + (uint64_t)p * VPOOL_PAGE_BYTES;
+  if (!mem->read(mem->user, page_va, g_vpool_page, VPOOL_PAGE_BYTES)) return false;
+  const uint64_t hash = page_hash(g_vpool_page, VPOOL_PAGE_BYTES);
+  Vpool_Out_Page *own = pool == &g_vpool ? vpool_out_page(page_va) : NULL;
+  if (own) own->frame_used = g_vpool.frame;
+  if (own && (own->recheck || own->hash != hash)) {
+    vpool_out_changed(r, mem, own);
+    if (!own->va) own = NULL;
+  }
+  if (own && !chunk->page_sync[p] && vpool_out_written(own, 0, VPOOL_PAGE_WORDS)) {
+    /* Dispatches wrote the page while another slot held it, or before this one was reused: this one does without. */
+    r->gpu_stats.stream_out_pages_lost++;
+    uint32_t other_p = 0;
+    const Vpool_Chunk *other = vpool_page_slot(page_va, chunk->va + VPOOL_CHUNK_BYTES > page_va ? 1u : 0u, &other_p);
+    if (!other || !other->page_sync[other_p]) memset(own->written, 0, sizeof(own->written)); /* and so do all */
+  }
+  if (!chunk->page_sync[p] || (!own && chunk->page_hash[p] != hash))
+    vpool_upload(pool, r, chunk, p, vpool_offset(pool, chunk, p), g_vpool_page);
+  chunk->page_hash[p] = hash;
+  chunk->page_sync[p] = stamp;
+  return true;
+}
+
+/* The slot for guest [va, va + bytes), given a chunk if it has none; its
+ * pages are not synced yet. NULL: read it inline. */
+static Vpool_Chunk *vpool_slot(Vpool *pool, Raster3d *r, uint64_t va, uint64_t bytes) {
   if (g_vpool_env_off < 0) g_vpool_env_off = getenv("VOLAND_NO_VPOOL") ? 1 : 0;
-  if (g_vpool_env_off || r->no_vertex_pool || !r->gpu || !bytes) return false;
+  if (g_vpool_env_off || r->no_vertex_pool || !r->gpu || !bytes) return NULL;
   const uint64_t base = va & ~(uint64_t)(VPOOL_CHUNK_BYTES - 1u);
-  if (va + bytes > base + VPOOL_SLOT_BYTES) return false;
+  if (va + bytes > base + VPOOL_SLOT_BYTES) return NULL;
   if (!pool->created) {
     const uint32_t create[2] = {pool->buffer_id, VPOOL_SLOT_BYTES * pool->chunk_count};
     gpu_stream_write(r->gpu, GPU_REC_BUFFER_CREATE, create, sizeof(create));
@@ -1702,6 +2044,7 @@ static bool vpool_window(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, uint64
   for (uint32_t c = 0; c < pool->chunk_count && !chunk; c++) {
     Vpool_Chunk *e = &pool->chunks[c];
     if (e->used && e->va == base) chunk = e;
+    else if (e->used && e->out_frame && pool->frame - e->out_frame < VPOOL_OUT_PIN_FRAMES) continue;
     else if (!e->used || e->last_used <= pool->frame_tick) {
       if (!victim || !e->used || (victim->used && e->last_used < victim->last_used)) victim = e;
     } else if (e->last_used <= pool->draw_tick && (!latest || e->last_used > latest->last_used)) {
@@ -1710,9 +2053,10 @@ static bool vpool_window(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, uint64
   }
   if (!chunk) {
     chunk = victim ? victim : latest;
-    if (!chunk) return false; /* every slot holds this draw's own streams: inline */
+    if (!chunk) return NULL; /* every slot holds this draw's own streams, or streamed-out vertices: inline */
     chunk->used = true;
     chunk->va = base;
+    chunk->out_frame = 0;
     memset(chunk->page_sync, 0, sizeof(chunk->page_sync));
     r->gpu_stats.vpool_chunk_loads++;
     pool->loads++;
@@ -1721,24 +2065,226 @@ static bool vpool_window(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, uint64
     pool->frame_used++;
   }
   chunk->last_used = ++pool->tick;
-  const uint32_t slot = (uint32_t)(chunk - pool->chunks);
-  *hint = (uint16_t)(slot + 1u);
-  const uint32_t stamp = r->submission + 1u;
-  const uint32_t first = (uint32_t)(va - base), end = first + (uint32_t)bytes;
+  *hint = (uint16_t)(chunk - pool->chunks + 1);
+  return chunk;
+}
+
+/* The offset in `pool`'s buffer of guest [va, va + bytes), synced; false:
+ * read it inline. */
+static bool vpool_window(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, uint64_t va, uint64_t bytes, uint32_t *offset) {
+  Vpool_Chunk *chunk = vpool_slot(pool, r, va, bytes);
+  if (!chunk) return false;
+  const uint32_t first = (uint32_t)(va - chunk->va), end = first + (uint32_t)bytes;
   for (uint32_t p = first / VPOOL_PAGE_BYTES; p <= (end - 1u) / VPOOL_PAGE_BYTES; p++) {
     const uint32_t at = p * VPOOL_PAGE_BYTES;
-    if (chunk->page_sync[p] != stamp) {
-      if (!mem->read(mem->user, base + at, g_vpool_page, VPOOL_PAGE_BYTES)) return false;
-      const uint64_t hash = page_hash(g_vpool_page, VPOOL_PAGE_BYTES);
-      if (!chunk->page_sync[p] || chunk->page_hash[p] != hash)
-        vpool_upload(pool, r, chunk, p, slot * VPOOL_SLOT_BYTES + at, g_vpool_page);
-      chunk->page_hash[p] = hash;
-      chunk->page_sync[p] = stamp;
-    }
+    if (!vpool_sync_page(pool, r, mem, chunk, p)) return false;
     vpool_note_read(pool, chunk, p, first > at ? first - at : 0u, end - at < VPOOL_PAGE_BYTES ? end - at : VPOOL_PAGE_BYTES);
   }
-  *offset = slot * VPOOL_SLOT_BYTES + (uint32_t)(va - base);
+  *offset = (uint32_t)(chunk - pool->chunks) * VPOOL_SLOT_BYTES + first;
   return true;
+}
+
+/* Where in the pool's buffer guest memory lies: byte `at` stands for the
+ * first byte asked for (it wraps when the place starts further on), and
+ * bytes [lo, hi) are the place's own. */
+typedef struct Vpool_Place {
+  uint32_t at, lo, hi;
+} Vpool_Place;
+
+/* `own`'s entry goes to another page: where the pool holds vertices, its page is loaded again when next used. */
+static void vpool_out_forget(Raster3d *r, const Vpool_Out_Page *own) {
+  if (!vpool_out_written(own, 0, VPOOL_PAGE_WORDS)) return;
+  r->gpu_stats.stream_out_pages_lost++;
+  for (uint32_t k = 0; k < VPOOL_PAGE_SLOTS; k++) {
+    uint32_t p = 0;
+    Vpool_Chunk *chunk = vpool_page_slot(own->va, k, &p);
+    if (chunk) chunk->page_sync[p] = 0; /* never uploaded */
+  }
+}
+
+/* The guest page at `page_va`, about to be written by a dispatch: every slot
+ * holding it has the guest's bytes as of the same moment, but for vertices,
+ * and an entry remembers those. NULL: the page cannot be read, or its set is
+ * full of pages written in the last frames. */
+static Vpool_Out_Page *vpool_out_take(Raster3d *r, const Gpu_Memory *mem, uint64_t page_va) {
+  Vpool_Out_Page *own = vpool_out_page(page_va);
+  const bool known = own != NULL;
+  if (!known) {
+    Vpool_Out_Page *set = vpool_out_set(page_va);
+    for (uint32_t w = 0; w < VPOOL_OUT_WAYS; w++) {
+      Vpool_Out_Page *e = &set[w];
+      if (e->va && g_vpool.frame - e->frame_used < VPOOL_OUT_KEEP_FRAMES) continue;
+      if (!own || (own->va && (!e->va || (int32_t)(e->frame_used - own->frame_used) < 0))) own = e;
+    }
+    if (!own || !mem->read(mem->user, page_va, g_vpool_page, VPOOL_PAGE_BYTES)) return NULL;
+    if (own->va) vpool_out_forget(r, own);
+    else g_vpool_out_count++;
+    own->va = page_va;
+    own->hash = page_hash(g_vpool_page, VPOOL_PAGE_BYTES);
+    own->recheck = false;
+    own->buffers = 0;
+    own->give = 0;
+    memset(own->buffer_va, 0, sizeof(own->buffer_va));
+    memcpy(own->shadow, g_vpool_page, sizeof(own->shadow));
+    memset(own->written, 0, sizeof(own->written));
+  }
+  own->frame = own->frame_used = g_vpool.frame;
+  for (uint32_t k = 0; k < VPOOL_PAGE_SLOTS; k++) {
+    uint32_t p = 0;
+    Vpool_Chunk *chunk = vpool_page_slot(page_va, k, &p);
+    if (!chunk) continue;
+    if (known) {
+      if (!chunk->page_sync[p] && !vpool_sync_page(&g_vpool, r, mem, chunk, p)) return NULL;
+    } else {
+      if (!chunk->page_sync[p] || chunk->page_hash[p] != own->hash)
+        vpool_upload(&g_vpool, r, chunk, p, vpool_offset(&g_vpool, chunk, p), g_vpool_page);
+      chunk->page_hash[p] = own->hash;
+      chunk->page_sync[p] = r->submission + 1u;
+    }
+    /* What the CPU uploads there this frame goes in after the dispatch. */
+    vpool_in_order(&g_vpool, chunk, p);
+  }
+  return own;
+}
+
+/* The place of the buffer of `bytes` at `va`, its vertices `stride` apart, among those of the page. */
+static uint8_t vpool_out_buffer(Vpool_Out_Page *own, uint64_t va, uint32_t bytes, uint32_t stride, uint32_t writer) {
+  uint32_t b = 0;
+  while (b < VPOOL_OUT_BUFFERS && (own->buffer_va[b] != va || own->buffer_bytes[b] != bytes || own->buffer_stride[b] != stride)) b++;
+  if (b == VPOOL_OUT_BUFFERS) { /* a place no vertex names, else the next in turn */
+    uint32_t named = 0;
+    for (uint32_t w = 0; w < VPOOL_PAGE_WORDS; w++)
+      if ((own->written[w / 32u] >> (w % 32u)) & 1u) named |= 1u << own->buffer_of[w];
+    b = ~named ? (uint32_t)__builtin_ctz(~named) : own->buffers;
+    own->buffers = (uint8_t)((b + 1u) % VPOOL_OUT_BUFFERS);
+    own->buffer_va[b] = va;
+    own->buffer_bytes[b] = bytes;
+    own->buffer_stride[b] = stride;
+  }
+  own->buffer_writer[b] = writer;
+  return (uint8_t)b;
+}
+
+/* A dispatch of vertex program `writer` stores `words` words a vertex,
+ * `stride` bytes apart, from guest `va` on, in pages taken (vpool_out): they
+ * are newer than the guest's, whatever it wrote there until now. */
+static bool vpool_out_mark(const Gpu_Memory *mem, uint64_t va, uint32_t vertices, uint32_t stride, uint32_t words, uint32_t writer) {
+  const uint64_t end = va + (uint64_t)(vertices - 1u) * stride + words * 4u;
+  static uint32_t now[VPOOL_PAGE_WORDS];
+  Vpool_Out_Page *own = NULL;
+  uint64_t page = 0;
+  uint8_t buffer = 0;
+  for (uint32_t i = 0; i < vertices; i++) {
+    for (uint32_t c = 0; c < words; c++) {
+      const uint64_t at = va + (uint64_t)i * stride + c * 4u;
+      if (!own || at - page >= VPOOL_PAGE_BYTES) {
+        page = at & ~(uint64_t)(VPOOL_PAGE_BYTES - 1u);
+        own = vpool_out_page(page);
+        const uint64_t to = end < page + VPOOL_PAGE_BYTES ? end : page + VPOOL_PAGE_BYTES;
+        if (!own || !mem->read(mem->user, at, now + (at - page) / 4u, (uint32_t)(to - at))) return false;
+        buffer = vpool_out_buffer(own, va, (uint32_t)(end - va), stride, writer);
+      }
+      const uint32_t w = (uint32_t)(at - page) / 4u;
+      if (own->shadow[w] != now[w]) own->recheck = true; /* `hash` is of what the shadow was */
+      own->shadow[w] = now[w];
+      own->buffer_of[w] = buffer;
+      own->written[w / 32u] |= 1u << (w % 32u);
+    }
+  }
+  return true;
+}
+
+/* The places guest [va, va + bytes) has in the vertex pool, for a dispatch
+ * to write: its own chunk's slot, and either the slot before, when that one
+ * is loaded and runs on over it, or the next chunk's when it runs into it
+ * (a draw reading the vertices from there on finds them in that slot).
+ * Unused places are empty (lo = hi). False: the CPU writes guest memory. */
+static bool vpool_out(Raster3d *r, const Gpu_Memory *mem, uint64_t va, uint64_t bytes, Vpool_Place place[WGSL_SO_PLACES]) {
+  memset(place, 0, sizeof(*place) * WGSL_SO_PLACES);
+  const uint64_t base = va & ~(uint64_t)(VPOOL_CHUNK_BYTES - 1u), end = va + bytes;
+  Vpool_Chunk *before = va - base < VPOOL_SLOT_BYTES - VPOOL_CHUNK_BYTES ? vpool_loaded(&g_vpool, base - VPOOL_CHUNK_BYTES) : NULL;
+  const bool runs_on = end > base + VPOOL_CHUNK_BYTES;
+  if (before && runs_on) return false; /* three places */
+  Vpool_Chunk *chunks[WGSL_SO_PLACES] = {vpool_slot(&g_vpool, r, va, bytes), before};
+  if (!chunks[0]) return false;
+  if (runs_on) chunks[1] = vpool_slot(&g_vpool, r, base + VPOOL_CHUNK_BYTES, end - base - VPOOL_CHUNK_BYTES);
+  if (runs_on && !chunks[1]) return false;
+  for (uint32_t k = 0; k < WGSL_SO_PLACES; k++) {
+    Vpool_Chunk *chunk = chunks[k];
+    if (!chunk || (k && !chunk->used)) continue;
+    const uint64_t lo = va > chunk->va ? va : chunk->va;
+    const uint64_t hi = end < chunk->va + VPOOL_SLOT_BYTES ? end : chunk->va + VPOOL_SLOT_BYTES;
+    if (lo >= hi) continue;
+    chunk->out_frame = g_vpool.frame;
+    const uint32_t slot = (uint32_t)(chunk - g_vpool.chunks) * VPOOL_SLOT_BYTES;
+    place[k].at = slot + (uint32_t)va - (uint32_t)chunk->va;
+    place[k].lo = slot + (uint32_t)(lo - chunk->va);
+    place[k].hi = slot + (uint32_t)(hi - chunk->va);
+  }
+  for (uint64_t page = va & ~(uint64_t)(VPOOL_PAGE_BYTES - 1u); page < end; page += VPOOL_PAGE_BYTES)
+    if (!vpool_out_take(r, mem, page)) return false;
+  return true;
+}
+
+/* The CPU streamed vertices into guest [va, va + bytes): the next use of
+ * those pages compares them again, in this submission too, and where a
+ * dispatch had written, the CPU's go up though the guest's copy may have
+ * held the same words all along. */
+static void vpool_out_cpu_wrote(const Gpu_Memory *mem, uint64_t va, uint64_t bytes) {
+  static uint32_t now[VPOOL_PAGE_WORDS];
+  for (uint64_t page = va & ~(uint64_t)(VPOOL_PAGE_BYTES - 1u); bytes && page < va + bytes; page += VPOOL_PAGE_BYTES) {
+    for (uint32_t k = 0; k < VPOOL_PAGE_SLOTS; k++) {
+      uint32_t p = 0;
+      Vpool_Chunk *chunk = vpool_page_slot(page, k, &p);
+      if (chunk && chunk->page_sync[p]) chunk->page_sync[p] = VPOOL_SYNC_OLD;
+    }
+    Vpool_Out_Page *own = vpool_out_page(page);
+    if (!own || !mem->read(mem->user, page, now, VPOOL_PAGE_BYTES)) continue;
+    const uint32_t from = va > page ? (uint32_t)(va - page) / 4u : 0u;
+    const uint32_t to = va + bytes < page + VPOOL_PAGE_BYTES ? (uint32_t)(va + bytes - page + 3u) / 4u : VPOOL_PAGE_WORDS;
+    for (uint32_t w = from; w < to; w++)
+      if ((own->written[w / 32u] >> (w % 32u)) & 1u) own->shadow[w] = ~now[w];
+    own->recheck = true;
+  }
+}
+
+/* Whether the stream output of the vertex program with this hash stays on the CPU. */
+static bool stream_out_kept_on_cpu(uint32_t hash) {
+  for (uint32_t i = 0; i < g_stream_out_cpu_programs; i++) {
+    Stream_Out_Cpu_Program *e = &g_stream_out_cpu_program[i];
+    if (e->hash != hash) continue;
+    if (!e->until || (int32_t)(e->until - g_vpool.frame) > 0) return true;
+    *e = g_stream_out_cpu_program[--g_stream_out_cpu_programs];
+    return false;
+  }
+  return false;
+}
+
+/* Something other than a pooled vertex stream is about to read guest [va,
+ * va + bytes): the CPU, a mirror, a copy. Where the vertices there are only
+ * in the pool, the program that streamed them out runs on the CPU from now
+ * on (`passing`: for a while): this read sees an old copy, the next ones do
+ * not (as raster3d_cpu_reads does for compute programs). */
+static bool stream_out_cpu_for_good(uint32_t hash) {
+  for (uint32_t i = 0; i < g_stream_out_cpu_programs; i++)
+    if (g_stream_out_cpu_program[i].hash == hash) return !g_stream_out_cpu_program[i].until;
+  return false;
+}
+
+static void stream_out_elsewhere(Raster3d *r, const Gpu_Memory *mem, uint64_t va, uint64_t bytes, bool passing, const char *reader) {
+  uint32_t writer = 0;
+  if (!vpool_out_owns(mem, va, bytes, true, &writer)) return;
+  r->gpu_stats.stream_out_stale++;
+  if (stream_out_kept_on_cpu(writer)) return;
+  for (uint32_t i = g_stream_out_cpu_programs; g_stream_out_cpu_programs == STREAM_OUT_CPU_PROGRAMS && i-- > 0;) {
+    const uint32_t until = g_stream_out_cpu_program[i].until; /* full: programs whose time is over make room */
+    if (until && (int32_t)(until - g_vpool.frame) <= 0) g_stream_out_cpu_program[i] = g_stream_out_cpu_program[--g_stream_out_cpu_programs];
+  }
+  if (g_stream_out_cpu_programs == STREAM_OUT_CPU_PROGRAMS) return;
+  g_stream_out_cpu_program[g_stream_out_cpu_programs++] =
+      (Stream_Out_Cpu_Program){writer, passing ? (g_vpool.frame + STREAM_OUT_CPU_FRAMES) | 1u : 0u};
+  log_warn("[gpu] vertex program %08x streams out on the CPU %s: %s reads what it wrote (0x%llx, %llu bytes)", writer,
+           passing ? "for a while" : "from now on", reader, (unsigned long long)va, (unsigned long long)bytes);
 }
 
 /* At a present: a pool that loaded more chunks than it holds over the last
@@ -1750,13 +2296,19 @@ static bool vpool_window(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, uint64
  * GPU_DEVICE_LARGE_BUFFERS device such a pool grows, up to
  * VPOOL_CHUNKS_LARGE, to the most chunks a frame used plus
  * VPOOL_GROW_MARGIN (Lookout Landing: ~275 vertex and ~245 index chunks):
- * its buffer is created again and every chunk loads afresh. Past the cap
+ * its buffer is created again, larger, with what the old one held. Past the cap
  * the victims vpool_window picks keep the reloads to about the chunks a
  * frame uses past the pool's size. */
 static void vpool_frame(Raster3d *r) {
   Vpool *pools[2] = {&g_vpool, &g_ipool};
   for (uint32_t k = 0; k < 2u; k++) {
     Vpool *pool = pools[k];
+    /* Slots kept for the vertices in them are no use to other chunks: a frame needs those besides. */
+    for (uint32_t c = 0; g_vpool_out_count && pool == &g_vpool && c < pool->chunk_count; c++) {
+      const Vpool_Chunk *e = &pool->chunks[c];
+      if (e->used && e->out_frame && pool->frame - e->out_frame < VPOOL_OUT_PIN_FRAMES && e->last_used <= pool->frame_tick)
+        pool->frame_used++;
+    }
     pool->frame_tick = pool->tick;
     pool->frame++;
     if (pool->frame_used > pool->most_used) pool->most_used = pool->frame_used;
@@ -1773,10 +2325,10 @@ static void vpool_frame(Raster3d *r) {
     log_warn("[gpu] the %s pool grows from %u to %u chunks (%u MiB): it loaded more than it holds in %u presents",
              pool == &g_vpool ? "vertex" : "index", pool->chunk_count, grown, grown * (VPOOL_SLOT_BYTES >> 20) + grown / 2u,
              VPOOL_GROW_PRESENTS);
+    /* The consumer copies the old buffer into the new one: the slots stay as they are. */
+    for (uint32_t c = pool->chunk_count; c < grown; c++) pool->chunks[c].used = false;
     pool->chunk_count = grown;
     pool->created = false;
-    for (uint32_t c = 0; c < pool->chunk_count; c++) pool->chunks[c].used = false;
-    memset(pool->hint, 0, sizeof(pool->hint));
   }
 }
 
@@ -4360,6 +4912,8 @@ void raster3d_set_gpu(Raster3d *r, Gpu_Stream *stream) {
   cbuf_held_reset(); /* a restore replaced guest memory */
   r->gpu_pool_used = GPU_POOL_WORDS; /* the next draw starts a new epoch */
   g_stale_reads = stream && getenv("VOLAND_STALE_READS");
+  r->stream_out_cpu = getenv("VOLAND_STREAM_OUT_CPU") != NULL;
+  g_vpool_out_mul = r->stream_out_one_set ? 0u : VPOOL_OUT_SET_MUL; /* the pages were forgotten above */
   if (stream) log_info("[gpu] WebGPU renderer: draws stream to the GPU worker");
 }
 
@@ -5142,7 +5696,9 @@ static uint32_t read_back_list(const Raster3d *r, uint64_t address, uint64_t byt
 }
 
 void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes) {
-  if (!r || !r->gpu || !bytes || !gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK)) return;
+  if (!r || !r->gpu || !bytes) return;
+  stream_out_elsewhere(r, mem, address, bytes, false, "a copy or a texture");
+  if (!gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK)) return;
   uint32_t order[READBACK_MAX_SURFACES];
   const uint32_t count = read_back_list(r, address, bytes, order);
   for (uint32_t n = 0; n < count; n++) {
@@ -6924,6 +7480,13 @@ static bool globals_resident(uint32_t count, const uint64_t *base, const uint32_
   return false;
 }
 
+/* The buffers' bytes, up to the most a draw's window has, are read from mirrors or copied. */
+static void globals_elsewhere(const Draw_Context *ctx, uint32_t count, const uint64_t *base, const uint32_t *size) {
+  for (uint32_t k = 0; g_vpool_out_count && k < count; k++)
+    stream_out_elsewhere(ctx->r, ctx->mem, base[k], size[k] < GPU_MIRROR_WINDOW_BYTES ? size[k] : GPU_MIRROR_WINDOW_BYTES,
+                         false, "a draw's storage buffer");
+}
+
 static uint64_t g_vs_cpu_globals;
 
 /* A draw's global buffer bytes from its descriptor's size word. A program
@@ -6973,6 +7536,7 @@ static bool gpu_plan_globals(Draw_Context *ctx, Gpu_Draw *g, uint64_t *words) {
    * their vertices were shaded on the CPU (gigabytes a second). */
   uint64_t copied = 0;
   for (uint32_t k = 0; k < found->global_count; k++) copied += ((uint64_t)g->global_size[k] + 7u) & ~(uint64_t)3u;
+  globals_elsewhere(ctx, found->global_count, g->global_base, g->global_size);
   g->vs_windows = copied > GPU_GLOBAL_BYTES || globals_resident(found->global_count, g->global_base, g->global_size);
   for (uint32_t k = 0; k < found->global_count; k++) {
     const uint32_t size = g->global_size[k];
@@ -7015,6 +7579,7 @@ static bool gpu_plan_pixel_globals(Draw_Context *ctx, Gpu_Draw *g, bool stores) 
     g->ps_global_size[k] = global_buffer_bytes(ctx->mem, g->ps_global_base[k], desc[2]);
   }
   /* Stores, or GPU-written memory: its mirrors (window mode). */
+  globals_elsewhere(ctx, found->global_count, g->ps_global_base, g->ps_global_size);
   const bool windows = stores || globals_resident(found->global_count, g->ps_global_base, g->ps_global_size);
   for (uint32_t k = 0; k < found->global_count; k++) {
     const uint32_t size = g->ps_global_size[k];
@@ -7241,14 +7806,15 @@ static bool draw_vertex_span(const Draw_Context *ctx, const Raster3d_Draw *draw,
   return any;
 }
 
-/* Whether the draw pulls a vertex stream from memory the GPU wrote (a
- * compute dispatch's particles): gpu_emit_record binds its mirror, while
- * the guest copy, all the CPU could read, is stale. */
-static bool draw_streams_resident(const Draw_Context *ctx, const Raster3d_Draw *draw) {
-  if (ctx->r->no_vertex_pull) return false; /* the guest copy either way */
+typedef struct Stream_Range {
+  uint64_t from, bytes;
+} Stream_Range;
+
+/* The guest memory each attribute of the draw's vertices is read from. */
+static uint32_t draw_stream_ranges(const Draw_Context *ctx, const Raster3d_Draw *draw, Stream_Range range[SM_ATTR_GENERIC_COUNT]) {
   const uint32_t *regs = ctx->regs;
   const Sm_Header *h = &ctx->vs->header;
-  uint32_t lo = 0, hi = 0;
+  uint32_t lo = 0, hi = 0, count = 0;
   bool spanned = false;
   for (uint32_t v = 0; v < SM_ATTR_GENERIC_COUNT; v++) {
     if (!((h->input_generic[v / 8u] >> ((v % 8u) * 4u)) & 0xfu)) continue;
@@ -7261,18 +7827,51 @@ static bool draw_streams_resident(const Draw_Context *ctx, const Raster3d_Draw *
     if (regs[REG_STREAM_INSTANCED + stream] & 1u) {
       first = last = ctx->instance / (st[3] ? st[3] : 1u) + regs[REG_BASE_INSTANCE];
     } else {
-      if (!spanned && !draw_vertex_span(ctx, draw, &lo, &hi)) return false;
+      if (!spanned && !draw_vertex_span(ctx, draw, &lo, &hi)) return 0;
       spanned = true;
       first = lo;
       last = hi;
     }
     const uint32_t stride = st[0] & 0xfffu;
-    const uint64_t from = addr40(st[1], st[2]) + (uint64_t)first * stride;
-    const uint64_t bytes = (uint64_t)(last - first) * stride + ((a >> 7) & 0x3fffu) + layout.bytes;
+    range[count].from = addr40(st[1], st[2]) + (uint64_t)first * stride;
+    range[count++].bytes = (uint64_t)(last - first) * stride + ((a >> 7) & 0x3fffu) + layout.bytes;
+  }
+  return count;
+}
+
+/* Whether the draw pulls a vertex stream from memory the GPU wrote (a
+ * compute dispatch's particles): gpu_emit_record binds its mirror, while
+ * the guest copy, all the CPU could read, is stale. */
+static bool draw_streams_resident(const Draw_Context *ctx, const Raster3d_Draw *draw) {
+  if (ctx->r->no_vertex_pull) return false; /* the guest copy either way */
+  Stream_Range range[SM_ATTR_GENERIC_COUNT];
+  const uint32_t count = draw_stream_ranges(ctx, draw, range);
+  for (uint32_t k = 0; k < count; k++) {
     uint32_t id, offset;
-    if (gpu_mirror_resident(from, bytes, &id, &offset)) return true;
+    if (gpu_mirror_resident(range[k].from, range[k].bytes, &id, &offset) ||
+        vpool_out_owns(ctx->mem, range[k].from, range[k].bytes, false, &id))
+      return true;
   }
   return false;
+}
+
+/* Whether a dispatch wrote vertices the draw reads: guest memory has old ones. */
+static bool draw_streams_in_pool(const Draw_Context *ctx, const Raster3d_Draw *draw) {
+  if (!g_vpool_out_count) return false;
+  Stream_Range range[SM_ATTR_GENERIC_COUNT];
+  const uint32_t count = draw_stream_ranges(ctx, draw, range);
+  uint32_t writer;
+  for (uint32_t k = 0; k < count; k++)
+    if (vpool_out_owns(ctx->mem, range[k].from, range[k].bytes, false, &writer)) return true;
+  return false;
+}
+
+/* The draw's vertices are fetched from guest memory after all. */
+static void draw_streams_elsewhere(const Draw_Context *ctx, const Raster3d_Draw *draw, bool passing, const char *reader) {
+  if (!g_vpool_out_count) return;
+  Stream_Range range[SM_ATTR_GENERIC_COUNT];
+  const uint32_t count = draw_stream_ranges(ctx, draw, range);
+  for (uint32_t k = 0; k < count; k++) stream_out_elsewhere(ctx->r, ctx->mem, range[k].from, range[k].bytes, passing, reader);
 }
 
 /* Above this many vertices a draw keeps the GPU's vertex stage and does
@@ -7349,7 +7948,8 @@ static void gpu_choose_vertex_stage(Draw_Context *ctx, Raster_State *rs, const R
    * the CPU it would read stale guest copies of what the GPU drew (Tears
    * of the Kingdom's light-tile quads sample its 320x180 depth bounds). */
   const bool reads_gpu = ctx->vs->texture_pc_count > 0 || g->vs_windows || resident;
-  if (per_vertex && !reads_gpu && vs_words * 4u > (uint64_t)vertex_count * per_vertex) {
+  if (per_vertex && !reads_gpu && vs_words * 4u > (uint64_t)vertex_count * per_vertex &&
+      !(g_vpool_out_count && draw_streams_resident(ctx, draw))) { /* asked last: it may read every index */
     st->cpu_vs_small++;
     if (!g_vs_cpu_small++)
       log_warn("[gpu] vertices on the CPU: %u vertices, %llu bytes of vertex constants", vertex_count,
@@ -7511,6 +8111,7 @@ static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, const Raster3d_D
   g->active = true;
   gpu_vertex_map_reset();
   gpu_choose_vertex_stage(ctx, rs, draw);
+  if (!g->vs_mode || !g->pull) draw_streams_elsewhere(ctx, draw, false, "a draw with its vertices fetched on the CPU");
   if (draw->topology == TOPOLOGY_POINTS && ctx->ps->reads_point_coord && (regs[REG_POINT_SPRITE] & 1u)) {
     if (g->vs_mode) {
       g->desc.point_coord = WGSL_POINT_COORD_CENTRE;
@@ -8307,6 +8908,8 @@ static void gpu_emit_record(Raster_State *rs) {
         continue;
       }
       const uint64_t chunk = from & ~(uint64_t)(VPOOL_CHUNK_BYTES - 1u);
+      const bool no_room = from + stream_bytes[k] <= chunk + VPOOL_SLOT_BYTES && (!resident_id || resident_id == VPOOL_BUFFER_ID);
+      stream_out_elsewhere(r, rs->ctx->mem, from, stream_bytes[k], no_room /* this time */, "a draw whose streams are copied");
       if (resident_id && resident_id != VPOOL_BUFFER_ID) r->gpu_stats.inline_mirror++;
       else if (from + stream_bytes[k] > chunk + VPOOL_SLOT_BYTES) {
         r->gpu_stats.inline_crossing++;
@@ -9507,6 +10110,7 @@ typedef struct Stream_Out_Job {
 
 static bool compute_read_unlocked(void *user, uint64_t va, void *out, uint32_t size);
 static bool program_keeps_groups_serial(const Sm_Program *program);
+static const char *program_cpu_only_reason(const Sm_Program *program);
 
 /* Shades shares of the distinct vertices into their rows. Guest memory is
  * only read: the caller writes the buffers after the join. */
@@ -9604,6 +10208,165 @@ static bool program_writes_memory(const Sm_Program *program) {
   return false;
 }
 
+/* Why a stream-output draw runs on the CPU: Raster3d_Gpu_Stats.stream_out_cpu's entries. */
+typedef enum Stream_Out_Cpu {
+  STREAM_OUT_CPU_DRAW,    /* indexed, or its primitives stream out as others */
+  STREAM_OUT_CPU_PROGRAM, /* samples, reads or writes memory, or does not translate */
+  STREAM_OUT_CPU_BUFFERS, /* not whole words, or too full for the draw */
+  STREAM_OUT_CPU_POOL,    /* streams or buffers the vertex pool cannot hold */
+  STREAM_OUT_CPU_ONCE,    /* a buffer the game has not written in the frames before (stream_out_again) */
+  STREAM_OUT_CPU_READ,    /* its vertices are read other than as pooled streams (stream_out_elsewhere) */
+  STREAM_OUT_CPU_REASONS,
+} Stream_Out_Cpu;
+_Static_assert(STREAM_OUT_CPU_REASONS == RASTER_STREAM_OUT_CPU_REASONS, "a counter for each reason");
+_Static_assert(STREAM_OUT_BUFFERS == WGSL_SO_BUFFERS, "the GPU form has the buffers of the registers");
+
+/* The draw's stream output as a compute dispatch: its vertex program over
+ * vertices [first, first + n), reading its streams from the vertex pool and
+ * storing the outputs there, where the draws that follow read them. Guest
+ * memory keeps its old bytes, as after a compute dispatch (gpu_mirror.h).
+ * False, with the reason counted: the CPU does it. */
+static bool stream_out_on_gpu(Raster3d *r, Draw_Context *ctx, const Raster3d_Draw *draw, const Stream_Out_Buffers *to, uint32_t n) {
+  const Sm_Program *vs = ctx->vs;
+  uint64_t *cpu = r->gpu_stats.stream_out_cpu;
+  if (!r->gpu || r->stream_out_cpu || r->cpu_vertices || r->no_vertex_pull) return false;
+  if (draw->kind != RASTER_DRAW_ARRAYS || stream_out_count(draw->topology, n) != n || draw->topology == TOPOLOGY_LINE_STRIP ||
+      draw->topology == TOPOLOGY_TRIANGLE_STRIP || draw->topology == TOPOLOGY_TRIANGLE_FAN) {
+    cpu[STREAM_OUT_CPU_DRAW]++;
+    return false;
+  }
+  if (vs->texture_pc_count || wgsl_reads_globals(vs) || program_writes_memory(vs) || program_cpu_only_reason(vs)) {
+    cpu[STREAM_OUT_CPU_PROGRAM]++;
+    return false;
+  }
+  for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++) {
+    if (!to->comps[b]) continue;
+    if (((to->va[b] + to->start[b]) & 3u) || (to->stride[b] & 3u) || to->stride[b] < to->comps[b] * 4u ||
+        to->row > WGSL_SO_MAX_WORDS ||
+        (uint64_t)to->start[b] + (uint64_t)(n - 1u) * to->stride[b] + to->comps[b] * 4u > to->limit[b]) {
+      cpu[STREAM_OUT_CPU_BUFFERS]++;
+      return false;
+    }
+  }
+  /* The program's stream-output form (g_gpu_draw is between draws). */
+  bool again = true;
+  for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++)
+    if (to->comps[b] && !stream_out_again(to->va[b] + to->start[b])) again = false;
+  if (!again && !r->stream_out_at_once && !draw_streams_in_pool(ctx, draw)) {
+    cpu[STREAM_OUT_CPU_ONCE]++;
+    return false;
+  }
+  if (stream_out_kept_on_cpu(vs->hash)) {
+    cpu[STREAM_OUT_CPU_READ]++;
+    return false;
+  }
+  Gpu_Draw *g = &g_gpu_draw;
+  Wgsl_Program_Desc *d = &g->vs_desc;
+  program_desc(r, vs, &ctx->env[0], d);
+  d->texture_count = 0;
+  d->varying_count = 0;
+  d->flat_mask = 0;
+  d->hw_sample_mask = 0;
+  d->hw_cube_mask = 0;
+  d->cube_array_mask = 0;
+  d->planar_mask = 0;
+  d->folded_mask = 0;
+  memset(d->perspective, 0, sizeof(d->perspective));
+  memset(d->output_word, 0xff, sizeof(d->output_word));
+  d->vertex_pull = true;
+  d->stream_out = true;
+  for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++) {
+    d->so_comps[b] = (uint8_t)to->comps[b];
+    memcpy(d->so_word + to->first[b], to->layout[b], to->comps[b]);
+  }
+  for (uint32_t v = 0; v < SM_ATTR_GENERIC_COUNT; v++)
+    if (d->input_location[v] < d->input_count) g->input_vector[d->input_location[v]] = (uint8_t)v;
+  Pull_Stream streams[RASTER_STREAMS];
+  uint8_t stream_of[WGSL_VSI_MAX];
+  uint32_t stream_count = 0;
+  const bool pulls = d->input_count <= WGSL_VSI_MAX && pull_streams(ctx, g, streams, stream_of, &stream_count);
+  const uint32_t shader = pulls ? gpu_shader_for(r, vs, d) : GPU_SHADER_FAILED;
+  if (shader == GPU_SHADER_FAILED) {
+    cpu[STREAM_OUT_CPU_PROGRAM]++;
+    return false;
+  }
+  uint32_t *data = r->gpu_data;
+  memset(data, 0, WGSL_DRAW_CONSTANTS_FOR(0u) * 4u);
+  uint32_t offset[RASTER_STREAMS];
+  for (uint32_t k = 0; k < stream_count; k++) {
+    const uint64_t from = streams[k].address + (streams[k].instanced ? 0u : (uint64_t)draw->first * streams[k].stride);
+    const uint64_t bytes = (streams[k].instanced ? 0u : (uint64_t)(n - 1u) * streams[k].stride) + streams[k].end;
+    if (!vpool_window(&g_vpool, r, ctx->mem, from, bytes, &offset[k])) {
+      cpu[STREAM_OUT_CPU_POOL]++;
+      return false;
+    }
+  }
+  for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++) {
+    if (!to->comps[b]) continue;
+    Vpool_Place place[WGSL_SO_PLACES];
+    const uint64_t bytes = (uint64_t)(n - 1u) * to->stride[b] + to->comps[b] * 4u;
+    if (!vpool_out(r, ctx->mem, to->va[b] + to->start[b], bytes, place)) {
+      cpu[STREAM_OUT_CPU_POOL]++;
+      return false;
+    }
+    uint32_t *w = data + WGSL_SO_BUFFER(b);
+    *w++ = to->stride[b] / 4u;
+    for (uint32_t k = 0; k < WGSL_SO_PLACES; k++) {
+      *w++ = (uint32_t)((int32_t)place[k].at / 4);
+      *w++ = place[k].lo / 4u;
+      *w++ = place[k].hi / 4u;
+    }
+  }
+  for (uint32_t l = 0; l < d->input_count; l++) {
+    const uint8_t k = stream_of[l];
+    if (k == 0xffu || k >= stream_count) continue; /* reads its default */
+    uint32_t *at = data + WGSL_DRAW_VS_INPUTS + WGSL_VSI_WORDS * l;
+    at[0] = offset[k];
+    at[1] = (streams[k].stride & WGSL_VSI_STRIDE_MASK) | WGSL_VSI_ACTIVE | WGSL_VSI_RESIDENT |
+            (streams[k].instanced ? WGSL_VSI_INSTANCED : 0u);
+    at[2] = ctx->regs[REG_VERTEX_ATTRIB + g->input_vector[l]];
+    at[3] = streams[k].instanced ? 0u : draw->first;
+  }
+  for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++) { /* once every buffer is in the pool */
+    if (!to->comps[b]) continue;
+    const uint64_t va = to->va[b] + to->start[b], bytes = (uint64_t)(n - 1u) * to->stride[b] + to->comps[b] * 4u;
+    if (!vpool_out_mark(ctx->mem, va, n, to->stride[b], to->comps[b], vs->hash)) {
+      cpu[STREAM_OUT_CPU_POOL]++;
+      return false;
+    }
+    uint32_t mirrored = 0;
+    if (gpu_mirror_owned(va, bytes, &mirrored)) gpu_mirror_cpu_wrote(va, bytes); /* a dispatch's older output there is over */
+  }
+  data[WGSL_DRAW_VS_INSTANCE] = shader_instance_id(ctx);
+  data[WGSL_SO_VERTICES] = n;
+  data[WGSL_SO_FIRST] = draw->first;
+  gpu_pool_reserve(r);
+  for (uint32_t s = 0; s < SM_CBUF_SLOTS; s++) {
+    if (!ctx->env[0].cbuf[s]) continue;
+    const uint32_t words = cbuf_words_read(vs, &ctx->env[0], s);
+    if (!words) continue;
+    data[WGSL_DRAW_VS_CBUF_TABLE + 2u * s] =
+        gpu_pool_put_cbuf(r, GPU_POOL_KEY_VS_CBUF + s, 0u, s, (const uint32_t *)(const void *)ctx->env[0].cbuf[s], words);
+    data[WGSL_DRAW_VS_CBUF_TABLE + 2u * s + 1u] = words;
+  }
+  const uint32_t data_bytes = ((WGSL_DRAW_CONSTANTS_FOR(0u) + 1u) & ~1u) * 4u;
+  data[WGSL_DRAW_CONSTANTS_FOR(0u)] = 0;
+  uint8_t *p = gpu_stream_begin(r->gpu, GPU_REC_COMPUTE, (uint32_t)(sizeof(Gpu_Rec_Compute) + 2u * sizeof(Gpu_Rec_Binding)) + data_bytes);
+  const Gpu_Rec_Compute c = {shader, {(n + WGSL_SO_WORKGROUP - 1u) / WGSL_SO_WORKGROUP, 1u, 1u}, 2u};
+  memcpy(p, &c, sizeof(c));
+  p += sizeof(c);
+  const Gpu_Rec_Binding db = {GPU_BIND_DATA, WGSL_DATA_BINDING, data_bytes, 0};
+  memcpy(p, &db, sizeof(db));
+  p += sizeof(db);
+  memcpy(p, data, data_bytes);
+  p += data_bytes;
+  const Gpu_Rec_Binding rb = {GPU_BIND_BUFFER, WGSL_CS_WINDOW_BINDING_BASE, 0, VPOOL_BUFFER_ID};
+  memcpy(p, &rb, sizeof(rb));
+  gpu_stream_end(r->gpu);
+  r->gpu_stats.stream_out_dispatches++;
+  return true;
+}
+
 /* A draw with stream output on (SET_STREAM_OUTPUT) writes the vertex
  * program's outputs the layout selects into each enabled buffer, one
  * vertex every STRIDE bytes from its load write pointer, until the buffer
@@ -9671,6 +10434,17 @@ static void stream_out(Raster3d *r, const uint32_t *regs, const Raster3d_Binding
   }
   if (!to.row || !total) return;
   Draw_Context *ctx = vertex_context(r, regs, bindings, mem, draw, vs, vs_group);
+  uint64_t refused_for_now = 0; /* the reasons from STREAM_OUT_CPU_POOL on pass */
+  for (uint32_t k = STREAM_OUT_CPU_POOL; k < STREAM_OUT_CPU_REASONS; k++) refused_for_now += r->gpu_stats.stream_out_cpu[k];
+  if (stream_out_on_gpu(r, ctx, draw, &to, n)) {
+    r->stats.stream_out_vertices += total;
+    return;
+  }
+  /* Kept here by what it is, or only this time (no room in the pool, a reader of its own). */
+  uint64_t for_now = 0;
+  for (uint32_t k = STREAM_OUT_CPU_POOL; k < STREAM_OUT_CPU_REASONS; k++) for_now += r->gpu_stats.stream_out_cpu[k];
+  const bool passing = for_now != refused_for_now && !stream_out_cpu_for_good(vs->hash);
+  draw_streams_elsewhere(ctx, draw, passing, "a stream output on the CPU");
   static int helpers = -1;
   if (helpers < 0) {
     const char *set = getenv("VOLAND_GPU_HELPERS");
@@ -9698,6 +10472,12 @@ static void stream_out(Raster3d *r, const uint32_t *regs, const Raster3d_Binding
     if (!stream_out_shade(r, ctx, &to, vertices, shared)) return;
     for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++) stream_out_write(mem, &to, b, o, count);
     o += count;
+  }
+  for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++) {
+    if (!r->gpu || !to.comps[b] || to.limit[b] <= to.start[b]) continue;
+    const uint64_t bytes = (uint64_t)total * to.stride[b];
+    const uint32_t room = to.limit[b] - to.start[b];
+    vpool_out_cpu_wrote(mem, to.va[b] + to.start[b], bytes < room ? bytes : room);
   }
   r->stats.stream_out_vertices += total;
 }
@@ -10884,6 +11664,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   }
   Compute_Window win[WGSL_CS_MAX_WINDOWS];
   const uint32_t n = compute_windows(launch, mem, win);
+  for (uint32_t k = 0; k < n; k++) stream_out_elsewhere(r, mem, win[k].base, win[k].bytes, false, "a compute program");
   /* Mirrors first: a window that cannot be mirrored keeps the CPU path.
    * Each mirror is bound once, as a whole (WebGPU refuses one buffer in
    * two writable bindings), however many windows lie in it. */
@@ -11325,6 +12106,11 @@ void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t 
   }
   ctx.resolver.count = 0; /* from here it records what the dispatch itself samples */
   Compute_Window read_windows[WGSL_CS_MAX_WINDOWS];
+  if (r->gpu && g_vpool_out_count) {
+    const uint32_t windows = compute_windows(launch, mem, read_windows);
+    for (uint32_t k = 0; k < windows; k++)
+      stream_out_elsewhere(r, mem, read_windows[k].base, read_windows[k].bytes, false, "a compute program on the CPU");
+  }
   const bool profiling = r->gpu && prof->cpu_runs < COMPUTE_PROFILE_RUNS;
   if (profiling) {
     g_read_window_count = compute_windows(launch, mem, read_windows);

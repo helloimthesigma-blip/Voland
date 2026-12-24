@@ -1252,6 +1252,14 @@ export class GpuExecutor {
   private empty: GPUBuffer | null = null;
   /** The read-write storage bindings each compute shader declares. */
   private readonly computeWindows = new Map<number, number[]>();
+  /** Compute shaders that read the constant pool (stream output, version 30). */
+  private readonly computePools = new Set<number>();
+  /** The open compute pass: dispatches that follow each other share it. */
+  private computePass: GPUComputePassEncoder | null = null;
+  private computePassPipeline: GPUComputePipeline | null = null;
+  private computePasses = 0; /* since the last memory report */
+  /** The last bind group of a dispatch without textures, by compute shader. */
+  private readonly computeGroups = new Map<number, { buffers: GPUBuffer[]; layout: GPUBindGroupLayout; group: GPUBindGroup }>();
   /** Stand-ins for windows a dispatch did not bind, one per binding (one
    * buffer may not back two writable bindings). */
   private readonly missingWindows = new Map<number, GPUBuffer>();
@@ -1263,18 +1271,27 @@ export class GpuExecutor {
 
   private bufferCreate(id: number, bytes: number): void {
     const old = this.buffers.get(id);
-    if (old) this.pendingBufferDestroy.push(old);
-    this.buffers.set(id, this.device.createBuffer({
+    const made = this.device.createBuffer({
       size: Math.max(16, Math.ceil(bytes / 4) * 4),
       /* INDEX: the vertex pool also holds guest index buffers (DRAW_POOLED_INDICES). */
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC | GPUBufferUsage.INDEX,
-    }));
+    });
+    this.buffers.set(id, made);
+    if (!old) return;
+    /* Made again (a vertex pool that grew): it goes on with what it held.
+     * Submitted at once, as an unordered write must not land before the copy. */
+    this.pendingBufferDestroy.push(old);
+    this.computeGroups.clear();
+    this.endPass("buffer-grow");
+    this.ensureEncoder().copyBufferToBuffer(old, 0, made, 0, Math.min(old.size, made.size));
+    this.flush();
   }
 
   private bufferDestroy(id: number): void {
     const b = this.buffers.get(id);
     if (!b) return;
     this.buffers.delete(id);
+    this.computeGroups.clear();
     this.pendingBufferDestroy.push(b); /* pending commands may still use it */
   }
 
@@ -1374,6 +1391,7 @@ export class GpuExecutor {
       windows.push({ binding, buffer: stand });
     }
     windows.sort((a, b) => a.binding - b.binding);
+    const pooled = this.computePools.has(c.shaderId);
     const key = `cs:${c.shaderId}:${windows.map((w) => w.binding).join(",")}:${kinds.join(",")}`;
     let cached = this.computePipelines.get(key);
     if (!cached) {
@@ -1381,6 +1399,7 @@ export class GpuExecutor {
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage", hasDynamicOffset: true } },
         ...windows.map((w) => ({ binding: w.binding, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" as const } })),
       ];
+      if (pooled) entries.push({ binding: POOL_BINDING, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } });
       kinds.forEach((kind, i) => {
         entries.push({ binding: 1 + i, visibility: GPUShaderStage.COMPUTE, texture: textureLayout(kind) });
         if (hwFiltered(kind)) entries.push({ binding: 1 + MAX_TEXTURES + i, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } });
@@ -1403,22 +1422,41 @@ export class GpuExecutor {
       }
     }
     const dataOffset = this.stageData(data ?? new Uint8Array(16), DATA_WINDOW_BYTES);
-    this.endPass("compute");
-    const group = this.device.createBindGroup({
-      layout: cached.layout,
-      entries: [
-        { binding: 0, resource: { buffer: this.dataBuffer, offset: 0, size: DATA_WINDOW_BYTES } },
-        ...windows.map((w) => ({ binding: w.binding, resource: { buffer: w.buffer } })),
-        ...textures.map((t, i) => ({ binding: 1 + i, resource: t.sampleView })),
-        ...[...samplerStates].map(([binding, state]) => ({ binding, resource: this.sampler(state) })),
-      ],
-    });
+    if (this.pass) this.endPass("compute");
+    /* Stream output is hundreds of dispatches a frame of a few programs, one
+     * after another, on the same buffers: they share a pass and a bind group. */
+    const buffers = [this.dataBuffer, ...windows.map((w) => w.buffer)];
+    const held = textures.length ? undefined : this.computeGroups.get(c.shaderId);
+    let group = held && held.layout === cached.layout && held.buffers.length === buffers.length &&
+      held.buffers.every((b, i) => b === buffers[i]) ? held.group : null;
+    if (!group) {
+      group = this.device.createBindGroup({
+        layout: cached.layout,
+        entries: [
+          { binding: 0, resource: { buffer: this.dataBuffer, offset: 0, size: DATA_WINDOW_BYTES } },
+          ...windows.map((w) => ({ binding: w.binding, resource: { buffer: w.buffer } })),
+          ...(pooled ? [{ binding: POOL_BINDING, resource: { buffer: this.pool } }] : []),
+          ...textures.map((t, i) => ({ binding: 1 + i, resource: t.sampleView })),
+          ...[...samplerStates].map(([binding, state]) => ({ binding, resource: this.sampler(state) })),
+        ],
+      });
+      this.bindGroupsMade++;
+      if (!textures.length) this.computeGroups.set(c.shaderId, { buffers, layout: cached.layout, group });
+    }
     const timestampWrites = this.passTimer?.writes(`cs ${c.shaderId} ${c.grid.join("x")}`);
-    const pass = this.ensureEncoder().beginComputePass(timestampWrites ? { timestampWrites } : undefined);
-    pass.setPipeline(cached.pipeline);
-    pass.setBindGroup(0, group, [dataOffset]);
-    pass.dispatchWorkgroups(c.grid[0], c.grid[1], c.grid[2]);
-    pass.end();
+    if (timestampWrites) this.endComputePass(); /* timed one by one */
+    if (!this.computePass) {
+      this.computePass = this.ensureEncoder().beginComputePass(timestampWrites ? { timestampWrites } : undefined);
+      this.computePassPipeline = null;
+      this.computePasses++;
+    }
+    if (this.computePassPipeline !== cached.pipeline) {
+      this.computePass.setPipeline(cached.pipeline);
+      this.computePassPipeline = cached.pipeline;
+    }
+    this.computePass.setBindGroup(0, group, [dataOffset]);
+    this.computePass.dispatchWorkgroups(c.grid[0], c.grid[1], c.grid[2]);
+    if (timestampWrites) this.endComputePass();
     for (const w of windows) this.touchedBuffers.add(w.buffer);
     this.stats.dispatches++;
   }
@@ -1600,6 +1638,8 @@ export class GpuExecutor {
     const windows = [...code.matchAll(/@binding\((\d+)\) var<storage, read_write>/g)].map((m) => Number(m[1]));
     if (windows.length) this.computeWindows.set(id, windows);
     else this.computeWindows.delete(id);
+    if (code.includes("@compute") && code.includes(`@binding(${POOL_BINDING}) var<storage, read> P`)) this.computePools.add(id);
+    else this.computePools.delete(id);
     this.cacheStore?.recordShader(hash, code);
   }
 
@@ -1948,6 +1988,7 @@ export class GpuExecutor {
   /* ---- passes ---- */
 
   private ensureEncoder(): GPUCommandEncoder {
+    this.endComputePass(); /* the encoder takes nothing else while a pass is open */
     if (!this.encoder) this.encoder = this.device.createCommandEncoder();
     return this.encoder;
   }
@@ -1960,7 +2001,14 @@ export class GpuExecutor {
     return depth === String(id) || (colors ?? "").split(",").includes(String(id));
   }
 
+  private endComputePass(): void {
+    this.computePass?.end();
+    this.computePass = null;
+    this.computePassPipeline = null;
+  }
+
   private endPass(reason: string): void {
+    this.endComputePass();
     if (this.pass) {
       this.passEnds.set(reason, (this.passEnds.get(reason) ?? 0) + 1);
       const t0 = performance.now();
@@ -3400,7 +3448,7 @@ export class GpuExecutor {
       `presents ${mb(this.uploadedBytes)} MB texture uploads, ${mb(this.bufferBytes)} MB buffer uploads (vertices ${mb(this.vertexBytes)}, data ${mb(this.dataBytes)}, ` +
       `pool ${mb(this.poolBytes)}; ${this.bufferWrites} writes), ${this.submits} submits, ${this.bindGroupsMade} bind groups made, ` +
       `${this.stats.draws - this.reportedStats.draws} draws, ${this.stats.passes - this.reportedStats.passes} passes, ` +
-      `${this.stats.copies - this.reportedStats.copies} copies, ${this.stats.shadowsReused} shadows reused in all, ${this.stats.dispatches - this.reportedStats.dispatches} dispatches ` +
+      `${this.stats.copies - this.reportedStats.copies} copies, ${this.stats.shadowsReused} shadows reused in all, ${this.stats.dispatches - this.reportedStats.dispatches} dispatches in ${this.computePasses} passes ` +
       `(passes ended by ${[...this.passEnds].sort((a, b) => b[1] - a[1]).map(([r, n]) => `${r} ${n}`).join(", ")}; ` +
       `shadow copies after ${[...this.shadowCopiesBy].sort((a, b) => b[1] - a[1]).map(([r, n]) => `${r} ${n}`).join(", ")}); textures by format: ` +
       [...byFormat].sort((a, b) => b[1] - a[1]).map(([f, n]) => `${f} ${mb(n)} MB`).join(", "));
@@ -3414,6 +3462,7 @@ export class GpuExecutor {
     this.poolBytes = 0;
     this.submits = 0;
     this.bindGroupsMade = 0;
+    this.computePasses = 0;
     this.bufferWrites = 0;
   }
 }

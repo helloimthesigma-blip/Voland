@@ -295,6 +295,7 @@ typedef struct Raster3d_Gpu_Shader {
   uint32_t id;          /* 0: free; UINT32_MAX: did not translate */
 } Raster3d_Gpu_Shader;
 
+#define RASTER_STREAM_OUT_CPU_REASONS 6u
 typedef struct Raster3d_Gpu_Stats {
   uint64_t draws;
   uint64_t triangles;
@@ -351,6 +352,13 @@ typedef struct Raster3d_Gpu_Stats {
   /* Compute dispatches sent to the GPU (stream version 6), and pulled
    * streams read from GPU-written mirror pages. */
   uint64_t gpu_dispatches, resident_streams;
+  /* Stream output (transform feedback) run as compute dispatches; draws left
+   * to the CPU by reason (raster3d.c Stream_Out_Cpu); pages dispatches wrote
+   * that the guest changed since, and that were loaded again without the
+   * vertices; vertex streams of streamed-out vertices read from the guest's
+   * old copy (wrong ones). */
+  uint64_t stream_out_dispatches, stream_out_cpu[RASTER_STREAM_OUT_CPU_REASONS];
+  uint64_t stream_out_pages_changed, stream_out_pages_lost, stream_out_stale;
   /* Instanced draws sent as one record: records, and the instances past
    * each one's first; records of one instance while more followed, for an
    * instanced vertex stream or for anything else gpu_merge_count refuses
@@ -527,6 +535,9 @@ typedef struct Raster3d {
    * before GPU vertex stages; diagnostics and comparison). */
   bool cpu_vertices;
   bool no_vertex_pull; /* GPU vertex stages take decoded inputs (the CPU fetches them) */
+  bool stream_out_cpu; /* stream output on the CPU, not as dispatches (VOLAND_STREAM_OUT_CPU) */
+  bool stream_out_at_once; /* tests: a buffer's first stream output goes to the GPU too */
+  bool stream_out_one_set; /* tests: room for only a few streamed-out pages (from raster3d_set_gpu on) */
   bool no_vertex_pool; /* pulled streams ride in each draw's data, not the vertex pool (VOLAND_NO_VPOOL) */
   bool no_gpu_compute; /* compute dispatches stay on the CPU (stream version 6 off; diagnostics) */
   bool no_compute_memo;      /* run every CPU compute dispatch (diagnostics; compute_memo) */
