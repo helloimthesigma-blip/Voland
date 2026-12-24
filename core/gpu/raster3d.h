@@ -55,7 +55,10 @@ struct Gpu_Stream;
  * set: MK8DX's races sample well over 256 a frame (at 256 every texture
  * was evicted, re-decoded and re-uploaded about once a frame). */
 #define RASTER_TEXTURES 2048u
-#define RASTER_TEXTURE_BUCKETS 4096u /* descriptor-hash index (raster3d.c texture_find) */
+/* Descriptor-hash index (raster3d.c texture_find), rebuilt when half full:
+ * four a slot, so that a full table is rebuilt once per RASTER_TEXTURES new
+ * textures and not for each (Pokemon Scarlet's outdoors fill it). */
+#define RASTER_TEXTURE_BUCKETS (RASTER_TEXTURES * 4u)
 #define RASTER_SURFACE_VIEWS 32u
 /* Decoded textures. A commercial scene's working set reaches ~500MB
  * (Silksong's first room: 29 textures, one a 64MB 4096x4096 atlas) - a
