@@ -12,6 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+
 #define BITS(w, at, n) ((uint32_t)(((w) >> (at)) & ((1ull << (n)) - 1ull)))
 #define BIT(w, at) ((uint32_t)(((w) >> (at)) & 1ull))
 
@@ -727,13 +731,39 @@ static uint32_t u32f(float f) {
  * so they vectorize (NEON natively, WASM SIMD on the web). */
 #define FOR_ALL_LANES for (uint32_t l = 0; l < SM_LANES; l++)
 
+/* A lane's bit in a mask, as a row: testing it needs no shift per lane,
+ * which WASM SIMD does not have. */
+static const uint32_t k_lane_bit[SM_LANES] = {
+    1u << 0,  1u << 1,  1u << 2,  1u << 3,  1u << 4,  1u << 5,  1u << 6,  1u << 7,  1u << 8,  1u << 9,  1u << 10,
+    1u << 11, 1u << 12, 1u << 13, 1u << 14, 1u << 15, 1u << 16, 1u << 17, 1u << 18, 1u << 19, 1u << 20, 1u << 21,
+    1u << 22, 1u << 23, 1u << 24, 1u << 25, 1u << 26, 1u << 27, 1u << 28, 1u << 29, 1u << 30, 1u << 31};
+#define LANE_FLAG(m, l) (((m) & k_lane_bit[l]) ? 0xffffffffu : 0u)
+#define FLAG_IF(cond) ((cond) ? 0xffffffffu : 0u)
+
+/* The mask of the lanes whose word has its top bit set (a flag, a sign). */
+static inline Sm_Mask top_bits(const uint32_t f[SM_LANES]) {
+  Sm_Mask m = 0;
+#if defined(__wasm_simd128__)
+  for (uint32_t l = 0; l < SM_LANES; l += 4u) m |= (Sm_Mask)wasm_i32x4_bitmask(wasm_v128_load(f + l)) << l;
+#else
+  FOR_ALL_LANES m |= (f[l] >> 31) << l;
+#endif
+  return m;
+}
+
+static inline Sm_Mask zero_lanes(const uint32_t v[SM_LANES]) {
+  uint32_t f[SM_LANES];
+  FOR_ALL_LANES f[l] = FLAG_IF(v[l] == 0u);
+  return top_bits(f);
+}
+
 static inline void store_masked(uint32_t *restrict d, const uint32_t *restrict res, Sm_Mask m) {
   if (m == SM_ALL_LANES) {
     memcpy(d, res, sizeof(uint32_t) * SM_LANES);
     return;
   }
   for (uint32_t l = 0; l < SM_LANES; l++) {
-    const uint32_t keep = 0u - (uint32_t)LANE(m, l);
+    const uint32_t keep = LANE_FLAG(m, l);
     d[l] = (res[l] & keep) | (d[l] & ~keep);
   }
 }
@@ -860,19 +890,36 @@ static bool fcompare(uint32_t cond, float a, float b) {
   }
 }
 
-static bool icompare(uint32_t cond, uint32_t a, uint32_t b, bool is_signed) {
-  const int64_t sa = is_signed ? (int64_t)(int32_t)a : (int64_t)a;
-  const int64_t sb = is_signed ? (int64_t)(int32_t)b : (int64_t)b;
-  switch (cond & 7u) {
-  case 0: return false;
-  case 1: return sa < sb;
-  case 2: return sa == sb;
-  case 3: return sa <= sb;
-  case 4: return sa > sb;
-  case 5: return sa != sb;
-  case 6: return sa >= sb;
-  default: return true;
-  }
+/* Every lane's comparison. A condition is a set of outcomes: bit 0 less, 1
+ * equal, 2 greater, 3 unordered (fcompare's cases; integers have the first three). */
+#define COMPARE_LESS 1u
+#define COMPARE_EQUAL 2u
+#define COMPARE_GREATER 4u
+#define COMPARE_UNORDERED 8u
+static Sm_Mask fcompare_lanes(uint32_t cond, const float a[SM_LANES], const float b[SM_LANES]) {
+  const uint32_t less = FLAG_IF(cond & COMPARE_LESS), equal = FLAG_IF(cond & COMPARE_EQUAL),
+                 greater = FLAG_IF(cond & COMPARE_GREATER), unordered = FLAG_IF(cond & COMPARE_UNORDERED);
+  uint32_t f[SM_LANES];
+  FOR_ALL_LANES f[l] = (FLAG_IF(a[l] < b[l]) & less) | (FLAG_IF(a[l] == b[l]) & equal) | (FLAG_IF(a[l] > b[l]) & greater) |
+                       ((FLAG_IF(a[l] != a[l]) | FLAG_IF(b[l] != b[l])) & unordered);
+  return top_bits(f);
+}
+
+static Sm_Mask icompare_lanes(uint32_t cond, const uint32_t a[SM_LANES], const uint32_t b[SM_LANES], bool is_signed) {
+  const uint32_t less = FLAG_IF(cond & COMPARE_LESS), equal = FLAG_IF(cond & COMPARE_EQUAL),
+                 greater = FLAG_IF(cond & COMPARE_GREATER);
+  const uint32_t bias = is_signed ? 0x80000000u : 0u; /* signed order as unsigned order */
+  uint32_t f[SM_LANES];
+  FOR_ALL_LANES f[l] = (FLAG_IF((a[l] ^ bias) < (b[l] ^ bias)) & less) | (FLAG_IF(a[l] == b[l]) & equal) |
+                       (FLAG_IF((a[l] ^ bias) > (b[l] ^ bias)) & greater);
+  return top_bits(f);
+}
+
+static void float_row(const uint32_t v[SM_LANES], uint32_t abs_bit, uint32_t neg_bit, float out[SM_LANES]) {
+  const uint32_t keep = abs_bit ? 0x7fffffffu : 0xffffffffu, flip = neg_bit ? 0x80000000u : 0u;
+  uint32_t bits[SM_LANES];
+  FOR_ALL_LANES bits[l] = (v[l] & keep) ^ flip;
+  memcpy(out, bits, sizeof(bits));
 }
 
 static bool bool_op(uint32_t op, bool a, bool b) {
@@ -880,6 +927,16 @@ static bool bool_op(uint32_t op, bool a, bool b) {
   case 0: return a && b;
   case 1: return a || b;
   case 2: return a != b;
+  default: return a;
+  }
+}
+
+/* bool_op, for every lane at once. */
+static Sm_Mask mask_op(uint32_t op, Sm_Mask a, Sm_Mask b) {
+  switch (op & 3u) {
+  case 0: return a & b;
+  case 1: return a | b;
+  case 2: return a ^ b;
   default: return a;
   }
 }
@@ -1791,6 +1848,24 @@ static uint32_t sysreg(const Sm_Thread *t, uint32_t id, uint32_t lane) {
   }
 }
 
+/* d = (a ^ ia) + (b ^ ib) + the carry in, and the condition code of it. The
+ * carry out of bit 31 is the majority of the operands' and the sum's inverse. */
+static void add_carry(Sm_Thread *t, Sm_Mask m, uint32_t *d, const uint32_t *a, uint32_t ia, const uint32_t *b, uint32_t ib,
+                      Sm_Mask in_carry, bool cc) {
+  uint32_t res[SM_LANES];
+  FOR_ALL_LANES res[l] = (a[l] ^ ia) + (b[l] ^ ib) + (LANE_FLAG(in_carry, l) & 1u);
+  if (cc) {
+    uint32_t carry[SM_LANES], over[SM_LANES];
+    FOR_ALL_LANES carry[l] = ((a[l] ^ ia) & (b[l] ^ ib)) | (((a[l] ^ ia) | (b[l] ^ ib)) & ~res[l]);
+    FOR_ALL_LANES over[l] = ~(a[l] ^ ia ^ b[l] ^ ib) & (a[l] ^ ia ^ res[l]);
+    set_mask(&t->cc_carry, m, top_bits(carry));
+    set_mask(&t->cc_overflow, m, top_bits(over));
+    set_mask(&t->cc_zero, m, zero_lanes(res));
+    set_mask(&t->cc_sign, m, top_bits(res));
+  }
+  store_masked(d, res, m);
+}
+
 /* Executes the non-control instruction `in` for the lanes in `m`. */
 static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask m) {
   const uint64_t w = in->raw;
@@ -1943,15 +2018,12 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t cond = BITS(w, 48, 4), bop = BITS(w, 45, 2), aa = BIT(w, 54), na = BIT(w, 43), ab = BIT(w, 44),
                    nb = BIT(w, 53);
     const uint32_t yes = BIT(w, 52) ? u32f(1.0f) : 0xffffffffu;
-    Sm_Mask zero = 0, sign = 0;
-    FOR_LANES(m) {
-      const bool r = bool_op(bop, fcompare(cond, fmod_abs_neg(f32(a[l]), aa, na), fmod_abs_neg(f32(b[l]), ab, nb)),
-                             LANE(pc, l) != 0);
-      d[l] = r ? yes : 0u;
-      if (!r) zero |= (Sm_Mask)(1u << l);
-      if (r && (yes >> 31)) sign |= (Sm_Mask)(1u << l);
-    }
-    if (BIT(w, SET_CC_BIT)) set_cc_from_set(t, m, zero, sign);
+    float fa[SM_LANES], fb[SM_LANES];
+    float_row(a, aa, na, fa);
+    float_row(b, ab, nb, fb);
+    const Sm_Mask r = mask_op(bop, fcompare_lanes(cond, fa, fb), pc);
+    LANES_ASSIGN(m, d, LANE_FLAG(r, l) & yes);
+    if (BIT(w, SET_CC_BIT)) set_cc_from_set(t, m, (Sm_Mask)~r, yes >> 31 ? r : 0u);
     return;
   }
   case SM_OP_FSETP: {
@@ -1959,15 +2031,12 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const Sm_Mask pc = pred_mask(t, BITS(w, 39, 3), BIT(w, 42));
     const uint32_t cond = BITS(w, 48, 4), bop = BITS(w, 45, 2), aa = BIT(w, 7), na = BIT(w, 43), ab = BIT(w, 44),
                    nb = BIT(w, 6);
-    Sm_Mask p0 = 0, p1 = 0;
-    FOR_LANES(m) {
-      const bool cmp = fcompare(cond, fmod_abs_neg(f32(a[l]), aa, na), fmod_abs_neg(f32(b[l]), ab, nb));
-      const bool c = LANE(pc, l) != 0;
-      if (bool_op(bop, cmp, c)) p0 |= (Sm_Mask)(1u << l);
-      if (bool_op(bop, !cmp, c)) p1 |= (Sm_Mask)(1u << l);
-    }
-    set_pred(t, BITS(w, 3, 3), m, p0);
-    set_pred(t, BITS(w, 0, 3), m, p1);
+    float fa[SM_LANES], fb[SM_LANES];
+    float_row(a, aa, na, fa);
+    float_row(b, ab, nb, fb);
+    const Sm_Mask cmp = fcompare_lanes(cond, fa, fb);
+    set_pred(t, BITS(w, 3, 3), m, mask_op(bop, cmp, pc));
+    set_pred(t, BITS(w, 0, 3), m, mask_op(bop, (Sm_Mask)~cmp, pc));
     return;
   }
   case SM_OP_HADD2:
@@ -2039,7 +2108,11 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t *a = t->r[REG_A(w)], *b = op_b(in, env, t, tb), *c = op_c(in, env, t, tc);
     uint32_t *d = dst_row(t, REG_D(w));
     const uint32_t cond = BITS(w, 48, 4);
-    LANES_ASSIGN(m, d, fcompare(cond, f32(c[l]), 0.0f) ? a[l] : b[l]);
+    float fc[SM_LANES];
+    static const float zeros[SM_LANES];
+    float_row(c, 0, 0, fc);
+    const Sm_Mask r = fcompare_lanes(cond, fc, zeros);
+    LANES_ASSIGN(m, d, LANE_FLAG(r, l) ? a[l] : b[l]);
     return;
   }
   case SM_OP_MUFU: {
@@ -2157,6 +2230,11 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
       LANES_ASSIGN(m, d, (a[l] ^ ia) + (b[l] ^ ib) + one);
       return;
     }
+    if (!f.sat) {
+      const Sm_Mask in_carry = f.x ? t->cc_carry : f.one ? SM_ALL_LANES : 0u;
+      add_carry(t, m, d, a, ia, b, ib, in_carry, f.cc);
+      return;
+    }
     Sm_Mask carry = 0, zero = 0, sign = 0, over = 0;
     FOR_LANES(m) {
       const uint32_t av = a[l] ^ ia, bv = b[l] ^ ib;
@@ -2233,28 +2311,24 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     uint32_t *d = dst_row(t, REG_D(w));
     const uint32_t na = is32i ? 0u : BIT(w, 49), nb = is32i ? 0u : BIT(w, 48),
                    shift = is32i ? BITS(w, ISCADD32I_SHIFT_BIT, 5) : BITS(w, 39, 5);
-    Sm_Mask zero = 0, sign = 0, carry = 0, over = 0;
-    FOR_LANES(m) {
-      uint32_t av = a[l], bv = b[l];
-      if (na) av = (uint32_t)(-(int64_t)av);
-      if (nb) bv = (uint32_t)(-(int64_t)bv);
-      const uint32_t sv = av << shift;
-      const uint32_t r = sv + bv;
-      if (r == 0) zero |= (Sm_Mask)(1u << l);
-      if (r >> 31) sign |= (Sm_Mask)(1u << l);
+    const uint32_t ia = FLAG_IF(na), ib = FLAG_IF(nb);
+    uint32_t sv[SM_LANES], bv[SM_LANES], res[SM_LANES];
+    FOR_ALL_LANES sv[l] = ((a[l] ^ ia) - ia) << shift;
+    FOR_ALL_LANES bv[l] = (b[l] ^ ib) - ib;
+    FOR_ALL_LANES res[l] = sv[l] + bv[l];
+    if (is32i ? BIT(w, ISCADD32I_CC_BIT) : BIT(w, SM_CC_BIT)) {
       /* .CC carries like IADD's: ISCADD.CC + IADD.X is how a 64-bit
        * pointer gets a scaled index (TOTK's storage-buffer addresses).
        * A negated zero (NOT + 1) carries out by itself. */
-      if (r < sv || (na && !sv) || (nb && !bv)) carry |= (Sm_Mask)(1u << l);
-      if ((~(sv ^ bv) & (sv ^ r)) >> 31) over |= (Sm_Mask)(1u << l);
-      d[l] = r;
+      uint32_t carry[SM_LANES], over[SM_LANES];
+      FOR_ALL_LANES carry[l] = FLAG_IF(res[l] < sv[l]) | (ia & FLAG_IF(sv[l] == 0u)) | (ib & FLAG_IF(bv[l] == 0u));
+      FOR_ALL_LANES over[l] = ~(sv[l] ^ bv[l]) & (sv[l] ^ res[l]);
+      set_mask(&t->cc_carry, m, top_bits(carry));
+      set_mask(&t->cc_overflow, m, top_bits(over));
+      set_mask(&t->cc_zero, m, zero_lanes(res));
+      set_mask(&t->cc_sign, m, top_bits(res));
     }
-    if (is32i ? BIT(w, ISCADD32I_CC_BIT) : BIT(w, SM_CC_BIT)) {
-      set_mask(&t->cc_carry, m, carry);
-      set_mask(&t->cc_overflow, m, over);
-      set_mask(&t->cc_zero, m, zero);
-      set_mask(&t->cc_sign, m, sign);
-    }
+    store_masked(d, res, m);
     return;
   }
   case SM_OP_IMNMX: {
@@ -2262,10 +2336,8 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     uint32_t *d = dst_row(t, REG_D(w));
     const bool is_signed = BIT(w, 48) != 0;
     const Sm_Mask mins = pred_mask(t, BITS(w, 39, 3), BIT(w, 42));
-    FOR_LANES(m) {
-      const bool a_less = is_signed ? (int32_t)a[l] < (int32_t)b[l] : a[l] < b[l];
-      d[l] = LANE(mins, l) ? (a_less ? a[l] : b[l]) : (a_less ? b[l] : a[l]);
-    }
+    const uint32_t bias = is_signed ? 0x80000000u : 0u;
+    LANES_ASSIGN(m, d, (FLAG_IF((a[l] ^ bias) < (b[l] ^ bias)) ^ LANE_FLAG(mins, l)) ? b[l] : a[l]);
     return;
   }
   case SM_OP_ISET: {
@@ -2275,14 +2347,9 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t cond = BITS(w, 49, 3), bop = BITS(w, 45, 2);
     const bool is_signed = BIT(w, 48) != 0;
     const uint32_t yes = BIT(w, 44) ? u32f(1.0f) : 0xffffffffu;
-    Sm_Mask zero = 0, sign = 0;
-    FOR_LANES(m) {
-      const bool r = bool_op(bop, icompare(cond, a[l], b[l], is_signed), LANE(pc, l) != 0);
-      d[l] = r ? yes : 0u;
-      if (!r) zero |= (Sm_Mask)(1u << l);
-      if (r && (yes >> 31)) sign |= (Sm_Mask)(1u << l);
-    }
-    if (BIT(w, SET_CC_BIT)) set_cc_from_set(t, m, zero, sign);
+    const Sm_Mask r = mask_op(bop, icompare_lanes(cond, a, b, is_signed), pc);
+    LANES_ASSIGN(m, d, LANE_FLAG(r, l) & yes);
+    if (BIT(w, SET_CC_BIT)) set_cc_from_set(t, m, (Sm_Mask)~r, yes >> 31 ? r : 0u);
     return;
   }
   case SM_OP_ISETP: {
@@ -2290,15 +2357,9 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const Sm_Mask pc = pred_mask(t, BITS(w, 39, 3), BIT(w, 42));
     const uint32_t cond = BITS(w, 49, 3), bop = BITS(w, 45, 2);
     const bool is_signed = BIT(w, 48) != 0;
-    Sm_Mask p0 = 0, p1 = 0;
-    FOR_LANES(m) {
-      const bool cmp = icompare(cond, a[l], b[l], is_signed);
-      const bool c = LANE(pc, l) != 0;
-      if (bool_op(bop, cmp, c)) p0 |= (Sm_Mask)(1u << l);
-      if (bool_op(bop, !cmp, c)) p1 |= (Sm_Mask)(1u << l);
-    }
-    set_pred(t, BITS(w, 3, 3), m, p0);
-    set_pred(t, BITS(w, 0, 3), m, p1);
+    const Sm_Mask cmp = icompare_lanes(cond, a, b, is_signed);
+    set_pred(t, BITS(w, 3, 3), m, mask_op(bop, cmp, pc));
+    set_pred(t, BITS(w, 0, 3), m, mask_op(bop, (Sm_Mask)~cmp, pc));
     return;
   }
   case SM_OP_ICMP: {
@@ -2306,7 +2367,9 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     uint32_t *d = dst_row(t, REG_D(w));
     const uint32_t cond = BITS(w, 49, 3);
     const bool is_signed = BIT(w, 48) != 0;
-    LANES_ASSIGN(m, d, icompare(cond, c[l], 0, is_signed) ? a[l] : b[l]);
+    static const uint32_t zeros[SM_LANES];
+    const Sm_Mask r = icompare_lanes(cond, c, zeros, is_signed);
+    LANES_ASSIGN(m, d, LANE_FLAG(r, l) ? a[l] : b[l]);
     return;
   }
   case SM_OP_IMUL:
@@ -2316,9 +2379,13 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     uint32_t *d = dst_row(t, REG_D(w));
     const bool sa = is32i ? BIT(w, 55) != 0 : BIT(w, 41) != 0;
     const bool high = is32i ? BIT(w, 53) != 0 : BIT(w, 39) != 0;
+    if (!high) { /* the low half: the same signed or not */
+      LANES_ASSIGN(m, d, a[l] * b[l]);
+      return;
+    }
     FOR_LANES(m) {
       const int64_t p = sa ? (int64_t)(int32_t)a[l] * (int64_t)(int32_t)b[l] : (int64_t)((uint64_t)a[l] * (uint64_t)b[l]);
-      d[l] = high ? (uint32_t)((uint64_t)p >> 32) : (uint32_t)p;
+      d[l] = (uint32_t)((uint64_t)p >> 32);
     }
     return;
   }
@@ -2381,20 +2448,15 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     default: FOR_ALL_LANES cv[l] = c[l]; break;
     }
     FOR_ALL_LANES res[l] = prod[l] + cv[l];
-    if (x) FOR_ALL_LANES res[l] += (uint32_t)LANE(t->cc_carry, l);
+    if (x) FOR_ALL_LANES res[l] += LANE_FLAG(t->cc_carry, l) & 1u;
     if (cc) { /* of the addition, before .MRG */
-      Sm_Mask carry = 0, zero = 0, sign = 0, over = 0;
-      FOR_LANES(m) {
-        const uint32_t p = prod[l], r = res[l], cin = x ? (uint32_t)LANE(t->cc_carry, l) : 0u;
-        if (((uint64_t)p + cv[l] + cin) >> 32) carry |= (Sm_Mask)(1u << l);
-        if ((~(p ^ cv[l]) & (p ^ r)) >> 31) over |= (Sm_Mask)(1u << l);
-        if (r == 0) zero |= (Sm_Mask)(1u << l);
-        if (r >> 31) sign |= (Sm_Mask)(1u << l);
-      }
-      set_mask(&t->cc_carry, m, carry);
-      set_mask(&t->cc_overflow, m, over);
-      set_mask(&t->cc_zero, m, zero);
-      set_mask(&t->cc_sign, m, sign);
+      uint32_t carry[SM_LANES], over[SM_LANES];
+      FOR_ALL_LANES carry[l] = (prod[l] & cv[l]) | ((prod[l] | cv[l]) & ~res[l]);
+      FOR_ALL_LANES over[l] = ~(prod[l] ^ cv[l]) & (prod[l] ^ res[l]);
+      set_mask(&t->cc_carry, m, top_bits(carry));
+      set_mask(&t->cc_overflow, m, top_bits(over));
+      set_mask(&t->cc_zero, m, zero_lanes(res));
+      set_mask(&t->cc_sign, m, top_bits(res));
     }
     if (mrg) FOR_ALL_LANES res[l] = (res[l] & 0xffffu) | (b[l] << 16);
     store_masked(d, res, m);
@@ -2404,14 +2466,13 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t *a = t->r[REG_A(w)], *b = op_b(in, env, t, tb);
     uint32_t *d = dst_row(t, REG_D(w));
     const uint32_t ia = BIT(w, 39) ? 0xffffffffu : 0u, ib = BIT(w, 40) ? 0xffffffffu : 0u, op = BITS(w, 41, 2);
-    Sm_Mask zero = 0, sign = 0;
-    FOR_LANES(m) {
-      const uint32_t r = lop(op, a[l] ^ ia, b[l] ^ ib);
-      if (r == 0) zero |= (Sm_Mask)(1u << l);
-      if (r >> 31) sign |= (Sm_Mask)(1u << l);
-      d[l] = r;
-    }
-    set_pred(t, BITS(w, 48, 3), m, lop_test(BITS(w, LOP_TEST_BIT, 2), zero));
+    uint32_t res[SM_LANES];
+    FOR_ALL_LANES res[l] = lop(op, a[l] ^ ia, b[l] ^ ib);
+    store_masked(d, res, m);
+    const uint32_t pd = BITS(w, 48, 3);
+    if (pd == SM_PT && !BIT(w, 47)) return;
+    const Sm_Mask zero = zero_lanes(res), sign = top_bits(res);
+    set_pred(t, pd, m, lop_test(BITS(w, LOP_TEST_BIT, 2), zero));
     if (BIT(w, 47)) {
       set_mask(&t->cc_zero, m, zero);
       set_mask(&t->cc_sign, m, sign);
@@ -2422,16 +2483,12 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t *a = t->r[REG_A(w)];
     uint32_t *d = dst_row(t, REG_D(w));
     const uint32_t ia = BIT(w, 55) ? 0xffffffffu : 0u, b = BIT(w, 56) ? ~in->imm : in->imm, op = BITS(w, 53, 2);
-    Sm_Mask zero = 0, sign = 0;
-    FOR_LANES(m) {
-      const uint32_t r = lop(op, a[l] ^ ia, b);
-      if (r == 0) zero |= (Sm_Mask)(1u << l);
-      if (r >> 31) sign |= (Sm_Mask)(1u << l);
-      d[l] = r;
-    }
+    uint32_t res[SM_LANES];
+    FOR_ALL_LANES res[l] = lop(op, a[l] ^ ia, b);
+    store_masked(d, res, m);
     if (BIT(w, 52)) {
-      set_mask(&t->cc_zero, m, zero);
-      set_mask(&t->cc_sign, m, sign);
+      set_mask(&t->cc_zero, m, zero_lanes(res));
+      set_mask(&t->cc_sign, m, top_bits(res));
     }
     return;
   }
@@ -2447,11 +2504,7 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t pd = in->form == SM_FORM_REG ? BITS(w, 48, 3) : SM_PT;
     const bool cc = BIT(w, SM_CC_BIT) != 0;
     if (pd == SM_PT && !cc) return;
-    Sm_Mask zero = 0, sign = 0;
-    FOR_LANES(m) {
-      if (res[l] == 0) zero |= (Sm_Mask)(1u << l);
-      if (res[l] >> 31) sign |= (Sm_Mask)(1u << l);
-    }
+    const Sm_Mask zero = zero_lanes(res), sign = top_bits(res);
     set_pred(t, pd, m, lop_test(BITS(w, LOP3_TEST_BIT, 2), zero));
     if (cc) {
       set_mask(&t->cc_zero, m, zero);
@@ -2463,6 +2516,12 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const uint32_t *a = t->r[REG_A(w)], *b = op_b(in, env, t, tb);
     uint32_t *d = dst_row(t, REG_D(w));
     const bool wrap = BIT(w, 39) != 0;
+    uint32_t by;
+    if (op_b_scalar(in, env, &by)) {
+      if (wrap) by &= 31u;
+      LANES_ASSIGN(m, d, by >= 32u ? 0u : a[l] << by);
+      return;
+    }
     FOR_LANES(m) {
       const uint32_t s = wrap ? b[l] & 31u : b[l];
       d[l] = s >= 32u ? 0u : a[l] << s;
@@ -2477,6 +2536,13 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     if (BIT(w, SHR_BREV_BIT)) {
       FOR_ALL_LANES reversed[l] = bit_reverse(a[l]);
       a = reversed;
+    }
+    uint32_t by;
+    if (op_b_scalar(in, env, &by)) {
+      if (wrap) by &= 31u;
+      if (is_signed) LANES_ASSIGN(m, d, (uint32_t)((int32_t)a[l] >> (by >= 32u ? 31u : by)));
+      else LANES_ASSIGN(m, d, by >= 32u ? 0u : a[l] >> by);
+      return;
     }
     FOR_LANES(m) {
       const uint32_t s = wrap ? b[l] & 31u : b[l];
@@ -2634,15 +2700,9 @@ static void execute(const Sm_Insn *in, const Sm_Env *env, Sm_Thread *t, Sm_Mask 
     const Sm_Mask pb = pred_mask(t, BITS(w, 29, 3), BIT(w, 32));
     const Sm_Mask pc = pred_mask(t, BITS(w, 39, 3), BIT(w, 42));
     const uint32_t bop1 = BITS(w, 24, 2), bop2 = BITS(w, 45, 2);
-    Sm_Mask p0 = 0, p1 = 0;
-    FOR_LANES(m) {
-      const bool ab = bool_op(bop1, LANE(pa, l) != 0, LANE(pb, l) != 0);
-      const bool c = LANE(pc, l) != 0;
-      if (bool_op(bop2, ab, c)) p0 |= (Sm_Mask)(1u << l);
-      if (bool_op(bop2, !ab, c)) p1 |= (Sm_Mask)(1u << l);
-    }
-    set_pred(t, BITS(w, 3, 3), m, p0);
-    set_pred(t, BITS(w, 0, 3), m, p1);
+    const Sm_Mask ab = mask_op(bop1, pa, pb);
+    set_pred(t, BITS(w, 3, 3), m, mask_op(bop2, ab, pc));
+    set_pred(t, BITS(w, 0, 3), m, mask_op(bop2, (Sm_Mask)~ab, pc));
     return;
   }
   case SM_OP_PSET: { /* Rd = bop2(bop1(Pa, Pb), Pc) ? (.BF ? 1.0 : ~0) : 0 */
@@ -3118,15 +3178,53 @@ typedef struct Run_State {
   uint32_t steps;
 } Run_State;
 
+/* Whether two warps stand at one place: the same instruction, inside the same
+ * blocks and calls. From there on they do the same. */
+static bool same_place(const Warp *a, const Warp *b) {
+  if (a->pc != b->pc || a->depth != b->depth || a->call_depth != b->call_depth) return false;
+  for (uint32_t i = 0; i < a->depth; i++)
+    if (a->flow[i].kind != b->flow[i].kind || a->flow[i].target != b->flow[i].target) return false;
+  return memcmp(a->calls, b->calls, sizeof(a->calls[0]) * a->call_depth) == 0;
+}
+
+/* The warp to run next: the one furthest inside (calls, then blocks), of
+ * those the one furthest back. One that left a block thus waits at its end
+ * (SYNC's, BRK's target) until the others arrive, and they go on as one, as on
+ * the console: an instruction costs the same for one lane as for all, and
+ * lanes that never met again ran the rest of a program once per path
+ * (Pokemon Scarlet's culling program, 5.5 ms a frame). */
+static Warp *next_warp(Warp *warps, uint32_t *count) {
+  uint32_t best = 0;
+  for (uint32_t i = 1; i < *count; i++) {
+    const Warp *a = &warps[i], *b = &warps[best];
+    if (a->call_depth != b->call_depth ? a->call_depth > b->call_depth
+        : a->depth != b->depth         ? a->depth > b->depth
+                                       : a->pc < b->pc)
+      best = i;
+  }
+  for (uint32_t i = 0; i < *count;) {
+    if (i == best || !same_place(&warps[i], &warps[best])) {
+      i++;
+      continue;
+    }
+    warps[best].mask |= warps[i].mask;
+    warps[i] = warps[--*count];
+    if (best == *count) best = i;
+  }
+  return &warps[best];
+}
+
 static Sm_Group_Status run_warps(const Sm_Program *program, const Sm_Env *env, Sm_Thread *t, Run_State *r,
                                  bool barriers) {
   Warp *warps = r->warps;
   uint32_t count = r->count;
   uint32_t steps = r->steps;
   while (count > 0) {
-    Warp *w = &warps[count - 1u];
+    Warp *w = count > 1u ? next_warp(warps, &count) : warps;
+    const uint32_t alone = count; /* more warps than now: one split off */
     bool done = false;
     while (!done) {
+      bool popped = false; /* out of a block or a call: others may come here too */
       if (++steps > SM_MAX_STEPS || w->pc >= program->word_count) {
         t->faulted = true;
         r->count = count;
@@ -3206,6 +3304,7 @@ static Sm_Group_Status run_warps(const Sm_Program *program, const Sm_Env *env, S
         const int32_t target = flow_pop_to(w, kind, in->op == SM_OP_CONT);
         if (target < 0) { t->faulted = true; r->count = count; return SM_GROUP_FAULT; }
         w->pc = (uint32_t)target;
+        popped = true;
         break;
       }
       case SM_OP_CAL:
@@ -3223,6 +3322,7 @@ static Sm_Group_Status run_warps(const Sm_Program *program, const Sm_Env *env, S
           w->mask = 0; /* return from the entry point: exit */
         } else {
           w->pc = w->calls[--w->call_depth];
+          popped = true;
         }
         break;
       case SM_OP_BARRIER:
@@ -3261,8 +3361,7 @@ static Sm_Group_Status run_warps(const Sm_Program *program, const Sm_Env *env, S
         break;
       }
       if (!w->mask) done = true;
-      /* A split appended a warp after `w`: finish the newest first. */
-      if (!done && &warps[count - 1u] != w) break;
+      if (!done && (count != alone || (popped && count > 1u))) break;
     }
     if (done) {
       /* Remove `w` (it may not be the last entry). */

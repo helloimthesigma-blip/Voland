@@ -1819,6 +1819,58 @@ static void test_vmnmx_bytes(void) {
   CHECK(h.a_bits == 16u && h.a_shift == 16u && h.b_bits == 16u && h.b_shift == 0u, "VMNMX H1 / H0 fields");
 }
 
+/* Lanes that took different ways through a block go on together after its
+ * SYNC. Every round of the loop splits them by another bit of the lane number;
+ * run apart from then on, they would need more steps than a program may take. */
+#define MEET_ROUNDS 20000u
+static void test_lanes_meet_again(void) {
+  Builder b;
+  begin(&b, SM_STAGE_VERTEX);
+  emit(&b, ALD(2, SM_ATTR_GENERIC, 1)); /* r2 = the lane */
+  emit(&b, MOV32I(0, 0));
+  emit(&b, MOV32I(1, 0));
+  emit(&b, MOV32I(5, MEET_ROUNDS));
+  const uint32_t pbk_at = next_index(&b);
+  emit(&b, 0);
+  const uint32_t loop_at = next_index(&b);
+  emit(&b, (0x5b60ull << 48) | GUARD | (2ull << 49) | (PT << 39) | rb(5) | ra(0) | (0ull << 3) | PT); /* P0 = r0 == rounds */
+  emit(&b, BRK(0, false));
+  const uint32_t ssy_at = next_index(&b);
+  emit(&b, 0);
+  emit(&b, LOP_R(3, 0, 2, 0)); /* r3 = r0 & r2 */
+  emit(&b, (0x3660ull << 48) | GUARD | (5ull << 49) | (PT << 39) | (0ull << 20) | ra(3) | (1ull << 3) | PT); /* P1 = r3 != 0 */
+  const uint32_t bra_at = next_index(&b);
+  emit(&b, 0);
+  emit(&b, IADD32I(1, 1, 1));
+  emit(&b, SYNC());
+  const uint32_t else_at = next_index(&b);
+  emit(&b, IADD32I(1, 1, 3));
+  emit(&b, SYNC());
+  const uint32_t join_at = next_index(&b);
+  emit(&b, IADD32I(0, 0, 1));
+  const uint32_t back_at = next_index(&b);
+  emit(&b, 0);
+  const uint32_t out_at = next_index(&b);
+  emit(&b, EXIT());
+  uint64_t w = PBK(offset_to(pbk_at, out_at));
+  memcpy(b.bytes + SM_SPH_BYTES + 8u * pbk_at, &w, 8);
+  w = SSY(offset_to(ssy_at, join_at));
+  memcpy(b.bytes + SM_SPH_BYTES + 8u * ssy_at, &w, 8);
+  w = BRA(offset_to(bra_at, else_at), 1, true); /* @!P1 BRA else */
+  memcpy(b.bytes + SM_SPH_BYTES + 8u * bra_at, &w, 8);
+  w = BRA(offset_to(back_at, loop_at), (uint32_t)PT, false);
+  memcpy(b.bytes + SM_SPH_BYTES + 8u * back_at, &w, 8);
+  load(&b);
+  sm_thread_reset(&g_thread, SM_LANES);
+  for (uint32_t l = 0; l < SM_LANES; l++) g_thread.attr_in[SM_ATTR_GENERIC / 4u][l] = l;
+  CHECK(run(), "lanes that split every round meet again");
+  for (uint32_t l = 0; l < SM_LANES; l++) {
+    uint32_t want = 0;
+    for (uint32_t i = 0; i < MEET_ROUNDS; i++) want += (i & l) ? 1u : 3u;
+    CHECK(g_thread.r[1][l] == want, "lane %u: r1 %u, not %u", l, g_thread.r[1][l], want);
+  }
+}
+
 int main(void) {
   test_float_arith();
   test_integer_arith();
@@ -1832,6 +1884,7 @@ int main(void) {
   test_kill_helpers();
   test_extent();
   test_divergence();
+  test_lanes_meet_again();
   test_indirect_branch();
   test_funnel_shift();
   test_vmnmx();
