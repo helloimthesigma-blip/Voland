@@ -65,6 +65,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "common/page_hash.h"
 #include "common/result.h"
 
 /* ------------------------------------------------------------------ */
@@ -243,6 +244,14 @@ Error vmm_compare_exchange32(VMM_Context *ctx, uint64_t gva, uint32_t *expected,
  * size == 0 is a no-op that returns OK. */
 Error vmm_read_block(VMM_Context *ctx, uint64_t gva, void *out, uint64_t size);
 Error vmm_write_block(VMM_Context *ctx, uint64_t gva, const void *src, uint64_t size);
+
+/* Adds guest [gva, gva + size) to `hash` where it lies, without a copy:
+ * the renderer checks tens of megabytes a frame for changes. Bytes a guest
+ * thread writes meanwhile count as before or after, as in a copy. The
+ * hash takes whole blocks but at its end, so a range that leaves its page
+ * must start on one (RESULT_INVALID_ARGUMENT). After an error `hash`
+ * holds nothing of use. */
+Error vmm_hash_block(VMM_Context *ctx, uint64_t gva, uint64_t size, Page_Hash *hash);
 
 /* Guest-PHYSICAL copies for kernel objects that own pages directly
  * (shared memory: the hid service writes its block whether or not, and

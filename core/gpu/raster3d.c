@@ -1374,78 +1374,6 @@ static uint64_t content_hash_end(const Content_Hash *h) {
   return x ^ (x >> 33);
 }
 
-/* A pooled page's change check (vpool_window), not an identity: sixteen
- * 32-bit lanes the compiler turns into SIMD - WebAssembly has no fast
- * 64-bit lane multiply, so content_hash's lanes stay scalar - hash a page
- * 2.7 times as fast in V8. Each step is invertible for a fixed word, so a
- * page that differs in one word always hashes differently; changes
- * confined to one lane's words escape with odds of 2^-32. */
-#define PAGE_HASH_LANES 16u
-#define PAGE_HASH_LANE_MUL 0x85EBCA6Bu
-#define PAGE_HASH_LANE_SEED 0x9E3779B9u
-#define PAGE_HASH_LANE_SHIFT 15u
-#define PAGE_HASH_MIX_SHIFT 29u
-#define PAGE_HASH_BLOCK_BYTES (PAGE_HASH_LANES * 4u)
-
-static uint64_t page_hash(const uint8_t *p, uint32_t n) {
-  uint32_t lane[PAGE_HASH_LANES];
-  for (uint32_t j = 0; j < PAGE_HASH_LANES; j++) lane[j] = (PAGE_HASH_LANE_SEED * (j + 1u)) ^ n;
-  for (uint32_t i = 0; i + PAGE_HASH_BLOCK_BYTES <= n; i += PAGE_HASH_BLOCK_BYTES) {
-    uint32_t v[PAGE_HASH_LANES];
-    memcpy(v, p + i, sizeof(v));
-    for (uint32_t j = 0; j < PAGE_HASH_LANES; j++) {
-      const uint32_t x = (lane[j] ^ v[j]) * PAGE_HASH_LANE_MUL;
-      lane[j] = x ^ (x >> PAGE_HASH_LANE_SHIFT);
-    }
-  }
-  uint64_t x = n;
-  for (uint32_t j = 0; j < PAGE_HASH_LANES; j++) {
-    x = (x ^ lane[j]) * HASH_MUL;
-    x ^= x >> PAGE_HASH_MIX_SHIFT;
-  }
-  return x;
-}
-
-/* page_hash's lanes, streamed (texture change checks): whole blocks into
- * the lanes, a last partial block bytewise into `tail`. Every call but the
- * last takes a multiple of PAGE_HASH_BLOCK_BYTES. */
-typedef struct Lane_Hash {
-  uint32_t lane[PAGE_HASH_LANES];
-  uint64_t tail;
-  uint64_t length;
-} Lane_Hash;
-
-static void lane_hash_begin(Lane_Hash *h, uint64_t length) {
-  for (uint32_t j = 0; j < PAGE_HASH_LANES; j++) h->lane[j] = (PAGE_HASH_LANE_SEED * (j + 1u)) ^ (uint32_t)length;
-  h->tail = length;
-  h->length = length;
-}
-
-static void lane_hash_update(Lane_Hash *h, const uint8_t *p, uint64_t n) {
-  uint32_t lane[PAGE_HASH_LANES];
-  memcpy(lane, h->lane, sizeof(lane));
-  uint64_t i = 0;
-  for (; i + PAGE_HASH_BLOCK_BYTES <= n; i += PAGE_HASH_BLOCK_BYTES) {
-    uint32_t v[PAGE_HASH_LANES];
-    memcpy(v, p + i, sizeof(v));
-    for (uint32_t j = 0; j < PAGE_HASH_LANES; j++) {
-      const uint32_t x = (lane[j] ^ v[j]) * PAGE_HASH_LANE_MUL;
-      lane[j] = x ^ (x >> PAGE_HASH_LANE_SHIFT);
-    }
-  }
-  memcpy(h->lane, lane, sizeof(lane));
-  for (; i < n; i++) h->tail = (h->tail ^ p[i]) * 0x100000001B3ull;
-}
-
-static uint64_t lane_hash_end(const Lane_Hash *h) {
-  uint64_t x = h->length ^ h->tail;
-  for (uint32_t j = 0; j < PAGE_HASH_LANES; j++) {
-    x = (x ^ h->lane[j]) * HASH_MUL;
-    x ^= x >> PAGE_HASH_MIX_SHIFT;
-  }
-  return x;
-}
-
 static uint64_t bytes_content_hash(const uint8_t *p, uint64_t n) {
   Content_Hash h;
   content_hash_begin(&h, n);
@@ -1453,16 +1381,14 @@ static uint64_t bytes_content_hash(const uint8_t *p, uint64_t n) {
   return content_hash_end(&h);
 }
 
-/* Hashes guest GPU memory [va, va + n) in chunks (callers hold the pool
- * lock, so one chunk buffer serves). */
 /* A cheap per-frame check: RASTER_TEXTURE_SAMPLES spans spread over the
  * texture's guest bytes. A change it misses is caught by the whole-texture
  * hash every RASTER_TEXTURE_FULL_EVERY frames; copy-engine writes force one
  * at once (textures_invalidate). */
 static bool guest_sample_hash(const Gpu_Memory *mem, uint64_t va, uint64_t n, uint64_t *out) {
   uint8_t span[RASTER_TEXTURE_SAMPLE_BYTES];
-  Lane_Hash h;
-  lane_hash_begin(&h, n);
+  Page_Hash h;
+  page_hash_begin(&h, n);
   if (n <= (uint64_t)RASTER_TEXTURE_SAMPLES * RASTER_TEXTURE_SAMPLE_BYTES) {
     *out = 0;
     return false; /* small: the whole hash is as cheap */
@@ -1470,23 +1396,28 @@ static bool guest_sample_hash(const Gpu_Memory *mem, uint64_t va, uint64_t n, ui
   const uint64_t step = n / RASTER_TEXTURE_SAMPLES;
   for (uint32_t i = 0; i < RASTER_TEXTURE_SAMPLES; i++) {
     if (!mem->read(mem->user, va + (uint64_t)i * step, span, sizeof(span))) return false;
-    lane_hash_update(&h, span, sizeof(span));
+    page_hash_add(&h, span, sizeof(span));
   }
-  *out = lane_hash_end(&h);
+  *out = page_hash_end(&h);
   return true;
 }
 
+/* Hashes guest GPU memory [va, va + n): where it lies if it can be, else
+ * copied in chunks (callers hold the pool lock, so one buffer serves). */
 static bool guest_hash(const Gpu_Memory *mem, uint64_t va, uint64_t n, uint64_t *out) {
   static uint8_t chunk[HASH_CHUNK_BYTES];
-  Lane_Hash h;
-  lane_hash_begin(&h, n);
-  for (uint64_t done = 0; done < n;) {
-    const uint64_t len = n - done < HASH_CHUNK_BYTES ? n - done : HASH_CHUNK_BYTES;
-    if (!mem->read(mem->user, va + done, chunk, len)) return false;
-    lane_hash_update(&h, chunk, len);
-    done += len;
+  Page_Hash h;
+  page_hash_begin(&h, n);
+  if (!mem->hash || !mem->hash(mem->user, va, n, &h)) {
+    page_hash_begin(&h, n);
+    for (uint64_t done = 0; done < n;) {
+      const uint64_t len = n - done < HASH_CHUNK_BYTES ? n - done : HASH_CHUNK_BYTES;
+      if (!mem->read(mem->user, va + done, chunk, len)) return false;
+      page_hash_add(&h, chunk, len);
+      done += len;
+    }
   }
-  *out = lane_hash_end(&h);
+  *out = page_hash_end(&h);
   return true;
 }
 
@@ -1564,7 +1495,7 @@ static void vertex_pages_note(Raster3d *r, const Gpu_Memory *mem, uint64_t va, u
 #define VPOOL_PAGES (VPOOL_SLOT_BYTES / VPOOL_PAGE_BYTES)
 _Static_assert(VPOOL_PAGE_BYTES % PAGE_HASH_BLOCK_BYTES == 0, "page_hash takes whole blocks");
 _Static_assert(HASH_CHUNK_BYTES % PAGE_HASH_BLOCK_BYTES == 0 && RASTER_TEXTURE_SAMPLE_BYTES % PAGE_HASH_BLOCK_BYTES == 0,
-               "lane_hash_update takes whole blocks but in the last call");
+               "page_hash_add takes whole blocks but in the last call");
 #define VPOOL_BUFFER_ID 0x7fff0000u /* above gpu_mirror's ids, which count up from 1 */
 #define IPOOL_BUFFER_ID 0x7fff0001u
 
@@ -2016,8 +1947,8 @@ static bool vpool_sync_page(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, Vpo
   const uint32_t stamp = r->submission + 1u;
   if (chunk->page_sync[p] == stamp) return true;
   const uint64_t page_va = chunk->va + (uint64_t)p * VPOOL_PAGE_BYTES;
-  if (!mem->read(mem->user, page_va, g_vpool_page, VPOOL_PAGE_BYTES)) return false;
-  const uint64_t hash = page_hash(g_vpool_page, VPOOL_PAGE_BYTES);
+  uint64_t hash = 0;
+  if (!guest_hash(mem, page_va, VPOOL_PAGE_BYTES, &hash)) return false;
   Vpool_Out_Page *own = pool == &g_vpool && !chunk->run_first ? vpool_out_page(page_va) : NULL;
   if (own) own->frame_used = g_vpool.frame;
   if (own && (own->recheck || own->hash != hash)) {
@@ -2031,8 +1962,18 @@ static bool vpool_sync_page(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, Vpo
     const Vpool_Chunk *other = vpool_page_slot(page_va, chunk->va + VPOOL_CHUNK_BYTES > page_va ? 1u : 0u, &other_p);
     if (!other || !other->page_sync[other_p]) memset(own->written, 0, sizeof(own->written)); /* and so do all */
   }
-  if (!chunk->page_sync[p] || (!own && chunk->page_hash[p] != hash))
-    vpool_upload(pool, r, chunk, p, vpool_offset(pool, chunk, p), g_vpool_page);
+  if (own && own->recheck) return false; /* vpool_out_changed could not read it */
+  if (own) hash = own->hash;
+  if (!chunk->page_sync[p] || (!own && chunk->page_hash[p] != hash)) {
+    /* What goes up is what the hash is of: a guest thread may have gone on
+     * writing since. The entry holds the page as it hashed it. */
+    const void *now = own ? (const void *)own->shadow : (const void *)g_vpool_page;
+    if (!own) {
+      if (!mem->read(mem->user, page_va, g_vpool_page, VPOOL_PAGE_BYTES)) return false;
+      hash = page_hash(g_vpool_page, VPOOL_PAGE_BYTES);
+    }
+    vpool_upload(pool, r, chunk, p, vpool_offset(pool, chunk, p), now);
+  }
   chunk->page_hash[p] = hash;
   chunk->page_sync[p] = stamp;
   return true;
@@ -3120,6 +3061,27 @@ void raster3d_note_gpu_write(Raster3d *r, uint64_t va, uint64_t size) {
  * on several workers (Sm_Env.atomics). */
 static atomic_flag g_global_atomics = ATOMIC_FLAG_INIT;
 
+/* Reads [va, va + bytes) into `dst`, or as much of its start as can be read,
+ * a page at a time; how much that was. A constant buffer may outrun readable
+ * memory (the tail then reads 0): a program's own constants sit just after
+ * its code, bound 64 KiB wide; failing the whole read left the slot unbound,
+ * and Animal Crossing's vertex program 6950030 then read a zero jump-table
+ * offset and looped. The GPU mapping's extent is no guide: Tears of the
+ * Kingdom's Autobuild previews map the whole 64 KiB over guest pages that end
+ * sooner, so the class-0 light pass's vertex program looped the same way and
+ * the previews drew unlit (black). */
+static uint32_t read_prefix(const Gpu_Memory *mem, uint64_t va, uint8_t *dst, uint32_t bytes) {
+  if (mem->read(mem->user, va, dst, bytes)) return bytes;
+  uint32_t got = 0;
+  while (got < bytes) {
+    const uint32_t to_page = CBUF_READ_PAGE - (uint32_t)((va + got) & (CBUF_READ_PAGE - 1u));
+    const uint32_t n = to_page < bytes - got ? to_page : bytes - got;
+    if (!mem->read(mem->user, va + got, dst + got, n)) break;
+    got += n;
+  }
+  return got;
+}
+
 static void env_setup(Draw_Context *ctx, uint32_t stage, const Sm_Program *program, const Raster3d_Bindings *b,
                       uint32_t group) {
   Sm_Env *env = &ctx->env[stage];
@@ -3156,27 +3118,8 @@ static void env_setup(Draw_Context *ctx, uint32_t stage, const Sm_Program *progr
     __atomic_store_n(&held->va, 0u, __ATOMIC_RELAXED); /* dst changes now */
     held->reads++;
     held->asked = want;
-    if (!ctx->mem->read(ctx->mem->user, b->address[group][slot], dst, want)) {
-      /* The binding outruns readable memory: bind the readable prefix, a
-       * page at a time (the tail then reads 0). A program's own constants
-       * sit just after its code, bound 64 KiB wide; failing the whole read
-       * left the slot unbound, and Animal Crossing's vertex program 6950030
-       * then read a zero jump-table offset and looped. The GPU mapping's
-       * extent is no guide: Tears of the Kingdom's Autobuild previews map
-       * the whole 64 KiB over guest pages that end sooner, so the class-0
-       * light pass's vertex program looped the same way and the previews
-       * drew unlit (black). */
-      const uint64_t at = b->address[group][slot];
-      uint32_t got = 0;
-      while (got < want) {
-        const uint32_t to_page = CBUF_READ_PAGE - (uint32_t)((at + got) & (CBUF_READ_PAGE - 1u));
-        const uint32_t n = to_page < want - got ? to_page : want - got;
-        if (!ctx->mem->read(ctx->mem->user, at + got, dst + got, n)) break;
-        got += n;
-      }
-      if (!got) continue;
-      want = got;
-    }
+    want = read_prefix(ctx->mem, b->address[group][slot], dst, want);
+    if (!want) continue;
     if (g_compute_out_next && compute_output_overlaps(b->address[group][slot], b->address[group][slot] + want))
       ctx->r->gpu_stats.compute_fed_cbufs++;
     env->cbuf[slot] = dst;
@@ -11663,6 +11606,7 @@ static void compute_task(void *user, uint32_t index, uint32_t count) {
 #define COMPUTE_PROFILE_MIX_SHIFT 33u
 #define COMPUTE_SSBO_DESC 0x310u
 #define COMPUTE_SSBO_DESC_BYTES 16u
+#define COMPUTE_UBO_DESC 0x210u /* the uniform buffers' descriptors, the same form, up to the storage buffers' */
 #define COMPUTE_UNSIZED_BYTES (1u << 20) /* a storage buffer left unsized: up to this much of its mapping */
 
 #define TIC_INDEX_MASK 0xfffffu /* a texture handle's header index; the sampler sits above */
@@ -11676,7 +11620,8 @@ typedef struct Compute_Profile {
   bool gpu_failed;   /* does not translate, or cannot be bound */
   bool mirror_logged; /* a window could not be mirrored (said once) */
   bool textures_logged; /* its textures were described (once) */
-  bool reads_outside;   /* a CPU run read global memory outside its windows */
+  bool reads_outside;   /* a CPU run read global memory outside its windows and uniform buffers */
+  bool reads_uniforms;  /* a CPU run read a uniform buffer by its address (compute_uniforms) */
   uint64_t last_used;   /* g_compute_profile_clock at the last lookup (least recently used goes) */
   /* GPU render targets its last CPU run sampled: read back before the next
    * (compute_read_back_targets). */
@@ -11757,12 +11702,45 @@ static uint32_t compute_windows(const Compute_Launch *launch, const Gpu_Memory *
   return n;
 }
 
-/* While a profiled dispatch runs here: its windows, and whether it read
- * global memory outside them - on the GPU such reads see zeros (TOTK's
- * particle programs read a buffer no storage descriptor names). */
-static const Compute_Window *g_read_windows;
-static uint32_t g_read_window_count;
-static atomic_bool g_read_outside;
+/* The launch's uniform buffers that are not bound as constant buffers. The
+ * console binds eight at most to a compute program; NVN's compiler reads
+ * the others by address, from descriptors it keeps with the storage
+ * buffers' (Pokemon Scarlet's particle programs: four of them). False: they
+ * are too many or too large to go with a dispatch. */
+static bool compute_uniforms(const Compute_Launch *launch, const Gpu_Memory *mem, Compute_Window *w, uint32_t *count) {
+  *count = 0;
+  if (!(launch->cbuf_valid & 1u)) return true;
+  uint32_t desc[(COMPUTE_SSBO_DESC - COMPUTE_UBO_DESC) / 4u];
+  if (launch->cbuf_size[0] < COMPUTE_SSBO_DESC || !mem->read(mem->user, launch->cbuf_address[0] + COMPUTE_UBO_DESC, desc, sizeof(desc)))
+    return true;
+  for (uint32_t at = 0; at < sizeof(desc) / 4u; at += COMPUTE_SSBO_DESC_BYTES / 4u) {
+    const uint32_t *d = desc + at;
+    const uint64_t base = (uint64_t)d[0] | (uint64_t)d[1] << 32;
+    bool bound = false, sent = false;
+    for (uint32_t i = 0; i < COMPUTE_CBUFS; i++)
+      bound = bound || (((launch->cbuf_valid >> i) & 1u) && launch->cbuf_address[i] == base);
+    /* A second descriptor of a bound buffer may be one that is read by address. */
+    for (uint32_t e = 0; e < at; e += COMPUTE_SSBO_DESC_BYTES / 4u) bound = bound && (desc[e] != d[0] || desc[e + 1u] != d[1]);
+    for (uint32_t k = 0; k < *count; k++) sent = sent || (w[k].base == base && w[k].bytes >= d[2]);
+    if (!base || !d[2] || bound || sent) continue;
+    if (*count == WGSL_CS_MAX_UNIFORMS || d[2] > CBUF_SLOT_BYTES) return false;
+    w[(*count)++] = (Compute_Window){base, d[2]};
+  }
+  return true;
+}
+
+/* While a profiled dispatch runs here: its windows and uniform buffers,
+ * whether it read one of the latter by address, and whether it read global
+ * memory outside them all - on the GPU such reads see zeros. */
+static const Compute_Window *g_read_windows, *g_read_uniforms;
+static uint32_t g_read_window_count, g_read_uniform_count;
+static atomic_bool g_read_outside, g_read_uniform;
+
+static bool compute_window_holds(const Compute_Window *w, uint32_t count, uint64_t va, uint32_t size) {
+  for (uint32_t k = 0; k < count; k++)
+    if (va >= w[k].base && va + size <= w[k].base + w[k].bytes) return true;
+  return false;
+}
 
 /* VOLAND_STALE_READS (diagnostics, GPU mode): the CPU side's reads of
  * memory a GPU draw or dispatch wrote - a stale guest copy - logged with
@@ -11778,15 +11756,22 @@ static void compute_note_read(uint64_t va, uint32_t size) {
                g_cpu_compute_hash ? "compute program" : "no compute", g_cpu_compute_hash,
                (unsigned long long)g_draw_programs[0], (unsigned long long)g_draw_programs[1]);
   }
-  const Compute_Window *w = g_read_windows;
-  if (!w) return;
-  for (uint32_t k = 0; k < g_read_window_count; k++)
-    if (va >= w[k].base && va + size <= w[k].base + w[k].bytes) return;
-  atomic_store(&g_read_outside, true);
+  if (!g_read_windows || compute_window_holds(g_read_windows, g_read_window_count, va, size)) return;
+  atomic_store(compute_window_holds(g_read_uniforms, g_read_uniform_count, va, size) ? &g_read_uniform : &g_read_outside, true);
 }
 
 static uint32_t cbuf_words_read(const Sm_Program *program, const Sm_Env *env, uint32_t slot);
 static uint32_t gpu_shader_for(Raster3d *r, const Sm_Program *program, const Wgsl_Program_Desc *desc);
+
+/* Whether `handle` names a header with no texels to sample, for the CPU either. */
+static bool texture_handle_empty(const uint32_t *regs, const Gpu_Memory *mem, uint32_t handle) {
+  const uint64_t pool = addr40(regs[REG_TEX_HEADER_POOL], regs[REG_TEX_HEADER_POOL + 1u]);
+  uint32_t tic[8];
+  if (!pool || !mem->read(mem->user, pool + (uint64_t)(handle & TIC_INDEX_MASK) * TEX_HEADER_BYTES, tic, sizeof(tic))) return true;
+  Tex_Header h;
+  tex_header_parse(tic, &h);
+  return !tex_read_bytes(&h) || !tex_decoded_bytes(&h);
+}
 
 /* The dispatch on the GPU; false: it runs here. */
 static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute_Launch *launch, const Sm_Env *env,
@@ -11803,12 +11788,14 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
     return false;
   }
   if (prof->reads_outside) {
-    log_info("[gpu] compute program %08x stays on the CPU: it reads global memory outside its storage buffers",
+    log_info("[gpu] compute program %08x stays on the CPU: it reads global memory outside its storage and uniform buffers",
              program->hash);
     prof->gpu_failed = true;
     return false;
   }
-  Compute_Window win[WGSL_CS_MAX_WINDOWS];
+  Compute_Window win[WGSL_CS_MAX_WINDOWS], uniform[WGSL_CS_MAX_UNIFORMS];
+  uint32_t uniforms = 0;
+  if (prof->reads_uniforms && !compute_uniforms(launch, mem, uniform, &uniforms)) return false;
   const uint32_t n = compute_windows(launch, mem, win);
   for (uint32_t k = 0; k < n; k++) stream_out_elsewhere(r, mem, win[k].base, win[k].bytes, false, "a compute program");
   /* Mirrors first: a window that cannot be mirrored keeps the CPU path.
@@ -11846,12 +11833,27 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
       mirrors++;
     }
   }
+  /* The program looks into the uniform buffers first: a mirror is whole pages,
+   * and one next to a storage buffer would be read from the mirror, which
+   * may lag behind. One that is storage too is read there, as it may be
+   * written. */
+  uint32_t kept = 0;
+  for (uint32_t k = 0; k < uniforms; k++) {
+    const uint64_t from = uniform[k].base, to = from + uniform[k].bytes;
+    bool stored = false, mirrored = false;
+    for (uint32_t i = 0; i < n; i++) stored = stored || (from < win[i].base + win[i].bytes && win[i].base < to);
+    for (uint32_t m = 0; m < mirrors; m++) mirrored = mirrored || (from >= mirror_va[m] && to <= mirror_va[m] + mirror_bytes[m]);
+    if (stored && !mirrored) return false; /* partly there: it runs here */
+    if (!stored) uniform[kept++] = uniform[k];
+  }
+  uniforms = kept;
   static Wgsl_Program_Desc desc;
   wgsl_default_desc(program, &desc, WGSL_BASE_VARYINGS); /* compute: no varyings */
   desc.stage = SM_STAGE_COMPUTE;
   for (uint32_t i = 0; i < 3u; i++) desc.block[i] = (uint16_t)launch->block[i];
   desc.shared_bytes = launch->shared_bytes;
   desc.window_count = mirrors;
+  desc.uniform_count = uniforms;
   desc.subgroups = (r->gpu_compression & GPU_DEVICE_SUBGROUPS) != 0;
   if (!prof->brx_ready) {
     wgsl_find_brx_tables(program, &prof->brx);
@@ -11883,8 +11885,13 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
     if (b == desc.texture_count) {
       if (b >= WGSL_MAX_TEXTURES) continue;
       sampler_state[b] = 0;
-      /* Unbound, the instruction would read a constant: the CPU samples it instead. */
-      if (!gpu_bind_texture(r, mem, regs, probe.handle[i], b, &desc, data, texture_id, sampler_state)) return false;
+      if (!gpu_bind_texture(r, mem, regs, probe.handle[i], b, &desc, data, texture_id, sampler_state)) {
+        /* No texture there (Pokemon Scarlet's particle programs leave slots
+         * they do not use empty): the constant it reads unbound is what the
+         * CPU gives too. One the CPU could sample: it does. */
+        if (texture_handle_empty(regs, mem, probe.handle[i])) continue;
+        return false;
+      }
       handles[b] = probe.handle[i];
       desc.texture_count++;
     }
@@ -11895,6 +11902,8 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
     prof->textures_logged = true;
     const uint64_t tic_pool = addr40(regs[REG_TEX_HEADER_POOL], regs[REG_TEX_HEADER_POOL + 1u]);
     for (uint32_t i = 0; i < probe.count; i++) {
+      const uint32_t b = desc.binding_of[probe.pc[i]];
+      if (b == WGSL_NO_BINDING) continue;
       uint32_t tic[8] = {0};
       (void)mem->read(mem->user, tic_pool + (uint64_t)(probe.handle[i] & TIC_INDEX_MASK) * TEX_HEADER_BYTES, tic, sizeof(tic));
       Tex_Header h;
@@ -11903,10 +11912,10 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
       log_info("[gpu] compute program %08x (at %llx) on the GPU: %s at %u, binding %u: type %u %ux%ux%u fmt 0x%x levels %u "
                "@%llx layout %u%s%s id %u layers %u",
                program->hash, (unsigned long long)program->address, sm_op_name((Sm_Op)program->insns[probe.pc[i]].op), probe.pc[i],
-               desc.binding_of[probe.pc[i]], h.type, h.width, h.height, h.depth, h.format, h.levels,
+               b, h.type, h.width, h.height, h.depth, h.format, h.levels,
                (unsigned long long)h.address, h.layout,
-               (desc.hw_sample_mask >> desc.binding_of[probe.pc[i]]) & 1u ? " (sampler)" : "", surf ? " SURFACE" : "",
-               texture_id[desc.binding_of[probe.pc[i]]], gpu_texture_layers_of(r, surf, texture_id[desc.binding_of[probe.pc[i]]]));
+               (desc.hw_sample_mask >> b) & 1u ? " (sampler)" : "", surf ? " SURFACE" : "", texture_id[b],
+               gpu_texture_layers_of(r, surf, texture_id[b]));
     }
   }
   const uint32_t shader = gpu_shader_for(r, program, &desc);
@@ -11929,6 +11938,18 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
     memcpy(data + words, env->cbuf[s], (size_t)count * 4u);
     data[WGSL_DRAW_CBUF_TABLE + 2u * s] = words;
     data[WGSL_DRAW_CBUF_TABLE + 2u * s + 1u] = count;
+    words += count;
+  }
+  for (uint32_t k = 0; k < uniforms; k++) {
+    uint32_t *w = data + WGSL_CS_UNIFORMS + WGSL_CS_WINDOW_WORDS * k;
+    const uint32_t count = (uniform[k].bytes + 3u) / 4u;
+    const uint32_t got = read_prefix(mem, uniform[k].base, (uint8_t *)(data + words), uniform[k].bytes);
+    if (!got) continue;
+    memset((uint8_t *)(data + words) + got, 0, (size_t)count * 4u - got); /* the rest reads 0, as here */
+    w[0] = (uint32_t)uniform[k].base;
+    w[1] = (uint32_t)(uniform[k].base >> 32);
+    w[2] = uniform[k].bytes;
+    w[3] = words;
     words += count;
   }
   if (words & 1u) data[words++] = 0;
@@ -12259,8 +12280,12 @@ void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t 
   }
   const bool profiling = r->gpu && prof->cpu_runs < COMPUTE_PROFILE_RUNS;
   if (profiling) {
+    static Compute_Window read_uniforms[WGSL_CS_MAX_UNIFORMS];
     g_read_window_count = compute_windows(launch, mem, read_windows);
+    (void)compute_uniforms(launch, mem, read_uniforms, &g_read_uniform_count);
+    g_read_uniforms = read_uniforms;
     atomic_store(&g_read_outside, false);
+    atomic_store(&g_read_uniform, false);
     g_read_windows = read_windows;
   }
   Compute_Job job = {program, launch, env, &r->workers, threads, group_count, blocks, 0};
@@ -12288,6 +12313,7 @@ void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t 
   if (profiling) {
     g_read_windows = NULL;
     if (atomic_load(&g_read_outside)) prof->reads_outside = true;
+    if (atomic_load(&g_read_uniform)) prof->reads_uniforms = true;
   }
   if (r->compute_capture) r->compute_capture(r->compute_capture_user, launch, address, env, addr40(regs[REG_TEX_HEADER_POOL], regs[REG_TEX_HEADER_POOL + 1u]),
                          addr40(regs[REG_SAMPLER_POOL], regs[REG_SAMPLER_POOL + 1u]), mem, true);

@@ -673,6 +673,27 @@ Error vmm_write_block(VMM_Context *ctx, uint64_t gva, const void *src, uint64_t 
   return OK;
 }
 
+Error vmm_hash_block(VMM_Context *ctx, uint64_t gva, uint64_t size, Page_Hash *hash) {
+  if (!ctx) return ERR(RESULT_INVALID_ARGUMENT, "vmm_hash_block: ctx is NULL");
+  if (size == 0) return OK;
+  if (!hash) return ERR(RESULT_INVALID_ARGUMENT, "vmm_hash_block: hash is NULL");
+  if ((gva & VMM_PAGE_OFFSET_MASK) + size > VMM_PAGE_SIZE && gva % PAGE_HASH_BLOCK_BYTES != 0) {
+    return ERR(RESULT_INVALID_ARGUMENT, "vmm_hash_block: pages of a range that starts inside a block");
+  }
+  VMM_Fault fault;
+  if (!validate_byte_range(ctx->l1, gva, size, VMM_PERM_R, &fault)) return record_fault(ctx, &fault);
+  while (size > 0) {
+    const uint8_t *host = vmm_translate_inline(ctx->l1, gva, VMM_PERM_R, &fault);
+    if (!host) return record_fault(ctx, &fault); /* unmapped since */
+    const uint64_t page_left = VMM_PAGE_SIZE - (gva & VMM_PAGE_OFFSET_MASK);
+    const uint64_t piece = size < page_left ? size : page_left;
+    page_hash_add(hash, host, piece);
+    gva += piece;
+    size -= piece;
+  }
+  return OK;
+}
+
 /* Guest-physical access: kernel objects backed by pages rather than a
  * mapping (shared memory written by services, §12). Bounds-checked
  * against guest RAM; no permissions apply - the kernel owns physical. */

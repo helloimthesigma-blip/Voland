@@ -138,6 +138,14 @@
 #define WGSL_CS_MAX_WINDOWS 6u /* with the data buffer, WebGPU's 8 storage buffers per stage minus one */
 #define WGSL_CS_WINDOW_WORDS 4u
 #define WGSL_CS_WINDOWS WGSL_DRAW_VS_INPUTS
+/* Then the uniform buffers the program reads by address (desc->uniform_count;
+ * a compute program has eight constant buffers to bind, and NVN's compiler
+ * reads the rest as global memory): base address, size, and the word of this
+ * buffer their bytes were copied to. Read only. */
+#define WGSL_CS_UNIFORMS (WGSL_CS_WINDOWS + WGSL_CS_WINDOW_WORDS * WGSL_CS_MAX_WINDOWS)
+#define WGSL_CS_MAX_UNIFORMS 10u
+_Static_assert(WGSL_CS_UNIFORMS + WGSL_CS_WINDOW_WORDS * WGSL_CS_MAX_UNIFORMS <= WGSL_DRAW_VS_INSTANCE,
+               "the windows and uniform buffers fit the vertex inputs' table");
 #define WGSL_CS_WINDOW_BINDING_BASE (WGSL_SAMPLER_BINDING_BASE + WGSL_MAX_TEXTURES)
 /* A pulled vertex program's second source: a GPU mirror holding vertex
  * streams a compute dispatch wrote (WGSL_VSI_RESIDENT inputs read it). */
@@ -306,6 +314,7 @@ typedef struct Wgsl_Program_Desc {
   uint16_t block[3];
   uint32_t shared_bytes;
   uint32_t window_count;
+  uint32_t uniform_count; /* uniform buffers read as global memory (WGSL_CS_UNIFORMS) */
   /* Compute: the device runs 32-lane subgroups (WebGPU "subgroups"), so
    * warp shuffles and votes translate - in programs whose control flow
    * never diverges, where a subgroup is one warp at every instruction. */

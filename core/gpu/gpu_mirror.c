@@ -12,8 +12,6 @@
 #define PAGES (GPU_MIRROR_MAX_BYTES / GPU_MIRROR_PAGE_BYTES)
 #define PAGE_MASK ((uint64_t)GPU_MIRROR_PAGE_BYTES - 1u)
 #define WRITE_RUN_BYTES (256u * 1024u) /* largest BUFFER_WRITE record */
-#define HASH_MULTIPLIER 0x9E3779B97F4A7C15ull
-#define HASH_SEED 0x243F6A8885A308D3ull
 /* Change detection backs off like the texture cache's: a page unchanged
  * through COLD_AFTER_SYNCS syncs is cold and is hashed on one sync in
  * COLD_STRIDE (staggered by page), so a guest write to it shows within
@@ -45,23 +43,18 @@ static uint32_t g_stale; /* mirrors marked stale, not yet destroyed */
 static uint8_t g_page[GPU_MIRROR_PAGE_BYTES];
 static uint8_t g_run[WRITE_RUN_BYTES];
 
-/* Change detection, not cryptographic: 64-bit multiply-xorshift over
- * words, in HASH_LANES independent lanes (one multiply chain would bound
- * it by multiply latency; it runs over every mirrored page per submission). */
-#define HASH_LANES 4u
-static uint64_t page_hash(const uint8_t *p) {
-  uint64_t h[HASH_LANES] = {HASH_SEED, HASH_SEED + 1u, HASH_SEED + 2u, HASH_SEED + 3u};
-  for (uint32_t i = 0; i < GPU_MIRROR_PAGE_BYTES; i += 8u * HASH_LANES) {
-    uint64_t w[HASH_LANES];
-    memcpy(w, p + i, sizeof(w));
-    for (uint32_t k = 0; k < HASH_LANES; k++) {
-      h[k] = (h[k] ^ w[k]) * HASH_MULTIPLIER;
-      h[k] ^= h[k] >> 29;
-    }
-  }
-  uint64_t x = h[0];
-  for (uint32_t k = 1; k < HASH_LANES; k++) x = (x ^ h[k]) * HASH_MULTIPLIER;
-  return x ^ (x >> 29);
+/* The guest's page at `va` into `page` (zeros if it cannot be read), and its hash. */
+static uint64_t guest_page_read(const Gpu_Memory *mem, uint64_t va, uint8_t *page) {
+  if (!mem->read(mem->user, va, page, GPU_MIRROR_PAGE_BYTES)) memset(page, 0, GPU_MIRROR_PAGE_BYTES);
+  return page_hash(page, GPU_MIRROR_PAGE_BYTES);
+}
+
+/* That hash alone: without a copy, if it can be had so. */
+static uint64_t guest_page_hash(const Gpu_Memory *mem, uint64_t va) {
+  Page_Hash h;
+  page_hash_begin(&h, GPU_MIRROR_PAGE_BYTES);
+  if (mem->hash && mem->hash(mem->user, va, GPU_MIRROR_PAGE_BYTES, &h)) return page_hash_end(&h);
+  return guest_page_read(mem, va, g_page);
 }
 
 static void emit_u32s(Gpu_Stream *s, uint32_t type, const uint32_t *words, uint32_t count) {
@@ -132,9 +125,7 @@ static void sync(Gpu_Stream *s, const Gpu_Memory *mem, Mirror *m) {
     if (i < m->pages && m->known[i] && m->unchanged[i] >= COLD_AFTER_SYNCS && (m->syncs + i) % COLD_STRIDE != 0u) {
       /* cold, and not its turn: as it was */
     } else if (i < m->pages) {
-      if (!mem->read(mem->user, m->va + (uint64_t)i * GPU_MIRROR_PAGE_BYTES, g_page, GPU_MIRROR_PAGE_BYTES))
-        memset(g_page, 0, sizeof(g_page));
-      const uint64_t h = page_hash(g_page);
+      uint64_t h = guest_page_hash(mem, m->va + (uint64_t)i * GPU_MIRROR_PAGE_BYTES);
       g_stats.pages_hashed++;
       if (m->gpu_owned[i] && m->known[i] && h != m->hash[i]) {
         m->gpu_owned[i] = false;
@@ -144,13 +135,13 @@ static void sync(Gpu_Stream *s, const Gpu_Memory *mem, Mirror *m) {
       send = !m->gpu_owned[i] && !same;
       if (!same) m->unchanged[i] = 0;
       else if (m->unchanged[i] < UINT8_MAX) m->unchanged[i]++;
-      m->hash[i] = h;
-      m->known[i] = true;
-      if (send) {
+      if (send) { /* the hash of what goes up: a guest thread may have gone on writing */
         if (!run_count) run_first = i;
-        memcpy(g_run + (size_t)run_count * GPU_MIRROR_PAGE_BYTES, g_page, GPU_MIRROR_PAGE_BYTES);
+        h = guest_page_read(mem, m->va + (uint64_t)i * GPU_MIRROR_PAGE_BYTES, g_run + (size_t)run_count * GPU_MIRROR_PAGE_BYTES);
         run_count++;
       }
+      m->hash[i] = h;
+      m->known[i] = true;
     }
     if (run_count && (!send || run_count * GPU_MIRROR_PAGE_BYTES == WRITE_RUN_BYTES || i == m->pages)) {
       upload(s, m, run_first, run_count);
@@ -244,9 +235,7 @@ void gpu_mirror_take(const Gpu_Memory *mem, uint64_t va, uint32_t bytes, uint32_
     if (m->gpu_owned[p]) continue;
     /* The guest copy as it is now: if it changes, the guest rewrote it. */
     if (!m->known[p]) {
-      if (!mem->read(mem->user, m->va + (uint64_t)p * GPU_MIRROR_PAGE_BYTES, g_page, GPU_MIRROR_PAGE_BYTES))
-        memset(g_page, 0, sizeof(g_page));
-      m->hash[p] = page_hash(g_page);
+      m->hash[p] = guest_page_hash(mem, m->va + (uint64_t)p * GPU_MIRROR_PAGE_BYTES);
       m->known[p] = true;
     }
     m->gpu_owned[p] = true;

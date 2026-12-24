@@ -4491,7 +4491,10 @@ static void emit_compute_head(const Tr *t, Out *o) {
   if (t->uses_globals) {
     /* (window, byte offset) of an n-byte access at hi:lo, or window ~0. */
     out_add(o, "fn gfind(lo: u32, hi: u32, n: u32) -> vec2<u32> {\n");
-    for (uint32_t k = 0; k < d->window_count; k++) {
+    /* The uniform buffers are numbered after every window, and looked into
+     * first: a window is its whole mirror, wider than its storage buffer. */
+    for (uint32_t w = 0; w < d->window_count + d->uniform_count; w++) {
+      const uint32_t k = w < d->uniform_count ? WGSL_CS_MAX_WINDOWS + w : w - d->uniform_count;
       const uint32_t b = WGSL_CS_WINDOWS + WGSL_CS_WINDOW_WORDS * k;
       out_add(o, "  { let rel = lo - D[%uu]; let rh = hi - D[%uu] - select(0u, 1u, lo < D[%uu]);\n"
                  "    if (rh == 0u && rel <= D[%uu] && D[%uu] - rel >= n) { return vec2<u32>(%uu, rel); } }\n",
@@ -4502,6 +4505,9 @@ static void emit_compute_head(const Tr *t, Out *o) {
     for (uint32_t k = 0; k < d->window_count; k++)
       out_add(o, t->uses_atomics ? "    case %uu: { if (i < arrayLength(&G%u)) { return atomicLoad(&G%u[i]); } }\n"
                                  : "    case %uu: { if (i < arrayLength(&G%u)) { return G%u[i]; } }\n", k, k, k);
+    for (uint32_t k = 0; k < d->uniform_count; k++)
+      out_add(o, "    case %uu: { return D[D[%uu] + i]; }\n", WGSL_CS_MAX_WINDOWS + k,
+              WGSL_CS_UNIFORMS + WGSL_CS_WINDOW_WORDS * k + 3u);
     out_add(o, "    default: {}\n  }\n  return 0u;\n}\n");
     out_add(o, "fn gst(a: vec2<u32>, v: u32) {\n  let i = a.y >> 2u;\n  switch (a.x) {\n");
     for (uint32_t k = 0; k < d->window_count; k++)
@@ -4730,6 +4736,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
         (uint32_t)desc->block[0] * desc->block[1] * desc->block[2] > WGSL_CS_MAX_INVOCATIONS)
       fail(t, "workgroup %ux%ux%u", desc->block[0], desc->block[1], desc->block[2]);
     if (desc->window_count > WGSL_CS_MAX_WINDOWS) fail(t, "%u windows", desc->window_count);
+    if (desc->uniform_count > WGSL_CS_MAX_UNIFORMS) fail(t, "%u uniform buffers by address", desc->uniform_count);
     if (desc->shared_bytes > WGSL_CS_MAX_SHARED_BYTES) fail(t, "%u bytes of shared memory", desc->shared_bytes);
     t->lone_lanes = (!desc->subgroups || diverges(program)) && elects_lanes(program, desc);
     for (uint32_t pc = 0; pc < program->word_count && t->ok; pc++) {
@@ -5249,6 +5256,7 @@ uint64_t wgsl_desc_hash(const Wgsl_Program_Desc *desc, const Sm_Program *program
   }
   if (desc->stage == SM_STAGE_COMPUTE) { /* the bindings and workgroup the translation declares */
     MIX(&desc->window_count, sizeof(desc->window_count));
+    if (desc->uniform_count) MIX(&desc->uniform_count, sizeof(desc->uniform_count));
     MIX(desc->block, sizeof(desc->block));
     MIX(&desc->shared_bytes, sizeof(desc->shared_bytes));
     MIX(&desc->subgroups, sizeof(desc->subgroups));

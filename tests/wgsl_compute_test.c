@@ -143,6 +143,13 @@ static uint32_t g_cbuf_bytes[SM_CBUF_SLOTS];
 static uint32_t g_cbuf_used; /* bit per slot bound */
 static uint8_t g_shared[SHARED_MAX];
 
+/* Uniform buffers the program reads by address (desc.uniform_count). */
+#define UNIFORM_BYTES 200u
+#define UNIFORM_BASE 0x2b4400100ull
+#define UNIFORM_STRIDE 0x10000ull
+static uint8_t g_uniform[WGSL_CS_MAX_UNIFORMS][UNIFORM_BYTES];
+static uint32_t g_uniforms;
+
 static uint64_t window_base(uint32_t k) { return WINDOW_BASE + WINDOW_STRIDE * k; }
 
 static bool window_at(uint64_t va, uint32_t size, uint32_t *k, uint32_t *rel) {
@@ -160,6 +167,12 @@ static uint64_t g_read_misses, g_last_read_miss;
 static bool g_read(void *user, uint64_t va, void *out, uint32_t size) {
   (void)user;
   uint32_t k, rel;
+  for (uint32_t i = 0; i < g_uniforms; i++) {
+    const uint64_t base = UNIFORM_BASE + UNIFORM_STRIDE * i;
+    if (va < base || va + size > base + UNIFORM_BYTES) continue;
+    memcpy(out, g_uniform[i] + (va - base), size);
+    return true;
+  }
   if (!window_at(va, size, &k, &rel)) {
     g_read_misses++;
     g_last_read_miss = va;
@@ -309,6 +322,16 @@ static void build_data(void) {
     w[1] = (uint32_t)(g_window_base[k] >> 32);
     w[2] = g_window_bytes[k];
   }
+  for (uint32_t k = 0; k < g_uniforms; k++) {
+    uint32_t *w = g_data + WGSL_CS_UNIFORMS + WGSL_CS_WINDOW_WORDS * k;
+    const uint64_t base = UNIFORM_BASE + UNIFORM_STRIDE * k;
+    w[0] = (uint32_t)base;
+    w[1] = (uint32_t)(base >> 32);
+    w[2] = UNIFORM_BYTES;
+    w[3] = at;
+    memcpy(g_data + at, g_uniform[k], UNIFORM_BYTES);
+    at += UNIFORM_BYTES / 4u;
+  }
 }
 
 static void write_words(FILE *f, const uint8_t *bytes, uint32_t n) {
@@ -332,6 +355,7 @@ static void finish(const char *name, const uint32_t block[3], const uint32_t gri
   for (uint32_t i = 0; i < 3u; i++) desc.block[i] = (uint16_t)block[i];
   desc.shared_bytes = shared_bytes;
   desc.window_count = g_windows;
+  desc.uniform_count = g_uniforms;
   /* Textures: one binding per captured handle, as compute_on_gpu binds
    * them (no hardware samplers: RGBA32 layers); without one, unbound on
    * both sides, (0, 0, 0, 1). */
@@ -432,6 +456,7 @@ static void finish(const char *name, const uint32_t block[3], const uint32_t gri
 #define SSBO_DESC_BYTES 16u
 
 static void reset_inputs(uint32_t seed) {
+  g_uniforms = 0;
   g_tex_count = 0;
   g_tex_slot = SM_CBUF_SLOTS;
   memset(g_cbuf, 0, sizeof(g_cbuf));
@@ -455,6 +480,39 @@ static void reset_inputs(uint32_t seed) {
       memcpy(g_window[k] + 4u * i, &v, 4);
     }
   }
+}
+
+/* out[tid] = the sum of word tid of two uniform buffers read by address
+ * (64 threads, 50 words: past the end they read 0), and a store into one of
+ * them, which goes nowhere. */
+#define UBO_DESC 0x210u
+static void vector_uniforms(void) {
+  reset_inputs(77);
+  g_uniforms = 2;
+  for (uint32_t k = 0; k < g_uniforms; k++) {
+    const uint64_t base = UNIFORM_BASE + UNIFORM_STRIDE * k;
+    const uint32_t desc[3] = {(uint32_t)base, (uint32_t)(base >> 32), UNIFORM_BYTES};
+    memcpy(g_cbuf[0] + UBO_DESC + SSBO_DESC_BYTES * (5u + k), desc, sizeof(desc));
+    for (uint32_t i = 0; i < UNIFORM_BYTES / 4u; i++) {
+      const float v = (float)(i * 3u + 100u * k) / 8.0f;
+      memcpy(g_uniform[k] + 4u * i, &v, 4);
+    }
+  }
+  const uint32_t first = UBO_DESC + SSBO_DESC_BYTES * 5u, second = first + SSBO_DESC_BYTES;
+  const uint64_t code[] = {
+      S2R(0, SR_TID_X), SHL_I(2, 0, 2), IADD_C_CC(4, 2, 0, first), IADD_C_X(5, 0, first + 4u),
+      IADD_C_CC(6, 2, 0, second), IADD_C_X(7, 0, second + 4u), LDG_E(LDST_32, 8, 4, 0), LDG_E(LDST_32, 9, 6, 0), DEPBAR(),
+      STG_E(LDST_32, 0, 6, 0), LDG_E(LDST_32, 12, 6, 0), DEPBAR(), FADD_R(8, 8, 9), FADD_R(8, 8, 12),
+      IADD_C_CC(6, 2, 0, SSBO_DESC), IADD_C_X(7, 0, SSBO_DESC + 4u), STG_E(LDST_32, 8, 6, 0), EXIT()};
+  build(code, sizeof(code) / sizeof(code[0]));
+  const uint32_t block[3] = {64, 1, 1}, grid[3] = {1, 1, 1};
+  const uint64_t misses = g_read_misses, writes = g_write_misses;
+  finish("cs_uniforms", block, grid, 0, 0);
+  float sum;
+  memcpy(&sum, g_window[0] + 4u * 10u, 4);
+  CHECK(sum == (30.0f + 130.0f + 130.0f) / 8.0f);
+  CHECK(g_read_misses - misses == 3u * (64u - UNIFORM_BYTES / 4u) && g_write_misses - writes == 64u);
+  g_uniforms = 0;
 }
 
 /* out[tid] = in[tid] + in[tid] * in[tid]: per-thread global memory through
@@ -1446,6 +1504,7 @@ int main(int argc, char **argv) {
   pixel_atomics_end();
   globals_red_past_reconvergence();
   vector_global();
+  vector_uniforms();
   vector_wide();
   vector_shared_barrier();
   vector_atomic();

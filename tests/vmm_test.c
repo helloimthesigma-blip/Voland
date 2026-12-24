@@ -348,6 +348,34 @@ static void test_block_copies(VMM_Context *vmm)
   CHECK_CODE(vmm_read_block(vmm, GVA_A + 2 * VMM_PAGE_SIZE, dst, VMM_PAGE_SIZE + 1), RESULT_MEMORY_FAULT);
   CHECK(dst[0] == 0xEE && dst[VMM_PAGE_SIZE] == 0xEE);
 
+  /* Hashed where it lies: as its copy hashes, over scattered pages, in
+   * pieces, and with a last part of a block. */
+  Page_Hash h;
+  const uint64_t aligned = GVA_A + 2 * PAGE_HASH_BLOCK_BYTES;
+  const uint64_t hashed[] = {VMM_PAGE_SIZE, 2 * VMM_PAGE_SIZE + 192, 2 * VMM_PAGE_SIZE + 37, 5, 0};
+  for (size_t i = 0; i < sizeof(hashed) / sizeof(hashed[0]); i++) {
+    CHECK_OK(vmm_read_block(vmm, aligned, dst, hashed[i]));
+    page_hash_begin(&h, hashed[i]);
+    CHECK_OK(vmm_hash_block(vmm, aligned, hashed[i], &h));
+    CHECK(page_hash_end(&h) == page_hash(dst, hashed[i]));
+  }
+  CHECK_OK(vmm_read_block(vmm, start, dst, 200)); /* any start inside a page */
+  page_hash_begin(&h, 200);
+  CHECK_OK(vmm_hash_block(vmm, start, 200, &h));
+  CHECK(page_hash_end(&h) == page_hash(dst, 200));
+  const uint64_t before = page_hash_end(&h);
+  uint8_t byte = 0;
+  CHECK_OK(vmm_read8(vmm, start + 150, &byte));
+  CHECK_OK(vmm_write8(vmm, start + 150, (uint8_t)(byte ^ 1u)));
+  page_hash_begin(&h, 200);
+  CHECK_OK(vmm_hash_block(vmm, start, 200, &h));
+  CHECK(page_hash_end(&h) != before);
+  CHECK_OK(vmm_write8(vmm, start + 150, byte));
+  CHECK_CODE(vmm_hash_block(vmm, start, VMM_PAGE_SIZE, &h), RESULT_INVALID_ARGUMENT); /* leaves its page inside a block */
+  CHECK_CODE(vmm_hash_block(vmm, GVA_A + 2 * VMM_PAGE_SIZE, 2 * VMM_PAGE_SIZE, &h), RESULT_MEMORY_FAULT);
+  CHECK(vmm_last_fault(vmm)->kind == VMM_FAULT_UNMAPPED);
+  CHECK_CODE(vmm_hash_block(vmm, LAST_PAGE_GVA, 2 * VMM_PAGE_SIZE, &h), RESULT_MEMORY_FAULT);
+
   /* Overflowing the address space is a fault, not a wrap. */
   CHECK_CODE(vmm_read_block(vmm, LAST_PAGE_GVA, dst, 2 * VMM_PAGE_SIZE), RESULT_MEMORY_FAULT);
   CHECK(vmm_last_fault(vmm)->kind == VMM_FAULT_OUT_OF_RANGE);

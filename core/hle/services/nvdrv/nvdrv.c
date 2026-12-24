@@ -678,6 +678,19 @@ static bool gpu_translate(void *user, uint64_t gpu_va, uint64_t *guest_va) {
   return nvdrv_gpu_translate((const Nvdrv_State *)user, gpu_va, guest_va, &contiguous);
 }
 
+static bool gpu_hash(void *user, uint64_t gpu_va, uint64_t size, Page_Hash *hash) {
+  const Nvdrv_State *s = (const Nvdrv_State *)user;
+  for (uint64_t done = 0; done < size;) {
+    uint64_t guest = 0, run = 0;
+    if (!nvdrv_gpu_translate(s, gpu_va + done, &guest, &run)) return false;
+    const uint64_t n = size - done < run ? size - done : run;
+    if (n < size - done && n % PAGE_HASH_BLOCK_BYTES != 0) return false; /* the next piece would start inside a block */
+    if (!error_is_ok(vmm_hash_block(s->hle->vmm, guest, n, hash))) return false;
+    done += n;
+  }
+  return true;
+}
+
 /* The submission being processed (on the GPU thread, or the submitting
  * thread when synchronous): its channel syncpoint and the fence its
  * increments may reach. Increments the submission promised advance only
@@ -701,7 +714,7 @@ static void gpu_syncpoint_increment(void *user, uint32_t id) {
 }
 
 Gpu_Memory nvdrv_gpu_memory(Nvdrv_State *s) {
-  return (Gpu_Memory){s, gpu_read, gpu_write, gpu_syncpoint_increment, s->renderer, gpu_translate, gpu_extent};
+  return (Gpu_Memory){s, gpu_read, gpu_write, gpu_syncpoint_increment, s->renderer, gpu_translate, gpu_extent, gpu_hash};
 }
 
 
@@ -752,7 +765,7 @@ static void gpfifo_run(void *user, const void *payload, uint32_t bytes) {
   uint64_t entries[GPFIFO_CHUNK_ENTRIES];
   memcpy(entries, (const uint8_t *)payload + sizeof(call), (size_t)call.count * 8u);
   Nvdrv_State *s = call.s;
-  const Gpu_Memory memory = {s, gpu_read, gpu_write, gpu_syncpoint_increment, s->renderer, gpu_translate, gpu_extent};
+  const Gpu_Memory memory = {s, gpu_read, gpu_write, gpu_syncpoint_increment, s->renderer, gpu_translate, gpu_extent, gpu_hash};
   t_submit_syncpoint = call.syncpoint;
   t_submit_fence = call.fence;
   t_submit_promised = call.promised;
@@ -817,7 +830,7 @@ static void queue_gpfifo(Nvdrv_State *s, Gpfifo_Call call, const uint64_t *chunk
     if (capture && bytes <= GPU_THREAD_MAX_PAYLOAD) {
       const uint32_t room = (GPU_THREAD_MAX_PAYLOAD - bytes) / 4u;
       memcpy(capture, payload, bytes);
-      const Gpu_Memory memory = {s, gpu_read, gpu_write, gpu_syncpoint_increment, s->renderer, gpu_translate, gpu_extent};
+      const Gpu_Memory memory = {s, gpu_read, gpu_write, gpu_syncpoint_increment, s->renderer, gpu_translate, gpu_extent, gpu_hash};
       const uint64_t *entries = (const uint64_t *)(const void *)(capture + sizeof(call));
       uint32_t words = 0;
       for (uint32_t i = 0; i < call.count; i++) words += gpu_channel_entry_words(entries[i]);
@@ -944,7 +957,7 @@ typedef struct Mm_Written_Range {
 
 static void mm_written_run(void *user, const void *payload, uint32_t bytes) {
   Nvdrv_State *s = (Nvdrv_State *)user;
-  const Gpu_Memory memory = {s, gpu_read, gpu_write, gpu_syncpoint_increment, s->renderer, gpu_translate, gpu_extent};
+  const Gpu_Memory memory = {s, gpu_read, gpu_write, gpu_syncpoint_increment, s->renderer, gpu_translate, gpu_extent, gpu_hash};
   const Mm_Written_Range *ranges = (const Mm_Written_Range *)payload;
   for (uint32_t i = 0; i < bytes / sizeof(Mm_Written_Range); i++)
     raster3d_sync_range(s->renderer, &memory, ranges[i].gpu_va, ranges[i].bytes, true);

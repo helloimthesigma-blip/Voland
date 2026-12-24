@@ -48,6 +48,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "common/page_hash.h"
 #include "gpu/compute.h"
 #include "gpu/raster3d.h"
 
@@ -89,6 +90,10 @@ typedef struct Gpu_Memory {
   /* Bytes from `gpu_va` that stay inside its mapping (0: unmapped); may
    * be NULL. Sizes the storage buffers a compute dispatch leaves unsized. */
   uint64_t (*extent)(void *user, uint64_t gpu_va);
+  /* Adds [gpu_va, gpu_va + size) to `hash` without copying it. False: it
+   * cannot (unmapped, or pieces that are no whole blocks - read it), and
+   * `hash` holds nothing of use. May be NULL. */
+  bool (*hash)(void *user, uint64_t gpu_va, uint64_t size, Page_Hash *hash);
 } Gpu_Memory;
 
 /* Where the pushbuffer decoder is: a method whose header was read and that

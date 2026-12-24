@@ -338,6 +338,13 @@ Built (2026-11), then reshaped by what the games did:
 - A pooled triangle list's indices past the first batch are not walked on
   the CPU at all, only scanned for their range (gpu_index_fast): SMO pools
   ~1.3 M indices a frame.
+- Pages are hashed where they lie (`vmm_hash_block`, 2026-12-24), without a
+  copy first: about 3% fewer cycles a frame on the draw thread in Pokemon
+  Scarlet's city. A guest thread may write a page meanwhile, so what goes up
+  is copied and hashed again, and that hash is the one kept.
+- Compute programs that read uniform buffers by address run on the GPU since
+  2026-12-24 (DESIGN.md §25). Tears of the Kingdom's particle programs may
+  gain by it too; not measured there yet.
 - A stream or index buffer too long for a slot is kept in a run of
   neighbouring slots, up to 24 MiB (`vpool_run`, 2026-12-24). Pokemon
   Scarlet's academy hall drew ranges of 1.7 MiB 35 times a frame, which put

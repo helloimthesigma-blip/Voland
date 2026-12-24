@@ -106,6 +106,28 @@ static bool mem_read(void *user, uint64_t va, void *out, uint64_t size) {
   return true;
 }
 
+/* The memory hashed where it lies. Now and then it cannot be, halfway
+ * through: the renderer reads it then, and has to get the same hash. A
+ * guest thread may write a page just after (g_late_write). */
+#define HASH_REFUSES_EVERY 5u
+static uint64_t g_late_write; /* the word to change once its page was hashed (0: none) */
+static bool mem_hash(void *user, uint64_t va, uint64_t size, Page_Hash *hash) {
+  (void)user;
+  static uint32_t calls;
+  if (va < GPU_BASE || va + size > GPU_BASE + GPU_BYTES) return false;
+  const bool late = g_late_write >= va && g_late_write < va + size;
+  const bool refuse = !late && ++calls % HASH_REFUSES_EVERY == 0u;
+  page_hash_add(hash, g_gpu + (va - GPU_BASE), refuse ? size / 2u : size);
+  if (late) {
+    uint32_t word = 0;
+    memcpy(&word, g_gpu + (g_late_write - GPU_BASE), sizeof(word));
+    word ^= UINT32_MAX;
+    memcpy(g_gpu + (g_late_write - GPU_BASE), &word, sizeof(word));
+    g_late_write = 0;
+  }
+  return !refuse;
+}
+
 static bool mem_write(void *user, uint64_t va, const void *src, uint64_t size) {
   (void)user;
   if (va < GPU_BASE || va + size > GPU_BASE + GPU_BYTES) return false;
@@ -390,7 +412,7 @@ static bool rgba_is(const uint8_t *p, uint8_t r, uint8_t g, uint8_t b, uint8_t a
          abs(p[3] - a) <= tolerance;
 }
 
-static Gpu_Memory k_mem = {NULL, mem_read, mem_write, NULL, NULL, NULL, NULL}; /* extent: per test */
+static Gpu_Memory k_mem = {NULL, mem_read, mem_write, NULL, NULL, NULL, NULL, mem_hash}; /* extent: per test */
 
 static void clear_to(Raster3d *r, float red, float green, float blue, float alpha) {
   memcpy(&g_regs[0x360], &red, 4);
@@ -1266,6 +1288,8 @@ typedef struct Seen_Draw {
 } Seen_Draw;
 #define SEEN_DATA_BYTES (256u * 1024u)
 static uint8_t g_seen_data[SEEN_DATA_BYTES];
+/* How often two words went up in BUFFER_WRITEs. */
+static uint32_t g_watched_words[2], g_watched_uploads[2];
 static uint8_t g_seen_pool[GPU_POOL_BYTES]; /* what the POOL_WRITEs built */
 static uint32_t g_pool_writes_since_draw;
 
@@ -1382,6 +1406,11 @@ static void stream_drain(Seen_Draw *seen) {
       memcpy(&w, rec.payload, sizeof(w));
       seen->buffer_writes++;
       g_seen_buffer_write = w;
+      for (uint32_t at = (uint32_t)sizeof(w); at + 4u <= rec.payload_bytes; at += 4u) {
+        uint32_t word = 0;
+        memcpy(&word, rec.payload + at, sizeof(word));
+        for (uint32_t i = 0; i < 2u; i++) g_watched_uploads[i] += word == g_watched_words[i];
+      }
       if (w.flags & GPU_BUFFER_WRITE_UNREAD) seen->unread_writes++;
     }
     if (rec.type == GPU_REC_DRAW) {
@@ -3659,7 +3688,7 @@ static void qmd_set(uint32_t *qmd, uint32_t lo, uint32_t width, uint32_t value) 
 #define CBUF_BOUND_BYTES 0x10000u
 
 static void test_cbuf_past_mapping(Raster3d *r) {
-  const Gpu_Memory mem = {NULL, mem_read, mem_write, NULL, NULL, NULL, mem_extent};
+  const Gpu_Memory mem = {NULL, mem_read, mem_write, NULL, NULL, NULL, mem_extent, NULL};
   base_state(RT, false, PS_LDC_OFFSET);
   const float colour[4] = {0.0f, 1.0f, 0.0f, 1.0f};
   memcpy(g_gpu + (CBUF_TAIL - GPU_BASE), colour, sizeof(colour));
@@ -4435,6 +4464,20 @@ static void test_gpu_mirror_cold_pages(void) {
   }
   stream_drain(&seen);
   CHECK(uploaded, "a write to a cold page uploads within the stride");
+  /* A page written between its hash and its copy, and then put back: it is
+   * known by what went up, so the old bytes go up again. */
+  gpu_mirror_reset(&stream);
+  const uint64_t word = MIRROR_TEST_VA + 3u * GPU_MIRROR_PAGE_BYTES + 64u;
+  g_late_write = word;
+  CHECK(gpu_mirror_window(&stream, &k_mem, MIRROR_TEST_VA, bytes, submission++, &offset) != 0 && !g_late_write, "mirrored");
+  uint32_t value = 0;
+  memcpy(&value, g_gpu + (word - GPU_BASE), sizeof(value));
+  put32(word, ~value);
+  const uint64_t sent = gpu_mirror_stats()->pages_uploaded;
+  CHECK(gpu_mirror_window(&stream, &k_mem, MIRROR_TEST_VA, bytes, submission++, &offset) != 0, "mirrored");
+  CHECK(gpu_mirror_stats()->pages_uploaded == sent + 1u, "a page written while it was checked: %llu uploads",
+        (unsigned long long)(gpu_mirror_stats()->pages_uploaded - sent));
+  stream_drain(&seen);
   gpu_mirror_reset(&stream);
 }
 
@@ -4649,6 +4692,110 @@ static void test_gpu_compute(Raster3d *r) {
         "after %u other programs the first still runs on the GPU (%llu GPU dispatches)", GPU_CS_OTHER_PROGRAMS,
         (unsigned long long)(r->gpu_stats.gpu_dispatches - dispatches_before));
   raster3d_set_gpu(r, NULL);
+}
+
+/* A program reading a uniform buffer by address (NVN's compiler, past the
+ * eight a compute program binds): it runs on the GPU, the buffer's bytes go
+ * with each dispatch. One that reads memory no descriptor names stays here. */
+#define UBO_DESC_TEST 0x210u
+#define UBO_BY_ADDRESS (GPU_BASE + 0x60000u)
+#define UBO_BY_ADDRESS_BYTES 0x100u
+#define UBO_READABLE_BYTES 0x80u /* of a buffer twice as long, at the end of memory */
+#define UBO_TEST_DISPATCHES 4u
+static void test_gpu_compute_uniforms(Raster3d *r) {
+  static Gpu_Stream stream;
+  static uint8_t saved[GPU_BYTES];
+  memcpy(saved, g_gpu, sizeof(saved));
+  Seen_Draw seen;
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  uint8_t no_sph[SM_SPH_BYTES];
+  memset(no_sph, 0, sizeof(no_sph));
+  const uint32_t ubo = UBO_DESC_TEST + 16u * 6u;
+  const uint32_t descs[][4] = {{ubo, (uint32_t)UBO_BY_ADDRESS, (uint32_t)(UBO_BY_ADDRESS >> 32), UBO_BY_ADDRESS_BYTES},
+                               {UBO_DESC_TEST, (uint32_t)CBUF, (uint32_t)(CBUF >> 32), 0x400u}, /* bound: not sent again */
+                               {CS_SSBO_DESC, (uint32_t)GPU_CS_OUT, (uint32_t)(GPU_CS_OUT >> 32), 0x100u}};
+  memset(g_gpu + (CBUF - GPU_BASE), 0, 0x400u);
+  for (uint32_t i = 0; i < 3u; i++) memcpy(g_gpu + (CBUF - GPU_BASE) + descs[i][0], &descs[i][1], 12u);
+  static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+  cregs[COMPUTE_METHOD_PROGRAM_REGION] = (uint32_t)(PROGRAM_REGION >> 32);
+  cregs[COMPUTE_METHOD_PROGRAM_REGION + 1u] = (uint32_t)PROGRAM_REGION;
+  cregs[COMPUTE_METHOD_BINDLESS_TEXTURE] = 1;
+  for (uint32_t astray = 0; astray < 2u; astray++) {
+    /* out[tid] = uniform[tid]; the second program reads past its buffer. */
+    const uint64_t code[] = {S2R(0, SR_TID_X), SHL_I(2, 0, 2), IADD_C_CC(4, 2, ubo), IADD_C_X(5, ubo + 4u),
+                             IADD_C_CC(6, 2, CS_SSBO_DESC), IADD_C_X(7, CS_SSBO_DESC + 4u),
+                             LDG_E32(8, 4), STG_E32(8, 6), EXIT()};
+    if (astray) put32(CBUF + ubo + 8u, UBO_BY_ADDRESS_BYTES / 2u);
+    const uint32_t at = COMPUTE_CODE + astray * GPU_CS_OTHER_STRIDE;
+    write_program(at, no_sph, code, sizeof(code) / sizeof(code[0]));
+    uint32_t qmd[COMPUTE_QMD_WORDS];
+    memset(qmd, 0, sizeof(qmd));
+    qmd_set(qmd, QMD_PROGRAM_OFFSET_BIT, 32, at + SM_SPH_BYTES);
+    qmd_set(qmd, 384, 32, 1);
+    qmd_set(qmd, 416, 16, 1);
+    qmd_set(qmd, 432, 16, 1);
+    qmd_set(qmd, 592, 16, 64);
+    qmd_set(qmd, 608, 16, 1);
+    qmd_set(qmd, 624, 16, 1);
+    qmd_set(qmd, 640 + 0, 1, 1);
+    qmd_set(qmd, 928, 32, (uint32_t)CBUF);
+    qmd_set(qmd, 975, 17, 0x400u);
+    Compute_Launch launch;
+    CHECK(compute_qmd_parse(qmd, &launch), "QMD parses");
+    const uint64_t before = r->gpu_stats.gpu_dispatches;
+    memset(&seen, 0, sizeof(seen));
+    for (uint32_t i = 0; i < UBO_TEST_DISPATCHES; i++) {
+      put32(UBO_BY_ADDRESS + 4u * 7u, 0x1000u + i); /* the guest updates it before each */
+      raster3d_begin_submission(r);
+      raster3d_compute(r, &launch, cregs, &k_mem);
+      gpu_stream_publish(&stream);
+      stream_drain(&seen);
+    }
+    const uint64_t on_gpu = r->gpu_stats.gpu_dispatches - before;
+    if (astray) {
+      CHECK(on_gpu == 0u && seen.computes == 0u, "reads past a uniform buffer: %llu dispatches on the GPU", (unsigned long long)on_gpu);
+      continue;
+    }
+    CHECK(on_gpu == UBO_TEST_DISPATCHES - 2u && seen.computes == UBO_TEST_DISPATCHES - 2u,
+          "a uniform buffer read by address: %llu dispatches on the GPU", (unsigned long long)on_gpu);
+    uint32_t w[2u * WGSL_CS_WINDOW_WORDS], word = 0;
+    memcpy(w, (const uint8_t *)g_seen_compute_data + 4u * WGSL_CS_UNIFORMS, sizeof(w));
+    CHECK((w[0] | (uint64_t)w[1] << 32) == UBO_BY_ADDRESS && w[2] == UBO_BY_ADDRESS_BYTES && !w[4] && !w[6],
+          "the buffer read by address alone goes along (%08x %08x %u, then %08x)", w[1], w[0], w[2], w[4]);
+    memcpy(&word, (const uint8_t *)g_seen_compute_data + 4u * (w[3] + 7u), sizeof(word));
+    CHECK(word == 0x1000u + UBO_TEST_DISPATCHES - 1u, "as the guest has it at the dispatch (%x)", word);
+    /* Later dispatches bind other buffers there: one that is bound as a
+     * constant buffer too, one that outruns readable memory (its start goes
+     * along), and one inside the storage buffer (read there). */
+    const uint64_t end = GPU_BASE + GPU_BYTES;
+    const struct { uint64_t va; uint32_t bytes; bool sent; } later[] = {
+        {CBUF, 0x400u, true}, {end - UBO_READABLE_BYTES, 2u * UBO_READABLE_BYTES, true}, {GPU_CS_OUT, 0x100u, false}};
+    put32(end - UBO_READABLE_BYTES, 0x600du);
+    for (uint32_t i = 0; i < sizeof(later) / sizeof(later[0]); i++) {
+      put32(CBUF + ubo, (uint32_t)later[i].va);
+      put32(CBUF + ubo + 4u, (uint32_t)(later[i].va >> 32));
+      put32(CBUF + ubo + 8u, later[i].bytes);
+      memset(&seen, 0, sizeof(seen));
+      raster3d_begin_submission(r);
+      raster3d_compute(r, &launch, cregs, &k_mem);
+      gpu_stream_publish(&stream);
+      stream_drain(&seen);
+      memcpy(w, (const uint8_t *)g_seen_compute_data + 4u * WGSL_CS_UNIFORMS, sizeof(w));
+      const uint64_t va = later[i].sent ? later[i].va : 0u;
+      CHECK(seen.computes == 1u && (w[0] | (uint64_t)w[1] << 32) == va && w[2] == (later[i].sent ? later[i].bytes : 0u) && !w[4],
+            "uniform buffer %u of the later ones: %08x%08x, %u bytes", i, w[1], w[0], w[2]);
+      if (later[i].va + later[i].bytes <= end) continue;
+      uint32_t first = 0, past = 1;
+      memcpy(&first, (const uint8_t *)g_seen_compute_data + 4u * w[3], sizeof(first));
+      memcpy(&past, (const uint8_t *)g_seen_compute_data + 4u * w[3] + UBO_READABLE_BYTES, sizeof(past));
+      CHECK(first == 0x600du && !past, "a uniform buffer past readable memory: %x, then %x", first, past);
+    }
+    put32(CBUF + ubo, (uint32_t)UBO_BY_ADDRESS);
+    put32(CBUF + ubo + 4u, (uint32_t)(UBO_BY_ADDRESS >> 32));
+  }
+  raster3d_set_gpu(r, NULL);
+  memcpy(g_gpu, saved, sizeof(saved));
 }
 
 /* A dispatch that samples a cube map across its seams: the device's
@@ -6738,6 +6885,20 @@ static void test_vertex_pool_run(Raster3d *r) {
   so_gpu_submit(r, &stream, &seen);
   CHECK(seen.count == 1u && seen.buffer_writes == 1u && g_seen_buffer_write.offset == place - (uint32_t)(RUN_VA % 0x1000u) + (pages - 1u) * 0x1000u,
         "vertex pool run: %u uploads for a changed word, at %u", seen.buffer_writes, g_seen_buffer_write.offset);
+  /* Changed again, and once more between the page's hash and its copy: what
+   * went up counts, so the bytes it was hashed with go up when they are back. */
+  put32(late, 0x3f400000u);
+  g_late_write = late;
+  draw_arrays(r, 4, RUN_VERTICES);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(!g_late_write && seen.buffer_writes == 1u, "vertex pool run: %u uploads for a page written while it was checked", seen.buffer_writes);
+  put32(late, 0x3f400000u);
+  draw_arrays(r, 4, RUN_VERTICES);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(seen.buffer_writes == 1u, "vertex pool run: %u uploads once it is as it was hashed", seen.buffer_writes);
+  put32(late, 0x3f000000u);
+  draw_arrays(r, 4, RUN_VERTICES);
+  so_gpu_submit(r, &stream, &seen);
   /* A chunk inside it is another slot's: a run is not taken for one. */
   before = r->gpu_stats;
   g_regs[0x702] = (uint32_t)(GPU_BASE + 0x100000u);
@@ -7229,6 +7390,42 @@ static void test_stream_out_gpu(Raster3d *r) {
   draw_arrays(r, 5, 4);
   so_gpu_submit(r, &stream, &seen);
   CHECK(seen.computes == 0u && r->gpu_stats.stream_out_cpu[0] - before.stream_out_cpu[0] == 1u, "stream out: a strip runs on the CPU");
+  /* A page a dispatch wrote is loaded into a second slot, and a guest thread
+   * writes a word of it just after it was hashed: what goes up is what the
+   * hash is of, or the word put back later would never go up. */
+  raster3d_set_gpu(r, NULL);
+  raster3d_set_gpu(r, &stream);
+  r->stream_out_cpu = false;
+  r->stream_out_at_once = true;
+  base_state(RT, false, PS_OFFSET);
+  texture_state();
+  g_regs[0x801 + 16u * 1u] = SO_GPU_VS;
+  so_buffer(0, SO_GPU_OUT0, bytes0, 0, 3, SO_GPU_STRIDE0, colour_xyz);
+  so_buffer(1, SO_GPU_OUT1 - 8u, 0x1000u, 8, 3, SO_GPU_STRIDE1, mixed);
+  g_regs[REG_SO_BUFFER] = 0u; /* buffer 1 alone: buffer 0 loads the slot before */
+  g_regs[REG_SO_ENABLE] = 1u;
+  g_watched_words[0] = 0x5a5a1234u;
+  g_watched_words[1] = ~g_watched_words[0];
+  put32(SO_GPU_OUT1 - 0x40u, g_watched_words[0]);
+  so_gpu_draw(r);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(seen.computes == 1u, "stream out: a dispatch before the page's second slot");
+  g_regs[REG_SO_ENABLE] = 0u;
+  g_regs[0x801 + 16u * 1u] = g_vs_offset;
+  g_regs[0x700] = 0xffcu | (1u << 12);
+  g_regs[0x701] = (uint32_t)((GPU_BASE + 0x1ff000u) >> 32);
+  g_regs[0x702] = (uint32_t)(GPU_BASE + 0x1ff000u);
+  g_regs[0x458] = g_regs[0x459] = (0x02u << 21) | (7u << 27);
+  g_watched_uploads[0] = g_watched_uploads[1] = 0;
+  g_late_write = SO_GPU_OUT1 - 0x40u;
+  draw_arrays(r, 4, 0x63u);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(!g_late_write && g_watched_uploads[0] == 1u && !g_watched_uploads[1],
+        "stream out: a page written while its second slot loads goes up as hashed (%u, %u)", g_watched_uploads[0], g_watched_uploads[1]);
+  g_late_write = 0;
+  draw_arrays(r, 4, 0x63u);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(g_watched_uploads[1] == 2u, "stream out: the word written meanwhile goes to both slots (%u)", g_watched_uploads[1]);
   r->no_vertex_pool = pool_was_off;
   r->cpu_vertices = cpu_vertices;
   r->no_vertex_pull = no_pull;
@@ -7353,6 +7550,7 @@ int main(void) {
   test_image_passes(&r);
   test_compute_atomics_shared(&r);
   test_gpu_compute(&r);
+  test_gpu_compute_uniforms(&r);
   test_gpu_compute_cube(&r);
   test_gpu_compute_reads_back(&r);
   test_gpu_compute_lag(&r);
