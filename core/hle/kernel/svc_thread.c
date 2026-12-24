@@ -700,6 +700,48 @@ static void log_break_callers(HLE_Context *c, const CPU_Register_File *r) {
   }
 }
 
+#define BREAK_TEXT_MIN 8u
+#define BREAK_TEXT_MAX 160u
+#define BREAK_TEXT_SHOWN 12u
+
+/* The text at `gva`, cut at BREAK_TEXT_MAX; false: not printable ASCII, or
+ * too short to tell from a number. */
+static bool break_text(HLE_Context *c, uint64_t gva, char text[BREAK_TEXT_MAX + 1u]) {
+  uint32_t n = 0;
+  for (; n < BREAK_TEXT_MAX; n++) {
+    uint8_t byte = 0;
+    if (!error_is_ok(vmm_read_block(c->vmm, gva + n, &byte, 1u))) return false;
+    if (byte == '\0') break;
+    if (byte == '\n' || byte == '\t') byte = ' ';
+    if (byte < ' ' || byte > '~') return false;
+    text[n] = (char)byte;
+  }
+  text[n] = '\0';
+  return n >= BREAK_TEXT_MIN;
+}
+
+/* The texts the registers and the stack's words point at: an abort's
+ * message, file names, a script's error. */
+static void log_break_texts(HLE_Context *c, const CPU_Register_File *r) {
+  const bool narrow = c->process && c->process->module_count && !c->process->npdm.is_64bit_instruction;
+  const uint64_t sp = narrow ? (uint32_t)r->x[13] : r->sp;
+  const uint32_t step = narrow ? 4u : 8u, registers = narrow ? 13u : 30u;
+  uint64_t seen[BREAK_TEXT_SHOWN];
+  uint32_t shown = 0;
+  char text[BREAK_TEXT_MAX + 1u];
+  for (uint32_t i = 0; i < registers + BREAK_STACK_SCAN_WORDS && shown < BREAK_TEXT_SHOWN; i++) {
+    uint64_t word = 0;
+    if (i < registers) word = narrow ? (uint32_t)r->x[i] : r->x[i];
+    else if (!error_is_ok(vmm_read_block(c->vmm, sp + (uint64_t)(i - registers) * step, &word, step))) break;
+    bool again = false;
+    for (uint32_t k = 0; k < shown; k++) again = again || seen[k] == word;
+    if (again || !break_text(c, word, text)) continue;
+    seen[shown++] = word;
+    if (i < registers) log_error("[hle]   x%u -> \"%s\"", i, text);
+    else log_error("[hle]   stack+0x%03x -> \"%s\"", (i - registers) * step, text);
+  }
+}
+
 void hle_svc_break(HLE_Context *c, CPU_State *s) {
   CPU_Register_File *r = regs(c, s);
   const uint32_t reason = (uint32_t)r->x[0];
@@ -714,6 +756,7 @@ void hle_svc_break(HLE_Context *c, CPU_State *s) {
   log_error("[hle] svcBreak reason=0x%x info=0x%llx size=0x%llx at pc=0x%010llx", reason,
             (unsigned long long)r->x[1], (unsigned long long)r->x[2], (unsigned long long)r->pc);
   log_break_callers(c, r);
+  log_break_texts(c, r);
   /* libnx's fatal paths pass the failing Result as a 4-byte info block. */
   uint32_t result = 0;
   if (r->x[2] == sizeof(result) && error_is_ok(vmm_read_block(c->vmm, r->x[1], &result, sizeof(result))))

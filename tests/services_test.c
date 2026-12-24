@@ -10,6 +10,7 @@
 #include "check.h"
 
 #include "audio/audio_ring.h"
+#include "common/log.h"
 #include "gpu/block_linear.h"
 #include "gpu/framebuffer.h"
 #include "hle/kernel/handle_table.h"
@@ -1404,9 +1405,19 @@ static void test_sdk_startup_services(void) {
     regs->x[2] = 0;
     hle_on_svc(g_emu.cpu_state, 0x26, &g_emu.hle);
     CHECK(regs->x[0] == HLE_RESULT_SUCCESS && !g_emu.scheduler.process_crashed);
+    /* It logs the text its registers point at, not what is no text. */
+    static const char message[] = "script.lua:12: bad\nvalue";
+    static const uint8_t binary[] = "binary \x80 data";
+    CHECK(error_is_ok(vmm_write_block(g_emu.vmm, SCRATCH(0x6300), message, sizeof(message))));
+    CHECK(error_is_ok(vmm_write_block(g_emu.vmm, SCRATCH(0x6340), binary, sizeof(binary))));
     regs->x[0] = 0;
+    regs->x[19] = SCRATCH(0x6300);
+    regs->x[20] = SCRATCH(0x6340);
     hle_on_svc(g_emu.cpu_state, 0x26, &g_emu.hle);
     CHECK(g_emu.scheduler.process_crashed);
+    static char problems[(LOG_DISTINCT_PROBLEMS + 1u) * LOG_RECENT_LINE_BYTES];
+    log_distinct_problems(problems, sizeof(problems));
+    CHECK(strstr(problems, "x19 -> \"script.lua:12: bad value\"") != NULL && strstr(problems, "binary ") == NULL);
     g_emu.scheduler.process_crashed = false;
   }
   const uint32_t aoc = service("aoc:u");
