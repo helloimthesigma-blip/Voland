@@ -119,6 +119,7 @@ typedef struct Gpu_Channel {
   uint32_t mme_code[GPU_MME_CODE_WORDS];
   uint32_t mme_start[GPU_MME_MACROS];
   bool mme_pending;                          /* a CALL_MME_MACRO is collecting data */
+  uint32_t mme_depth;                        /* macros running: one inside the other */
   uint32_t mme_macro;
   uint32_t mme_param_count;
   uint32_t mme_params[GPU_MME_MAX_PARAMS];
@@ -137,7 +138,7 @@ typedef struct Gpu_Channel {
   uint32_t i2m_line_fill;
   uint64_t i2m_uploads;
   uint64_t mme_runs;
-  uint64_t mme_faults;                       /* runaway or out-of-range macros */
+  uint64_t mme_faults;                       /* runaway, out-of-range or endlessly nested macros */
   uint64_t methods;                          /* diagnostics */
   uint64_t ignored_methods;
   uint64_t conditional_skips;                /* draws and clears SET_RENDER_ENABLE turned off */

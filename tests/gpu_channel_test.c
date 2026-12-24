@@ -701,10 +701,34 @@ static void test_2d_blit(void) {
   }
 }
 
+/* A macro whose methods call it again: it ends, with a fault, and what comes
+ * after it still runs. */
+static void test_macro_calls_itself(void) {
+  const uint32_t macro[] = {
+      mme_addi(2, 2, 0, 0xE00 | (1 << 12), false), /* CALL_MME_MACRO(0) and its data, twice */
+      mme_alu(4, 0, 1, 0, 0, false),
+      mme_addi(2, 2, 0, 0xE00 | (1 << 12), false),
+      mme_alu(4, 0, 1, 0, 0, true),
+      mme_alu(4, 0, 1, 0, 0, false),
+  };
+  gpu_channel_init(&g_channel);
+  one(2, 0, 0xB197);
+  one(2, 0x45, 0);
+  port(2, 0x46, macro, sizeof(macro) / 4u);
+  one(2, 0x47, 0); /* macro 0 starts at 0 */
+  one(2, 0x48, 0);
+  one(2, 0xE00, 1);
+  one(2, 0xD00, 0x1234);
+  submit();
+  CHECK(g_channel.mme_faults > 0 && !g_channel.mme_depth);
+  CHECK(g_channel.engine3d[0xD00] == 0x1234);
+}
+
 /* The same random command lists taken in runs and word by word: the whole
  * channel (registers, shadow, counters, pending data), guest memory, the
  * writes made to it and the syncpoints come out equal. */
 #define RUN_LISTS 4000u
+#define RUN_SEED 12u /* its macros soon call macros */
 #define RUN_HEADERS 24u
 #define RUN_WORDS 40u
 #define REPORT_SEMAPHORE 0x6C3u /* its counter is the process's: two passes differ */
@@ -720,11 +744,18 @@ static uint32_t random_below(uint32_t limit) {
 static uint32_t random_method(uint32_t run) {
   static const uint32_t near[] = {0x40, 0x4A, 0x60, 0xB0, 0x35C, 0x480, 0x550, 0x578, 0x583, 0x5F0, 0x670, 0x8DC, 0x8E3, 0x8F0, 0x900, 0x928, 0xDF0};
   for (;;) {
-    const uint32_t m = random_below(3) ? near[random_below((uint32_t)(sizeof(near) / sizeof(near[0])))] + random_below(8)
-                                       : 0x4Au + random_below(0xE00u - 0x4Au);
+    uint32_t m = 0x4Au;
+    if (random_below(3)) {
+      m = near[random_below((uint32_t)(sizeof(near) / sizeof(near[0])))];
+      m += random_below(8);
+    } else {
+      m += random_below(0xE00u - 0x4Au);
+    }
     if (m > REPORT_SEMAPHORE || m + run <= REPORT_SEMAPHORE) return m;
   }
 }
+/* No two random numbers in one expression or call: their order would be the
+ * compiler's, and every compiler is to see the same lists. */
 static void random_list(void) {
   for (uint32_t h = 0; h < RUN_HEADERS; h++) {
     uint32_t data[RUN_WORDS];
@@ -732,8 +763,10 @@ static void random_list(void) {
     for (uint32_t i = 0; i < n; i++) data[i] = random_below(2) ? random_below(1u << 28) : random_below(64);
     const uint32_t kind = random_below(12);
     if (kind == 0) { /* a constant buffer, then where to load into it */
-      const uint32_t cb[4] = {64u + random_below(1024), 0, (uint32_t)(MEM_BASE + 0x1000u + random_below(0x400) * 16u),
-                              random_below(200) * 4u};
+      uint32_t cb[4] = {64u, 0, (uint32_t)(MEM_BASE + 0x1000u), 0};
+      cb[0] += random_below(1024);
+      cb[2] += random_below(0x400) * 16u;
+      cb[3] = random_below(200) * 4u;
       inc(2, CB_SELECTOR, cb, 4);
     } else if (kind <= 3) {
       port(2, 0x8E4u + random_below(16), data, n);
@@ -748,9 +781,11 @@ static void random_list(void) {
       inc(2, 0xE00, data, n < 2u ? n : 2u);
       port(2, 0xE01, data, n);
     } else if (kind == 7) {
-      imm(2, random_method(1), random_below(0x2000));
+      const uint32_t method = random_method(1);
+      imm(2, method, random_below(0x2000));
     } else if (kind == 8 && random_below(4) == 0) { /* the host's methods, and past the 3D ones: neither sets a 3D register */
-      const uint32_t odd = random_below(2) ? HOST_PLAIN + random_below(0x40u - HOST_PLAIN) : 0x1000u + random_below(0x1000);
+      const bool host = random_below(2) != 0;
+      const uint32_t odd = host ? HOST_PLAIN + random_below(0x40u - HOST_PLAIN) : 0x1000u + random_below(0x1000);
       if (random_below(2)) imm(2, odd, random_below(0x2000));
       else inc(2, odd, data, 1);
     } else {
@@ -772,7 +807,7 @@ static void test_method_runs(void) {
   one(2, 0x45, 0);
   port(2, 0x46, macro, sizeof(macro) / 4u);
   submit();
-  g_random = 1;
+  g_random = RUN_SEED;
   for (uint32_t l = 0; l < RUN_LISTS; l++) {
     static Gpu_Channel start;
     start = g_channel;
@@ -818,6 +853,7 @@ int main(void) {
   test_end_pb_segment();
   test_arguments_entry();
   test_old_headers();
+  test_macro_calls_itself();
   test_method_runs();
   printf("[gpu_channel_test] passed\n");
   return 0;

@@ -765,6 +765,7 @@ static void report_semaphore(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t op
 
 #define MME_REGS 8u
 #define MME_STEP_LIMIT 0x100000u
+#define MME_MAX_DEPTH 8u /* macros that call macros; one that calls itself would never end */
 #define MME_OP_ALU 0u
 #define MME_OP_ADD_IMMEDIATE 1u
 #define MME_OP_MERGE 2u
@@ -950,7 +951,13 @@ static void mme_run(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t macro, cons
 void gpu_channel_flush_macro(Gpu_Channel *ch, const Gpu_Memory *mem) {
   if (!ch->mme_pending) return;
   ch->mme_pending = false;
+  if (ch->mme_depth == MME_MAX_DEPTH) {
+    ch->mme_faults++;
+    return;
+  }
+  ch->mme_depth++;
   mme_run(ch, mem, ch->mme_macro, ch->mme_params, ch->mme_param_count);
+  ch->mme_depth--;
 }
 
 /* CALL_MME_MACRO(j) starts collecting, CALL_MME_DATA(j) appends. */
@@ -1443,12 +1450,14 @@ static uint32_t decode_run(Gpu_Channel *ch, const Gpu_Memory *mem, Gpu_Decoder *
   if (steps && g_plain_run[method]) {
     if (count > g_plain_run[method]) count = g_plain_run[method];
     gpu_channel_flush_macro(ch, mem); /* none of its data */
+    if (ch->mme_pending) count = 1; /* it called another, which the next word ends */
     plain_store(ch, mem, method, words, count);
   } else if (method >= M3D_CB_LOAD_FIRST && method <= M3D_CB_LOAD_LAST) {
     if (steps && count > M3D_CB_LOAD_LAST + 1u - method) count = M3D_CB_LOAD_LAST + 1u - method;
     gpu_channel_flush_macro(ch, mem);
     const uint32_t mode = ch->engine3d[M3D_MME_SHADOW_RAM_CONTROL] & M3D_SHADOW_MODE_MASK;
-    if (mode == M3D_SHADOW_REPLAY) return 0;
+    if (mode == M3D_SHADOW_REPLAY) words = &ch->shadow3d[method];
+    if (mode == M3D_SHADOW_REPLAY || ch->mme_pending) count = 1; /* (as above) */
     held_flush(ch, mem);
     constant_buffer_load_run(ch, mem, words, count);
     if (mode < M3D_SHADOW_PASSTHROUGH) {
