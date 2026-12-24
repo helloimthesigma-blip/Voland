@@ -2619,6 +2619,22 @@ static bool watched_stripes_same(Raster3d *r, Raster3d_Texture *t, const Gpu_Mem
   return same;
 }
 
+/* Whether a texture of exactly [address, address + bytes) was seen changing
+ * (not any it overlaps: a heap's reused blocks would all count). */
+static bool watched_range(const Raster3d *r, uint64_t address, uint64_t bytes) {
+  for (uint32_t i = 0; i < RASTER_TEXTURE_WATCHED_RANGES; i++)
+    if (r->watched_ranges[i][0] == address && r->watched_ranges[i][1] == address + bytes) return true;
+  return false;
+}
+
+static void watched_range_add(Raster3d *r, uint64_t address, uint64_t bytes) {
+  if (watched_range(r, address, bytes)) return;
+  uint64_t *range = r->watched_ranges[r->watched_range_next];
+  range[0] = address;
+  range[1] = address + bytes;
+  r->watched_range_next = (r->watched_range_next + 1u) % RASTER_TEXTURE_WATCHED_RANGES;
+}
+
 static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const Gpu_Memory *mem, bool texels) {
   Raster3d_Texture *view = surface_view(r, tic);
   if (view) return view;
@@ -2698,6 +2714,9 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
    * Scarlet's font atlas: its first glyphs hit a sample, later ones stayed
    * blank for seconds). A forced re-hash (the GPU wrote there) does not. */
   bool watch = usable && t->raw_bytes == raw_bytes && (t->watched || !was_forced);
+  if (watch && sampled) watched_range_add(r, h.address, raw_bytes);
+  /* Loaded anew over bytes known to change: from its first frame. */
+  if (!usable && sampled) watch = watched_range(r, h.address, raw_bytes);
   /* Its stripes are hashed before its texels are read: what the guest writes
    * from here on differs from them, and shows next frame. Hashed after, they
    * took in letters the texels had missed (Pokemon Scarlet's "ok dex"),

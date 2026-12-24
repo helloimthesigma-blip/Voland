@@ -834,6 +834,9 @@ static void triangle(float ax, float ay, float bx, float by, float cx, float cy)
 #define TEX_CHANGE (GPU_BASE + 0xF0000u)
 #define TEX_CHANGE_SIZE 64u
 #define TEX_CHANGE_ROW_BYTES (TEX_CHANGE_SIZE * 4u)
+#define TIC_SWIZZLE_W_SHIFT 28u
+#define TIC_SWIZZLE_MASK 7u
+#define TIC_SWIZZLE_ONE_FLOAT 7u
 #define TEX_CHANGE_ROW 2u /* its bytes [512, 768) lie between two samples */
 #define TEX_CHANGE_ROW2 6u /* [1536, 1792): between two samples too */
 static void fill_rows(uint32_t first, uint32_t count, uint32_t rgba) {
@@ -920,6 +923,18 @@ static void test_texture_change(Raster3d *r) {
     draw_textured_quad(r);
     CHECK(pixel(RT, false, 30, TEX_CHANGE_ROW2)[0] == late, "texture change: a row written while the texture was read shows in the next frame, %u", i);
   }
+  /* The same bytes through a second descriptor (its alpha reads as one),
+   * new: they are known to change, so a row written after its first draw
+   * shows in the next frame. */
+  put32(TIC_POOL, (tic[0] & ~(TIC_SWIZZLE_MASK << TIC_SWIZZLE_W_SHIFT)) | (TIC_SWIZZLE_ONE_FLOAT << TIC_SWIZZLE_W_SHIFT));
+  fill_rows(TEX_CHANGE_ROW, 1, green);
+  raster3d_end_frame(r);
+  draw_textured_quad(r);
+  fill_rows(TEX_CHANGE_ROW, 1, blue);
+  raster3d_end_frame(r);
+  draw_textured_quad(r);
+  CHECK(rgba_is(pixel(RT, false, 30, TEX_CHANGE_ROW), 0, 0, 255, 255),
+        "texture change: a second descriptor of changing bytes shows a row in the next frame");
   r->fixed_frame_us = 0;
   CHECK(r->stats.texture_misses == 0, "texture change: no misses");
   texture_state(); /* the 2x2 texture again for later tests */

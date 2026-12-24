@@ -106,6 +106,11 @@ struct Gpu_Stream;
  * fps still take one or two stripes. */
 #define RASTER_TEXTURE_STRIPES 16u
 #define RASTER_TEXTURE_WATCH_BYTES_PER_US 128u
+/* The latest guest ranges a texture was seen changing in: one loaded anew
+ * over the same bytes, by whatever descriptor, is watched from its first
+ * frame. Pokemon Scarlet's font atlas, loaded anew, missed the letters
+ * written just after for 30 frames ("ere, I'll open up a shortcut"). */
+#define RASTER_TEXTURE_WATCHED_RANGES 64u
 #define RASTER_TEXTURE_WATCH_US_MAX 100000u /* a longer frame was a stall */
 /* A whole hash this many frames late is taken past the periodic budget
  * (a texture drawn after the scene's found it spent every frame). */
@@ -452,6 +457,8 @@ typedef struct Raster3d {
   uint64_t frame_end_us;     /* host time of the last raster3d_end_frame */
   uint32_t frame_us;         /* the last frame's length, at most RASTER_TEXTURE_WATCH_US_MAX */
   uint32_t fixed_frame_us;   /* tests: taken for every frame's length (0: measured) */
+  uint64_t watched_ranges[RASTER_TEXTURE_WATCHED_RANGES][2]; /* start, end (RASTER_TEXTURE_WATCHED_RANGES) */
+  uint32_t watched_range_next;                               /* the one replaced next */
   uint64_t watched_bytes, watched_bytes_last; /* watched textures checked this frame, and in the last one */
   uint8_t *cbuf_data;       /* 2 stages x SM_CBUF_SLOTS x 64 KiB */
   Sm_Thread *thread;        /* one invocation's state (vertex work; band 0) */
