@@ -394,12 +394,20 @@ typedef struct Gpu_Rec_Compute {
   uint32_t binding_count;
 } Gpu_Rec_Compute;
 
+/* A COPY's conversion (version 31). The 2D engine moves colours, not bytes:
+ * it decodes a source named with an sRGB format and encodes for a
+ * destination named with one. With both or neither, what the texels hold
+ * is kept. */
+#define GPU_COPY_AS_IT_IS 0u
+#define GPU_COPY_TO_LINEAR 1u /* an sRGB source, a plain destination */
+#define GPU_COPY_TO_SRGB 2u   /* a plain source, an sRGB destination */
 typedef struct Gpu_Rec_Copy {
   uint32_t src_id, dst_id;
   int32_t src_rect[4], dst_rect[4]; /* x, y, width, height */
   uint32_t filter;                  /* 0 nearest, 1 linear (when scaling) */
   uint32_t dst_layer;               /* version 7: the destination's array layer (a 3D texture's slice) */
   uint32_t dst_level;               /* version 12: the destination's mip level (a cube map's) */
+  uint32_t convert;                 /* version 31: GPU_COPY_* */
 } Gpu_Rec_Copy;
 
 #define GPU_PRESENT_FLIP_X 1u

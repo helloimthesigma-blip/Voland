@@ -9985,6 +9985,13 @@ bool raster3d_gpu_copy(Raster3d *r, const Gpu_Memory *mem, const Raster3d_Surfac
   memcpy(c.src_rect, src_rect, sizeof(c.src_rect));
   memcpy(c.dst_rect, dst_rect, sizeof(c.dst_rect));
   c.filter = linear ? 1u : 0u;
+  /* By the formats the blit names, whatever the source was drawn as.
+   * Pokemon Scarlet photographs the screen this way (sRGB to plain) and
+   * shows the photo as linear colour: with the bytes kept, the picture on
+   * a new Gym Badge's page came out pale. */
+  const Color_Format *source = color_format(src->format);
+  if (source && (source->kind == KIND_SRGB) != (f->kind == KIND_SRGB))
+    c.convert = f->kind == KIND_SRGB ? GPU_COPY_TO_SRGB : GPU_COPY_TO_LINEAR;
   gpu_stream_write(r->gpu, GPU_REC_COPY, &c, sizeof(c));
   r->gpu_stats.copies++;
   return true;

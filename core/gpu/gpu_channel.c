@@ -7,6 +7,7 @@
 #include "common/log.h"
 #include "gpu/block_linear.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -486,6 +487,34 @@ static uint32_t t2d_format_bytes(uint32_t format) {
 static bool t2d_is_bgra(uint32_t format) { return format == 0xCF || format == 0xD0 || format == 0xE6 || format == 0xE7; }
 static bool t2d_is_rgba(uint32_t format) { return format == 0xD5 || format == 0xD6 || format == 0xF9 || format == 0xFA; }
 
+/* A8R8G8B8 / X8R8G8B8 and A8B8G8R8 / X8B8G8R8 with sRGB colour. */
+static bool t2d_is_srgb(uint32_t format) { return format == 0xD0 || format == 0xD6 || format == 0xE7 || format == 0xFA; }
+
+/* A row's 8-bit colours from sRGB to linear (or back, `encode`): the engine
+ * copies colours between the formats a blit names, not bytes. Alpha is
+ * linear in both. */
+#define T2D_LEVELS 256u
+#define T2D_COLOR_CHANNELS 3u
+#define T2D_RGBA_BYTES 4u
+static void t2d_convert_row(uint8_t *row, uint32_t count, bool encode) {
+  static uint8_t table[2][T2D_LEVELS]; /* to linear, to sRGB */
+  static bool ready;
+  if (!ready) {
+    const float top = (float)(T2D_LEVELS - 1u);
+    for (uint32_t i = 0; i < T2D_LEVELS; i++) {
+      const float c = (float)i / top;
+      const float linear = c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+      const float srgb = c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
+      table[0][i] = (uint8_t)lrintf(linear * top);
+      table[1][i] = (uint8_t)lrintf(srgb * top);
+    }
+    ready = true;
+  }
+  const uint8_t *t = table[encode ? 1 : 0];
+  for (uint32_t i = 0; i < count; i++)
+    for (uint32_t c = 0; c < T2D_COLOR_CHANNELS; c++) row[i * T2D_RGBA_BYTES + c] = t[row[i * T2D_RGBA_BYTES + c]];
+}
+
 static Blit_Surface t2d_surface(const uint32_t *r, uint32_t first) {
   Blit_Surface b;
   memset(&b, 0, sizeof(b));
@@ -667,6 +696,7 @@ static void t2d_blit(Gpu_Channel *ch, const Gpu_Memory *mem) {
         p[2] = t;
       }
     }
+    if (ok && t2d_is_srgb(src.format) != t2d_is_srgb(dst.format)) t2d_convert_row(ch->line_out, w, t2d_is_srgb(dst.format));
     const uint32_t y = dy0 + j;
     bool whole = false;
     if (dst_rows.rows && full_width) {

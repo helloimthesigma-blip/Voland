@@ -82,6 +82,8 @@ test("the stream version and draw flags match the C headers", async () => {
   for (const [ts, c] of Object.entries(readbacks)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
   for (const [ts, c] of Object.entries(flags)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
   assert.equal(records.BUFFER_WRITE_UNREAD, define("GPU_BUFFER_WRITE_UNREAD"));
+  const copies = { COPY_AS_IT_IS: "GPU_COPY_AS_IT_IS", COPY_TO_LINEAR: "GPU_COPY_TO_LINEAR", COPY_TO_SRGB: "GPU_COPY_TO_SRGB" } as const;
+  for (const [ts, c] of Object.entries(copies)) assert.equal((records as Record<string, unknown>)[ts], define(c), ts);
   const write = /typedef struct Gpu_Rec_Buffer_Write \{([\s\S]*?)\} Gpu_Rec_Buffer_Write;/.exec(text)?.[1] ?? "";
   const words = write.replace(/\/\*[\s\S]*?\*\//g, "").match(/\b(id|offset|bytes|flags)\b/g) ?? [];
   assert.deepEqual(words, ["id", "offset", "bytes", "flags"]);

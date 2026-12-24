@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 30;
+export const GPU_STREAM_VERSION = 31;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -268,6 +268,10 @@ export const CULL_BACK = 2;
 export const FRONT_CCW = 0;
 export const BINDING_BYTES = 16;
 export const COPY_BYTES = 44;
+/** A copy's conversion (GPU_COPY_*, version 31). */
+export const COPY_AS_IT_IS = 0;
+export const COPY_TO_LINEAR = 1;
+export const COPY_TO_SRGB = 2;
 export const PRESENT_BYTES = 24;
 export const COMPUTE_BYTES = 20; /* shader id, grid x/y/z, binding count */
 export const BUFFER_WRITE_BYTES = 16; /* id, offset, bytes, flags */
@@ -392,6 +396,8 @@ export interface Copy {
   readonly dstLayer: number;
   /** Version 12: the destination's mip level (a cube map's). */
   readonly dstLevel: number;
+  /** Version 31: COPY_AS_IT_IS, COPY_TO_LINEAR or COPY_TO_SRGB. */
+  readonly convert: number;
 }
 
 export interface Present {
@@ -585,6 +591,7 @@ export function parseCopy(v: DataView): Copy {
   return {
     srcId: u32(v, 0), dstId: u32(v, 4), srcRect: i32s(v, 8, 4), dstRect: i32s(v, 24, 4), filter: u32(v, 40),
     dstLayer: v.byteLength >= 48 ? u32(v, 44) : 0, dstLevel: v.byteLength >= 52 ? u32(v, 48) : 0,
+    convert: v.byteLength >= 56 ? u32(v, 52) : COPY_AS_IT_IS,
   };
 }
 

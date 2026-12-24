@@ -28,7 +28,7 @@ import type { PassTimer } from "./gpu-pass-timer";
 import { type CacheContents, type PipelineSpec, type ShaderCacheStore, roundBiasSlope, specKey, wgslHash } from "./shader-cache";
 import { lruVictims } from "./pipeline-lru";
 import { SKIP_HISTORY_MASK, skipAllowed } from "./skip-building";
-import { FILTER_KEYS, type Filter, filterOf, hwFiltered, siblingFormat, textureLayout } from "./texture-binding";
+import { FILTER_KEYS, type Filter, filterOf, gammaSteps, hwFiltered, siblingFormat, textureLayout } from "./texture-binding";
 import { buildsMips, textureLevels } from "./texture-levels";
 import {
   BIND_DATA,
@@ -88,6 +88,7 @@ import {
   PRESENT_FLIP_Y,
   type Present,
   REC_CLEAR,
+  COPY_AS_IT_IS,
   REC_COPY,
   REC_DRAW,
   REC_PRESENT,
@@ -449,6 +450,8 @@ fn dec(c: f32) -> f32 { if (c <= 0.04045) { return c / 12.92; } return pow((c + 
     : "c = textureLoad(S, vec2<i32>(clamp(floor(p), vec2<f32>(0.0), dm - 1.0)), 0, 0);"}
   if ((flags & 8u) != 0u) { c = vec4<f32>(enc(c.r), enc(c.g), enc(c.b), c.a); }
   if ((flags & 16u) != 0u) { c = vec4<f32>(dec(c.r), dec(c.g), dec(c.b), c.a); }
+  if ((flags & 40u) == 40u) { c = vec4<f32>(enc(c.r), enc(c.g), enc(c.b), c.a); }
+  if ((flags & 48u) == 48u) { c = vec4<f32>(dec(c.r), dec(c.g), dec(c.b), c.a); }
   return c;
 }`;
 }
@@ -3212,7 +3215,8 @@ export class GpuExecutor {
 
   /** Draws `src`'s rectangle into a pass already targeting the destination. */
   private blit(pass: GPURenderPassEncoder, src: Tex, dstFormat: GPUTextureFormat, srcRect: readonly number[],
-               dstRect: readonly number[], flags: number, writeMask: number = GPUColorWrite.ALL): void {
+               dstRect: readonly number[], flags: number, writeMask: number = GPUColorWrite.ALL,
+               convert: number = COPY_AS_IT_IS): void {
     const canFilter = filterable(src.format);
     const entries: GPUBindGroupLayoutEntry[] = [
       { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "read-only-storage" } },
@@ -3222,8 +3226,10 @@ export class GpuExecutor {
     const { pipeline, layout } = this.simplePipeline(`blit-${canFilter}`, blitShader(canFilter), dstFormat, writeMask, null, entries);
     let f = flags;
     if (!canFilter) f &= ~4;
-    if (isSrgb(src.format) && !isSrgb(dstFormat)) f |= 8;
-    if (!isSrgb(src.format) && isSrgb(dstFormat)) f |= 16;
+    const steps = gammaSteps(isSrgb(src.format), isSrgb(dstFormat), convert);
+    if (steps > 0) f |= 8;
+    if (steps < 0) f |= 16;
+    if (Math.abs(steps) > 1) f |= 32;
     const words = [...srcRect.map(f32Bits), ...dstRect.map(f32Bits), f];
     const offset = this.stageWords(words);
     const bind: GPUBindGroupEntry[] = [
@@ -3256,7 +3262,7 @@ export class GpuExecutor {
     const [dx, dy, dw, dh] = [c.dstRect[0] ?? 0, c.dstRect[1] ?? 0, c.dstRect[2] ?? 0, c.dstRect[3] ?? 0];
     /* The destination level's size (version 12: a cube map's levels). */
     const lw = Math.max(1, dst.width >> c.dstLevel), lh = Math.max(1, dst.height >> c.dstLevel);
-    if (c.srcId !== c.dstId && src.format === dst.format && sw === dw && sh === dh && sw > 0 && sh > 0 && sx >= 0 &&
+    if (c.srcId !== c.dstId && c.convert === COPY_AS_IT_IS && src.format === dst.format && sw === dw && sh === dh && sw > 0 && sh > 0 && sx >= 0 &&
         sy >= 0 && dx >= 0 && dy >= 0 && sx + sw <= src.width && sy + sh <= src.height && dx + dw <= lw &&
         dy + dh <= lh && c.dstLevel < dst.texture.mipLevelCount) {
       this.materialize(c.dstId);
@@ -3292,7 +3298,7 @@ export class GpuExecutor {
       return;
     }
     if (!pass || !this.scissor(pass, c.dstRect)) return;
-    this.blit(pass, src, dst.format, c.srcRect, c.dstRect, c.filter ? 4 : 0);
+    this.blit(pass, src, dst.format, c.srcRect, c.dstRect, c.filter ? 4 : 0, GPUColorWrite.ALL, c.convert);
   }
 
   /** A depth copy: WebGPU copies depth only whole (every texel of a

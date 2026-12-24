@@ -1729,6 +1729,37 @@ static void test_gpu_depth_copy(Raster3d *r) {
   g_regs[0x54e] = 0;
 }
 
+/* The 2D engine copies colours between the formats a blit names: from an
+ * sRGB one to a plain one it decodes (Pokemon Scarlet's Gym Badge photo),
+ * the other way it encodes, and between formats alike it keeps the bytes. */
+#define PLAIN_RGBA8 0xD5u
+#define SRGB_RGBA8 0xD6u
+static void test_gpu_copy_converts(Raster3d *r) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  base_state(RT, false, PS_OFFSET);
+  raster3d_begin_submission(r);
+  raster3d_clear(r, g_regs, &k_mem, 0x3cu);
+  static const struct { uint32_t from, to, convert; } k_cases[] = {
+      {PLAIN_RGBA8, PLAIN_RGBA8, GPU_COPY_AS_IT_IS}, {SRGB_RGBA8, SRGB_RGBA8, GPU_COPY_AS_IT_IS},
+      {SRGB_RGBA8, PLAIN_RGBA8, GPU_COPY_TO_LINEAR}, {PLAIN_RGBA8, SRGB_RGBA8, GPU_COPY_TO_SRGB}};
+  const int32_t rect[4] = {0, 0, (int32_t)RT_SIZE, (int32_t)RT_SIZE};
+  for (uint32_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    const Raster3d_Surface_Ref src = {RT, RT_SIZE, RT_SIZE, k_cases[i].from, true, 0, 0};
+    const Raster3d_Surface_Ref dst = {DEPTH_COPY_DST, RT_SIZE, RT_SIZE, k_cases[i].to, true, 0, 0};
+    memset(&seen, 0, sizeof(seen));
+    const bool taken = raster3d_gpu_copy(r, &k_mem, &src, &dst, rect, rect, false);
+    gpu_stream_publish(&stream);
+    stream_drain(&seen);
+    CHECK(taken && seen.copies == 1u && seen.last_copy.convert == k_cases[i].convert, "copy 0x%x -> 0x%x: taken %d, %u copies, conversion %u",
+          k_cases[i].from, k_cases[i].to, taken, seen.copies, seen.last_copy.convert);
+  }
+  raster3d_set_gpu(r, NULL);
+}
+
 /* GPU mode: render targets past the byte budget evict the least recently
  * used idle ones (Super Mario Odyssey drew a 640x720 target at a new
  * address every frame and kept ~2000 of them, gigabytes, alive), but never
@@ -7581,6 +7612,7 @@ int main(void) {
   test_gpu_surface_budget(&r);
   test_gpu_surface_views_kept(&r);
   test_gpu_depth_copy(&r);
+  test_gpu_copy_converts(&r);
   test_cbuf_past_mapping(&r);
   test_compute(&r);
   test_compute_surfaces(&r);

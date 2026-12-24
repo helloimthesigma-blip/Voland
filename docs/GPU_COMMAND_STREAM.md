@@ -1,4 +1,4 @@
-# GPU command stream (version 30)
+# GPU command stream (version 31)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -75,7 +75,7 @@ means none.
 | 10 | BUFFER_DESTROY | id |
 | 11 | BUFFER_WRITE | id, byte offset, bytes, flags (`GPU_BUFFER_WRITE_UNREAD`, version 28), then the bytes |
 | 12 | COMPUTE | `Gpu_Rec_Compute` (shader id, grid x/y/z, binding count), then its bindings |
-| 7 | COPY | source id, destination id, source rect, destination rect, filter, destination layer (version 7), destination mip level (version 12) |
+| 7 | COPY | source id, destination id, source rect, destination rect, filter, destination layer (version 7), destination mip level (version 12), sRGB conversion (version 31) |
 | 8 | PRESENT | id, rect, flags (1 flip x, 2 flip y) |
 | 13 | TEXTURE_WRITE_LEVEL | id, mip level, layer, y, width, height (texels, whole blocks), bytes per block row, data bytes; then the block rows (version 8) |
 | 14 | POOL_WRITE | byte offset, bytes, flags (`GPU_POOL_WRAP`), reserved; then the bytes, appended to the pool (version 9) |
@@ -373,6 +373,19 @@ makes full, half and quarter size copies of its depth each frame with the
 2D engine, naming both as a colour format of the same texel size; raster3d
 sends a COPY for those (`raster3d_gpu_copy`), as the depth itself never
 reaches guest memory.
+
+### Copies between sRGB and plain formats (version 31)
+
+The 2D engine moves colours, not bytes: a blit that names an sRGB format
+for its source and a plain one for its destination decodes the curve, and
+the other way round it encodes. COPY's last word says so
+(`GPU_COPY_TO_LINEAR`, `GPU_COPY_TO_SRGB`); 0 keeps what the texels hold,
+whatever formats the two textures have on the GPU. The formats the blit
+names decide, not the one the source was last drawn as. Pokemon Scarlet
+takes the picture on a new Gym Badge's page this way (sRGB to plain) and
+shows it as linear colour; with the bytes kept it was one sRGB curve too
+bright. The CPU path (`t2d_blit`) converts likewise. Version 30 copies have
+no such word, and parse as 0.
 
 ### Cube maps from targets (version 12)
 

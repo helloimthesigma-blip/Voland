@@ -688,6 +688,7 @@ static void test_inline_to_memory(void) {
 #define B2_Y0 1u
 #define FMT_A8B8G8R8 0xD5u
 #define FMT_A8R8G8B8 0xCFu
+#define FMT_A8B8G8R8_SRGB 0xD6u
 #define HALF_TEXEL 0x80000000u
 
 static void texel(uint32_t x, uint32_t y, uint8_t out[4]) {
@@ -743,6 +744,22 @@ static void test_2d_blit(void) {
       CHECK(out[0] == src[2] && out[1] == src[1] && out[2] == src[0] && out[3] == src[3]);
     }
   }
+  /* Between an sRGB format and a plain one the engine copies colours, not
+   * bytes: decoded, then encoded back; alpha stays. */
+  static const uint8_t bytes[4][4] = {{0, 255, 38, 7}, {86, 147, 10, 128}, {188, 1, 255, 255}, {64, 128, 192, 0}};
+  static const uint8_t linear[4][4] = {{0, 255, 5, 7}, {24, 74, 1, 128}, {128, 0, 255, 255}, {13, 55, 134, 0}};
+  static const uint8_t back[4][4] = {{0, 255, 38, 7}, {86, 147, 13, 128}, {188, 0, 255, 255}, {64, 128, 192, 0}};
+  memcpy(g_mem + (B2_SRC - MEM_BASE), bytes, sizeof(bytes));
+  blit_surface(R(0x230), FMT_A8B8G8R8_SRGB, true, sizeof(bytes), 4, 1, B2_SRC);
+  blit_surface(R(0x200), FMT_A8B8G8R8, true, sizeof(bytes), 4, 1, B2_OUT);
+  blit(0, 0, 4, 1, 1);
+  submit();
+  CHECK(g_channel.blits == 3 && !memcmp(g_mem + (B2_OUT - MEM_BASE), linear, sizeof(linear)));
+  blit_surface(R(0x230), FMT_A8B8G8R8, true, sizeof(bytes), 4, 1, B2_OUT);
+  blit_surface(R(0x200), FMT_A8B8G8R8_SRGB, true, sizeof(bytes), 4, 1, B2_DST);
+  blit(0, 0, 4, 1, 1);
+  submit();
+  CHECK(g_channel.blits == 4 && !memcmp(g_mem + (B2_DST - MEM_BASE), back, sizeof(back)));
 }
 
 /* A macro whose methods call it again: it ends, with a fault, and what comes
