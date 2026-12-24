@@ -2562,7 +2562,7 @@ Error emulator_savestate_begin_restore(Emulator* emulator, Savestate_Plan* plan)
  * re-check their guest bytes (restored) before next use, render targets
  * reload from guest memory, GPU ones are re-uploaded. */
 static void savestate_revalidate_renderer(Raster3d *r, const Nvdrv_State *nvdrv) {
-  for (uint32_t i = 0; i < RASTER_TEXTURES; i++) {
+  for (uint32_t i = 0; i < r->texture_slots; i++) {
     Raster3d_Texture *t = &r->textures[i];
     t->validated = r->texture_epoch - 1u;
     t->full_epoch = r->texture_epoch - RASTER_TEXTURE_FULL_EVERY;

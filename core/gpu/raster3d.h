@@ -53,8 +53,13 @@ struct Gpu_Stream;
 /* Cached texture descriptors. GPU mode keeps only the GPU copy of an
  * uploaded texture, so this count - not the pool - bounds the working
  * set: MK8DX's races sample well over 256 a frame (at 256 every texture
- * was evicted, re-decoded and re-uploaded about once a frame). */
-#define RASTER_TEXTURES 2048u
+ * was evicted, re-decoded and re-uploaded about once a frame). Pokemon
+ * Scarlet's city does the same to 2048: 1,200 textures and 110 MiB
+ * uploaded a frame, 4.7 fps. Slots are filled from the first on and the
+ * scans stop at the last used one (texture_slots). */
+#define RASTER_TEXTURES 8192u
+#define RASTER_TEXTURES_KEPT 2048u /* this many stay cached however long they are not used */
+#define RASTER_TEXTURE_IDLE_FRAMES 300u
 /* Descriptor-hash index (raster3d.c texture_find), rebuilt when half full:
  * four a slot, so that a full table is rebuilt once per RASTER_TEXTURES new
  * textures and not for each (Pokemon Scarlet's outdoors fill it). */
@@ -234,6 +239,7 @@ typedef struct Raster3d_Texture {
   size_t pool_offset;    /* its decoded texels' block in the texture pool */
   size_t pool_bytes;
   uint32_t last_used;    /* draw serial; the current draw's textures are never evicted */
+  uint32_t used_epoch;   /* the frame of last_used (`validated` also moves when its memory is written) */
   Tex_Image image;
   /* GPU mode: the GPU texture holding it (0 = none) and what was uploaded. */
   bool native;           /* uploaded as it is (block-compressed); image.texels decode on demand */
@@ -430,6 +436,7 @@ typedef struct Raster3d {
   uint64_t texture_span[RASTER_TEXTURES][2];
   uint16_t texture_buckets[RASTER_TEXTURE_BUCKETS]; /* slot + 1 by descriptor hash; 0 empty; may be stale */
   uint32_t texture_bucket_count;                     /* filled buckets, stale ones included */
+  uint32_t texture_slots;                            /* 1 + the last slot of `textures` ever used */
   size_t pool_starts[RASTER_TEXTURES], pool_sizes[RASTER_TEXTURES]; /* pool_allocate's scratch */
   /* Render targets sampled in place: built once per (surface, descriptor)
    * per draw and never rewritten while the draw's workers may read them. */

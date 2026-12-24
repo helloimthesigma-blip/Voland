@@ -857,7 +857,7 @@ static void surface_load(Raster3d *r, Raster3d_Surface *s, const Gpu_Memory *mem
 #define INVALIDATE_LOG_LIMIT 300u /* debug lines describing forced re-hashes */
 static void textures_invalidate(Raster3d *r, uint64_t address, uint64_t bytes) {
   static uint32_t logged;
-  for (uint32_t i = 0; i < RASTER_TEXTURES; i++) {
+  for (uint32_t i = 0; i < r->texture_slots; i++) {
     if (r->texture_span[i][0] >= address + bytes || address >= r->texture_span[i][1]) continue;
     Raster3d_Texture *t = &r->textures[i];
     if (t->valid && t->address < address + bytes && address < t->address + t->raw_bytes) {
@@ -2525,11 +2525,24 @@ static Raster3d_Texture *surface_view(Raster3d *r, const uint32_t tic[8]) {
  * workers may be sampling every texture it has), or NULL. */
 static Raster3d_Texture *texture_victim(Raster3d *r) {
   Raster3d_Texture *victim = NULL;
-  for (uint32_t i = 0; i < RASTER_TEXTURES; i++) {
+  for (uint32_t i = 0; i < r->texture_slots; i++) {
     Raster3d_Texture *t = &r->textures[i];
     if (t->valid && t->last_used != r->draw_serial && (!victim || t->last_used < victim->last_used)) victim = t;
   }
   return victim;
+}
+
+/* A slot for a new texture: an empty one, else the victim's. Past
+ * RASTER_TEXTURES_KEPT slots an idle victim goes before one more slot is
+ * used: a larger table is for frames that need it, not for the textures of
+ * places left behind. */
+static Raster3d_Texture *texture_slot_take(Raster3d *r) {
+  for (uint32_t i = 0; i < r->texture_slots; i++)
+    if (!r->textures[i].valid) return &r->textures[i];
+  Raster3d_Texture *victim = r->texture_slots < RASTER_TEXTURES_KEPT ? NULL : texture_victim(r);
+  if (r->texture_slots == RASTER_TEXTURES || (victim && r->texture_epoch - victim->used_epoch > RASTER_TEXTURE_IDLE_FRAMES))
+    return victim;
+  return &r->textures[r->texture_slots++];
 }
 
 /* First-fit block of `bytes` in the pool, evicting least recently used
@@ -2542,7 +2555,7 @@ static size_t pool_allocate(Raster3d *r, size_t bytes) {
      * textures hold none). */
     size_t *start = r->pool_starts, *size = r->pool_sizes;
     uint32_t n = 0;
-    for (uint32_t i = 0; i < RASTER_TEXTURES; i++) {
+    for (uint32_t i = 0; i < r->texture_slots; i++) {
       const Raster3d_Texture *t = &r->textures[i];
       if (!t->valid || !t->pool_bytes) continue;
       uint32_t k = n++;
@@ -2614,7 +2627,7 @@ static void texture_index_add(Raster3d *r, uint32_t slot) {
   if (r->texture_bucket_count >= RASTER_TEXTURE_BUCKETS / 2u) {
     memset(r->texture_buckets, 0, sizeof(r->texture_buckets));
     r->texture_bucket_count = 0;
-    for (uint32_t i = 0; i < RASTER_TEXTURES; i++)
+    for (uint32_t i = 0; i < r->texture_slots; i++)
       if (r->textures[i].valid && i != slot) texture_index_put(r, r->textures[i].tic, i);
   }
   texture_index_put(r, r->textures[slot].tic, slot);
@@ -2669,7 +2682,10 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
   Raster3d_Texture *view = surface_view(r, tic);
   if (view) return view;
   Raster3d_Texture *t = texture_find(r, tic);
-  if (t) t->last_used = r->draw_serial;
+  if (t) {
+    t->last_used = r->draw_serial;
+    t->used_epoch = r->texture_epoch;
+  }
   const bool usable = t && (!texels || t->image.texels);
   if (usable && t->validated == r->texture_epoch) return t;
   Tex_Header h;
@@ -2744,9 +2760,7 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
   if (native) {
     /* Uploaded as it is: no decoded copy, no pool block. */
     if (!t) {
-      for (uint32_t i = 0; i < RASTER_TEXTURES && !t; i++)
-        if (!r->textures[i].valid) t = &r->textures[i];
-      if (!t) t = texture_victim(r);
+      t = texture_slot_take(r);
       if (!t) {
         texture_miss(r, &h, "every cached texture is in use");
         return NULL;
@@ -2784,9 +2798,7 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
     t->pool_bytes = decoded_aligned;
   }
   if (!t) {
-    for (uint32_t i = 0; i < RASTER_TEXTURES && !t; i++)
-      if (!r->textures[i].valid) t = &r->textures[i];
-    if (!t) t = texture_victim(r);
+    t = texture_slot_take(r);
     if (!t) {
       texture_miss(r, &h, "every cached texture is in use");
       return NULL;
@@ -2827,6 +2839,7 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
   for (uint32_t k = 0; watch && k < RASTER_TEXTURE_STRIPES; k++)
     if (!guest_stripe_hash(mem, h.address, raw_bytes, k, &t->stripe_hash[k])) t->watched = false;
   t->last_used = r->draw_serial;
+  t->used_epoch = r->texture_epoch;
   t->valid = true;
   r->texture_span[t - r->textures][0] = h.address;
   r->texture_span[t - r->textures][1] = h.address + raw_bytes;
@@ -5052,7 +5065,7 @@ static void gpu_vertex_map_reset(void);
 
 void raster3d_gpu_forget(Raster3d *r) {
   if (!r->ready) return;
-  for (uint32_t i = 0; i < RASTER_TEXTURES; i++) {
+  for (uint32_t i = 0; i < r->texture_slots; i++) {
     Raster3d_Texture *t = &r->textures[i];
     t->gpu_id = 0;
     t->gpu_bytes = 0;
@@ -5277,7 +5290,7 @@ static void gpu_texture_account(Raster3d *r, Raster3d_Texture *t, uint64_t bytes
   while (r->gpu_texture_bytes > RASTER_GPU_TEXTURE_BUDGET_BYTES) {
     Raster3d_Texture *victim = NULL;
     uint32_t victim_age = 0;
-    for (uint32_t i = 0; i < RASTER_TEXTURES; i++) {
+    for (uint32_t i = 0; i < r->texture_slots; i++) {
       Raster3d_Texture *v = &r->textures[i];
       if (v == t || !v->gpu_id || (v->valid && v->last_used == r->draw_serial)) continue;
       const uint32_t age = v->valid ? v->last_used : 0u;
@@ -6386,7 +6399,7 @@ static uint64_t gpu_surface_size(const Raster3d_Gpu_Surface *s) {
  * alone left them all in the GPU worker at each recording mark (Tears of
  * the Kingdom's textures went from ~800 MB to 3.9 GB over six). */
 static void gpu_destroy_all(Raster3d *r) {
-  for (uint32_t i = 0; i < RASTER_TEXTURES; i++) gpu_destroy(r, r->textures[i].gpu_id);
+  for (uint32_t i = 0; i < r->texture_slots; i++) gpu_destroy(r, r->textures[i].gpu_id);
   for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) gpu_destroy(r, r->gpu_surfaces[i].id);
   for (uint32_t i = 0; i < RASTER_GPU_GATHERS; i++) gpu_destroy(r, r->gpu_gathers[i].id);
 }
@@ -8265,7 +8278,7 @@ static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, const Raster3d_D
 /* Layers of the GPU texture `id` (diagnostics; a surface: 1). */
 static uint32_t gpu_texture_layers_of(const Raster3d *r, const Raster3d_Gpu_Surface *surface, uint32_t id) {
   if (surface || !id) return 1u;
-  for (uint32_t i = 0; i < RASTER_TEXTURES; i++)
+  for (uint32_t i = 0; i < r->texture_slots; i++)
     if (r->textures[i].valid && r->textures[i].gpu_id == id) return r->textures[i].gpu_layers;
   return 0u;
 }

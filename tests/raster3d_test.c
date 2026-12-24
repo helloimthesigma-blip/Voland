@@ -6814,6 +6814,58 @@ static void test_vertex_pool_run(Raster3d *r) {
   base_state(RT, false, PS_OFFSET);
 }
 
+/* A frame with more textures than 2048 (Pokemon Scarlet's city keeps 2,466)
+ * finds them all again in the next: none is loaded twice. */
+#define MANY_TEXTURES 3000u
+#define MANY_TEXELS (GPU_BASE + 0x100000u) /* a pitch texture of 2x2 every 64 bytes */
+static void test_many_textures(Raster3d *r) {
+  static uint8_t saved[GPU_BYTES];
+  memcpy(saved, g_gpu, sizeof(saved));
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  base_state(RT, false, PS_TEX_OFFSET);
+  texture_state();
+  vertex(0, -1.0f, -1.0f, 1, 0, 0, 1);
+  vertex(1, 1.0f, -1.0f, 1, 0, 0, 1);
+  vertex(2, -1.0f, 1.0f, 1, 0, 0, 1);
+  uint64_t loaded[2];
+  for (uint32_t f = 0; f < 2u; f++) {
+    const uint64_t before = r->gpu_stats.texture_uploads;
+    for (uint32_t i = 0; i < MANY_TEXTURES; i++) {
+      const uint64_t va = MANY_TEXELS + i * 64u;
+      put32(va, i);
+      put32(TIC_POOL + 4u, (uint32_t)va);
+      raster3d_begin_submission(r);
+      draw_arrays(r, 4, 3);
+      raster3d_flush(r, &k_mem);
+    }
+    so_gpu_submit(r, &stream, &seen);
+    loaded[f] = r->gpu_stats.texture_uploads - before;
+  }
+  CHECK(loaded[0] == MANY_TEXTURES && loaded[1] == 0u, "%u textures: %llu loaded, then %llu again", MANY_TEXTURES,
+        (unsigned long long)loaded[0], (unsigned long long)loaded[1]);
+  /* Long unused, they make room for new ones; no slot is added. */
+  const uint32_t slots = r->texture_slots;
+  for (uint32_t f = 0; f <= RASTER_TEXTURE_IDLE_FRAMES; f++) {
+    raster3d_sync_range(r, &k_mem, MANY_TEXELS, 64u, true); /* the oldest one's memory is written each frame: still unused */
+    raster3d_end_frame(r);
+  }
+  for (uint32_t i = 0; i < MANY_TEXTURES; i++) {
+    put32(TIC_POOL + 4u, (uint32_t)(MANY_TEXELS + i * 64u + 32u));
+    raster3d_begin_submission(r);
+    draw_arrays(r, 4, 3);
+    raster3d_flush(r, &k_mem);
+  }
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(slots >= MANY_TEXTURES && r->texture_slots == slots, "idle textures make room: %u slots, then %u", slots, r->texture_slots);
+  raster3d_set_gpu(r, NULL);
+  memcpy(g_gpu, saved, sizeof(saved));
+  base_state(RT, false, PS_OFFSET);
+}
+
 static void so_vector(FILE *f, const char *what, uint32_t offset, uint64_t va, uint32_t bytes, bool last) {
   fprintf(f, "{\"what\":\"%s\",\"offset\":%u,\"words\":[", what, offset);
   for (uint32_t i = 0; i < bytes / 4u; i++) fprintf(f, "%s%u", i ? "," : "", so_word(va + 4u * i));
@@ -7258,6 +7310,7 @@ int main(void) {
   test_stream_out(&r);
   test_stream_out_shared(&r);
   test_vertex_pool_run(&r);
+  test_many_textures(&r);
   test_stream_out_gpu(&r);
   test_layered(&r);
   test_target_layers(&r);
