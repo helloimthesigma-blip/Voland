@@ -336,6 +336,17 @@ Built (2026-11), then reshaped by what the games did:
 - A pooled triangle list's indices past the first batch are not walked on
   the CPU at all, only scanned for their range (gpu_index_fast): SMO pools
   ~1.3 M indices a frame.
+- A stream or index buffer too long for a slot is kept in a run of
+  neighbouring slots, up to 24 MiB (`vpool_run`, 2026-12-24). Pokemon
+  Scarlet's academy hall drew ranges of 1.7 MiB 35 times a frame, which put
+  59 MiB a frame into the draws: 23 -> 30 fps, GPU thread 80% -> 43% busy.
+  A run holds the guest's bytes only; a range with vertices that stream
+  output left in the pool rides inline. Without enough free neighbours the
+  stream rides inline too, and counts towards the pool's growth.
+  A pool that cannot grow and loads more than it holds goes 3,600 frames
+  without runs (`VPOOL_RUNS_REST`). Memory the CPU writes in the middle of
+  a submission (stream output or a compute program that runs there) is
+  compared again at its next draw, in both pools (`vpool_compare_again`).
 - Lookups start from a per-chunk slot hint (VPOOL_HINTS) instead of
   scanning every slot.
 - Constant buffers are read once per submission and again only after a

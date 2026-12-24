@@ -1310,7 +1310,7 @@ static void report_stream(Emulator* emulator) {
            "pool %.1f written %.1f reused; surfaces created %llu, draws %llu, vertices on the CPU: topology %llu bindless %llu globals %llu "
            "small %llu window %llu; textures sampler %llu, shader-filtered: integer %llu cube %llu padded %llu "
            "format %llu wrap %llu; vertex pages %llu (changed %llu, new %llu); vertex pool %llu streams, %.1f MiB "
-           "uploaded, %llu chunks loaded; inline streams: crossing %llu (%.1f MiB) mirror %llu other %llu; fast index draws %llu; cbufs read %.1f MiB (texture slot %.1f, already held %.1f); storage buffers held %.1f MiB; readbacks %llu (%.1f MiB, %llu failed); targets in rows %llu (waited for %llu, dropped %llu); for CPU compute %llu (waited for %llu, dropped %llu); small targets asked for %llu, written back %llu, dropped %llu, waited for %llu",
+           "uploaded, %llu chunks loaded, %llu read from runs of slots; inline streams: crossing %llu (%.1f MiB) mirror %llu other %llu; fast index draws %llu; cbufs read %.1f MiB (texture slot %.1f, already held %.1f); storage buffers held %.1f MiB; readbacks %llu (%.1f MiB, %llu failed); targets in rows %llu (waited for %llu, dropped %llu); for CPU compute %llu (waited for %llu, dropped %llu); small targets asked for %llu, written back %llu, dropped %llu, waited for %llu",
            (unsigned long long)(now->texture_uploads - was->texture_uploads),
            (double)(now->upload_bytes - was->upload_bytes - (now->surface_upload_bytes - was->surface_upload_bytes)) / mib,
            (unsigned long long)(now->hashed_new - was->hashed_new),
@@ -1341,6 +1341,7 @@ static void report_stream(Emulator* emulator) {
            (unsigned long long)(now->vpool_streams - was->vpool_streams),
            (double)(now->vpool_upload_bytes - was->vpool_upload_bytes) / mib,
            (unsigned long long)(now->vpool_chunk_loads - was->vpool_chunk_loads),
+           (unsigned long long)(now->vpool_runs - was->vpool_runs),
            (unsigned long long)(now->inline_crossing - was->inline_crossing),
            (double)(now->inline_crossing_bytes - was->inline_crossing_bytes) / mib,
            (unsigned long long)(now->inline_mirror - was->inline_mirror),

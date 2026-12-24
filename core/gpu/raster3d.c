@@ -1541,8 +1541,9 @@ static void vertex_pages_note(Raster3d *r, const Gpu_Memory *mem, uint64_t va, u
  * times in 20 s: 3.2 GB copied into draws). A slot's pages are read and
  * hashed at their first use in a submission and uploaded (BUFFER_WRITE)
  * only when they changed - Super Mario Odyssey rewrites ~1.4% of them per
- * frame. A stream that runs past the slot, or whose pages cannot be read,
- * rides inline as before. Slots are reused least recently used first.
+ * frame. A stream that runs past the slot has a run of neighbouring slots
+ * (vpool_run); one whose pages cannot be read rides inline. Slots are
+ * reused least recently used first.
  * Guest index buffers have a pool of their own (GPU_DRAW_POOLED_INDICES):
  * in the vertex pool they evicted Super Mario Odyssey's vertex chunks
  * (19,000 loads and 2 GB uploaded per 600 frames, against 0 before). */
@@ -1553,6 +1554,12 @@ static void vertex_pages_note(Raster3d *r, const Gpu_Memory *mem, uint64_t va, u
 #define VPOOL_CHUNKS_LARGE (GPU_LARGE_BUFFER_BYTES / VPOOL_SLOT_BYTES) /* a pool grown on a GPU_DEVICE_LARGE_BUFFERS device */
 #define VPOOL_GROW_MARGIN 4u /* a grown pool holds the chunks a frame used plus a quarter */
 #define VPOOL_GROW_PRESENTS 60u /* a pool that loaded more chunks than it holds over this many presents thrashes */
+/* The longest run of slots one stream may take, 24 MiB. Pokemon Scarlet's
+ * academy hall draws ranges of 1.7 MiB 35 times a frame: 59 MiB a frame
+ * copied into draws. */
+#define VPOOL_RUN_SLOTS 16u
+#define VPOOL_RUNS_REST 3600u /* frames without runs, after a pool that cannot grow loaded more than it holds with them */
+#define VPOOL_RUNS_MISSED 16u /* runs a frame found no room for that count towards the pool's growth */
 #define VPOOL_PAGE_BYTES 4096u
 #define VPOOL_PAGES (VPOOL_SLOT_BYTES / VPOOL_PAGE_BYTES)
 _Static_assert(VPOOL_PAGE_BYTES % PAGE_HASH_BLOCK_BYTES == 0, "page_hash takes whole blocks");
@@ -1562,9 +1569,11 @@ _Static_assert(HASH_CHUNK_BYTES % PAGE_HASH_BLOCK_BYTES == 0 && RASTER_TEXTURE_S
 #define IPOOL_BUFFER_ID 0x7fff0001u
 
 typedef struct Vpool_Chunk {
-  uint64_t va;        /* 1 MiB aligned */
+  uint64_t va;        /* 1 MiB aligned, but for the later slots of a run */
   uint64_t last_used; /* Vpool.tick */
   bool used;
+  uint16_t run;       /* the slots of the run this one is the first of, 0: none */
+  uint16_t run_first; /* 1 + the first slot of the run this one is part of, 0: none (the slot holds a chunk) */
   uint64_t page_hash[VPOOL_PAGES];
   uint32_t page_sync[VPOOL_PAGES]; /* submission + 1 it was last synced in; 0 = never uploaded */
   /* What draws of the frame `page_frame` (Vpool.frame) read of the slot's
@@ -1604,6 +1613,9 @@ typedef struct Vpool {
   uint32_t loads, presents; /* chunks loaded over the last `presents` (vpool_frame) */
   uint32_t frame_used;      /* chunks this frame has used so far */
   uint32_t most_used;       /* the most a frame used over the last `presents` */
+  uint32_t missed_count;    /* the runs this frame had no room for: their first chunks */
+  uint64_t missed[VPOOL_RUNS_MISSED];
+  uint32_t runs_from;       /* the first frame that may use runs (vpool_frame) */
   Vpool_Chunk chunks[VPOOL_CHUNKS_LARGE];
   uint16_t hint[VPOOL_HINTS]; /* slot + 1, 0: none */
 } Vpool;
@@ -1791,6 +1803,7 @@ static void vpool_reset(void) {
     pools[k]->created = false;
     for (uint32_t c = 0; c < pools[k]->chunk_count; c++) pools[k]->chunks[c].used = false;
     memset(pools[k]->hint, 0, sizeof(pools[k]->hint));
+    pools[k]->runs_from = 0;
   }
 }
 
@@ -1847,12 +1860,16 @@ static void vpool_note_read(const Vpool *pool, Vpool_Chunk *chunk, uint32_t p, u
   if (to > chunk->page_to[p]) chunk->page_to[p] = (uint16_t)to;
 }
 
+/* Whether the slot holds the chunk at `base`. A run's slots do not: they
+ * have the guest's bytes alone, never vertices a dispatch wrote. */
+static bool vpool_holds(const Vpool_Chunk *chunk, uint64_t base) { return chunk->used && !chunk->run_first && chunk->va == base; }
+
 /* The slot of `pool` holding the chunk at `base` (1 MiB aligned), or NULL. */
 static Vpool_Chunk *vpool_loaded(Vpool *pool, uint64_t base) {
   uint16_t *hint = &pool->hint[(base / VPOOL_CHUNK_BYTES) % VPOOL_HINTS];
-  if (*hint && pool->chunks[*hint - 1u].used && pool->chunks[*hint - 1u].va == base) return &pool->chunks[*hint - 1u];
+  if (*hint && vpool_holds(&pool->chunks[*hint - 1u], base)) return &pool->chunks[*hint - 1u];
   for (uint32_t c = 0; c < pool->chunk_count; c++)
-    if (pool->chunks[c].used && pool->chunks[c].va == base) {
+    if (vpool_holds(&pool->chunks[c], base)) {
       *hint = (uint16_t)(c + 1u);
       return &pool->chunks[c];
     }
@@ -1866,6 +1883,11 @@ static Vpool_Chunk *vpool_page_slot(uint64_t page_va, uint32_t k, uint32_t *p) {
   if (page_va - chunk_va >= VPOOL_SLOT_BYTES) return NULL;
   *p = (uint32_t)(page_va - chunk_va) / VPOOL_PAGE_BYTES;
   return vpool_loaded(&g_vpool, chunk_va);
+}
+
+/* Whether the slot has vertices that exist nowhere else. */
+static bool vpool_pinned(const Vpool *pool, const Vpool_Chunk *chunk) {
+  return chunk->used && chunk->out_frame && pool->frame - chunk->out_frame < VPOOL_OUT_PIN_FRAMES;
 }
 
 static uint32_t vpool_offset(const Vpool *pool, const Vpool_Chunk *chunk, uint32_t p) {
@@ -1996,7 +2018,7 @@ static bool vpool_sync_page(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, Vpo
   const uint64_t page_va = chunk->va + (uint64_t)p * VPOOL_PAGE_BYTES;
   if (!mem->read(mem->user, page_va, g_vpool_page, VPOOL_PAGE_BYTES)) return false;
   const uint64_t hash = page_hash(g_vpool_page, VPOOL_PAGE_BYTES);
-  Vpool_Out_Page *own = pool == &g_vpool ? vpool_out_page(page_va) : NULL;
+  Vpool_Out_Page *own = pool == &g_vpool && !chunk->run_first ? vpool_out_page(page_va) : NULL;
   if (own) own->frame_used = g_vpool.frame;
   if (own && (own->recheck || own->hash != hash)) {
     vpool_out_changed(r, mem, own);
@@ -2016,35 +2038,62 @@ static bool vpool_sync_page(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, Vpo
   return true;
 }
 
-/* The slot for guest [va, va + bytes), given a chunk if it has none; its
- * pages are not synced yet. NULL: read it inline. */
-static Vpool_Chunk *vpool_slot(Vpool *pool, Raster3d *r, uint64_t va, uint64_t bytes) {
+/* Whether `pool` can be used for the draw's stream of `bytes`; creates its buffer. */
+static bool vpool_ready(Vpool *pool, Raster3d *r, uint64_t bytes) {
   if (g_vpool_env_off < 0) g_vpool_env_off = getenv("VOLAND_NO_VPOOL") ? 1 : 0;
-  if (g_vpool_env_off || r->no_vertex_pool || !r->gpu || !bytes) return NULL;
-  const uint64_t base = va & ~(uint64_t)(VPOOL_CHUNK_BYTES - 1u);
-  if (va + bytes > base + VPOOL_SLOT_BYTES) return NULL;
+  if (g_vpool_env_off || r->no_vertex_pool || !r->gpu || !bytes) return false;
   if (!pool->created) {
     const uint32_t create[2] = {pool->buffer_id, VPOOL_SLOT_BYTES * pool->chunk_count};
     gpu_stream_write(r->gpu, GPU_REC_BUFFER_CREATE, create, sizeof(create));
     pool->created = true;
   }
+  if (pool->draw_serial != r->draw_serial) {
+    pool->draw_serial = r->draw_serial;
+    pool->draw_tick = pool->tick;
+  }
+  return true;
+}
+
+/* The slots of the run that starts at `first` hold nothing any more. */
+static void vpool_run_free(Vpool_Chunk *first) {
+  for (uint32_t c = first->run; c-- > 0;) {
+    first[c].used = false;
+    first[c].run_first = 0;
+    first[c].run = 0;
+  }
+}
+
+/* The slot is about to hold guest memory from `va` on: nothing of it is
+ * uploaded yet. The run it was part of is no more. */
+static void vpool_take(Vpool *pool, Raster3d *r, Vpool_Chunk *chunk, uint64_t va) {
+  if (chunk->used && chunk->run_first) vpool_run_free(&pool->chunks[chunk->run_first - 1u]);
+  chunk->used = true;
+  chunk->va = va;
+  chunk->run = chunk->run_first = 0;
+  chunk->out_frame = 0;
+  memset(chunk->page_sync, 0, sizeof(chunk->page_sync));
+  r->gpu_stats.vpool_chunk_loads++;
+  pool->loads++;
+}
+
+/* The slot for guest [va, va + bytes), given a chunk if it has none; its
+ * pages are not synced yet. NULL: read it inline. */
+static Vpool_Chunk *vpool_slot(Vpool *pool, Raster3d *r, uint64_t va, uint64_t bytes) {
+  const uint64_t base = va & ~(uint64_t)(VPOOL_CHUNK_BYTES - 1u);
+  if (va + bytes > base + VPOOL_SLOT_BYTES || !vpool_ready(pool, r, bytes)) return NULL;
   Vpool_Chunk *chunk = NULL, *victim = NULL, *latest = NULL;
   uint16_t *hint = &pool->hint[(base / VPOOL_CHUNK_BYTES) % VPOOL_HINTS];
-  if (*hint && pool->chunks[*hint - 1u].used && pool->chunks[*hint - 1u].va == base) chunk = &pool->chunks[*hint - 1u];
+  if (*hint && vpool_holds(&pool->chunks[*hint - 1u], base)) chunk = &pool->chunks[*hint - 1u];
   /* The victim: an unused slot, else the least recently used one not used
    * this frame. When the frame has used every slot, the most recently used
    * one an earlier draw used (never one this draw's other streams sit in):
    * least recently used first would evict, under a frame's cyclic reuse of
    * more chunks than the pool holds, each chunk just before the next frame
    * needs it again - all of them reloaded every frame. */
-  if (pool->draw_serial != r->draw_serial) {
-    pool->draw_serial = r->draw_serial;
-    pool->draw_tick = pool->tick;
-  }
   for (uint32_t c = 0; c < pool->chunk_count && !chunk; c++) {
     Vpool_Chunk *e = &pool->chunks[c];
-    if (e->used && e->va == base) chunk = e;
-    else if (e->used && e->out_frame && pool->frame - e->out_frame < VPOOL_OUT_PIN_FRAMES) continue;
+    if (vpool_holds(e, base)) chunk = e;
+    else if (vpool_pinned(pool, e)) continue;
     else if (!e->used || e->last_used <= pool->frame_tick) {
       if (!victim || !e->used || (victim->used && e->last_used < victim->last_used)) victim = e;
     } else if (e->last_used <= pool->draw_tick && (!latest || e->last_used > latest->last_used)) {
@@ -2054,12 +2103,7 @@ static Vpool_Chunk *vpool_slot(Vpool *pool, Raster3d *r, uint64_t va, uint64_t b
   if (!chunk) {
     chunk = victim ? victim : latest;
     if (!chunk) return NULL; /* every slot holds this draw's own streams, or streamed-out vertices: inline */
-    chunk->used = true;
-    chunk->va = base;
-    chunk->out_frame = 0;
-    memset(chunk->page_sync, 0, sizeof(chunk->page_sync));
-    r->gpu_stats.vpool_chunk_loads++;
-    pool->loads++;
+    vpool_take(pool, r, chunk, base);
     pool->frame_used++;
   } else if (chunk->last_used <= pool->frame_tick) {
     pool->frame_used++;
@@ -2069,9 +2113,94 @@ static Vpool_Chunk *vpool_slot(Vpool *pool, Raster3d *r, uint64_t va, uint64_t b
   return chunk;
 }
 
+/* No room for a run at `base`: counts it once a frame as what a pool with
+ * room would have loaded, for vpool_frame to grow this one. (Many draws of a
+ * frame read the same range.) */
+static void vpool_run_missed(Vpool *pool, uint64_t base, uint32_t slots) {
+  for (uint32_t k = 0; k < pool->missed_count; k++)
+    if (pool->missed[k] == base) return;
+  if (pool->missed_count == VPOOL_RUNS_MISSED) return;
+  pool->missed[pool->missed_count++] = base;
+  pool->loads += slots;
+  pool->frame_used += slots;
+}
+
+/* The CPU wrote guest [va, va + bytes) in the middle of a submission: the
+ * next draw that reads its pages, in either pool, compares them again. */
+static void vpool_compare_again(uint64_t va, uint64_t bytes) {
+  Vpool *pools[2] = {&g_vpool, &g_ipool};
+  for (uint32_t k = 0; bytes && k < 2u; k++)
+    for (uint32_t c = 0; c < pools[k]->chunk_count; c++) {
+      Vpool_Chunk *e = &pools[k]->chunks[c];
+      if (!e->used || e->va >= va + bytes || va >= e->va + VPOOL_SLOT_BYTES) continue;
+      const uint32_t from = va > e->va ? (uint32_t)((va - e->va) / VPOOL_PAGE_BYTES) : 0u;
+      const uint64_t end = va + bytes - e->va;
+      const uint32_t to = end < VPOOL_SLOT_BYTES ? (uint32_t)((end - 1u) / VPOOL_PAGE_BYTES) + 1u : VPOOL_PAGES;
+      for (uint32_t p = from; p < to; p++)
+        if (e->page_sync[p]) e->page_sync[p] = VPOOL_SYNC_OLD;
+    }
+}
+
+/* The offset in `pool`'s buffer of guest [va, va + bytes), too long for one
+ * slot, in a run of them, synced. False: read it inline. */
+static bool vpool_run(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, uint64_t va, uint64_t bytes, uint32_t *offset) {
+  const uint64_t base = va & ~(uint64_t)(VPOOL_CHUNK_BYTES - 1u);
+  uint32_t writer = 0;
+  if (pool->frame < pool->runs_from || bytes > (uint64_t)VPOOL_RUN_SLOTS * VPOOL_SLOT_BYTES - VPOOL_CHUNK_BYTES || !vpool_ready(pool, r, bytes) ||
+      (pool == &g_vpool && vpool_out_owns(mem, va, bytes, false, &writer)))
+    return false;
+  Vpool_Chunk *first = NULL;
+  for (uint32_t c = 0; c < pool->chunk_count && !first; c++) {
+    Vpool_Chunk *e = &pool->chunks[c];
+    if (e->used && e->run && e->va <= va && va + bytes <= e->va + (uint64_t)e->run * VPOOL_SLOT_BYTES) first = e;
+  }
+  if (!first) {
+    /* The neighbours whose latest use is the longest ago, none of them this frame's. */
+    const uint32_t slots = (uint32_t)((va + bytes - base + VPOOL_SLOT_BYTES - 1u) / VPOOL_SLOT_BYTES);
+    uint64_t best = UINT64_MAX;
+    for (uint32_t c = 0; c + slots <= pool->chunk_count; c++) {
+      uint64_t latest = 0;
+      uint32_t k = 0;
+      for (; k < slots; k++) {
+        const Vpool_Chunk *e = &pool->chunks[c + k];
+        if (e->used && (e->last_used > pool->frame_tick || vpool_pinned(pool, e))) break;
+        if (e->used && e->last_used > latest) latest = e->last_used;
+      }
+      if (k < slots || latest >= best) continue;
+      best = latest;
+      first = &pool->chunks[c];
+    }
+    if (!first) {
+      vpool_run_missed(pool, base, slots);
+      return false;
+    }
+    for (uint32_t k = 0; k < slots; k++) vpool_take(pool, r, &first[k], base + (uint64_t)k * VPOOL_SLOT_BYTES);
+    for (uint32_t k = 0; k < slots; k++) first[k].run_first = (uint16_t)(first - pool->chunks + 1);
+    first->run = (uint16_t)slots;
+    pool->frame_used += slots;
+  } else if (first->last_used <= pool->frame_tick) {
+    pool->frame_used += first->run;
+  }
+  pool->tick++;
+  for (uint32_t k = 0; k < first->run; k++) first[k].last_used = pool->tick;
+  const uint64_t from = va - first->va, end = from + bytes;
+  for (uint64_t page = from / VPOOL_PAGE_BYTES; page <= (end - 1u) / VPOOL_PAGE_BYTES; page++) {
+    Vpool_Chunk *chunk = &first[page / VPOOL_PAGES];
+    const uint32_t p = (uint32_t)(page % VPOOL_PAGES);
+    const uint64_t at = page * VPOOL_PAGE_BYTES;
+    if (!vpool_sync_page(pool, r, mem, chunk, p)) return false;
+    vpool_note_read(pool, chunk, p, from > at ? (uint32_t)(from - at) : 0u,
+                    end - at < VPOOL_PAGE_BYTES ? (uint32_t)(end - at) : VPOOL_PAGE_BYTES);
+  }
+  r->gpu_stats.vpool_runs++;
+  *offset = (uint32_t)(first - pool->chunks) * VPOOL_SLOT_BYTES + (uint32_t)from;
+  return true;
+}
+
 /* The offset in `pool`'s buffer of guest [va, va + bytes), synced; false:
  * read it inline. */
 static bool vpool_window(Vpool *pool, Raster3d *r, const Gpu_Memory *mem, uint64_t va, uint64_t bytes, uint32_t *offset) {
+  if (va + bytes > (va & ~(uint64_t)(VPOOL_CHUNK_BYTES - 1u)) + VPOOL_SLOT_BYTES) return vpool_run(pool, r, mem, va, bytes, offset);
   Vpool_Chunk *chunk = vpool_slot(pool, r, va, bytes);
   if (!chunk) return false;
   const uint32_t first = (uint32_t)(va - chunk->va), end = first + (uint32_t)bytes;
@@ -2232,12 +2361,8 @@ static bool vpool_out(Raster3d *r, const Gpu_Memory *mem, uint64_t va, uint64_t 
  * held the same words all along. */
 static void vpool_out_cpu_wrote(const Gpu_Memory *mem, uint64_t va, uint64_t bytes) {
   static uint32_t now[VPOOL_PAGE_WORDS];
+  vpool_compare_again(va, bytes);
   for (uint64_t page = va & ~(uint64_t)(VPOOL_PAGE_BYTES - 1u); bytes && page < va + bytes; page += VPOOL_PAGE_BYTES) {
-    for (uint32_t k = 0; k < VPOOL_PAGE_SLOTS; k++) {
-      uint32_t p = 0;
-      Vpool_Chunk *chunk = vpool_page_slot(page, k, &p);
-      if (chunk && chunk->page_sync[p]) chunk->page_sync[p] = VPOOL_SYNC_OLD;
-    }
     Vpool_Out_Page *own = vpool_out_page(page);
     if (!own || !mem->read(mem->user, page, now, VPOOL_PAGE_BYTES)) continue;
     const uint32_t from = va > page ? (uint32_t)(va - page) / 4u : 0u;
@@ -2306,21 +2431,27 @@ static void vpool_frame(Raster3d *r) {
     /* Slots kept for the vertices in them are no use to other chunks: a frame needs those besides. */
     for (uint32_t c = 0; g_vpool_out_count && pool == &g_vpool && c < pool->chunk_count; c++) {
       const Vpool_Chunk *e = &pool->chunks[c];
-      if (e->used && e->out_frame && pool->frame - e->out_frame < VPOOL_OUT_PIN_FRAMES && e->last_used <= pool->frame_tick)
+      if (vpool_pinned(pool, e) && e->last_used <= pool->frame_tick)
         pool->frame_used++;
     }
     pool->frame_tick = pool->tick;
     pool->frame++;
     if (pool->frame_used > pool->most_used) pool->most_used = pool->frame_used;
     pool->frame_used = 0;
+    pool->missed_count = 0;
     if (++pool->presents < VPOOL_GROW_PRESENTS) continue;
     const uint32_t loads = pool->loads, used = pool->most_used;
     pool->presents = 0;
     pool->loads = 0;
     pool->most_used = 0;
-    if (loads <= pool->chunk_count || used <= pool->chunk_count || pool->chunk_count >= VPOOL_CHUNKS_LARGE ||
-        !(r->gpu_compression & GPU_DEVICE_LARGE_BUFFERS))
+    if (loads <= pool->chunk_count || used <= pool->chunk_count) continue;
+    if (pool->chunk_count >= VPOOL_CHUNKS_LARGE || !(r->gpu_compression & GPU_DEVICE_LARGE_BUFFERS)) {
+      /* Uploading short streams' chunks every frame costs more than copying the long ones into draws. */
+      pool->runs_from = pool->frame + VPOOL_RUNS_REST;
+      for (uint32_t c = 0; c < pool->chunk_count; c++)
+        if (pool->chunks[c].used && pool->chunks[c].run) vpool_run_free(&pool->chunks[c]);
       continue;
+    }
     const uint32_t grown = used + used / VPOOL_GROW_MARGIN < VPOOL_CHUNKS_LARGE ? used + used / VPOOL_GROW_MARGIN : VPOOL_CHUNKS_LARGE;
     log_warn("[gpu] the %s pool grows from %u to %u chunks (%u MiB): it loaded more than it holds in %u presents",
              pool == &g_vpool ? "vertex" : "index", pool->chunk_count, grown, grown * (VPOOL_SLOT_BYTES >> 20) + grown / 2u,
@@ -11268,8 +11399,10 @@ static void draw_surfaces_read_back(const Draw_Context *ctx, const Sm_Program *p
 
 /* After it: what is cached over the images it wrote is checked again. */
 static void draw_surfaces_end(Raster3d *r, const Gpu_Memory *mem) {
-  for (uint32_t i = 0; i < g_compute_writes.count; i++)
+  for (uint32_t i = 0; i < g_compute_writes.count; i++) {
+    if (r->gpu) vpool_compare_again(g_compute_writes.lo[i], g_compute_writes.hi[i] - g_compute_writes.lo[i]);
     raster3d_sync_range(r, mem, g_compute_writes.lo[i], g_compute_writes.hi[i] - g_compute_writes.lo[i], true);
+  }
   g_compute_writes.count = 0;
 }
 
@@ -12165,6 +12298,7 @@ void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t 
   if (r->gpu) compute_cpu_wrote(launch, mem, prof);
   for (uint32_t i = 0; i < g_compute_writes.count; i++) {
     compute_output_note(g_compute_writes.lo[i], g_compute_writes.hi[i]);
+    if (r->gpu) vpool_compare_again(g_compute_writes.lo[i], g_compute_writes.hi[i] - g_compute_writes.lo[i]);
     raster3d_sync_range(r, mem, g_compute_writes.lo[i], g_compute_writes.hi[i] - g_compute_writes.lo[i], true);
   }
 }

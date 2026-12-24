@@ -6678,6 +6678,142 @@ static void so_gpu_submit(Raster3d *r, Gpu_Stream *stream, Seen_Draw *seen) {
   raster3d_begin_submission(r);
 }
 
+/* A vertex stream too long for a slot of the pool (1.5 MiB) is kept in a run
+ * of them: its pages go up once, then only what changed, and the draws do
+ * not carry it. One with vertices only a dispatch wrote stays out. */
+#define RUN_STRIDE 0xffcu
+#define RUN_VERTICES 414u
+#define RUN_VA (GPU_BASE + 0x1010u)
+#define RUN_OUT_VA (GPU_BASE + 0x180100u) /* in the run's second slot; the vertices streamed there fit its page */
+#define RUN_FAR_VA (GPU_BASE + 0x10000000u) /* nothing is mapped there: a run is taken, its pages cannot be read */
+#define RUN_FAR_STEP 0x400000u
+#define RUN_MANY 45u     /* runs of two slots, for a pool of 80 */
+#define RUN_PRESENTS 60u /* raster3d.c's VPOOL_GROW_PRESENTS */
+static void run_state(uint64_t va) {
+  base_state(RT, false, PS_OFFSET);
+  g_regs[REG_SO_ENABLE] = 0u;
+  g_regs[0x801 + 16u * 1u] = g_vs_offset;
+  g_regs[0x700] = RUN_STRIDE | (1u << 12);
+  g_regs[0x701] = (uint32_t)(va >> 32);
+  g_regs[0x702] = (uint32_t)va;
+  g_regs[0x458] = g_regs[0x459] = (0x02u << 21) | (7u << 27); /* xyz32f */
+}
+
+static void test_vertex_pool_run(Raster3d *r) {
+  static uint8_t saved[GPU_BYTES];
+  memcpy(saved, g_gpu, sizeof(saved));
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  const bool pool_was_off = r->no_vertex_pool, cpu_vertices = r->cpu_vertices, no_pull = r->no_vertex_pull;
+  r->no_vertex_pool = r->cpu_vertices = r->no_vertex_pull = false;
+  raster3d_set_gpu(r, &stream);
+  run_state(RUN_VA);
+  raster3d_begin_submission(r);
+  const uint32_t bytes = (RUN_VERTICES - 1u) * RUN_STRIDE + 12u;
+  const uint32_t pages = (uint32_t)((RUN_VA + bytes - 1u) / 0x1000u - RUN_VA / 0x1000u + 1u);
+  Raster3d_Gpu_Stats before = r->gpu_stats;
+  draw_arrays(r, 4, RUN_VERTICES);
+  so_gpu_submit(r, &stream, &seen);
+  uint32_t vsi[WGSL_VSI_WORDS];
+  memcpy(vsi, g_seen_data + 4u * WGSL_DRAW_VS_INPUTS, sizeof(vsi));
+  const uint32_t place = vsi[0];
+  CHECK(seen.count == 1u && (vsi[1] & WGSL_VSI_RESIDENT) &&
+            r->gpu_stats.vpool_upload_bytes - before.vpool_upload_bytes == pages * 0x1000u &&
+            r->gpu_stats.vpool_runs > before.vpool_runs && r->gpu_stats.inline_crossing == before.inline_crossing,
+        "vertex pool run: resident %u, %llu bytes of %u pages up, %llu inline", vsi[1] & WGSL_VSI_RESIDENT,
+        (unsigned long long)(r->gpu_stats.vpool_upload_bytes - before.vpool_upload_bytes), pages,
+        (unsigned long long)(r->gpu_stats.inline_crossing - before.inline_crossing));
+  CHECK(g_seen_buffer_write.offset == place - (uint32_t)(RUN_VA % 0x1000u) + (pages - 1u) * 0x1000u,
+        "vertex pool run: its pages lie one after another (the last at %u, the stream at %u)", g_seen_buffer_write.offset, place);
+  /* The next submission, and a range within it: nothing goes up. */
+  draw_arrays(r, 4, RUN_VERTICES);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(seen.count == 1u && seen.buffer_writes == 0u, "vertex pool run: unchanged, %u uploads", seen.buffer_writes);
+  /* A word past the first slot's end changes: its page alone. */
+  const uint64_t late = RUN_VA + (uint64_t)(RUN_VERTICES - 1u) * RUN_STRIDE;
+  put32(late, 0x3f000000u);
+  draw_arrays(r, 4, RUN_VERTICES);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(seen.count == 1u && seen.buffer_writes == 1u && g_seen_buffer_write.offset == place - (uint32_t)(RUN_VA % 0x1000u) + (pages - 1u) * 0x1000u,
+        "vertex pool run: %u uploads for a changed word, at %u", seen.buffer_writes, g_seen_buffer_write.offset);
+  /* A chunk inside it is another slot's: a run is not taken for one. */
+  before = r->gpu_stats;
+  g_regs[0x702] = (uint32_t)(GPU_BASE + 0x100000u);
+  g_regs[0x700] = 12u | (1u << 12);
+  draw_arrays(r, 4, 3);
+  so_gpu_submit(r, &stream, &seen);
+  memcpy(vsi, g_seen_data + 4u * WGSL_DRAW_VS_INPUTS, sizeof(vsi));
+  CHECK((vsi[1] & WGSL_VSI_RESIDENT) && r->gpu_stats.vpool_chunk_loads - before.vpool_chunk_loads == 1u &&
+            r->gpu_stats.vpool_runs == before.vpool_runs,
+        "vertex pool run: a short stream has a slot of its own");
+  put32(late, 0u);
+  /* The run is found again after the short stream's slot was taken. */
+  before = r->gpu_stats;
+  g_regs[0x702] = (uint32_t)RUN_VA;
+  g_regs[0x700] = RUN_STRIDE | (1u << 12);
+  draw_arrays(r, 4, RUN_VERTICES);
+  so_gpu_submit(r, &stream, &seen);
+  memcpy(vsi, g_seen_data + 4u * WGSL_DRAW_VS_INPUTS, sizeof(vsi));
+  CHECK(vsi[0] == place && r->gpu_stats.vpool_chunk_loads == before.vpool_chunk_loads && seen.buffer_writes == 1u,
+        "vertex pool run: kept beside the short stream's slot (%u uploads)", seen.buffer_writes);
+  /* The CPU streams vertices into the range between two draws of one
+   * submission: the second has them. */
+  uint8_t sph[SM_SPH_BYTES];
+  memset(sph, 0, sizeof(sph));
+  const uint32_t sph0 = (1u << 10) | (3u << 5) | 1u;
+  memcpy(sph, &sph0, 4);
+  sph[0x18] = 0x0f; /* inputs: generic 0 */
+  sph[0x35] = 0xf0; /* outputs: position */
+  sph[0x36] = 0x0f; /* outputs: generic 0 */
+  const uint64_t code[] = {ALD(0, 0x80, 4), AST(0, 0x70, 4), AST(0, 0x80, 4), EXIT()};
+  const uint8_t colour_xyz[] = {0x20, 0x21, 0x22};
+  draw_arrays(r, 4, RUN_VERTICES);
+  base_state(RT, false, PS_OFFSET);
+  write_program(SO_GPU_VS, sph, code, sizeof(code) / sizeof(code[0]));
+  for (uint32_t i = 0; i < SO_GPU_FIRST + SO_GPU_POINTS; i++) vertex(i, 5.0f + (float)i, 6.0f, 1, 0, 0, 1);
+  g_regs[0x801 + 16u * 1u] = SO_GPU_VS;
+  so_fill(RUN_OUT_VA, SO_GPU_POINTS * 3u);
+  so_buffer(0, RUN_OUT_VA, SO_GPU_POINTS * 12u, 0, 3, 12u, colour_xyz);
+  g_regs[REG_SO_ENABLE] = 1u;
+  r->stream_out_cpu = true;
+  so_gpu_draw(r);
+  r->stream_out_cpu = false;
+  CHECK(so_word(RUN_OUT_VA) != SO_SENTINEL, "vertex pool run: the CPU streamed out");
+  run_state(RUN_VA);
+  before = r->gpu_stats;
+  draw_arrays(r, 4, RUN_VERTICES);
+  raster3d_flush(r, &k_mem);
+  CHECK(r->gpu_stats.vpool_upload_bytes - before.vpool_upload_bytes == 0x1000u,
+        "vertex pool run: %llu bytes up after a stream output on the CPU",
+        (unsigned long long)(r->gpu_stats.vpool_upload_bytes - before.vpool_upload_bytes));
+  so_gpu_submit(r, &stream, &seen);
+  /* A pool that cannot grow and loads more than it holds goes without runs. */
+  const int32_t whole[4] = {0, 0, 0, 0};
+  before = r->gpu_stats;
+  for (uint32_t f = 0; f < RUN_PRESENTS + 1u; f++) {
+    for (uint32_t k = 0; k < RUN_MANY; k++) {
+      run_state(RUN_FAR_VA + (uint64_t)k * RUN_FAR_STEP);
+      draw_arrays(r, 4, RUN_VERTICES);
+    }
+    raster3d_gpu_present(r, RT, RT_SIZE, RT_SIZE, whole, 0);
+    so_gpu_submit(r, &stream, &seen);
+  }
+  const uint64_t taken = r->gpu_stats.vpool_chunk_loads;
+  CHECK(taken > before.vpool_chunk_loads, "vertex pool run: far runs took slots");
+  run_state(RUN_FAR_VA + (uint64_t)RUN_MANY * RUN_FAR_STEP); /* a range it does not hold */
+  draw_arrays(r, 4, RUN_VERTICES);
+  so_gpu_submit(r, &stream, &seen);
+  CHECK(r->gpu_stats.vpool_chunk_loads == taken, "vertex pool run: none taken after a pool that cannot grow was too small");
+  raster3d_set_gpu(r, NULL);
+  r->no_vertex_pool = pool_was_off;
+  r->cpu_vertices = cpu_vertices;
+  r->no_vertex_pull = no_pull;
+  memcpy(g_gpu, saved, sizeof(saved));
+  base_state(RT, false, PS_OFFSET);
+}
+
 static void so_vector(FILE *f, const char *what, uint32_t offset, uint64_t va, uint32_t bytes, bool last) {
   fprintf(f, "{\"what\":\"%s\",\"offset\":%u,\"words\":[", what, offset);
   for (uint32_t i = 0; i < bytes / 4u; i++) fprintf(f, "%s%u", i ? "," : "", so_word(va + 4u * i));
@@ -7121,6 +7257,7 @@ int main(void) {
   test_depth_clamp(&r);
   test_stream_out(&r);
   test_stream_out_shared(&r);
+  test_vertex_pool_run(&r);
   test_stream_out_gpu(&r);
   test_layered(&r);
   test_target_layers(&r);
