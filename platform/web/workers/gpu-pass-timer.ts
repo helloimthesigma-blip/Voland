@@ -1,9 +1,13 @@
 /**
- * GPU time per pass, opt-in (`?gputime=1`): timestamp queries around every
+ * GPU time per pass, opt-in (`?gputime=1`, or `?gputime=N` to list the N
+ * costliest): timestamp queries around every
  * render and compute pass the executor opens, read back after each
  * submission and summed by pass (its size, attachments and first shader),
  * to find where a title's GPU time goes. Needs the adapter's
  * "timestamp-query" feature; copies and buffer writes are not timed.
+ * Passes overlap on a tile-based GPU (one's vertices run beside another's
+ * pixels), so each counts only for the time no pass that ended before it
+ * covers. The sum is then the time the GPU had passes to run.
  */
 
 /** Passes timed per submission; later ones in the same submission are not. */
@@ -14,8 +18,33 @@ const TIMESTAMP_BYTES = 8;
 const READBACK_BUFFERS = 6;
 const NS_PER_MS = 1e6;
 const MS_PER_S = 1000;
-/** Passes listed in a report. */
+/** Passes listed in a report when `?gputime=1` names no other number. */
 const REPORT_TOP = 12;
+
+/** What each pass of `stamps` (its beginning and end, pass by pass) adds to
+ * the GPU's time after `from`, in the stamps' unit; `until` is the last end. */
+export function addedTimes(stamps: BigUint64Array, count: number, from: bigint): { readonly added: readonly bigint[]; readonly until: bigint } {
+  const began = (i: number): bigint => stamps[i * QUERIES_PER_PASS] ?? 0n;
+  const ended = (i: number): bigint => stamps[i * QUERIES_PER_PASS + 1] ?? 0n;
+  const added = Array.from({ length: count }, () => 0n);
+  const order = added.map((_, i) => i).filter((i) => ended(i) > began(i) && ended(i) > from)
+    .sort((a, b) => (ended(a) < ended(b) ? -1 : ended(a) > ended(b) ? 1 : a - b));
+  /* The time counted so far, as separate stretches in order. By their ends,
+   * passes only ever reach over the last ones. */
+  const counted: { start: bigint; end: bigint }[] = [{ start: 0n, end: from }];
+  for (const i of order) {
+    let start = began(i);
+    let time = ended(i) - start;
+    for (let last = counted.at(-1); last && last.end >= start; last = counted.at(-1)) {
+      time -= last.end - (last.start > start ? last.start : start);
+      if (last.start < start) start = last.start;
+      counted.pop();
+    }
+    counted.push({ start, end: ended(i) });
+    added[i] = time;
+  }
+  return { added, until: counted.at(-1)?.end ?? from };
+}
 
 interface Readback {
   readonly buffer: GPUBuffer;
@@ -39,8 +68,12 @@ export class PassTimer {
   private totals = new Map<string, Total>();
   private untimed = 0;
   private windowStart = performance.now();
+  private until = 0n; /* the end of the latest pass counted */
+  private readonly top: number;
 
-  constructor(device: GPUDevice) {
+  /** `top`: passes listed in a report (1: REPORT_TOP). */
+  constructor(device: GPUDevice, top: number) {
+    this.top = top > 1 ? top : REPORT_TOP;
     const bytes = TIMER_PASSES * QUERIES_PER_PASS * TIMESTAMP_BYTES;
     this.querySet = device.createQuerySet({ type: "timestamp", count: TIMER_PASSES * QUERIES_PER_PASS });
     this.resolved = device.createBuffer({ size: bytes, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
@@ -97,13 +130,12 @@ export class PassTimer {
     return () => {
       readback.buffer.mapAsync(GPUMapMode.READ, 0, bytes).then(() => {
         const stamps = new BigUint64Array(readback.buffer.getMappedRange(0, bytes));
+        const { added, until } = addedTimes(stamps, count, this.until);
+        this.until = until;
         for (let i = 0; i < count; i++) {
-          const began = stamps[i * QUERIES_PER_PASS] ?? 0n;
-          const ended = stamps[i * QUERIES_PER_PASS + 1] ?? 0n;
-          if (ended <= began) continue;
           const key = keys[i] ?? "";
           const total = this.totals.get(key) ?? { ms: 0, passes: 0, draws: 0 };
-          total.ms += Number(ended - began) / NS_PER_MS;
+          total.ms += Number(added[i] ?? 0n) / NS_PER_MS;
           total.passes++;
           total.draws += draws[i] ?? 0;
           this.totals.set(key, total);
@@ -122,7 +154,7 @@ export class PassTimer {
     const rows = [...this.totals].sort((a, b) => b[1].ms - a[1].ms);
     const all = rows.reduce((sum, [, t]) => sum + t.ms, 0);
     const passes = rows.reduce((sum, [, t]) => sum + t.passes, 0);
-    const top = rows.slice(0, REPORT_TOP).map(([key, t]) =>
+    const top = rows.slice(0, this.top).map(([key, t]) =>
       `${key}: ${(t.ms / seconds).toFixed(1)} ms/s, ${(t.passes / seconds).toFixed(0)} passes/s, ${(t.draws / Math.max(t.passes, 1)).toFixed(0)} draws each`);
     const text = `GPU time: ${(all / seconds).toFixed(0)} ms/s in ${(passes / seconds).toFixed(0)} passes/s` +
       ` (${this.untimed} untimed) | ${top.join(" | ")}`;

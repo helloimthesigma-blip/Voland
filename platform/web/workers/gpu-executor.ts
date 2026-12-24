@@ -676,6 +676,7 @@ export class GpuExecutor {
   private vertexUsed = 0;
   private dataUsed = 0;
   private encoder: GPUCommandEncoder | null = null;
+  private encoderBegan = 0; /* when it was made */
   /** GPU time per pass (?gputime=1), or null. */
   private passTimer: PassTimer | null = null;
   /** Buffer writes over contents pending commands still read: staged here
@@ -1064,6 +1065,16 @@ export class GpuExecutor {
   /** The pass timer's report, or "" without one. */
   passTimeReport(reset: boolean): string {
     return this.passTimer?.report(reset) ?? "";
+  }
+
+  /** Whether a render pass is being recorded. */
+  inPass(): boolean {
+    return this.pass !== null;
+  }
+
+  /** When the commands not yet submitted began. */
+  pendingSince(): number {
+    return this.encoderBegan;
   }
 
   flush(): void {
@@ -1989,7 +2000,10 @@ export class GpuExecutor {
 
   private ensureEncoder(): GPUCommandEncoder {
     this.endComputePass(); /* the encoder takes nothing else while a pass is open */
-    if (!this.encoder) this.encoder = this.device.createCommandEncoder();
+    if (!this.encoder) {
+      this.encoder = this.device.createCommandEncoder();
+      this.encoderBegan = performance.now();
+    }
     return this.encoder;
   }
 

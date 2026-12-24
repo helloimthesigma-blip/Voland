@@ -71,7 +71,9 @@ the mini is ~51.5 fps at 100% speed (guest frame 18.3 ms; three cores
    and that copy waits ~6 ms behind guest GPU work (the mini's GPU is
    ~61% busy, more on an M1). `?gputime=1` (timestamp queries per pass,
    `workers/gpu-pass-timer.ts`, reported after each measure; on Apple GPUs
-   passes overlap, so the times rank passes but do not add up) and the
+   passes overlap, so since 2026-12-24 a pass counts only the time no
+   earlier pass covered, and the sums are the GPU's busy time;
+   `?gputime=N` lists the N longest) and the
    executor's "passes ended by" line show ~88 passes a frame. Per frame:
    ~62 are target changes, mostly 32x32 and 16x16 probe renders. ~15 are
    `buffer-write`: the vertex pool rewrites a page that the submission

@@ -269,7 +269,7 @@ export type MainToGPUMessage =
       readonly framePace: boolean;
       /* ?gputime=1: GPU time per pass (timestamp queries,
        * workers/gpu-pass-timer.ts), reported with the shown frames. */
-      readonly gpuTime: boolean;
+      readonly gpuTime: number;
     }
   | { readonly type: "resize"; readonly width: number; readonly height: number }
   /* The title that just loaded (lifecycle): its persistent shader cache

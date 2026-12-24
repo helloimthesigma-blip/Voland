@@ -108,6 +108,13 @@ const STREAM_IDLE_POLL_MS = 50;
  * 56.3 frames/s were shown against 55.0 (three alternating pairs). */
 const STREAM_BUSY_YIELD_MS = 1;
 let streamBusyYieldMs = STREAM_BUSY_YIELD_MS;
+/* With no record left inside a render pass, the worker waits this long for
+ * more before it submits: a submit there stores the pass's targets and loads
+ * them again (Pokemon Scarlet's city: 11 submits a frame, 4-5 with the wait,
+ * 6% less GPU time) ... */
+const STREAM_HOLD_MS = 2;
+/* ... but commands wait no longer than this for their submit. */
+const STREAM_HOLD_MAX_MS = 8;
 
 /* A yield with no timer clamp (setTimeout(0) waits 4 ms once timers nest):
  * a message to ourselves on a private channel, as cpu.worker.ts does. It
@@ -166,8 +173,15 @@ class FrameTimes {
 }
 const WARP_LANES = 32;
 
-type WaitAsync = (a: Int32Array, i: number, v: number) => { async: boolean; value: Promise<string> | string };
+type WaitAsync = (a: Int32Array, i: number, v: number, timeout?: number) => { async: boolean; value: Promise<string> | string };
 const waitAsync = (Atomics as unknown as { waitAsync?: WaitAsync }).waitAsync;
+
+/** Waits at most `ms` for `word[index]` to leave `seen`; whether it did. */
+async function changesWithin(word: Int32Array, index: number, seen: number, ms: number): Promise<boolean> {
+  if (!waitAsync) return false;
+  const waited = waitAsync(word, index, seen, ms);
+  return (waited.async ? await waited.value : waited.value) !== "timed-out";
+}
 
 async function waitForChange(word: Int32Array, index: number, seen: number): Promise<void> {
   if (waitAsync) {
@@ -490,7 +504,7 @@ function resizeCanvas(canvas: OffscreenCanvas, width: number, height: number): v
 
 /* Pacing (init; ?framepace=0 turns it off) and the stream's pacer, for debug-shown-frames. */
 let framePace = true;
-let gpuTime = false; /* ?gputime=1 */
+let gpuTime = 0; /* ?gputime=N: passes listed (1: the timer's default), 0: off */
 let pacer: FramePacer | null = null;
 
 /* READBACK (stream version 20): the texture's texels into linear memory,
@@ -639,7 +653,7 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
   deviceWatchdog = watchdog;
   Atomics.or(words, OFF_CONSUMER / 4, CONSUMER_READBACK | CONSUMER_READBACK_LATER); /* this consumer answers READBACK records */
   if (gpuTime && renderer.device.features.has("timestamp-query")) {
-    executor.timePasses(new PassTimer(renderer.device));
+    executor.timePasses(new PassTimer(renderer.device, gpuTime));
     log("info", "GPU time per pass on (timestamp queries)");
   }
   attachShaderCache();
@@ -720,6 +734,14 @@ async function consumeStream(renderer: Renderer, memory: WebAssembly.Memory, hea
         yielded = performance.now();
         times.yielded += yielded - yieldBegan;
       }
+    }
+    if (executor.inPass() && performance.now() - executor.pendingSince() < STREAM_HOLD_MAX_MS) {
+      if (Number(Atomics.load(wide, OFF_WRITE / 8)) !== write) continue;
+      const holdBegan = performance.now();
+      const more = await changesWithin(words, OFF_WRITE_SIGNAL / 4, seen, STREAM_HOLD_MS);
+      yielded = performance.now();
+      times.idle += yielded - holdBegan;
+      if (more) continue;
     }
     const flushBegan = performance.now();
     executor.flush();

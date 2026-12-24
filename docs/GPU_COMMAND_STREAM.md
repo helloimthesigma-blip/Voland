@@ -832,7 +832,12 @@ write is read back as vertex streams (269 of 276 MB in a fight).
   in from a staging buffer (a full one: the commands are submitted first).
   With `GPU_BUFFER_WRITE_UNREAD` (version 28) it is written at once and the
   pass stays open: no record since the last PRESENT reads the bytes it
-  changes. A PRESENT always submits, also one that is dropped. The producer
+  changes. A PRESENT always submits, also one that is dropped. When the ring
+  runs dry while a render pass is open, the consumer waits up to 2 ms for
+  more records before it submits (a submit there stores the pass's targets
+  and loads them again), unless the commands have waited 8 ms already
+  (`STREAM_HOLD_MS`, `STREAM_HOLD_MAX_MS`): 11 -> 4-5 submits a frame in
+  Pokemon Scarlet's city, and 6% less GPU time. The producer
   knows it for the vertex and index pools (raster3d.c, `vpool_unread`): it
   notes which bytes of each 4 KiB page the frame's draws read, and keeps the
   last uploads (up to 512) to compare; a page a dispatch streamed vertices into always goes in order. Games fill a page of draw data over several

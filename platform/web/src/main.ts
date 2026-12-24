@@ -308,7 +308,7 @@ async function boot(): Promise<BootResult | null> {
             shaderSalt: Number(new URLSearchParams(location.search).get("shadersalt")) || 0,
             busyYieldMs: Number(new URLSearchParams(location.search).get("busyyield")) || 0,
             framePace: new URLSearchParams(location.search).get("framepace") !== "0",
-            gpuTime: new URLSearchParams(location.search).get("gputime") === "1" } satisfies MainToGPUMessage,
+            gpuTime: Number(new URLSearchParams(location.search).get("gputime")) || 0 } satisfies MainToGPUMessage,
           [offscreen],
         );
         startVideoWorker(memory, layout);
