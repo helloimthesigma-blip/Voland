@@ -85,7 +85,7 @@
  *   worker's heap size, and its allocations since heap-start still alive, by site: what a leak keeps),
  *   "keydown KEY" / "keyup KEY" (a key held across the commands in between, e.g. a measure while driving),
  *   "trace-start" / "trace-stop FILE" (a Chrome trace of every process in between, the GPU process's Dawn work too), "cheat NAME" (switch on the running cheat whose name
- *   contains NAME, the rest of the line), "export-saves FILE" (the Saves
+ *   contains NAME, the rest of the line), "type TEXT" (answers the game's keyboard; alone, cancels it), "export-saves FILE" (the Saves
  *   panel's backup tar, for --restore-saves), "sleep MS", "go"
  *   (measure now). Each
  *   command prints "drive: N done ...". "targets DIR [PREFIX [MIN_TEXELS]]" writes every render target (of at least MIN_TEXELS, default 256x256) as .pam; "pageshot FILE" the whole page; "dom FILE" its HTML.
@@ -139,6 +139,10 @@ async function screenShot(page, path) {
   await page.getByTestId("screen").screenshot({ path, timeout: SHOT_TIMEOUT_MS });
 }
 const ALLOC_SAMPLING_BYTES = 1024; /* --alloc: one sample per this many bytes allocated */
+/** How long a drive command's click waits before the command is reported as failed. */
+const DRIVE_CLICK_TIMEOUT_MS = 10_000;
+/** The first line of what stopped a drive command, for its "done" line. */
+const driveFailure = (e) => `failed: ${String(e).split("\n")[0]}`;
 const DRIVE_PROFILE_INTERVAL_US = 1000; /* the drive file's "profile-start": the sampling interval */
 const DRIVE_PROFILE_TOP = 14; /* ... and how many functions "profile-stop" lists per worker */
 /* trace-start: the categories that show the GPU process's work (Dawn, its command buffers). */
@@ -1005,7 +1009,16 @@ async function main() {
           await control.selectOption(arg2 ?? "", { timeout: 10000 });
           await page.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : undefined));
         } else if (cmd === "click") {
-          await page.getByTestId(arg).first().click();
+          try { await page.getByTestId(arg).first().click({ timeout: DRIVE_CLICK_TIMEOUT_MS }); } catch (e) { note = driveFailure(e); }
+        } else if (cmd === "type") {
+          /* type TEXT: answers the game's keyboard (ui/TextInputDialog.tsx); no TEXT cancels it. */
+          const text = lines[done].slice(cmd.length).trim();
+          try {
+            if (text) await page.getByTestId("text-input-field").fill(text, { timeout: DRIVE_CLICK_TIMEOUT_MS });
+            await page.getByTestId(text ? "text-input-ok" : "text-input-cancel").click({ timeout: DRIVE_CLICK_TIMEOUT_MS });
+          } catch (e) {
+            note = driveFailure(e);
+          }
         } else if (cmd === "motion") {
           /* motion DX DY MS: right button held on the screen (mouse motion =
            * the gyro, src/input/motion.ts), the mouse moved DX, DY pixels in
@@ -1028,15 +1041,19 @@ async function main() {
           await page.getByTestId(arg).first().setInputFiles(arg2 ?? "");
         } else if (cmd === "export-saves") {
           /* The Saves panel's backup, written to FILE (to edit or restore later). */
-          await page.getByTestId("tab-saves").click();
-          /* With nothing stored the panel says so instead of downloading. */
-          const none = page.getByTestId("saves-note").filter({ hasText: "No game saves" });
-          const [outcome] = await Promise.all([
-            Promise.race([page.waitForEvent("download"), none.waitFor().then(() => null)]),
-            page.getByTestId("saves-export").click(),
-          ]);
-          if (outcome) await outcome.saveAs(arg);
-          note = outcome ? arg : "no game saves stored";
+          try {
+            await page.getByTestId("tab-saves").click({ timeout: DRIVE_CLICK_TIMEOUT_MS });
+            /* With nothing stored the panel says so instead of downloading. */
+            const none = page.getByTestId("saves-note").filter({ hasText: "No game saves" });
+            const [outcome] = await Promise.all([
+              Promise.race([page.waitForEvent("download"), none.waitFor().then(() => null)]),
+              page.getByTestId("saves-export").click(),
+            ]);
+            if (outcome) await outcome.saveAs(arg);
+            note = outcome ? arg : "no game saves stored";
+          } catch (e) {
+            note = driveFailure(e); /* a dialog in front, say: the run goes on */
+          }
         } else if (cmd === "status") {
           note = (await page.getByTestId(arg).first().textContent().catch(() => "")) ?? "";
         } else if (cmd === "gpueval") {
