@@ -38,7 +38,7 @@ static void fake_syncpoint(void *user, uint32_t id) {
   (void)user;
   if (id < 8) g_syncpoint_increments[id]++;
 }
-static const Gpu_Memory k_mem = {NULL, fake_read, fake_write, fake_syncpoint, NULL, NULL, NULL};
+static const Gpu_Memory k_mem = {NULL, fake_read, fake_write, fake_syncpoint, NULL, NULL, NULL, NULL};
 
 /* Pushbuffer builder. */
 static uint32_t g_pb[0x400];
@@ -701,6 +701,110 @@ static void test_2d_blit(void) {
   }
 }
 
+/* The same random command lists taken in runs and word by word: the whole
+ * channel (registers, shadow, counters, pending data), guest memory, the
+ * writes made to it and the syncpoints come out equal. */
+#define RUN_LISTS 4000u
+#define RUN_HEADERS 24u
+#define RUN_WORDS 40u
+#define REPORT_SEMAPHORE 0x6C3u /* its counter is the process's: two passes differ */
+#define SHADOW_CONTROL 0x49u
+#define CB_SELECTOR 0x8E0u
+#define CB_OFFSET 0x8E3u
+#define HOST_PLAIN 0x20u /* host methods from here to 0x40 only set their register */
+static uint32_t g_random;
+static uint32_t random_below(uint32_t limit) {
+  g_random = g_random * 1664525u + 1013904223u;
+  return (uint32_t)(((uint64_t)(g_random >> 4) * limit) >> 28);
+}
+static uint32_t random_method(uint32_t run) {
+  static const uint32_t near[] = {0x40, 0x4A, 0x60, 0xB0, 0x35C, 0x480, 0x550, 0x578, 0x583, 0x5F0, 0x670, 0x8DC, 0x8E3, 0x8F0, 0x900, 0x928, 0xDF0};
+  for (;;) {
+    const uint32_t m = random_below(3) ? near[random_below((uint32_t)(sizeof(near) / sizeof(near[0])))] + random_below(8)
+                                       : 0x4Au + random_below(0xE00u - 0x4Au);
+    if (m > REPORT_SEMAPHORE || m + run <= REPORT_SEMAPHORE) return m;
+  }
+}
+static void random_list(void) {
+  for (uint32_t h = 0; h < RUN_HEADERS; h++) {
+    uint32_t data[RUN_WORDS];
+    const uint32_t n = 1u + random_below(RUN_WORDS);
+    for (uint32_t i = 0; i < n; i++) data[i] = random_below(2) ? random_below(1u << 28) : random_below(64);
+    const uint32_t kind = random_below(12);
+    if (kind == 0) { /* a constant buffer, then where to load into it */
+      const uint32_t cb[4] = {64u + random_below(1024), 0, (uint32_t)(MEM_BASE + 0x1000u + random_below(0x400) * 16u),
+                              random_below(200) * 4u};
+      inc(2, CB_SELECTOR, cb, 4);
+    } else if (kind <= 3) {
+      port(2, 0x8E4u + random_below(16), data, n);
+    } else if (kind == 4) { /* the offset, then its data (increment once) */
+      data[0] = random_below(200) * 4u;
+      inc(2, CB_OFFSET, data, n);
+      g_pb[g_pb_len - n - 1u] = header(5, 2, CB_OFFSET, n);
+    } else if (kind == 5) {
+      one(2, SHADOW_CONTROL, random_below(4));
+    } else if (kind == 6) { /* a macro that sends three words from a method on */
+      data[0] = random_method(4) | (1u << 12);
+      inc(2, 0xE00, data, n < 2u ? n : 2u);
+      port(2, 0xE01, data, n);
+    } else if (kind == 7) {
+      imm(2, random_method(1), random_below(0x2000));
+    } else if (kind == 8 && random_below(4) == 0) { /* the host's methods, and past the 3D ones: neither sets a 3D register */
+      const uint32_t odd = random_below(2) ? HOST_PLAIN + random_below(0x40u - HOST_PLAIN) : 0x1000u + random_below(0x1000);
+      if (random_below(2)) imm(2, odd, random_below(0x2000));
+      else inc(2, odd, data, 1);
+    } else {
+      inc(2, random_method(RUN_WORDS), data, n);
+    }
+  }
+}
+static void test_method_runs(void) {
+  static Gpu_Channel slow;
+  static uint8_t before[MEM_BYTES], after[MEM_BYTES];
+  const uint32_t macro[] = {
+      mme_addi(2, 2, 1, 0, false),                                  /* the method is the first parameter */
+      mme_alu(0, 3, 0, 0, 0, false), mme_alu(4, 0, 3, 0, 0, false), /* fetch, send */
+      mme_alu(0, 3, 0, 0, 0, false), mme_alu(4, 0, 3, 0, 0, false),
+      mme_alu(0, 3, 0, 0, 0, true),  mme_alu(4, 0, 3, 0, 0, false),
+  };
+  gpu_channel_init(&g_channel);
+  one(2, 0, 0xB197);
+  one(2, 0x45, 0);
+  port(2, 0x46, macro, sizeof(macro) / 4u);
+  submit();
+  g_random = 1;
+  for (uint32_t l = 0; l < RUN_LISTS; l++) {
+    static Gpu_Channel start;
+    start = g_channel;
+    memcpy(before, g_mem, sizeof(before));
+    const uint32_t seed = g_random;
+    uint32_t writes = 0, syncpoints[8];
+    for (uint32_t pass = 0; pass < 2u; pass++) {
+      g_channel = start;
+      memcpy(g_mem, before, sizeof(before));
+      memset(g_syncpoint_increments, 0, sizeof(g_syncpoint_increments));
+      g_writes = 0;
+      g_random = seed;
+      random_list();
+      gpu_channel_fast_methods(pass == 1u);
+      submit();
+      if (pass) continue;
+      slow = g_channel;
+      memcpy(after, g_mem, sizeof(after));
+      writes = g_writes;
+      memcpy(syncpoints, g_syncpoint_increments, sizeof(syncpoints));
+    }
+    for (uint32_t m = 0; m < GPU_3D_REGISTER_WORDS; m++)
+      if (slow.engine3d[m] != g_channel.engine3d[m])
+        printf("list %u: method 0x%x is %x word by word, %x in runs\n", l, m, slow.engine3d[m], g_channel.engine3d[m]);
+    CHECK(slow.methods == g_channel.methods && slow.ignored_methods == g_channel.ignored_methods);
+    CHECK(!memcmp(&slow, &g_channel, sizeof(slow)));
+    CHECK(!memcmp(after, g_mem, sizeof(after)));
+    CHECK(writes == g_writes && !memcmp(syncpoints, g_syncpoint_increments, sizeof(syncpoints)));
+  }
+  CHECK(g_channel.mme_runs > RUN_LISTS && g_channel.draws > RUN_LISTS / 8u);
+}
+
 int main(void) {
   test_headers_and_host();
   test_pitch_to_block_linear();
@@ -714,6 +818,7 @@ int main(void) {
   test_end_pb_segment();
   test_arguments_entry();
   test_old_headers();
+  test_method_runs();
   printf("[gpu_channel_test] passed\n");
   return 0;
 }

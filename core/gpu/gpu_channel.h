@@ -176,6 +176,11 @@ uint64_t gpu_channel_dma_dst_span(const Gpu_Channel *channel, uint32_t launch);
 bool gpu_channel_capture(const Gpu_Memory *memory, const uint64_t *entries, uint32_t count, uint32_t *out,
                          uint32_t capacity);
 
+/* Whether runs of methods that only set registers, and of constant buffer
+ * data, are taken at once (the default) or word by word; the outcome is
+ * the same (tests). */
+void gpu_channel_fast_methods(bool on);
+
 /* One method write, as the pushbuffer decoder issues it (tests). */
 void gpu_channel_method(Gpu_Channel *channel, const Gpu_Memory *memory, uint32_t subchannel, uint32_t method,
                         uint32_t data);

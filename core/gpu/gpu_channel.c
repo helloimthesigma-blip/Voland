@@ -787,6 +787,31 @@ typedef struct Mme_Run {
 } Mme_Run;
 
 static void engine3d_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t method, uint32_t data);
+static void held_flush(Gpu_Channel *ch, const Gpu_Memory *mem);
+static void constant_buffer_flush(Gpu_Channel *ch, const Gpu_Memory *mem);
+
+/* How many 3D methods from each on only set their register (most words a
+ * game sends, two or three to a header): they are stored without
+ * engine3d_method's checks. All 0 until the first submission, and when the
+ * fast paths are off. */
+static uint16_t g_plain_run[GPU_3D_REGISTER_WORDS];
+static bool g_fast_methods, g_fast_methods_ready;
+
+/* `count` words for the methods from `method` on, all plain: stored as
+ * engine3d_method does. */
+static void plain_store(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t method, const uint32_t *words, uint32_t count) {
+  held_flush(ch, mem);
+  constant_buffer_flush(ch, mem);
+  const uint32_t mode = ch->engine3d[M3D_MME_SHADOW_RAM_CONTROL] & M3D_SHADOW_MODE_MASK;
+  uint32_t *regs = &ch->engine3d[method], *shadow = &ch->shadow3d[method];
+  ch->ignored_methods += count; /* rendering state: the GPU worker's, later */
+  if (mode < M3D_SHADOW_PASSTHROUGH) {
+    for (uint32_t i = 0; i < count; i++) regs[i] = shadow[i] = words[i];
+    return;
+  }
+  if (mode == M3D_SHADOW_REPLAY) words = shadow;
+  for (uint32_t i = 0; i < count; i++) regs[i] = words[i];
+}
 
 static uint32_t mme_fetch(Mme_Run *m) { return m->param_next < m->param_count ? m->params[m->param_next++] : 0u; }
 
@@ -846,9 +871,13 @@ static bool g_watch_from_macro;
 
 static void mme_emit(Gpu_Channel *ch, const Gpu_Memory *mem, Mme_Run *m, uint32_t value) {
   if (!m->has_method) return;
-  g_watch_from_macro = true;
-  engine3d_method(ch, mem, m->method, value);
-  g_watch_from_macro = false;
+  if (g_plain_run[m->method]) {
+    plain_store(ch, mem, m->method, &value, 1u);
+  } else {
+    g_watch_from_macro = true;
+    engine3d_method(ch, mem, m->method, value);
+    g_watch_from_macro = false;
+  }
   m->method = (m->method + m->increment) & MME_METHOD_ADDRESS_MASK;
 }
 
@@ -961,6 +990,35 @@ static void constant_buffer_load(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_
     ch->cb_pending[ch->cb_pending_count++] = data;
   }
   ch->engine3d[M3D_CB_LOAD_OFFSET] = offset + 4u;
+}
+
+/* LOAD_CONSTANT_BUFFER's words, `count` of them at once: as
+ * constant_buffer_load would take them one by one. */
+static void constant_buffer_load_run(Gpu_Channel *ch, const Gpu_Memory *mem, const uint32_t *words, uint32_t count) {
+  const uint32_t size = ch->engine3d[M3D_CB_SELECTOR_SIZE];
+  const uint64_t base = addr40(ch->engine3d[M3D_CB_SELECTOR_ADDRESS_HI], ch->engine3d[M3D_CB_SELECTOR_ADDRESS_LO]);
+  uint32_t offset = ch->engine3d[M3D_CB_LOAD_OFFSET];
+  while (count) {
+    const uint32_t room = offset < size ? (size - offset) / 4u : 0u;
+    if (!room) { /* past the end: dropped, the offset still moves */
+      offset += count * 4u;
+      break;
+    }
+    const uint64_t va = base + offset;
+    if (ch->cb_pending_count &&
+        (ch->cb_pending_count == GPU_CB_PENDING_WORDS || va != ch->cb_pending_va + (uint64_t)ch->cb_pending_count * 4u))
+      constant_buffer_flush(ch, mem);
+    if (!ch->cb_pending_count) ch->cb_pending_va = va;
+    uint32_t n = GPU_CB_PENDING_WORDS - ch->cb_pending_count;
+    if (n > room) n = room;
+    if (n > count) n = count;
+    memcpy(&ch->cb_pending[ch->cb_pending_count], words, (size_t)n * 4u);
+    ch->cb_pending_count += n;
+    words += n;
+    count -= n;
+    offset += n * 4u;
+  }
+  ch->engine3d[M3D_CB_LOAD_OFFSET] = offset;
 }
 
 /* ---- inline to memory ----------------------------------------------- */
@@ -1186,12 +1244,44 @@ static bool draw_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t method,
   return false;
 }
 
+static void watch_method_load(void) {
+  if (g_watch_method != -2) return;
+  const char *spec = getenv("VOLAND_WATCH_METHOD");
+  g_watch_method = spec ? (int64_t)strtoul(spec, NULL, 0) : -1;
+}
+
+/* Whether engine3d_method or draw_method does more for it than store it. */
+static bool method_acts(uint32_t method) {
+  if (method < HOST_METHODS || method >= M3D_MACRO_FIRST || is_i2m_method(method) || held_through(method)) return true;
+  if (method >= M3D_CB_LOAD_FIRST && method <= M3D_CB_LOAD_LAST) return true;
+  if (method >= M3D_BIND_GROUP_CB && method < M3D_BIND_GROUP_CB + RASTER_BIND_GROUPS * M3D_BIND_GROUP_STRIDE) return true;
+  switch (method) {
+  case M3D_LOAD_MME_INSTRUCTION_RAM:
+  case M3D_LOAD_MME_START_ADDRESS_RAM:
+  case M3D_MME_SHADOW_RAM_CONTROL:
+  case M3D_SYNCPT_ACTION:
+  case M3D_REPORT_SEMAPHORE_D:
+  case M3D_DRAW_INLINE_INDEX:
+  case M3D_DRAW_INLINE_INDEX2X16:
+  case M3D_CLEAR_SURFACE: return true;
+  default: return false;
+  }
+}
+
+void gpu_channel_fast_methods(bool on) {
+  watch_method_load();
+  g_fast_methods = on && g_watch_method < 0; /* a watched method is logged by the slow path */
+  g_fast_methods_ready = true;
+  uint16_t run = 0;
+  for (uint32_t m = GPU_3D_REGISTER_WORDS; m-- > 0;) {
+    run = g_fast_methods && !method_acts(m) ? (uint16_t)(run + 1u) : 0u;
+    g_plain_run[m] = run;
+  }
+}
+
 static void engine3d_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t method, uint32_t data) {
   method &= GPU_3D_REGISTER_WORDS - 1u;
-  if (g_watch_method == -2) {
-    const char *spec = getenv("VOLAND_WATCH_METHOD");
-    g_watch_method = spec ? (int64_t)strtoul(spec, NULL, 0) : -1;
-  }
+  watch_method_load();
   if ((int64_t)method == g_watch_method)
     log_info("[gpu] method 0x%x = 0x%x%s", method, data, g_watch_from_macro ? " (from a macro)" : "");
   if (method >= M3D_MACRO_FIRST) {
@@ -1339,6 +1429,70 @@ static bool decode_word(Gpu_Channel *ch, const Gpu_Memory *mem, Gpu_Decoder *d, 
   return true;
 }
 
+/* Data words of the decoder's method that need no per-word dispatch: plain
+ * 3D methods in a row, constant buffer data, or a macro call's parameters.
+ * Returns how many of `count` were taken (0: decode_word's turn). */
+static uint32_t decode_run(Gpu_Channel *ch, const Gpu_Memory *mem, Gpu_Decoder *d, const uint32_t *words, uint32_t count) {
+  const uint32_t method = d->method;
+  if (!g_fast_methods || ch->subchannel_class[d->subchannel & (GPU_SUBCHANNELS - 1u)] != GPU_CLASS_3D ||
+      method >= GPU_3D_REGISTER_WORDS || method < HOST_METHODS)
+    return 0;
+  if (count > d->remaining) count = d->remaining;
+  const bool steps = d->op == OP_INCREMENTING;
+  if (!steps && d->op != OP_NON_INCREMENTING) return 0;
+  if (steps && g_plain_run[method]) {
+    if (count > g_plain_run[method]) count = g_plain_run[method];
+    gpu_channel_flush_macro(ch, mem); /* none of its data */
+    plain_store(ch, mem, method, words, count);
+  } else if (method >= M3D_CB_LOAD_FIRST && method <= M3D_CB_LOAD_LAST) {
+    if (steps && count > M3D_CB_LOAD_LAST + 1u - method) count = M3D_CB_LOAD_LAST + 1u - method;
+    gpu_channel_flush_macro(ch, mem);
+    const uint32_t mode = ch->engine3d[M3D_MME_SHADOW_RAM_CONTROL] & M3D_SHADOW_MODE_MASK;
+    if (mode == M3D_SHADOW_REPLAY) return 0;
+    held_flush(ch, mem);
+    constant_buffer_load_run(ch, mem, words, count);
+    if (mode < M3D_SHADOW_PASSTHROUGH) {
+      if (steps) memcpy(&ch->shadow3d[method], words, (size_t)count * 4u);
+      else ch->shadow3d[method] = words[count - 1u];
+    }
+  } else if (!steps && ch->mme_pending && method == M3D_MACRO_FIRST + 2u * ch->mme_macro + 1u &&
+             count <= GPU_MME_MAX_PARAMS - ch->mme_param_count) {
+    constant_buffer_flush(ch, mem);
+    memcpy(&ch->mme_params[ch->mme_param_count], words, (size_t)count * 4u);
+    ch->mme_param_count += count;
+  } else {
+    return 0;
+  }
+  ch->methods += count;
+  if (steps) d->method += count;
+  d->remaining -= count;
+  return count;
+}
+
+/* decode_word over `count` words; false once a segment's end is met. */
+static bool decode_words(Gpu_Channel *ch, const Gpu_Memory *mem, Gpu_Decoder *d, const uint32_t *words, uint32_t count) {
+  for (uint32_t w = 0; w < count;) {
+    if (d->remaining) {
+      const uint32_t taken = decode_run(ch, mem, d, words + w, count - w);
+      w += taken;
+      if (taken) continue;
+    } else if (MH_OP(words[w]) == OP_IMMEDIATE) { /* its data is in the header: half of all headers */
+      const uint32_t method = MH_METHOD(words[w]), subchannel = MH_SUBCHANNEL(words[w]), data = MH_COUNT(words[w]);
+      if (method < GPU_3D_REGISTER_WORDS && g_plain_run[method] && ch->subchannel_class[subchannel] == GPU_CLASS_3D) {
+        gpu_channel_flush_macro(ch, mem);
+        plain_store(ch, mem, method, &data, 1u);
+        ch->methods++;
+        d->method = method;
+        d->subchannel = subchannel;
+        w++;
+        continue;
+      }
+    }
+    if (!decode_word(ch, mem, d, words[w++])) return false;
+  }
+  return true;
+}
+
 uint32_t gpu_channel_entry_words(uint64_t entry) { return (uint32_t)((entry >> GP_LENGTH_SHIFT) & GP_LENGTH_MASK); }
 
 bool gpu_channel_capture(const Gpu_Memory *mem, const uint64_t *entries, uint32_t count, uint32_t *out, uint32_t capacity) {
@@ -1374,13 +1528,14 @@ static void submit_arguments(Gpu_Channel *ch, const Gpu_Memory *mem, Gpu_Decoder
       ch->faults++;
       return;
     }
-    for (uint32_t w = 0; w < n; w++) (void)decode_word(ch, mem, d, ch->fetch[w]);
+    (void)decode_words(ch, mem, d, ch->fetch, n); /* data only: no segment ends in it */
     at += n;
   }
 }
 
 void gpu_channel_submit_words(Gpu_Channel *ch, const Gpu_Memory *mem, const uint64_t *entries, uint32_t count,
                               const uint32_t *captured, bool more) {
+  if (!g_fast_methods_ready) gpu_channel_fast_methods(true);
   if (mem->renderer) raster3d_begin_submission(mem->renderer);
   const uint32_t *next = captured;
   Gpu_Decoder *d = &ch->decoder; /* as the submission's last piece left it */
@@ -1394,7 +1549,7 @@ void gpu_channel_submit_words(Gpu_Channel *ch, const Gpu_Memory *mem, const uint
     }
     memset(d, 0, sizeof(*d));
     if (captured) {
-      for (uint32_t w = 0; w < words && decode_word(ch, mem, d, next[w]); w++) {}
+      (void)decode_words(ch, mem, d, next, words);
       next += words;
       continue;
     }
@@ -1405,9 +1560,7 @@ void gpu_channel_submit_words(Gpu_Channel *ch, const Gpu_Memory *mem, const uint
         ch->faults++;
         break;
       }
-      bool live = true;
-      for (uint32_t w = 0; w < n && live; w++) live = decode_word(ch, mem, d, ch->fetch[w]);
-      if (!live) break; /* END_PB_SEGMENT: the rest of this entry is not decoded */
+      if (!decode_words(ch, mem, d, ch->fetch, n)) break; /* END_PB_SEGMENT: the rest of this entry is not decoded */
       at += n;
     }
   }
