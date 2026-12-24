@@ -2697,7 +2697,13 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
    * saw the change, as the next one may land where they do not look (Pokemon
    * Scarlet's font atlas: its first glyphs hit a sample, later ones stayed
    * blank for seconds). A forced re-hash (the GPU wrote there) does not. */
-  const bool watch = usable && t->raw_bytes == raw_bytes && (t->watched || !was_forced);
+  bool watch = usable && t->raw_bytes == raw_bytes && (t->watched || !was_forced);
+  /* Its stripes are hashed before its texels are read: what the guest writes
+   * from here on differs from them, and shows next frame. Hashed after, they
+   * took in letters the texels had missed (Pokemon Scarlet's "ok dex"),
+   * which then waited for the periodic whole hash. */
+  uint64_t stripes[RASTER_TEXTURE_STRIPES] = {0};
+  for (uint32_t k = 0; watch && k < RASTER_TEXTURE_STRIPES; k++) watch = guest_stripe_hash(mem, h.address, raw_bytes, k, &stripes[k]);
   if (native) {
     /* Uploaded as it is: no decoded copy, no pool block. */
     if (!t) {
@@ -2777,8 +2783,7 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
   t->full_epoch = r->texture_epoch;
   t->validated = r->texture_epoch;
   t->watched = watch;
-  for (uint32_t k = 0; watch && k < RASTER_TEXTURE_STRIPES; k++)
-    if (!guest_stripe_hash(mem, h.address, raw_bytes, k, &t->stripe_hash[k])) t->watched = false;
+  if (watch) memcpy(t->stripe_hash, stripes, sizeof(t->stripe_hash));
   t->last_used = r->draw_serial;
   t->used_epoch = r->texture_epoch;
   t->valid = true;

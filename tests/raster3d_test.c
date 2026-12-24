@@ -98,11 +98,21 @@ static int g_failures;
 #define FRONT_CCW_REG 0x901u
 
 static uint8_t g_gpu[GPU_BYTES];
+/* What a guest thread writes just after a read of [va, va + size). */
+static struct {
+  uint64_t va, size, write;
+  uint32_t bytes;
+  uint8_t value;
+} g_write_after_read;
 
 static bool mem_read(void *user, uint64_t va, void *out, uint64_t size) {
   (void)user;
   if (va < GPU_BASE || va + size > GPU_BASE + GPU_BYTES) return false;
   memcpy(out, g_gpu + (va - GPU_BASE), size);
+  if (g_write_after_read.size && va == g_write_after_read.va && size == g_write_after_read.size) {
+    memset(g_gpu + (g_write_after_read.write - GPU_BASE), g_write_after_read.value, g_write_after_read.bytes);
+    g_write_after_read.size = 0;
+  }
   return true;
 }
 
@@ -892,6 +902,23 @@ static void test_texture_change(Raster3d *r) {
     draw_textured_quad(r);
     CHECK(rgba_is(pixel(RT, false, 30, TEX_CHANGE_ROW), i & 1u ? 255 : 0, 0, i & 1u ? 0 : 255, 255),
           "texture change: long frames, change %u shows in the next frame", i);
+  }
+  /* A second row written just after the first one's change was read: not in
+   * what was decoded, so it shows in the frame after. */
+  for (uint32_t i = 0; i < RASTER_TEXTURE_STRIPES; i++) {
+    const uint8_t late = i & 1u ? 0xffu : 0x40u;
+    g_write_after_read.va = TEX_CHANGE;
+    g_write_after_read.size = TEX_CHANGE_SIZE * TEX_CHANGE_ROW_BYTES;
+    g_write_after_read.write = TEX_CHANGE + TEX_CHANGE_ROW2 * TEX_CHANGE_ROW_BYTES;
+    g_write_after_read.bytes = TEX_CHANGE_ROW_BYTES;
+    g_write_after_read.value = late;
+    fill_rows(TEX_CHANGE_ROW, 1, i & 1u ? red : blue);
+    raster3d_end_frame(r);
+    draw_textured_quad(r);
+    CHECK(!g_write_after_read.size, "texture change: written while it was read, %u", i);
+    raster3d_end_frame(r);
+    draw_textured_quad(r);
+    CHECK(pixel(RT, false, 30, TEX_CHANGE_ROW2)[0] == late, "texture change: a row written while the texture was read shows in the next frame, %u", i);
   }
   r->fixed_frame_us = 0;
   CHECK(r->stats.texture_misses == 0, "texture change: no misses");
