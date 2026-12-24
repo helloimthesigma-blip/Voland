@@ -170,6 +170,7 @@
 #define ORIGIN_Y(reg) ((reg) >> 16)
 #define GOB_RUN 16u
 #define SEMAPHORE_FOUR_WORD_BYTES 16u
+#define SEMAPHORE_TIMESTAMP_OFFSET 8u
 
 /* SET_PIPELINE_BINDING(j) power-on values: each program stage reads the
  * bind group of its pipeline stage (vertex A/B -> 0, tessellation init
@@ -296,13 +297,32 @@ static void semaphore_fault(Gpu_Channel *ch, const char *kind, uint64_t va, uint
   }
 }
 
+/* The GPU clock every four-word release and report carries. It grows with
+ * each one, by the least it can: games time their GPU work with pairs of
+ * them, and one that scales its picture by that time must see a GPU with
+ * time to spare. At 1 us a report Pokemon Scarlet's ~500 a frame (occlusion
+ * queries) made it draw its world at 832x467 instead of 1280x720. All
+ * engines share the clock: a pair may start on one and end on another. */
+#define TIMESTAMP_STEP 1u /* ns */
+static uint64_t timestamp_next(Gpu_Channel *ch) {
+  ch->report_time += TIMESTAMP_STEP;
+  return ch->report_time;
+}
+
+/* Four words: payload, reserved (or a 64-bit payload), 64-bit timestamp. */
+static void release_stamp(Gpu_Channel *ch, uint8_t release[SEMAPHORE_FOUR_WORD_BYTES]) {
+  const uint64_t now = timestamp_next(ch);
+  memcpy(release + SEMAPHORE_TIMESTAMP_OFFSET, &now, sizeof(now));
+}
+
 static void dma_semaphore(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t launch) {
   const uint32_t type = (launch >> LAUNCH_SEMAPHORE_SHIFT) & LAUNCH_SEMAPHORE_MASK;
   if (type != LAUNCH_SEMAPHORE_ONE_WORD && type != LAUNCH_SEMAPHORE_FOUR_WORD) return;
   const uint64_t va = addr40(ch->dma[DMA_SEMAPHORE_A], ch->dma[DMA_SEMAPHORE_B]);
   uint8_t release[SEMAPHORE_FOUR_WORD_BYTES];
-  memset(release, 0, sizeof(release)); /* payload, reserved, timestamp 0 */
+  memset(release, 0, sizeof(release));
   memcpy(release, &ch->dma[DMA_SEMAPHORE_PAYLOAD], 4);
+  release_stamp(ch, release);
   fence_release(mem);
   if (!mem->write(mem->user, va, release, type == LAUNCH_SEMAPHORE_ONE_WORD ? 4u : sizeof(release)))
     semaphore_fault(ch, "DMA", va, ch->dma[DMA_SEMAPHORE_PAYLOAD]);
@@ -679,6 +699,7 @@ static void host_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t subchan
       uint8_t release[SEMAPHORE_FOUR_WORD_BYTES];
       memset(release, 0, sizeof(release));
       memcpy(release, &ch->host[HOST_SEMAPHORE_PAYLOAD], 4);
+      release_stamp(ch, release);
       fence_release(mem);
       if (!mem->write(mem->user, va, release, (data & SEMAPHORE_RELEASE_4BYTE) ? 4u : sizeof(release)))
         semaphore_fault(ch, "host", va, ch->host[HOST_SEMAPHORE_PAYLOAD]);
@@ -695,26 +716,20 @@ static void host_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t subchan
   }
 }
 
-/* REPORT_SEMAPHORE: releases write the payload; counter reports write the
- * counter. As one word, or {u64 payload or counter, u64 timestamp}.
- * Acquires are satisfied.
+/* REPORT_SEMAPHORE (the 3D engine's, and the compute engine's releases):
+ * semaphore is its address and payload registers. Releases write the
+ * payload; counter reports write the counter. As one word, or {u64 payload
+ * or counter, u64 timestamp}. Acquires are satisfied.
  *
  * Counters are not measured. Sample counts (ZPASS_PIXEL_CNT, occlusion
  * queries) grow by M3D_ZPASS_STEP with every report, so a query's
  * end - begin is always positive: everything tested is visible. Reading
  * 0 made MK8DX cull its track, stands and the player's kart. Other
- * counters read 0.
- *
- * The timestamp grows with every report, by the least it can: games time
- * their GPU work with pairs of them, and one that scales its picture by
- * that time must see a GPU with time to spare. At 1 us a report Pokemon
- * Scarlet's ~500 a frame (occlusion queries) made it draw its world at
- * 832x467 instead of 1280x720. */
+ * counters read 0. */
 #define M3D_REPORT_TYPE(op) (((op) >> 23) & 0x1Fu)
 #define M3D_REPORT_ZPASS_PIXEL_CNT 0x02u
 #define M3D_REPORT_ZPASS_PIXEL_CNT64 0x15u
 #define M3D_ZPASS_STEP 0x10000u        /* "samples" per report: any visible amount */
-#define M3D_TIMESTAMP_STEP 1u          /* ns per report */
 /* Diagnostics: VOLAND_ZPASS_STEP=N reports N samples per query instead
  * (0: everything tested is hidden); VOLAND_LOG_ZPASS=N logs the first N
  * sample-count reports. */
@@ -730,14 +745,15 @@ static uint64_t zpass_step(void) {
   }
   return (uint64_t)g_zpass_step;
 }
-static void report_semaphore(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t operation) {
+static void report_semaphore(Gpu_Channel *ch, const Gpu_Memory *mem, const uint32_t semaphore[3], uint32_t operation,
+                             const char *engine) {
   const uint32_t op = operation & M3D_REPORT_OPERATION_MASK;
   if (op != M3D_REPORT_RELEASE && op != M3D_REPORT_COUNTER) return;
-  const uint64_t va = addr40(ch->engine3d[M3D_REPORT_SEMAPHORE_A], ch->engine3d[M3D_REPORT_SEMAPHORE_B]);
+  const uint64_t va = addr40(semaphore[0], semaphore[1]);
   uint8_t release[SEMAPHORE_FOUR_WORD_BYTES];
   memset(release, 0, sizeof(release));
   if (op == M3D_REPORT_RELEASE) {
-    memcpy(release, &ch->engine3d[M3D_REPORT_SEMAPHORE_C], 4);
+    memcpy(release, &semaphore[2], 4);
     fence_release(mem);
   }
   if (op == M3D_REPORT_COUNTER) {
@@ -747,16 +763,14 @@ static void report_semaphore(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t op
       memcpy(release, &ch->zpass_samples, sizeof(ch->zpass_samples));
       if (g_zpass_log_left) {
         g_zpass_log_left--;
-        log_info("[gpu] zpass report type 0x%x at %llx (%s) = %llu", type,
-                 (unsigned long long)addr40(ch->engine3d[M3D_REPORT_SEMAPHORE_A], ch->engine3d[M3D_REPORT_SEMAPHORE_B]),
+        log_info("[gpu] zpass report type 0x%x at %llx (%s) = %llu", type, (unsigned long long)va,
                  (operation & M3D_REPORT_ONE_WORD) ? "one word" : "four words", (unsigned long long)ch->zpass_samples);
       }
     }
   }
-  ch->report_time += M3D_TIMESTAMP_STEP;
-  memcpy(release + 8, &ch->report_time, sizeof(ch->report_time));
+  release_stamp(ch, release);
   if (!mem->write(mem->user, va, release, (operation & M3D_REPORT_ONE_WORD) ? 4u : sizeof(release)))
-    semaphore_fault(ch, "3D report", va, ch->engine3d[M3D_REPORT_SEMAPHORE_C]);
+    semaphore_fault(ch, engine, va, semaphore[2]);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1329,7 +1343,7 @@ static void engine3d_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t met
       mem->syncpoint_increment(mem->user, M3D_SYNCPT_ID(data));
     }
   } else if (method == M3D_REPORT_SEMAPHORE_D) {
-    report_semaphore(ch, mem, data);
+    report_semaphore(ch, mem, &ch->engine3d[M3D_REPORT_SEMAPHORE_A], data, "3D report");
   } else {
     ch->ignored_methods++; /* rendering state: the GPU worker's, later */
   }
@@ -1393,6 +1407,8 @@ void gpu_channel_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t subchan
   if (cls == GPU_CLASS_COMPUTE && method < COMPUTE_REGISTER_WORDS) {
     ch->compute[method] = data;
     if (method == COMPUTE_METHOD_SEND_SIGNALING_PCAS_B && (data & COMPUTE_PCAS_B_SCHEDULE)) compute_launch(ch, mem);
+    if (method == COMPUTE_METHOD_REPORT_SEMAPHORE_D && (data & M3D_REPORT_OPERATION_MASK) == M3D_REPORT_RELEASE)
+      report_semaphore(ch, mem, &ch->compute[COMPUTE_METHOD_REPORT_SEMAPHORE_A], data, "compute report");
     return;
   }
   log_debug("[gpu] ignored: class %04x method 0x%x = 0x%x", cls, method * 4u, data);

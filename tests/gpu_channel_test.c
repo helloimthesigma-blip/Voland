@@ -221,7 +221,7 @@ static void test_pitch_to_block_linear(void) {
   }
   uint32_t v[4];
   memcpy(v, g_mem + 0x200, sizeof(v));
-  CHECK(v[0] == 0x55 && v[1] == 0 && v[2] == 0 && v[3] == 0);
+  CHECK(v[0] == 0x55 && v[1] == 0 && (v[2] | v[3]) != 0);
 
   /* And back: block-linear (origin 16,8) -> pitch, 32x8 window. */
   memset(g_mem + (SRC - MEM_BASE), 0, W * H);
@@ -328,6 +328,50 @@ static void test_3d_sync(void) {
    * a frame, or a title that scales its picture by it draws a small one. */
   CHECK((t_end - t_begin) * FRAME_REPORTS < FRAME_GPU_NS);
   CHECK(g_channel.engine3d[0x35E] == 1 && g_channel.ignored_methods > ignored);
+}
+
+/* Every engine stamps its four-word releases with one GPU clock: a game may
+ * start a pair with one engine and end it with another (Pokemon Scarlet: a
+ * host semaphore, then a 3D report). A stamp left at 0 made its GPU time
+ * the whole session's, and its picture 832x467 after half an hour. */
+#define STAMPS (MEM_BASE + 0x400)
+#define STAMP_BYTES 16u
+#define STAMP_ENGINES 4u
+#define PAYLOAD 0xBEEFu
+static void test_release_timestamps(void) {
+  memset(g_mem + 0x400, 0xAA, (STAMP_ENGINES + 1u) * STAMP_BYTES);
+  const uint32_t host[3] = {0, (uint32_t)STAMPS, PAYLOAD};
+  inc(0, 4, host, 3);
+  one(0, 7, 2u); /* release, 16 bytes */
+  const uint32_t counter[4] = {0, (uint32_t)(STAMPS + STAMP_BYTES), 0, 2u};
+  inc(2, 0x6C0, counter, 4);
+  const uint32_t copy[3] = {0, (uint32_t)(STAMPS + 2u * STAMP_BYTES), PAYLOAD};
+  inc(1, R(0x240), copy, 3);
+  one(1, LAUNCH, 2u << 3); /* no transfer, a four-word semaphore */
+  one(3, 0, GPU_CLASS_COMPUTE);
+  const uint32_t compute[4] = {0, (uint32_t)(STAMPS + 3u * STAMP_BYTES), PAYLOAD, 0};
+  inc(3, R(0x1b00), compute, 4);
+  submit();
+  uint64_t last = 0;
+  for (uint32_t i = 0; i < STAMP_ENGINES; i++) {
+    uint32_t v[2];
+    uint64_t t;
+    memcpy(v, g_mem + 0x400 + i * STAMP_BYTES, sizeof(v));
+    memcpy(&t, g_mem + 0x400 + i * STAMP_BYTES + 8, sizeof(t));
+    CHECK(v[0] == (i == 1 ? 0 : PAYLOAD) && v[1] == 0);
+    CHECK(t > last && t - last < FRAME_GPU_NS / FRAME_REPORTS + (i == 0 ? t : 0));
+    last = t;
+  }
+  uint32_t past;
+  memcpy(&past, g_mem + 0x400 + STAMP_ENGINES * STAMP_BYTES, sizeof(past));
+  CHECK(past == 0xAAAAAAAAu);
+  /* One word: the payload alone. */
+  const uint32_t word[4] = {0, (uint32_t)(STAMPS + STAMP_ENGINES * STAMP_BYTES), PAYLOAD, 1u << 28};
+  inc(3, R(0x1b00), word, 4);
+  submit();
+  uint32_t w[2];
+  memcpy(w, g_mem + 0x400 + STAMP_ENGINES * STAMP_BYTES, sizeof(w));
+  CHECK(w[0] == PAYLOAD && w[1] == 0xAAAAAAAAu);
 }
 
 /* Conditional rendering (SET_RENDER_ENABLE_A/B/C): a clear and a draw run
@@ -846,6 +890,7 @@ int main(void) {
   test_dma_dst_span();
   test_linear_and_remap();
   test_3d_sync();
+  test_release_timestamps();
   test_conditional_render();
   test_mme();
   test_inline_to_memory();

@@ -34,6 +34,8 @@
 #define COMPUTE_METHOD_TEX_SAMPLER_POOL (0x155cu / 4u) /* A (upper), B (lower), C (max index) */
 #define COMPUTE_METHOD_TEX_HEADER_POOL (0x1574u / 4u)
 #define COMPUTE_METHOD_PROGRAM_REGION (0x1608u / 4u)   /* A (upper), B (lower) */
+#define COMPUTE_METHOD_REPORT_SEMAPHORE_A (0x1b00u / 4u) /* A (upper), B (lower), C (payload), D (operation, size) */
+#define COMPUTE_METHOD_REPORT_SEMAPHORE_D (0x1b0cu / 4u)
 #define COMPUTE_METHOD_BINDLESS_TEXTURE (0x2608u / 4u) /* constant buffer slot of texture handles */
 
 typedef struct Compute_Launch {
