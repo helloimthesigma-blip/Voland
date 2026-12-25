@@ -470,6 +470,32 @@ where its code starts; only backward branches go through the `br_table`
 (an indirect jump). That took 6.5% off Celeste's load under Node and
 halved the BL/RET loop of `tests/jit_bench.c`.
 
+**Layout (0.6.15, `arrange_region`).** The first pass finds blocks in the
+order branches name them, and keeps the graph: where each block goes on,
+which block calls which, and which ones hold a RET. The final pass then
+gets the blocks arranged:
+
+- A RET is compared only with the return sites of the calls it can belong
+  to: those whose callee reaches the RET's block without returning. The
+  region's own RET belongs to none and leaves at once. Before, it was
+  compared with every return site in the region, and each comparison
+  carried a whole branch.
+- Blocks nothing reaches are dropped, with the registers only they used.
+  They are the code after a call that does not come back into the region:
+  a PLT stub or a thunk to a callee too large to follow.
+- The rest are in reverse postorder, so a branch goes backward only round
+  a loop. In the order found, a shared epilogue took the place of the
+  first branch to it, and every later early exit became a "loop": it
+  reread the budget, rechecked the stack's translation and took the
+  `br_table`. One such edge also costs the region its direct entry
+  (0.6.12). The region's own RET made the same edges.
+
+Blocks are found by address, so the graph decides speed and never where
+the guest goes: an edge it missed leaves the region like any other exit.
+`JIT_REGION_ORDER=0` restores the order found and the full comparisons.
+`tests/jit_region_test.c` runs programs shaped like compiled functions
+through this and the interpreter.
+
 **Branch hints.** Each module carries a `metadata.code.branch_hint`
 section (the WebAssembly branch-hinting proposal) before its code
 section: the translation-cache hit is likely, and the softmmu walk, the
@@ -1445,6 +1471,21 @@ shows it next to the backend name.
   tables lost all of the gain, and one that changed a running game's code
   back and forth measured V8's unoptimized code for a minute after each
   change: compare separate boots.
+- **0.6.15** (2026-12-25) - Regions are laid out from their control-flow
+  graph ("Region compilation"), and the stack's translation is stored
+  where it is refilled instead of at every exit. Exits also update one
+  cycle counter instead of two: the lifetime count is now the sum of the
+  runs before and this one (`interp_total_cycles`), made when the guest
+  reads its clock. Breath of the Wild in Hateno, separate boots of the
+  build before and this one on an M5: 26.0 host instructions a guest
+  instruction against 27.1 without the counter change (three pairs) and
+  25.9 against 26.9 with it (two pairs), lower in every pair; the counter
+  alone does not show. Host cycles differ less than the boots do among
+  themselves (other programs were running), so no speed is claimed for
+  it. Tears of the Kingdom at Lookout Landing: 25.8 against 27.7 (four
+  boots, two of them with a scheduler experiment since dropped, and two;
+  one window of the old build stood out at 30.0, and without it that is
+  26.9), every window lower than any of the old build's.
 
 ## What a region costs on V8
 

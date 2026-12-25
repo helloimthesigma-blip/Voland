@@ -1432,7 +1432,7 @@ static CPU_ExitReason jit_run(CPU_State *state, uint64_t cycle_budget) {
     return j->isa == JIT_ISA_A32 ? CPU_BACKEND_A32.run(state, cycle_budget) : CPU_BACKEND_INTERPRETER.run(state, cycle_budget);
   }
   if (async_compile_possible()) finish_pending(t, s, interp_code_generation());
-  s->cycles_consumed = 0;
+  interp_start_run(s);
   s->exclusive_valid = false; /* a potential context switch (§7) */
   __atomic_store_n(&s->stop_requested, 0u, __ATOMIC_RELAXED);
   __atomic_store_n(&j->cycle_budget, cycle_budget, __ATOMIC_RELAXED);

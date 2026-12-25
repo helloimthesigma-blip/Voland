@@ -880,7 +880,6 @@ bool interp_predecode_run_block(Interp_State *s, uint64_t cycle_budget, uint32_t
     const Interp_Status status = execute_op(s, op);
     if (status == INTERP_CONTINUE) { /* the common case, retired inline */
       s->cycles_consumed++;
-      s->total_cycles++;
     } else if (!interp_retire(s, status, at, op->insn, exit_reason)) {
       return false;
     }

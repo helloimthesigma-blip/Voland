@@ -158,7 +158,6 @@ _Static_assert(OFF_SP == OFF_X(31), "spill/reload move x30 and SP as one pair");
 #define OFF_TPIDRRO STATE_OFFSET(interp.tpidrro_el0)
 #define OFF_EXCLUSIVE_VALID STATE_OFFSET(interp.exclusive_valid)
 #define OFF_CYCLES STATE_OFFSET(interp.cycles_consumed)
-#define OFF_TOTAL_CYCLES STATE_OFFSET(interp.total_cycles)
 #define OFF_L1 STATE_OFFSET(interp.l1)
 #define OFF_BUDGET STATE_OFFSET(cycle_budget)
 #define OFF_REGION_ENTRIES STATE_OFFSET(region_entries)
@@ -202,12 +201,35 @@ _Static_assert(OFF_SP == OFF_X(31), "spill/reload move x30 and SP as one pair");
 #define JIT_MAX_REGION_BLOCKS 128u
 #define REGION_BLOCKS_DEFAULT 64u /* region_blocks_max(); docs/JIT.md "Limits" */
 
+#define BLOCK_SET_WORD_BITS 64u
+typedef struct Block_Set {
+  uint64_t word[JIT_MAX_REGION_BLOCKS / BLOCK_SET_WORD_BITS];
+} Block_Set;
+
 typedef struct Region_Block {
   uint64_t pc;
   uint32_t length;  /* instructions */
   bool needs_flags; /* may observe NZCV before writing it: entering edges materialize */
   bool return_site; /* the instruction after a BL in the region: a RET may come back here */
+  bool returns;     /* it has a RET (A32: any computed branch that is not a call) */
+  bool helper;      /* it ends in the shared $helper */
+  Block_Set next;       /* where it goes on without calling or returning (the analysis pass's) */
+  Block_Set returns_to; /* the return sites its RET is compared with (arrange_region) */
 } Region_Block;
+
+/* A call the region follows: from a block into `callee`, back at `back`
+ * (NO_BLOCK: the return site is not in the region). */
+#define NO_BLOCK UINT8_MAX
+typedef struct Region_Call {
+  uint8_t from, callee, back;
+} Region_Call;
+
+/* What one block uses, so that a dropped block costs the region nothing. */
+typedef struct Block_Use {
+  uint64_t used, written;
+  uint32_t reg_uses[32];
+  bool uses_tlb, uses_fp_env;
+} Block_Use;
 
 typedef struct Region_Page {
   uint64_t base;
@@ -259,6 +281,11 @@ typedef struct Ctx {
   bool discover;                  /* analysis pass: collect region blocks */
   Region_Block blocks[JIT_MAX_REGION_BLOCKS];
   uint32_t block_count, max_blocks, max_block_insns;
+  /* The analysis pass's: the region's calls, and each block's needs. */
+  Region_Call calls[JIT_MAX_REGION_BLOCKS];
+  uint32_t call_count;
+  bool calls_lost; /* more calls than fit: the blocks stay as found */
+  Block_Use block_use[JIT_MAX_REGION_BLOCKS];
   const Jit_Code_Source *source;
   Region_Page pages[JIT_MAX_REGION_PAGES];
   uint32_t page_count;
@@ -623,7 +650,7 @@ static void reload(Ctx *c) {
   }
 }
 
-/* The state's cycle counters += L_CYC - rest (the value on the stack):
+/* The state's cycles_consumed += L_CYC - rest (the value on the stack):
  * pre-counted instructions that have not run are taken back out. */
 static void flush_cycles(Ctx *c) {
   lset(c, L_T0);
@@ -631,14 +658,11 @@ static void flush_cycles(Ctx *c) {
   lget(c, L_T0);
   op(c, WASM_OP_I64_SUB);
   lset(c, L_T0);
-  static const uint64_t offsets[2] = {OFF_CYCLES, OFF_TOTAL_CYCLES};
-  for (uint32_t i = 0; i < 2u; i++) {
-    lget(c, L_STATE);
-    state_load64(c, offsets[i]);
-    lget(c, L_T0);
-    op(c, WASM_OP_I64_ADD);
-    mem(c, WASM_OP_I64_STORE, ALIGN_8, offsets[i]);
-  }
+  lget(c, L_STATE);
+  state_load64(c, OFF_CYCLES);
+  lget(c, L_T0);
+  op(c, WASM_OP_I64_ADD);
+  mem(c, WASM_OP_I64_STORE, ALIGN_8, OFF_CYCLES);
 }
 
 /* L_ROOM from the state: budget - cycles, or 0 once request_stop zeroed
@@ -793,9 +817,38 @@ static bool add_block(Ctx *c, uint64_t pc) {
   if (jit_skipped(pc)) return false;
   if (c->block_count >= c->max_blocks) return false;
   if (region_page(c, pc & ~(uint64_t)VMM_PAGE_OFFSET_MASK) < 0) return false;
-  c->blocks[c->block_count].pc = pc;
-  c->blocks[c->block_count++].length = 0;
+  Region_Block *block = &c->blocks[c->block_count++];
+  memset(block, 0, sizeof(*block)); /* a decoder that gave up may have left one here */
+  block->pc = pc;
   return true;
+}
+
+static bool set_has(const Block_Set *set, uint32_t b) {
+  return (set->word[b / BLOCK_SET_WORD_BITS] >> (b % BLOCK_SET_WORD_BITS)) & 1u;
+}
+static void set_add(Block_Set *set, uint32_t b) {
+  set->word[b / BLOCK_SET_WORD_BITS] |= (uint64_t)1 << (b % BLOCK_SET_WORD_BITS);
+}
+
+/* Analysis pass: the current block goes on at `pc`, if that is a block. */
+static void note_next(Ctx *c, uint64_t pc) {
+  const int32_t m = find_block(c, pc);
+  if (m >= 0) set_add(&c->blocks[c->current_block].next, (uint32_t)m);
+}
+
+/* Analysis pass: the current block calls the region block at `target`;
+ * its RET comes back at `back`, a region block too if it can be. */
+static void note_call(Ctx *c, uint64_t target, uint64_t back) {
+  const bool returns_here = add_block(c, back);
+  if (returns_here) c->blocks[find_block(c, back)].return_site = true;
+  if (c->call_count >= JIT_MAX_REGION_BLOCKS) {
+    c->calls_lost = true;
+    return;
+  }
+  Region_Call *call = &c->calls[c->call_count++];
+  call->from = (uint8_t)c->current_block;
+  call->callee = (uint8_t)find_block(c, target);
+  call->back = returns_here ? (uint8_t)find_block(c, back) : NO_BLOCK;
 }
 
 /* An instruction the compiler does not inline, mid-block: it ends this
@@ -805,7 +858,8 @@ static bool add_block(Ctx *c, uint64_t pc) {
 static void helper_and_continue(Ctx *c) {
   const uint64_t next = c->pc + INSN_BYTES;
   if (c->discover) {
-    if (add_block(c, next)) c->uses_helper = true;
+    if (add_block(c, next)) c->blocks[c->current_block].helper = true;
+    note_next(c, next);
   }
   const int32_t m = find_block(c, next);
   if (m < 0) {
@@ -846,15 +900,10 @@ static bool loop_stop(void) {
   return g_loop_stop && cpu_multicore();
 }
 
-/* Control goes to `target`, a direct branch: within the region if it is
- * a region block and its instructions fit the budget, else out. */
-static void branch_to(Ctx *c, uint64_t target) {
-  if (c->discover) {
-    const int32_t known = find_block(c, target);
-    if (known > 0 && (uint32_t)known <= c->current_block) c->loops_back = true;
-    (void)add_block(c, target);
-    flags_observed(c); /* conservatively: the target may read them */
-  }
+/* Control goes to `target`: within the region if it is a region block and
+ * its instructions fit the budget, else out. */
+static void go_to(Ctx *c, uint64_t target) {
+  if (c->discover) flags_observed(c); /* conservatively: the target may read them */
   const int32_t m = c->discover ? -1 : find_block(c, target);
   if (m < 0) {
     i64c(c, target);
@@ -895,6 +944,15 @@ static void branch_to(Ctx *c, uint64_t target) {
     lset(c, L_IDX);
   }
   br(c, LEVEL_DISPATCH);
+}
+
+/* A direct branch to `target`, which may become a region block. */
+static void branch_to(Ctx *c, uint64_t target) {
+  if (c->discover) {
+    (void)add_block(c, target);
+    note_next(c, target);
+  }
+  go_to(c, target);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2158,6 +2216,11 @@ static void emit_walk_tlb(Ctx *c, uint32_t size, uint32_t perm, uint32_t slow) {
   lget(c, L_ADDR);
   op(c, WASM_OP_I64_SUB);
   lset(c, L_TLB_DELTA);
+  /* For the next region, here and not at every exit: the state holds what
+   * the locals hold unless a refill changed them. It is valid under the
+   * generation emit_tlb_load left in the state, as before. */
+  state_store64_local(c, OFF_TLB_BASE, L_TLB_BASE);
+  state_store64_local(c, OFF_TLB_DELTA, L_TLB_DELTA);
   end_(c);
 }
 
@@ -6956,8 +7019,8 @@ static Outcome c_branch_system(Ctx *c, uint32_t insn) {
         exit_to_stack(c, JIT_EXIT_CALL);
         return OUTCOME_END;
       }
-      if (c->discover && add_block(c, target) && add_block(c, back)) c->blocks[find_block(c, back)].return_site = true;
-      branch_to(c, target);
+      if (c->discover && add_block(c, target)) note_call(c, target, back);
+      go_to(c, target);
       return OUTCOME_END;
     }
     branch_to(c, branch_target(c, insn, 25, 0));
@@ -7001,17 +7064,23 @@ static Outcome c_branch_system(Ctx *c, uint32_t insn) {
       i64c(c, c->pc + INSN_BYTES);
       set_x(c, CPU_REG_X30);
     }
-    if (predicted && c->discover && small_callee(c, prediction)) (void)add_block(c, prediction);
-    /* Guarded internal targets: a RET to a return site in the region, a
-     * BR to the predicted PLT target; anything else leaves. */
-    for (uint32_t i = 0; i < c->block_count && opc != 1; i++) {
-      const bool candidate = opc == 2 ? c->blocks[i].return_site : (predicted && c->blocks[i].pc == prediction);
+    if (c->discover && opc == 2) c->blocks[c->current_block].returns = true;
+    if (predicted && c->discover) {
+      if (small_callee(c, prediction)) (void)add_block(c, prediction);
+      note_next(c, prediction);
+    }
+    /* Guarded internal targets: a RET to the return sites of the calls it
+     * can belong to (arrange_region), a BR to the predicted PLT target;
+     * anything else leaves. */
+    for (uint32_t i = 0; i < c->block_count && opc != 1 && !c->discover; i++) {
+      const bool candidate = opc == 2 ? set_has(&c->blocks[c->current_block].returns_to, i)
+                                      : (predicted && c->blocks[i].pc == prediction);
       if (!candidate) continue;
       lget(c, L_NPC);
       i64c(c, c->blocks[i].pc);
       op(c, WASM_OP_I64_EQ);
       open_if(c, WASM_BLOCK_VOID);
-      branch_to(c, c->blocks[i].pc);
+      go_to(c, c->blocks[i].pc);
       end_(c);
     }
     lget(c, L_NPC);
@@ -7192,7 +7261,8 @@ static uint32_t compile_block_code(Ctx *c, uint32_t b) {
     c->mem_base = c->a32 ? a32_mem_base(c->insn) : a64_mem_base(c->insn);
     const uint32_t mark = c->b->length;
     const uint64_t used = c->used, written = c->written;
-    const uint32_t depth = c->depth, blocks = c->block_count;
+    const uint32_t depth = c->depth, blocks = c->block_count, calls = c->call_count;
+    const Region_Block block = c->blocks[b];
     const Fp_Cache fp = c->fp;
     Outcome outcome = c->a32 ? OUTCOME_NEXT : helper_forced(c->insn);
     if (outcome == OUTCOME_NEXT) outcome = compile_instruction(c, c->insn);
@@ -7203,6 +7273,8 @@ static uint32_t compile_block_code(Ctx *c, uint32_t b) {
       c->written = written;
       c->depth = depth;
       c->block_count = blocks;
+      c->call_count = calls;
+      c->blocks[b] = block;
       c->fp = fp;
     }
     switch (outcome) {
@@ -7424,8 +7496,8 @@ static void emit_tlb_load(Ctx *c) {
   lset(c, L_TLB_DELTA);
   else_(c);
   /* Stale in the new generation: emptied in the state too, which claims
-   * that generation from here on - an exit that does not store it back
-   * (emit_tlb_store) must not leave an older page behind it
+   * that generation from here on - a region that refills nothing must
+   * not leave an older page behind it
    * (jit_diff_test: a zeroed base then matched guest page 0, and a store
    * to it reached host address 0 instead of faulting). */
   state_store64_local(c, OFF_TLB_GENERATION, L_T0);
@@ -7433,12 +7505,6 @@ static void emit_tlb_load(Ctx *c) {
   lset(c, L_TLB_BASE);
   state_store64_local(c, OFF_TLB_BASE, L_TLB_BASE);
   end_(c);
-}
-
-static void emit_tlb_store(Ctx *c) {
-  if (c->discover || !c->uses_tlb) return;
-  state_store64_local(c, OFF_TLB_BASE, L_TLB_BASE);
-  state_store64_local(c, OFF_TLB_DELTA, L_TLB_DELTA);
 }
 
 /* Register residency (docs/JIT.md "Guest registers"): only a region's
@@ -7487,6 +7553,148 @@ static bool entry_tested(void) {
   static int tested = -1;
   if (tested < 0) tested = getenv("JIT_ENTRY_TABLE") == NULL;
   return tested != 0;
+}
+
+/* Analysis pass: what the block's code uses, kept per block. */
+static void start_block_use(Ctx *c) {
+  c->used = c->written = 0;
+  memset(c->reg_uses, 0, sizeof(c->reg_uses));
+  c->uses_tlb = c->uses_fp_env = false;
+}
+static void end_block_use(Ctx *c, uint32_t b) {
+  Block_Use *use = &c->block_use[b];
+  use->used = c->used;
+  use->written = c->written;
+  memcpy(use->reg_uses, c->reg_uses, sizeof(use->reg_uses));
+  use->uses_tlb = c->uses_tlb;
+  use->uses_fp_env = c->uses_fp_env;
+}
+
+/* JIT_REGION_ORDER=0 in the environment (A/B runs): blocks in the order
+ * the analysis pass found them, every RET compared with every return site
+ * of the region (before 0.6.15). */
+static bool region_ordered(void) {
+  static int ordered = -1;
+  if (ordered < 0) {
+    const char *v = getenv("JIT_REGION_ORDER");
+    ordered = !v || strcmp(v, "0") != 0;
+  }
+  return ordered != 0;
+}
+
+/* Which call each RET can belong to: the callee's blocks are the ones it
+ * reaches going on, its own calls stepped over. The region's own RET
+ * belongs to none, so it leaves without a comparison. */
+static void find_returns(Ctx *c) {
+  for (uint32_t k = 0; k < c->call_count; k++) {
+    if (c->calls[k].back == NO_BLOCK) continue;
+    Block_Set seen = {{0}};
+    uint8_t work[JIT_MAX_REGION_BLOCKS];
+    uint32_t count = 0;
+    work[count++] = c->calls[k].callee;
+    set_add(&seen, c->calls[k].callee);
+    while (count) {
+      const uint32_t b = work[--count];
+      if (c->blocks[b].returns) set_add(&c->blocks[b].returns_to, c->calls[k].back);
+      Block_Set next = c->blocks[b].next;
+      for (uint32_t i = 0; i < c->call_count; i++)
+        if (c->calls[i].from == b && c->calls[i].back != NO_BLOCK) set_add(&next, c->calls[i].back);
+      for (uint32_t m = 0; m < c->block_count; m++) {
+        if (!set_has(&next, m) || set_has(&seen, m)) continue;
+        set_add(&seen, m);
+        work[count++] = (uint8_t)m;
+      }
+    }
+  }
+}
+
+/* Every block `b` can go to inside the region. */
+static Block_Set block_successors(const Ctx *c, uint32_t b) {
+  Block_Set set = c->blocks[b].next;
+  for (uint32_t i = 0; i < c->call_count; i++)
+    if (c->calls[i].from == b) set_add(&set, c->calls[i].callee);
+  if (!c->blocks[b].returns) return set; /* unordered, every block has the return sites (an A32 BLX compares too) */
+  for (uint32_t w = 0; w < sizeof(set.word) / sizeof(set.word[0]); w++) set.word[w] |= c->blocks[b].returns_to.word[w];
+  return set;
+}
+
+/* The blocks control can reach from block 0, each before the ones it goes
+ * on to except round a loop (a depth-first walk's finishing order,
+ * reversed), a branch's lower target first. Returns how many. */
+static uint32_t order_blocks(const Ctx *c, const Block_Set *successors, uint8_t *order) {
+  Block_Set seen = {{0}};
+  uint8_t stack[JIT_MAX_REGION_BLOCKS], finished[JIT_MAX_REGION_BLOCKS];
+  uint32_t depth = 0, count = 0;
+  stack[depth++] = 0;
+  set_add(&seen, 0);
+  while (depth) {
+    const uint32_t b = stack[depth - 1u];
+    uint32_t next = c->block_count;
+    for (uint32_t m = 0; m < c->block_count; m++) {
+      if (!set_has(&successors[b], m) || set_has(&seen, m)) continue;
+      if (next == c->block_count || c->blocks[m].pc > c->blocks[next].pc) next = m;
+    }
+    if (next == c->block_count) {
+      finished[count++] = (uint8_t)b;
+      depth--;
+      continue;
+    }
+    set_add(&seen, next);
+    stack[depth++] = (uint8_t)next;
+  }
+  for (uint32_t i = 0; i < count; i++) order[i] = finished[count - 1u - i];
+  return count;
+}
+
+/* After the analysis pass: the final pass's blocks. A branch to a block
+ * laid out later is a plain br; one to an earlier block goes round the
+ * dispatch loop and its br_table, rereads the room and rechecks the
+ * translation, and a region with one loses its direct entry. Found order
+ * made many forward branches such "loops" - a shared epilogue is found at
+ * the first branch to it - and so did comparing the region's own RET with
+ * its return sites. Blocks nothing reaches (after a call that does not
+ * come back into the region) are dropped. Blocks are found by address, so
+ * none of this decides where the guest goes. */
+static void arrange_region(Ctx *c) {
+  static Region_Block blocks[JIT_MAX_REGION_BLOCKS]; /* compiles are serialized */
+  static Block_Set successors[JIT_MAX_REGION_BLOCKS];
+  uint8_t order[JIT_MAX_REGION_BLOCKS], position[JIT_MAX_REGION_BLOCKS];
+  const uint32_t found = c->block_count;
+  const bool ordered = region_ordered() && !c->calls_lost;
+  if (ordered) find_returns(c);
+  else
+    for (uint32_t b = 0; b < found; b++)
+      for (uint32_t m = 0; m < found; m++)
+        if (c->blocks[m].return_site) set_add(&c->blocks[b].returns_to, m);
+  for (uint32_t b = 0; b < found; b++) {
+    successors[b] = block_successors(c, b);
+    order[b] = (uint8_t)b;
+    position[b] = NO_BLOCK;
+  }
+  if (ordered) c->block_count = order_blocks(c, successors, order);
+  for (uint32_t i = 0; i < c->block_count; i++) position[order[i]] = (uint8_t)i;
+
+  memcpy(blocks, c->blocks, sizeof(blocks));
+  c->used = c->written = 0;
+  memset(c->reg_uses, 0, sizeof(c->reg_uses));
+  c->uses_tlb = c->uses_fp_env = c->uses_helper = c->loops_back = false;
+  for (uint32_t i = 0; i < c->block_count; i++) {
+    const uint32_t b = order[i];
+    const Block_Use *use = &c->block_use[b];
+    c->blocks[i] = blocks[b];
+    memset(&c->blocks[i].returns_to, 0, sizeof(c->blocks[i].returns_to));
+    for (uint32_t m = 0; m < found; m++) {
+      if (position[m] == NO_BLOCK) continue;
+      if (set_has(&blocks[b].returns_to, m)) set_add(&c->blocks[i].returns_to, position[m]);
+      if (set_has(&successors[b], m) && position[m] > 0 && position[m] <= i) c->loops_back = true;
+    }
+    c->uses_helper |= blocks[b].helper;
+    c->used |= use->used;
+    c->written |= use->written;
+    c->uses_tlb |= use->uses_tlb;
+    c->uses_fp_env |= use->uses_fp_env;
+    for (uint32_t r = 0; r < sizeof(use->reg_uses) / sizeof(use->reg_uses[0]); r++) c->reg_uses[r] += use->reg_uses[r];
+  }
 }
 
 static void emit_function(Ctx *c) {
@@ -7548,8 +7756,10 @@ static void emit_function(Ctx *c) {
   for (uint32_t b = 0; b < c->block_count; b++) {
     if (targets > 1u) end_(c);
     c->current_block = b;
+    if (c->discover) start_block_use(c);
     const uint32_t length = compile_block_code(c, b);
     if (c->discover) {
+      end_block_use(c, b);
       c->blocks[b].length = length;
       c->blocks[b].needs_flags = c->flag_event != FLAG_EVENT_WRITE;
     }
@@ -7597,13 +7807,7 @@ static void emit_function(Ctx *c) {
 
   /* Epilogue: the state is complete... */
   spill(c);
-  state_store64_local(c, OFF_PC, L_NPC);
-  lget(c, L_STATE);
-  lget(c, L_STATE);
-  mem(c, WASM_OP_I64_LOAD, ALIGN_8, OFF_TOTAL_CYCLES);
-  lget(c, L_CYC);
-  op(c, WASM_OP_I64_ADD);
-  mem(c, WASM_OP_I64_STORE, ALIGN_8, OFF_TOTAL_CYCLES);
+  state_store64_local(c, OFF_PC, L_NPC); /* a chained region has no use for it; hang reports on another core do */
   lget(c, L_STATE);
   lget(c, L_STATE);
   mem(c, WASM_OP_I64_LOAD, ALIGN_8, OFF_CYCLES);
@@ -7611,7 +7815,6 @@ static void emit_function(Ctx *c) {
   op(c, WASM_OP_I64_ADD);
   ltee(c, L_T0); /* cycles_consumed */
   mem(c, WASM_OP_I64_STORE, ALIGN_8, OFF_CYCLES);
-  emit_tlb_store(c);
   emit_chain(c);
   i32c(c, JIT_BLOCK_CONTINUE);
   op(c, WASM_OP_RETURN);
@@ -7824,6 +8027,7 @@ bool jit_compile_block(uint64_t pc, const Jit_Code_Source *source, uint64_t memo
     analysis.blocks[0].pc = pc;
     analysis.block_count = 1;
     emit_function(&analysis);
+    arrange_region(&analysis);
 
     /* Pass 2: the module. */
     Wasm_Buf b = wasm_buf(out, capacity);

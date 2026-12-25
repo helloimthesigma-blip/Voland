@@ -104,6 +104,16 @@ target_link_options(jit_tlb_fence_test_wasm PRIVATE
 set_target_properties(jit_tlb_fence_test_wasm PROPERTIES OUTPUT_NAME "jit_tlb_fence_test" SUFFIX ".js")
 add_test(NAME jit_tlb_fence_test_node COMMAND ${VOLAND_NODE} $<TARGET_FILE:jit_tlb_fence_test_wasm>)
 
+# Programs shaped like compiled functions: how regions are laid out.
+add_executable(jit_region_test_wasm ../jit_region_test.c)
+target_link_libraries(jit_region_test_wasm PRIVATE switch_core)
+target_include_directories(jit_region_test_wasm PRIVATE ..)
+target_link_options(jit_region_test_wasm PRIVATE
+  -sENVIRONMENT=node,worker -sIMPORTED_MEMORY=0 -sMODULARIZE=0 -sEXPORT_ES6=0 -sEXIT_RUNTIME=1
+  -sPTHREAD_POOL_SIZE=0 -sNODERAWFS=1 "-sEXPORTED_FUNCTIONS=['_main']")
+set_target_properties(jit_region_test_wasm PROPERTIES OUTPUT_NAME "jit_region_test" SUFFIX ".js")
+add_test(NAME jit_region_test_node COMMAND ${VOLAND_NODE} $<TARGET_FILE:jit_region_test_wasm>)
+
 # request_stop from another host thread ends a loop inside one region.
 add_executable(jit_loop_stop_test_wasm ../jit_loop_stop_test.c)
 target_link_libraries(jit_loop_stop_test_wasm PRIVATE switch_core)

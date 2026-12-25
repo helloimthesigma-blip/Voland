@@ -90,7 +90,8 @@ Yes, and you can check that without taking our word for it:
   `core/hle/loader/title_fixes.c`, a table for races in a game's own
   loading code. It has one entry, for Pokemon Scarlet, which stopped with
   a script error in about one start in twenty
-  (`VOLAND_TITLE_FIXES=0` turns it off). The one per-game setting is a
+  (`VOLAND_TITLE_FIXES=0` turns it off; a second, rarer script error while
+  loading is still open). The one per-game setting is a
   thread-placement default for Hollow Knight in
   `platform/web/workers/cpu.worker.ts`. To check, read that table and
   search for game IDs:

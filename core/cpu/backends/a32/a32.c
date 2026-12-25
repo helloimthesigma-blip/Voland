@@ -988,7 +988,7 @@ uint32_t a32_jit_interpret(A32_State *a, uint32_t insn) {
 static CPU_ExitReason a32_run(CPU_State *state, uint64_t cycle_budget) {
   A32_State *a = as_a32(state);
   SWITCH_ASSERT_ALWAYS(a->s.l1 != NULL, "a32 run() without a vmm");
-  a->s.cycles_consumed = 0;
+  interp_start_run(&a->s);
   a->s.exclusive_valid = false; /* a potential context switch (§7) */
   uint32_t grace = 0;
   CPU_ExitReason exit_reason = CPU_EXIT_CYCLES_ELAPSED;
@@ -1003,7 +1003,7 @@ static CPU_ExitReason a32_run(CPU_State *state, uint64_t cycle_budget) {
 
 static CPU_ExitReason a32_step(CPU_State *state) {
   A32_State *a = as_a32(state);
-  a->s.cycles_consumed = 0;
+  interp_start_run(&a->s);
   CPU_ExitReason exit_reason = CPU_EXIT_CYCLES_ELAPSED;
   (void)run_one(a, &exit_reason);
   return exit_reason;

@@ -214,24 +214,31 @@ static void a32_check_arm_target(Ctx *c) {
  * in this region (a BL the region followed into its callee): then the
  * region goes on there, as the A64 RET does. */
 static bool a32_small_callee(const Ctx *c, uint64_t target);
-static void a32_leave_for_val_predicted(Ctx *c, bool predicted, uint64_t prediction);
-static void a32_leave_for_val(Ctx *c) { a32_leave_for_val_predicted(c, false, 0); }
+static void a32_leave_for_val_predicted(Ctx *c, bool predicted, uint64_t prediction, bool link);
+static void a32_leave_for_val(Ctx *c) { a32_leave_for_val_predicted(c, false, 0, false); }
 
 /* ...and, with a prediction (a PLT stub's GOT entry as it is now), goes on
- * at the predicted target when the region holds it. */
-static void a32_leave_for_val_predicted(Ctx *c, bool predicted, uint64_t prediction) {
+ * at the predicted target when the region holds it. `link`: a call, whose
+ * caller noted it (note_call), so neither a return nor a branch. */
+static void a32_leave_for_val_predicted(Ctx *c, bool predicted, uint64_t prediction, bool link) {
   lget(c, L_VAL);
   i64c(c, ~(uint64_t)A32_WORD_ALIGN_MASK & MASK32);
   op(c, WASM_OP_I64_AND);
   lset(c, L_NPC);
-  if (predicted && c->discover && a32_small_callee(c, prediction)) (void)add_block(c, prediction);
-  for (uint32_t i = 0; i < c->block_count; i++) {
-    if (!c->blocks[i].return_site && !(predicted && c->blocks[i].pc == prediction)) continue;
+  if (c->discover && !link) {
+    c->blocks[c->current_block].returns = true;
+    if (predicted) {
+      if (a32_small_callee(c, prediction)) (void)add_block(c, prediction);
+      note_next(c, prediction);
+    }
+  }
+  for (uint32_t i = 0; i < c->block_count && !c->discover; i++) {
+    if (!set_has(&c->blocks[c->current_block].returns_to, i) && !(predicted && c->blocks[i].pc == prediction)) continue;
     lget(c, L_NPC);
     i64c(c, c->blocks[i].pc);
     op(c, WASM_OP_I64_EQ);
     open_if(c, WASM_BLOCK_VOID);
-    branch_to(c, c->blocks[i].pc);
+    go_to(c, c->blocks[i].pc);
     end_(c);
   }
   lget(c, L_NPC);
@@ -304,8 +311,8 @@ static void a32_branch_link(Ctx *c, uint64_t target) {
     exit_to_stack(c, JIT_EXIT_CALL);
     return;
   }
-  if (c->discover && add_block(c, target) && add_block(c, back)) c->blocks[find_block(c, back)].return_site = true;
-  branch_to(c, target);
+  if (c->discover && add_block(c, target)) note_call(c, target, back);
+  go_to(c, target);
 }
 
 /* ---- data processing ----------------------------------------------------- */
@@ -672,7 +679,7 @@ static void a32_transfer(Ctx *c, bool load, Access access, uint32_t size, uint32
     if (rt == A32_REG_PC) {
       uint64_t import = 0;
       const bool predicted = c->link->span_calls && a32_plt_target(c, c->pc, &import);
-      a32_leave_for_val_predicted(c, predicted, import);
+      a32_leave_for_val_predicted(c, predicted, import, false);
       return;
     }
     lget(c, L_VAL);
@@ -843,10 +850,10 @@ static void a32_branch_register(Ctx *c, uint32_t rm, bool link) {
     const uint64_t back = (c->pc + INSN_BYTES) & MASK32;
     i64c(c, back);
     set_x(c, A32_REG_LR);
-    if (predicted && c->discover && a32_small_callee(c, prediction) && add_block(c, prediction) && add_block(c, back))
-      c->blocks[find_block(c, back)].return_site = true;
+    if (predicted && c->discover && a32_small_callee(c, prediction) && add_block(c, prediction))
+      note_call(c, prediction, back);
   }
-  a32_leave_for_val_predicted(c, predicted, prediction);
+  a32_leave_for_val_predicted(c, predicted, prediction, link);
 }
 
 /* Predictions from the entry state: the registers as they are now, then

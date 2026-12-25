@@ -68,9 +68,9 @@ typedef struct Interp_State {
   uint64_t fault_address;
   uint64_t cycles_consumed;    /* by the last run()/step() */
   uint32_t stop_requested;     /* request_stop from another host thread (atomic) */
-  uint64_t total_cycles;       /* lifetime */
+  uint64_t cycles_before;      /* by all runs before that one (interp_start_run) */
   uint64_t cntvct_base;        /* virtual time at the last set_sys_reg(CNTVCT) (§7) */
-  uint64_t cntvct_origin;      /* total_cycles at that moment */
+  uint64_t cntvct_origin;      /* interp_total_cycles at that moment */
   uint32_t svc_immediate;
 
   VMM_Context *vmm;
@@ -89,6 +89,16 @@ Interp_Status interp_execute(Interp_State *s, uint32_t insn);
 bool interp_retire(Interp_State *s, Interp_Status status, uint64_t pc, uint32_t insn, CPU_ExitReason *exit_reason);
 /* Fetch + decode + execute one instruction (the reference path). */
 bool interp_run_one(Interp_State *s, CPU_ExitReason *exit_reason);
+
+/* The state's cycles in all its runs. Compiled regions update
+ * cycles_consumed at every exit; this sum is only read with the clock. */
+static inline uint64_t interp_total_cycles(const Interp_State *s) { return s->cycles_before + s->cycles_consumed; }
+
+/* A run()/step() begins: its cycles count from 0. */
+static inline void interp_start_run(Interp_State *s) {
+  s->cycles_before += s->cycles_consumed;
+  s->cycles_consumed = 0;
+}
 
 /* Predecoded execution (interp_predecode.c, §25 Phase 5): the run loop
  * over decoded blocks, chaining block to block until the budget is spent

@@ -242,7 +242,6 @@ void interp_trace_return(Interp_State *s, uint64_t target) {
  * reason. Returns true to keep going. Shared with the predecoded path. */
 bool interp_retire(Interp_State *s, Interp_Status status, uint64_t pc, uint32_t insn, CPU_ExitReason *exit_reason) {
   s->cycles_consumed++;
-  s->total_cycles++;
   switch (status) {
   case INTERP_CONTINUE:
     return true;
@@ -256,14 +255,12 @@ bool interp_retire(Interp_State *s, Interp_Status status, uint64_t pc, uint32_t 
     return false;
   case INTERP_UNDEFINED:
     s->cycles_consumed--;
-    s->total_cycles--;
     s->fault_address = pc;
     if (s->undefined_handler) s->undefined_handler((CPU_State *)s, insn, s->userdata);
     *exit_reason = CPU_EXIT_FAULT;
     return false;
   case INTERP_FAULT:
     s->cycles_consumed--;
-    s->total_cycles--;
     *exit_reason = CPU_EXIT_FAULT;
     return false;
   }
@@ -531,7 +528,7 @@ static CPU_ExitReason run_reference(Interp_State *s, uint64_t cycle_budget) {
 static CPU_ExitReason interp_run(CPU_State *state, uint64_t cycle_budget) {
   Interp_State *s = as_interp(state);
   SWITCH_ASSERT_ALWAYS(s->l1 != NULL, "interpreter run() without a vmm");
-  s->cycles_consumed = 0;
+  interp_start_run(s);
   /* Entering run() is a potential context switch: the monitor of
    * whatever ran before is gone (§7). */
   s->exclusive_valid = false;
@@ -545,7 +542,7 @@ static void interp_request_stop(CPU_State *state) {
 
 static CPU_ExitReason interp_step(CPU_State *state) {
   Interp_State *s = as_interp(state);
-  s->cycles_consumed = 0;
+  interp_start_run(s);
   CPU_ExitReason exit_reason = CPU_EXIT_CYCLES_ELAPSED;
   (void)interp_run_one(s, &exit_reason);
   return exit_reason;
@@ -585,7 +582,7 @@ uint64_t interp_read_sys_reg(Interp_State *s, uint32_t reg, bool *known) {
   case CPU_SYSREG_CNTPCT_EL0: {
     /* The scheduler's virtual time at run() entry plus this run's cycles. */
     const uint64_t own =
-        s->cntvct_base + (s->total_cycles - s->cntvct_origin) * (INTERP_CNTFRQ_HZ / 100000ull) / (INTERP_CPU_HZ / 100000ull);
+        s->cntvct_base + (interp_total_cycles(s) - s->cntvct_origin) * (INTERP_CNTFRQ_HZ / 100000ull) / (INTERP_CPU_HZ / 100000ull);
     if (!cpu_multicore()) return own;
     /* Several cores: never below what another core already read (cpu.h
      * cpu_clock_monotonic); this run's clock goes on from there. */
@@ -622,7 +619,7 @@ static void interp_set_sys_reg(CPU_State *state, uint32_t reg, uint64_t value) {
     s->tpidrro_el0 = value;
   } else if (reg == CPU_SYSREG_CNTVCT_EL0) { /* the scheduler publishes virtual time (§7) */
     s->cntvct_base = value;
-    s->cntvct_origin = s->total_cycles;
+    s->cntvct_origin = interp_total_cycles(s);
   } else {
     (void)interp_write_sys_reg(s, reg, value);
   }

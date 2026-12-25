@@ -28,7 +28,13 @@ target_link_libraries(parallel_test_wasm PRIVATE switch_core)
 target_include_directories(parallel_test_wasm PRIVATE ..)
 target_link_options(parallel_test_wasm PRIVATE --profiling-funcs ${PARALLEL_NODE_LINK_OPTIONS})
 set_target_properties(parallel_test_wasm PROPERTIES OUTPUT_NAME "parallel_test" SUFFIX ".js")
+# Not part of "all", so the test builds it first: it would otherwise run
+# whatever an earlier request left there.
+add_test(NAME parallel_test_node_build
+  COMMAND ${CMAKE_COMMAND} --build ${CMAKE_BINARY_DIR} --target parallel_test_wasm)
+set_tests_properties(parallel_test_node_build PROPERTIES FIXTURES_SETUP parallel_test_wasm_built)
 add_test(NAME parallel_test_node COMMAND ${VOLAND_NODE} $<TARGET_FILE:parallel_test_wasm>)
+set_tests_properties(parallel_test_node PROPERTIES FIXTURES_REQUIRED parallel_test_wasm_built)
 
 # voland-cli as a Node program, for measuring --host-cores in V8.
 add_executable(parallel-cli-node EXCLUDE_FROM_ALL ${PROJECT_SOURCE_DIR}/platform/cli/voland_cli.c)
