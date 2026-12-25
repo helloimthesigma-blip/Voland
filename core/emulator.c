@@ -1270,13 +1270,15 @@ static void report_stream(Emulator* emulator) {
            (unsigned long long)emulator->renderer.gpu_stats.surface_carries);
   {
     const Gpu_Mirror_Stats *m = gpu_mirror_stats(), *mw = &emulator->mirror_stats_reported;
-    log_info("[gpu] compute mirrors: %llu made, %llu destroyed; pages %llu hashed, %llu uploaded, %llu taken, %llu returned, "
-             "%llu brought up to date for draws",
+    log_info("[gpu] compute mirrors: %llu made, %llu destroyed (%llu for room, with %llu written pages); pages %llu hashed, %llu uploaded, %llu taken, %llu returned, "
+             "%llu carried over, %llu brought up to date for draws",
              (unsigned long long)(m->created - mw->created), (unsigned long long)(m->destroyed - mw->destroyed),
+             (unsigned long long)(m->evicted - mw->evicted), (unsigned long long)(m->pages_lost - mw->pages_lost),
              (unsigned long long)(m->pages_hashed - mw->pages_hashed),
              (unsigned long long)(m->pages_uploaded - mw->pages_uploaded),
              (unsigned long long)(m->pages_taken - mw->pages_taken),
              (unsigned long long)(m->pages_returned - mw->pages_returned),
+             (unsigned long long)(m->pages_carried - mw->pages_carried),
              (unsigned long long)(m->pages_refreshed - mw->pages_refreshed));
     emulator->mirror_stats_reported = *m;
   }

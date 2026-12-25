@@ -1300,6 +1300,8 @@ typedef struct Seen_Draw {
   /* Stream version 6: compute and the buffers mirroring guest memory. */
   bool compute_shader;
   uint32_t computes, buffer_creates, buffer_writes;
+  uint32_t buffer_copies;
+  Gpu_Rec_Buffer_Copy buffer_copy; /* the last one */
   uint32_t unread_writes; /* of buffer_writes: GPU_BUFFER_WRITE_UNREAD */
   uint32_t resident_binding;    /* the last draw's BUFFER binding (its buffer id), 0: none */
   uint32_t buffer_slot, buffer_flags; /* ... its binding number and flags (stream version 14) */
@@ -1343,9 +1345,48 @@ static uint32_t g_seen_compute_buffer;
 static Gpu_Rec_Buffer_Write g_seen_buffer_write;
 static FILE *g_record_file;
 
+/* What the consumer's buffers hold, for a test that sets g_shadow: the first
+ * word of each 256 bytes, in the buffer of each id. */
+#define SHADOW_BUFFERS 64u /* by id, modulo */
+#define SHADOW_BLOCK_BYTES 256u
+#define SHADOW_BLOCKS ((8u << 20) / SHADOW_BLOCK_BYTES)
+typedef struct Shadow {
+  uint32_t id[SHADOW_BUFFERS];
+  uint32_t word[SHADOW_BUFFERS][SHADOW_BLOCKS];
+} Shadow;
+static Shadow *g_shadow;
+
+static void shadow_record(const Gpu_Stream_Record *rec) {
+  if (rec->type == GPU_REC_BUFFER_CREATE) {
+    uint32_t id;
+    memcpy(&id, rec->payload, sizeof(id));
+    g_shadow->id[id % SHADOW_BUFFERS] = id;
+    memset(g_shadow->word[id % SHADOW_BUFFERS], 0, sizeof(g_shadow->word[0]));
+  } else if (rec->type == GPU_REC_BUFFER_DESTROY) {
+    uint32_t id;
+    memcpy(&id, rec->payload, sizeof(id));
+    g_shadow->id[id % SHADOW_BUFFERS] = 0;
+  } else if (rec->type == GPU_REC_BUFFER_WRITE) {
+    Gpu_Rec_Buffer_Write w;
+    memcpy(&w, rec->payload, sizeof(w));
+    CHECK(g_shadow->id[w.id % SHADOW_BUFFERS] == w.id, "a write to a live buffer (%u)", w.id);
+    for (uint32_t at = 0; at < w.bytes; at += SHADOW_BLOCK_BYTES)
+      memcpy(&g_shadow->word[w.id % SHADOW_BUFFERS][(w.offset + at) / SHADOW_BLOCK_BYTES], rec->payload + sizeof(w) + at, sizeof(uint32_t));
+  } else if (rec->type == GPU_REC_BUFFER_COPY) {
+    Gpu_Rec_Buffer_Copy c;
+    memcpy(&c, rec->payload, sizeof(c));
+    CHECK(g_shadow->id[c.source % SHADOW_BUFFERS] == c.source && g_shadow->id[c.destination % SHADOW_BUFFERS] == c.destination,
+          "a copy between live buffers (%u -> %u)", c.source, c.destination);
+    memcpy(&g_shadow->word[c.destination % SHADOW_BUFFERS][c.destination_offset / SHADOW_BLOCK_BYTES],
+           &g_shadow->word[c.source % SHADOW_BUFFERS][c.source_offset / SHADOW_BLOCK_BYTES],
+           c.bytes / SHADOW_BLOCK_BYTES * sizeof(uint32_t));
+  }
+}
+
 static void stream_drain(Seen_Draw *seen) {
   Gpu_Stream_Record rec;
   while (gpu_stream_read(g_stream_header, &rec)) {
+    if (g_shadow) shadow_record(&rec);
     if (g_record_file) {
       const uint32_t head[2] = {rec.type, (uint32_t)rec.payload_bytes};
       fwrite(head, sizeof(head), 1, g_record_file);
@@ -1443,6 +1484,10 @@ static void stream_drain(Seen_Draw *seen) {
       }
     }
     if (rec.type == GPU_REC_BUFFER_CREATE) seen->buffer_creates++;
+    if (rec.type == GPU_REC_BUFFER_COPY) {
+      memcpy(&seen->buffer_copy, rec.payload, sizeof(seen->buffer_copy));
+      seen->buffer_copies++;
+    }
     if (rec.type == GPU_REC_BUFFER_WRITE) {
       Gpu_Rec_Buffer_Write w;
       memcpy(&w, rec.payload, sizeof(w));
@@ -4513,6 +4558,11 @@ static uint64_t STG_E32(uint32_t d, uint32_t a) {
 #define MIRROR_TEST_PAGES 16u
 #define MIRROR_WARM_SYNCS 24u
 #define MIRROR_STRIDE_SYNCS 8u
+#define MIRROR_NEAR_VA GPU_BASE
+#define MIRROR_FAR_VA (GPU_BASE + (2u << 20))
+#define MIRROR_WIDE_BYTES (3u << 20)
+#define MIRROR_ALTERNATIONS 6u
+#define MIRROR_TAKEN_VA (GPU_BASE + (5u << 19)) /* 2.5 MB: inside both */
 static void test_gpu_mirror_cold_pages(void) {
   static Gpu_Stream stream;
   Seen_Draw seen;
@@ -4555,10 +4605,11 @@ static void test_gpu_mirror_cold_pages(void) {
 }
 
 /* A dispatch wrote two pages, and never runs again. What the guest writes
- * beside a draw's range leaves the draw the dispatch's bytes; what it writes
- * into the range is what the draw reads (Pokemon Scarlet puts a quad's
- * vertices where a dispatch had written: the draw read the old bytes). */
+ * there since goes up before a draw reads it, beside the dispatch's bytes
+ * (Pokemon Scarlet puts a quad's vertices where a dispatch had written: the
+ * draw read the old bytes). A page written most of is the guest's again. */
 #define MIRROR_DRAW_BYTES 512u /* a draw's range, at the start of the first page */
+#define MIRROR_BLOCK_BYTES 256u /* gpu_mirror.c BLOCK_BYTES */
 static void test_gpu_mirror_refresh(void) {
   static Gpu_Stream stream;
   Seen_Draw seen;
@@ -4567,36 +4618,62 @@ static void test_gpu_mirror_refresh(void) {
   gpu_mirror_reset(&stream);
   const uint32_t bytes = 2u * GPU_MIRROR_PAGE_BYTES;
   uint32_t submission = 0, offset = 0, id = 0;
-  CHECK(gpu_mirror_window(&stream, &k_mem, MIRROR_TEST_VA, bytes, submission++, &offset) != 0, "mirrored");
-  gpu_mirror_take(&k_mem, MIRROR_TEST_VA, bytes, 0);
+  const uint32_t made = gpu_mirror_window(&stream, &k_mem, MIRROR_TEST_VA, bytes, submission++, &offset);
+  CHECK(made != 0, "mirrored");
+  gpu_mirror_take(&k_mem, &made, 1, MIRROR_TEST_VA, bytes, 0);
   gpu_stream_publish(&stream);
   stream_drain(&seen);
   const Gpu_Mirror_Stats before = *gpu_mirror_stats();
   const uint32_t writes = seen.buffer_writes;
   put32(MIRROR_TEST_VA + MIRROR_DRAW_BYTES, 0xC0FFEEu);
-  for (uint32_t twice = 0; twice < 2u; twice++) gpu_mirror_refresh(&stream, &k_mem, MIRROR_TEST_VA, MIRROR_DRAW_BYTES, submission);
+  for (uint32_t twice = 0; twice < 2u; twice++) gpu_mirror_refresh(&stream, &k_mem, MIRROR_TEST_VA, MIRROR_DRAW_BYTES, 0, submission);
   gpu_stream_publish(&stream);
   stream_drain(&seen);
-  CHECK(gpu_mirror_resident(MIRROR_TEST_VA, MIRROR_DRAW_BYTES, &id, &offset) && seen.buffer_writes == writes + 1u &&
+  CHECK(gpu_mirror_resident(MIRROR_TEST_VA, MIRROR_DRAW_BYTES, 0, &id, &offset) && seen.buffer_writes == writes + 1u &&
             gpu_mirror_stats()->pages_uploaded == before.pages_uploaded,
         "a write beside the range: that block goes up, once (%u writes)", seen.buffer_writes - writes);
   CHECK(gpu_mirror_stats()->pages_hashed == before.pages_hashed + 1u, "a page is compared once a submission");
   put32(MIRROR_TEST_VA + MIRROR_DRAW_BYTES - 4u, 0xC0FFEEu);
-  gpu_mirror_refresh(&stream, &k_mem, MIRROR_TEST_VA, MIRROR_DRAW_BYTES, ++submission);
+  gpu_mirror_refresh(&stream, &k_mem, MIRROR_TEST_VA, MIRROR_DRAW_BYTES, 0, ++submission);
   gpu_stream_publish(&stream);
   stream_drain(&seen);
-  CHECK(!gpu_mirror_resident(MIRROR_TEST_VA, MIRROR_DRAW_BYTES, &id, &offset) &&
+  CHECK(!gpu_mirror_resident(MIRROR_TEST_VA, MIRROR_DRAW_BYTES, 0, &id, &offset) && !gpu_mirror_owned(MIRROR_TEST_VA, MIRROR_DRAW_BYTES, &id) &&
+            seen.buffer_writes == writes + 1u + MIRROR_DRAW_BYTES / MIRROR_BLOCK_BYTES,
+        "a write into the range: all of it goes up, and is the guest's (%u writes)", seen.buffer_writes - writes);
+  CHECK(gpu_mirror_resident(MIRROR_TEST_VA, GPU_MIRROR_PAGE_BYTES, 0, &id, &offset), "the rest of the page is still the dispatch's");
+  /* A sync finds one block of a draw's range changed: the draw's others are the guest's too. */
+  const uint64_t half = MIRROR_TEST_VA + GPU_MIRROR_PAGE_BYTES / 2u;
+  put32(half, 0xC0FFEEu);
+  for (uint32_t i = 0; i < MIRROR_STRIDE_SYNCS; i++) (void)gpu_mirror_window(&stream, &k_mem, MIRROR_TEST_VA, bytes, ++submission, &offset);
+  CHECK(gpu_mirror_resident(half, MIRROR_DRAW_BYTES, 0, &id, &offset), "the block beside it looks unwritten");
+  gpu_mirror_refresh(&stream, &k_mem, half, MIRROR_DRAW_BYTES, 0, submission);
+  CHECK(!gpu_mirror_resident(half, MIRROR_DRAW_BYTES, 0, &id, &offset), "a draw's range is one thing's");
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  /* Most of the page changed, but not what this draw reads: that is the dispatch's yet. */
+  const uint64_t beside = MIRROR_TEST_VA + GPU_MIRROR_PAGE_BYTES;
+  for (uint32_t at = MIRROR_DRAW_BYTES; at < GPU_MIRROR_PAGE_BYTES; at += MIRROR_BLOCK_BYTES) put32(beside + at, 0xF00Du + at);
+  gpu_mirror_refresh(&stream, &k_mem, beside, MIRROR_DRAW_BYTES, 0, ++submission);
+  CHECK(gpu_mirror_resident(beside, MIRROR_DRAW_BYTES, 0, &id, &offset) &&
+            !gpu_mirror_resident(beside + MIRROR_DRAW_BYTES, MIRROR_DRAW_BYTES, 0, &id, &offset),
+        "a draw keeps what the guest did not write");
+  for (uint32_t at = 0; at < GPU_MIRROR_PAGE_BYTES; at += MIRROR_BLOCK_BYTES) put32(MIRROR_TEST_VA + at, 0xF00Du + at);
+  gpu_mirror_refresh(&stream, &k_mem, MIRROR_TEST_VA, MIRROR_DRAW_BYTES, 0, ++submission);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  CHECK(!gpu_mirror_resident(MIRROR_TEST_VA, MIRROR_DRAW_BYTES, 0, &id, &offset) &&
             gpu_mirror_stats()->pages_returned == before.pages_returned + 1u,
-        "a write into the range: the page is the guest's again");
-  CHECK(gpu_mirror_resident(MIRROR_TEST_VA, bytes, &id, &offset), "the next page is still the dispatch's");
+        "a page mostly rewritten is the guest's again");
+  CHECK(gpu_mirror_resident(MIRROR_TEST_VA, bytes, 0, &id, &offset), "the next page is still the dispatch's");
   /* What lies beside a dispatch's page in the mirror is as old as the last
    * dispatch: a range over both is read there, once it is brought up to date. */
+  gpu_mirror_take(&k_mem, &made, 1, beside, GPU_MIRROR_PAGE_BYTES, 0);
   const uint64_t refreshed = gpu_mirror_stats()->pages_refreshed, sent = gpu_mirror_stats()->pages_uploaded;
   put32(MIRROR_TEST_VA, 0xBEEFu);
-  gpu_mirror_refresh(&stream, &k_mem, MIRROR_TEST_VA, bytes, ++submission);
+  gpu_mirror_refresh(&stream, &k_mem, MIRROR_TEST_VA, bytes, 0, ++submission);
   gpu_stream_publish(&stream);
   stream_drain(&seen);
-  CHECK(gpu_mirror_resident(MIRROR_TEST_VA, bytes, &id, &offset) && gpu_mirror_stats()->pages_refreshed == refreshed + 1u &&
+  CHECK(gpu_mirror_resident(MIRROR_TEST_VA, bytes, 0, &id, &offset) && gpu_mirror_stats()->pages_refreshed == refreshed + 1u &&
             gpu_mirror_stats()->pages_uploaded == sent + 1u,
         "a page of the guest's in the range goes up again");
   gpu_mirror_reset(&stream);
@@ -4604,16 +4681,201 @@ static void test_gpu_mirror_refresh(void) {
   stream_drain(&seen);
 }
 
+/* A window over the end of a mirror: a larger one takes its place, and what
+ * a dispatch wrote is copied into it. */
+#define MIRROR_GROWN_AT (GPU_MIRROR_CHUNK_BYTES - GPU_MIRROR_PAGE_BYTES) /* the page the dispatch wrote, a chunk's last */
+static void test_gpu_mirror_grows(void) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  gpu_mirror_reset(&stream);
+  const uint64_t page = GPU_BASE + MIRROR_GROWN_AT, before = page - GPU_MIRROR_PAGE_BYTES;
+  const uint32_t bytes = 2u * GPU_MIRROR_PAGE_BYTES;
+  uint32_t submission = 0, offset = 0, id = 0;
+  const uint32_t small = gpu_mirror_window(&stream, &k_mem, before, bytes, submission++, &offset);
+  gpu_mirror_take(&k_mem, &small, 1, page, GPU_MIRROR_PAGE_BYTES, 0);
+  const uint32_t large = gpu_mirror_window(&stream, &k_mem, page, bytes, submission++, &offset);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  const Gpu_Rec_Buffer_Copy *c = &seen.buffer_copy;
+  CHECK(small && large && small != large && gpu_mirror_bytes(large) == 2u * GPU_MIRROR_CHUNK_BYTES, "a larger mirror: %u, %u", small, large);
+  CHECK(seen.buffer_copies == 1u && c->source == small && c->destination == large && c->bytes == GPU_MIRROR_PAGE_BYTES &&
+            c->source_offset == MIRROR_GROWN_AT && c->destination_offset == c->source_offset,
+        "the dispatch's page is copied: %u copies, %u -> %u, %u bytes", seen.buffer_copies, c->source, c->destination, c->bytes);
+  CHECK(gpu_mirror_resident(page, GPU_MIRROR_PAGE_BYTES, 0, &id, &offset) && id == large, "and is read there");
+  CHECK(!gpu_mirror_resident(before, GPU_MIRROR_PAGE_BYTES, 0, &id, &offset), "the page before it is the guest's");
+  gpu_mirror_reset(&stream);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+}
+
+/* The guest, dispatches and draws at random over mirrors that overlap, merge
+ * and stand side by side: a draw reads what was written last, be it from a
+ * mirror or from guest memory. Dispatches and the guest write whole blocks,
+ * the guest at most half of a page's (more is another use of the page). */
+#define FUZZ_ROUNDS 12u
+#define FUZZ_STEPS 220u
+#define FUZZ_VA (GPU_BASE + 2u * GPU_MIRROR_CHUNK_BYTES - FUZZ_PAGES / 2u * GPU_MIRROR_PAGE_BYTES) /* over the end of a chunk */
+#define FUZZ_PAGES 10u
+#define FUZZ_PAGE_BLOCKS (GPU_MIRROR_PAGE_BYTES / SHADOW_BLOCK_BYTES)
+#define FUZZ_BLOCKS (FUZZ_PAGES * FUZZ_PAGE_BLOCKS)
+#define FUZZ_SEED 0x2545F491u
+#define FUZZ_LEAST_CHECKED 800u
+#define FUZZ_WINDOWS 3u /* at most, of a dispatch */
+#define FUZZ_NEAR_BYTES ((uint32_t)(FUZZ_VA - MIRROR_NEAR_VA) + FUZZ_PAGES * GPU_MIRROR_PAGE_BYTES)
+static uint32_t g_fuzz;
+static uint32_t fuzz_below(uint32_t n) {
+  g_fuzz ^= g_fuzz << 13;
+  g_fuzz ^= g_fuzz >> 17;
+  g_fuzz ^= g_fuzz << 5;
+  return g_fuzz % n;
+}
+static void test_gpu_mirror_fuzz(void) {
+  static Gpu_Stream stream;
+  static Shadow shadow;
+  uint32_t want[FUZZ_BLOCKS], tag = 1u, submission = 0, offset = 0, checked = 0, from_mirror = 0, wrong = 0;
+  bool by_gpu[FUZZ_BLOCKS];
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  gpu_mirror_reset(&stream);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  memset(&shadow, 0, sizeof(shadow));
+  g_shadow = &shadow;
+  g_fuzz = FUZZ_SEED;
+  for (uint32_t round = 0; round < FUZZ_ROUNDS; round++) {
+    gpu_mirror_reset(&stream);
+    for (uint32_t b = 0; b < FUZZ_BLOCKS; b++) {
+      want[b] = tag++;
+      by_gpu[b] = false;
+      put32(FUZZ_VA + b * SHADOW_BLOCK_BYTES, want[b]);
+    }
+    const uint32_t layout = round % 3u;
+    const uint64_t wide_va[2] = {MIRROR_NEAR_VA, layout == 2u ? FUZZ_VA : MIRROR_FAR_VA};
+    const uint32_t wide_bytes[2] = {layout == 2u ? FUZZ_NEAR_BYTES : MIRROR_WIDE_BYTES,
+                                    layout == 2u ? GPU_MIRROR_WINDOW_BYTES : MIRROR_WIDE_BYTES};
+    if (layout) { /* two side by side */
+      gpu_mirror_window(&stream, &k_mem, wide_va[0], wide_bytes[0], ++submission, &offset);
+      const uint32_t second = gpu_mirror_window(&stream, &k_mem, wide_va[1], wide_bytes[1], submission, &offset);
+      if (layout == 2u) { /* the second grows, until they are too large to be one */
+        const uint64_t end = wide_va[1] + wide_bytes[1] - GPU_MIRROR_PAGE_BYTES;
+        gpu_mirror_take(&k_mem, &second, 1, end, GPU_MIRROR_PAGE_BYTES, 0);
+        gpu_mirror_window(&stream, &k_mem, end, MIRROR_WIDE_BYTES, submission, &offset);
+      }
+    }
+    for (uint32_t step = 0; step < FUZZ_STEPS; step++) {
+      const uint32_t what = fuzz_below(8u), first = fuzz_below(FUZZ_BLOCKS);
+      const uint32_t most = FUZZ_BLOCKS - first < 2u * FUZZ_PAGE_BLOCKS ? FUZZ_BLOCKS - first : 2u * FUZZ_PAGE_BLOCKS;
+      uint32_t count = 1u + fuzz_below(most);
+      const uint64_t va = FUZZ_VA + first * SHADOW_BLOCK_BYTES;
+      submission++;
+      if (what == 0u && fuzz_below(4u) == 0u) { /* the guest puts a page to another use */
+        const uint32_t page = first / FUZZ_PAGE_BLOCKS * FUZZ_PAGE_BLOCKS;
+        for (uint32_t b = page; b < page + FUZZ_PAGE_BLOCKS; b++) {
+          want[b] = tag++;
+          by_gpu[b] = false;
+          put32(FUZZ_VA + b * SHADOW_BLOCK_BYTES, want[b]);
+        }
+      } else if (what < 2u) { /* the guest writes a few blocks of a page's first half */
+        const uint32_t page = first / FUZZ_PAGE_BLOCKS * FUZZ_PAGE_BLOCKS;
+        for (uint32_t i = 0; i < 3u; i++) {
+          const uint32_t b = page + fuzz_below(FUZZ_PAGE_BLOCKS / 2u);
+          want[b] = tag++;
+          by_gpu[b] = false;
+          put32(FUZZ_VA + b * SHADOW_BLOCK_BYTES, want[b]);
+        }
+      } else if (what < 5u) { /* a dispatch: in step with the guest first (a cold page waits its turn) */
+        uint64_t win[FUZZ_WINDOWS], mirror_va[FUZZ_WINDOWS];
+        uint32_t size[FUZZ_WINDOWS], bound[FUZZ_WINDOWS], bounds = 0;
+        const uint32_t windows = 1u + fuzz_below(FUZZ_WINDOWS);
+        for (uint32_t k = 0; k < windows; k++) { /* the first is written; others may be wide */
+          const uint32_t at = k ? fuzz_below(FUZZ_BLOCKS - count + 1u) : first;
+          const uint32_t kind = k && layout ? fuzz_below(4u) : 0u;
+          const bool wide = kind == 1u || kind == 2u;
+          win[k] = wide ? wide_va[kind - 1u] : FUZZ_VA + at * SHADOW_BLOCK_BYTES;
+          size[k] = wide ? wide_bytes[kind - 1u] : count * SHADOW_BLOCK_BYTES;
+        }
+        for (uint32_t k = windows; k > 1u && fuzz_below(2u); k = 0) { /* or the last */
+          const uint64_t w = win[0];
+          const uint32_t n = size[0];
+          win[0] = win[k - 1u];
+          size[0] = size[k - 1u];
+          win[k - 1u] = w;
+          size[k - 1u] = n;
+        }
+        for (uint32_t i = 0; i <= MIRROR_STRIDE_SYNCS; i++, submission++) {
+          uint64_t before = gpu_mirror_changes() + 1u;
+          while (before != gpu_mirror_changes()) { /* as compute_on_gpu */
+            before = gpu_mirror_changes();
+            bounds = 0;
+            for (uint32_t k = 0; k < windows; k++) {
+              const uint32_t id = gpu_mirror_window(&stream, &k_mem, win[k], size[k], submission, &offset);
+              uint32_t m = 0;
+              while (m < bounds && bound[m] != id) m++;
+              if (m < bounds) continue;
+              bound[bounds] = id;
+              mirror_va[bounds++] = win[k] - offset;
+            }
+            for (uint32_t k = 0; k < windows; k++)
+              for (uint32_t m = 0; m < bounds; m++) gpu_mirror_sync(&stream, &k_mem, bound[m], win[k], size[k], submission);
+            gpu_stream_publish(&stream);
+            stream_drain(&seen);
+          }
+        }
+        for (uint32_t b = 0; b < count; b++) {
+          const uint64_t at = va + b * SHADOW_BLOCK_BYTES;
+          uint32_t m = 0; /* the program's lookup: the first bound mirror with the address */
+          while (m < bounds && (at < mirror_va[m] || at >= mirror_va[m] + gpu_mirror_bytes(bound[m]))) m++;
+          if (m == bounds) {
+            wrong++;
+            continue;
+          }
+          uint32_t *word = &shadow.word[bound[m] % SHADOW_BUFFERS][(at - mirror_va[m]) / SHADOW_BLOCK_BYTES];
+          CHECK(*word == want[first + b], "a dispatch reads what was written last");
+          if (fuzz_below(3u) == 0u) continue; /* not all of its window */
+          *word = want[first + b] = tag++;
+          by_gpu[first + b] = true;
+        }
+        gpu_mirror_take(&k_mem, bound, bounds, va, count * SHADOW_BLOCK_BYTES, 0);
+      } else { /* a draw reads what one of them wrote */
+        uint32_t id = 0, n = 1;
+        while (n < count && by_gpu[first + n] == by_gpu[first]) n++;
+        count = n;
+        const uint32_t bytes = count * SHADOW_BLOCK_BYTES;
+        bool resident = gpu_mirror_resident(va, bytes, 0, &id, &offset);
+        if (resident) {
+          gpu_mirror_refresh(&stream, &k_mem, va, bytes, id, submission);
+          resident = gpu_mirror_resident(va, bytes, id, &id, &offset);
+        }
+        gpu_stream_publish(&stream);
+        stream_drain(&seen);
+        uint32_t writer = 0;
+        if (!resident && gpu_mirror_owned(va, bytes, &writer)) continue; /* across two mirrors: neither has it all */
+        for (uint32_t b = 0; b < count; b++) {
+          uint32_t word = 0;
+          if (resident) word = shadow.word[id % SHADOW_BUFFERS][offset / SHADOW_BLOCK_BYTES + b];
+          else memcpy(&word, g_gpu + (va - GPU_BASE) + b * SHADOW_BLOCK_BYTES, sizeof(word));
+          wrong += word != want[first + b];
+        }
+        checked++;
+        from_mirror += resident;
+      }
+    }
+  }
+  CHECK(!wrong && checked > FUZZ_LEAST_CHECKED && from_mirror > checked / 4u && seen.buffer_copies,
+        "draws read what was written last: %u blocks wrong, %u draws, %u from mirrors, %u copies", wrong, checked, from_mirror,
+        seen.buffer_copies);
+  g_shadow = NULL;
+  gpu_mirror_reset(&stream);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+}
+
 /* Mirrors too far apart to merge (their union is past GPU_MIRROR_WINDOW_BYTES)
- * live side by side: Tears of the Kingdom's Depths terrain reads 4 MB
- * windows from pointers a few MB apart, and each used to replace the
- * other, re-uploading it every draw. A dispatch's write into one makes
- * the other's copy of those pages stale: it is replaced. */
-#define MIRROR_NEAR_VA GPU_BASE
-#define MIRROR_FAR_VA (GPU_BASE + (2u << 20))
-#define MIRROR_WIDE_BYTES (3u << 20)
-#define MIRROR_ALTERNATIONS 6u
-#define MIRROR_TAKEN_VA (GPU_BASE + (5u << 19)) /* 2.5 MB: inside both */
+ * live side by side, until a dispatch writes what both hold: they are one
+ * then. Past GPU_MIRROR_MAX_BYTES they stay two, and copy it. */
 static void test_gpu_mirror_neighbours(void) {
   static Gpu_Stream stream;
   Seen_Draw seen;
@@ -4638,14 +4900,51 @@ static void test_gpu_mirror_neighbours(void) {
   const uint64_t made = gpu_mirror_stats()->created - before.created;
   CHECK(stable && near != far && made == 2u, "neighbours side by side: %llu mirrors made, ids %u %u (stable %d)",
         (unsigned long long)made, near, far, stable);
-  gpu_mirror_take(&k_mem, MIRROR_TAKEN_VA, GPU_MIRROR_PAGE_BYTES, 0);
+  const uint32_t bound[2] = {far, near}; /* the program's order: its store goes to the first that holds the address */
+  gpu_mirror_take(&k_mem, bound, 2, MIRROR_TAKEN_VA, GPU_MIRROR_PAGE_BYTES, 0);
   uint32_t id = 0;
-  CHECK(gpu_mirror_resident(MIRROR_TAKEN_VA, GPU_MIRROR_PAGE_BYTES, &id, &offset) && id == near,
-        "the write landed in the older mirror (%u)", id);
-  const uint32_t replaced = gpu_mirror_window(&stream, &k_mem, MIRROR_FAR_VA, MIRROR_WIDE_BYTES, submission++, &offset);
+  CHECK(gpu_mirror_resident(MIRROR_TAKEN_VA, GPU_MIRROR_PAGE_BYTES, 0, &id, &offset) && id == far, "written in the mirror bound first (%u)", id);
+  const uint32_t both = gpu_mirror_window(&stream, &k_mem, MIRROR_NEAR_VA, MIRROR_WIDE_BYTES, submission++, &offset);
+  gpu_stream_publish(&stream);
   stream_drain(&seen);
-  CHECK(replaced && replaced != far, "the neighbour holding a stale copy is replaced (%u, was %u)", replaced, far);
+  CHECK(both != near && both != far && gpu_mirror_window(&stream, &k_mem, MIRROR_FAR_VA, MIRROR_WIDE_BYTES, submission++, &offset) == both,
+        "one mirror from there on (%u)", both);
+  CHECK(seen.buffer_copies == 1u && seen.buffer_copy.source == far && seen.buffer_copy.destination == both &&
+            seen.buffer_copy.bytes == GPU_MIRROR_PAGE_BYTES &&
+            seen.buffer_copy.source_offset == (uint32_t)(MIRROR_TAKEN_VA - MIRROR_FAR_VA) &&
+            seen.buffer_copy.destination_offset == (uint32_t)(MIRROR_TAKEN_VA - MIRROR_NEAR_VA),
+        "with the dispatch's page (%u copies, %u -> %u)", seen.buffer_copies, seen.buffer_copy.source, seen.buffer_copy.destination);
+  stream_drain(&seen);
+
+  /* The largest mirror, and a window over its end. */
+  gpu_mirror_take(&k_mem, &both, 1, MIRROR_NEAR_VA, MIRROR_WIDE_BYTES, 0);
+  const uint64_t next = MIRROR_FAR_VA + MIRROR_WIDE_BYTES - GPU_MIRROR_PAGE_BYTES; /* 5 MB less a page */
+  gpu_mirror_take(&k_mem, &both, 1, next, GPU_MIRROR_PAGE_BYTES, 0);
+  const uint32_t large = gpu_mirror_window(&stream, &k_mem, next, MIRROR_WIDE_BYTES, submission++, &offset); /* 8 MB less a page */
+  const uint64_t end = next + MIRROR_WIDE_BYTES - GPU_MIRROR_PAGE_BYTES;
+  const uint32_t past = gpu_mirror_window(&stream, &k_mem, end, MIRROR_WIDE_BYTES, submission++, &offset);
+  CHECK(large && past && large != past && gpu_mirror_bytes(large) + gpu_mirror_bytes(past) > GPU_MIRROR_MAX_BYTES, "too large to be one: %u, %u", large, past);
+  gpu_mirror_take(&k_mem, &large, 1, end, GPU_MIRROR_PAGE_BYTES, 0);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  seen.buffer_copies = 0;
+  for (uint32_t again = 0; again < 2u; again++) {
+    CHECK(gpu_mirror_window(&stream, &k_mem, end, MIRROR_WIDE_BYTES, submission++, &offset) == past, "the neighbour stays");
+    gpu_stream_publish(&stream);
+    stream_drain(&seen);
+  }
+  CHECK(seen.buffer_copies == 1u && seen.buffer_copy.source == large && seen.buffer_copy.destination == past,
+        "and copies the page once (%u copies, %u -> %u)", seen.buffer_copies, seen.buffer_copy.source, seen.buffer_copy.destination);
+  /* Both have it now: a draw may ask for the one its other streams are in. */
+  CHECK(gpu_mirror_resident(end, GPU_MIRROR_PAGE_BYTES, past, &id, &offset) && id == past &&
+            gpu_mirror_resident(end, GPU_MIRROR_PAGE_BYTES, large, &id, &offset) && id == large,
+        "either can be read");
+  uint32_t writer = 0;
+  for (uint32_t at = 0; at < GPU_MIRROR_PAGE_BYTES; at += MIRROR_BLOCK_BYTES) put32(MIRROR_TAKEN_VA - GPU_MIRROR_PAGE_BYTES + at, 0xF00Du + at);
+  (void)gpu_mirror_window(&stream, &k_mem, MIRROR_NEAR_VA, MIRROR_WIDE_BYTES, submission++, &offset);
+  CHECK(!gpu_mirror_owned(MIRROR_TAKEN_VA - GPU_MIRROR_PAGE_BYTES, GPU_MIRROR_PAGE_BYTES, &writer), "a page the guest took back is no mirror's");
   gpu_mirror_reset(&stream);
+  gpu_stream_publish(&stream);
   stream_drain(&seen);
 }
 
@@ -4664,13 +4963,14 @@ static void test_gpu_mirror_shared_page(void) {
   stream_drain(&seen);
   const uint64_t wide = GPU_BASE + MIRROR_OFF_PAGE, after = wide + GPU_MIRROR_WINDOW_BYTES;
   uint32_t offset = 0, submission = 0, writer = 0;
-  CHECK(gpu_mirror_window(&stream, &k_mem, wide, GPU_MIRROR_WINDOW_BYTES, submission, &offset) && offset == MIRROR_OFF_PAGE,
+  const uint32_t first = gpu_mirror_window(&stream, &k_mem, wide, GPU_MIRROR_WINDOW_BYTES, submission, &offset);
+  CHECK(first && offset == MIRROR_OFF_PAGE,
         "a full window off a page boundary is mirrored (offset 0x%x)", offset);
   stream_drain(&seen);
-  gpu_mirror_take(&k_mem, wide, GPU_MIRROR_WINDOW_BYTES, MIRROR_WRITER);
+  gpu_mirror_take(&k_mem, &first, 1, wide, GPU_MIRROR_WINDOW_BYTES, MIRROR_WRITER);
   const uint32_t both = gpu_mirror_window(&stream, &k_mem, after, GPU_MIRROR_PAGE_BYTES, submission, &offset);
   stream_drain(&seen);
-  gpu_mirror_take(&k_mem, wide, GPU_MIRROR_WINDOW_BYTES, MIRROR_WRITER);
+  gpu_mirror_take(&k_mem, &both, 1, wide, GPU_MIRROR_WINDOW_BYTES, MIRROR_WRITER);
   const uint64_t made = gpu_mirror_stats()->created;
   bool same = both != 0;
   for (uint32_t i = 0; i < MIRROR_ALTERNATIONS; i++) {
@@ -4682,7 +4982,7 @@ static void test_gpu_mirror_shared_page(void) {
   CHECK(same && gpu_mirror_stats()->created == made, "one mirror holds both windows");
   CHECK(gpu_mirror_owned(wide + 4u, 4u, &writer) && writer == MIRROR_WRITER, "written by %08x", writer);
   CHECK(!gpu_mirror_owned(after + 2u * GPU_MIRROR_PAGE_BYTES, 4u, &writer), "nothing written past it");
-  CHECK(gpu_mirror_uniform(wide, GPU_MIRROR_WINDOW_BYTES) && !gpu_mirror_uniform(wide, GPU_MIRROR_WINDOW_BYTES + GPU_MIRROR_PAGE_BYTES) &&
+  CHECK(gpu_mirror_uniform(wide, GPU_MIRROR_WINDOW_BYTES) && !gpu_mirror_uniform(wide - GPU_MIRROR_PAGE_BYTES, GPU_MIRROR_WINDOW_BYTES) &&
             gpu_mirror_uniform(after + 2u * GPU_MIRROR_PAGE_BYTES, 4u),
         "written pages, those and unwritten ones, unwritten ones");
   gpu_mirror_cpu_wrote(wide, GPU_MIRROR_WINDOW_BYTES);
@@ -4742,7 +5042,7 @@ static void test_gpu_compute(Raster3d *r) {
   CHECK(r->gpu_stats.gpu_dispatches - before == 1u, "two dispatches profile on the CPU, the third runs on the GPU (%llu)",
         (unsigned long long)(r->gpu_stats.gpu_dispatches - before));
   CHECK(seen.compute_shader && seen.computes == 1u, "a compute shader and one COMPUTE record (%u)", seen.computes);
-  CHECK(seen.buffer_creates == 2u && seen.buffer_writes >= 2u, "mirrors of both buffers, uploaded (%u created, %u writes)",
+  CHECK(seen.buffer_creates == 1u && seen.buffer_writes >= 2u, "a mirror of both buffers, near each other, uploaded (%u created, %u writes)",
         seen.buffer_creates, seen.buffer_writes);
   /* The copy the CPU runs made is in guest memory; the GPU's is in the mirror. */
   CHECK(!memcmp(g_gpu + (GPU_CS_OUT - GPU_BASE), g_gpu + (VERTICES - GPU_BASE), 3u * 32u), "the CPU runs copied");
@@ -4763,9 +5063,8 @@ static void test_gpu_compute(Raster3d *r) {
   const uint32_t mirror = seen.resident_binding;
   uint32_t vsi[WGSL_VSI_WORDS];
   memcpy(vsi, g_seen_data + 4u * WGSL_DRAW_VS_INPUTS, sizeof(vsi));
-  CHECK((vsi[1] & WGSL_VSI_RESIDENT) && vsi[0] == 0u, "input 0 is resident at the mirror's start (0x%x, %u)", vsi[1], vsi[0]);
-  /* Instances read it from there too, while all their elements are the
-   * dispatch's: past them, a record each. */
+  CHECK((vsi[1] & WGSL_VSI_RESIDENT) && vsi[0] == GPU_CS_OUT % GPU_MIRROR_CHUNK_BYTES, "input 0 is resident at its place in the mirror (0x%x, %u)", vsi[1], vsi[0]);
+  /* Instances read it from there too, also those past the dispatch's. */
   g_regs[REG_STREAM_INSTANCED_TEST] = 1u;
   g_regs[0x703] = 1u;
   for (uint32_t past = 0; past < 2u; past++) {
@@ -4781,13 +5080,14 @@ static void test_gpu_compute(Raster3d *r) {
     raster3d_draw(r, g_regs, &g_bindings, &k_mem, &two);
     gpu_stream_publish(&stream);
     stream_drain(&seen);
-    CHECK(seen.count == 1u + past && (seen.last.flags >> GPU_DRAW_INSTANCES_SHIFT) == 1u - past,
+    CHECK(seen.count == 1u && (seen.last.flags >> GPU_DRAW_INSTANCES_SHIFT) == 1u,
           "%s: %u records", past ? "elements partly the dispatch's" : "elements all the dispatch's", seen.count);
   }
   g_regs[REG_STREAM_INSTANCED_TEST] = 0u;
   g_regs[0x703] = 0u;
   /* The guest writes beside the vertices, then over them, with no dispatch
-   * after: the mirror still has them, then guest memory does. */
+   * after: what it wrote is in the mirror before the draw, which reads
+   * vertices that are all the guest's from guest memory again. */
   g_regs[0x702] = (uint32_t)GPU_CS_OUT;
   for (uint32_t over = 0; over < 2u; over++) {
     const uint64_t word = GPU_CS_OUT + (over ? 0u : GPU_MIRROR_PAGE_BYTES / 2u);
@@ -4800,9 +5100,10 @@ static void test_gpu_compute(Raster3d *r) {
     raster3d_flush(r, &k_mem);
     gpu_stream_publish(&stream);
     stream_drain(&seen);
-    CHECK(mirror && seen.count == 1u && (seen.resident_binding == mirror) == !over,
-          "the guest wrote %s a dispatch's vertices: read from buffer %x (the mirror: %x)", over ? "over" : "beside",
-          seen.resident_binding, mirror);
+    CHECK(mirror && seen.count == 1u && (seen.resident_binding == mirror) == !over && g_seen_buffer_write.id == mirror &&
+              g_seen_buffer_write.bytes < GPU_MIRROR_PAGE_BYTES,
+          "the guest wrote %s a dispatch's vertices: %u bytes to buffer %x, read from %x (the mirror: %x)", over ? "over" : "beside",
+          g_seen_buffer_write.bytes, g_seen_buffer_write.id, seen.resident_binding, mirror);
   }
   /* Many other programs later, the profiled one still runs on the GPU: a
    * forgotten profile ran it on the CPU again, against the guest copy of
@@ -6360,8 +6661,9 @@ static State_Draws gpu_state_draw(Raster3d *r, uint32_t features, uint32_t topol
   raster3d_begin_submission(r);
   if (g_state_written_va) {
     uint32_t offset;
-    CHECK(gpu_mirror_window(&stream, &k_mem, g_state_written_va, GPU_MIRROR_PAGE_BYTES, r->submission, &offset) != 0u, "mirrored");
-    gpu_mirror_take(&k_mem, g_state_written_va, GPU_MIRROR_PAGE_BYTES, 0);
+    const uint32_t id = gpu_mirror_window(&stream, &k_mem, g_state_written_va, GPU_MIRROR_PAGE_BYTES, r->submission, &offset);
+    CHECK(id != 0u, "mirrored");
+    gpu_mirror_take(&k_mem, &id, 1, g_state_written_va, GPU_MIRROR_PAGE_BYTES, 0);
   }
   if (g_state_indexed) draw_indexed(r, topology, count, 4u);
   else draw_arrays(r, topology, count);
@@ -7710,7 +8012,9 @@ int main(void) {
   test_gpu_stencil_faces(&r);
   test_gpu_mirror_cold_pages();
   test_gpu_mirror_refresh();
+  test_gpu_mirror_grows();
   test_gpu_mirror_neighbours();
+  test_gpu_mirror_fuzz();
   test_gpu_mirror_shared_page();
   test_buffer_texture(&r);
   CHECK(r.stats.shader_faults == 0, "no shader faults");

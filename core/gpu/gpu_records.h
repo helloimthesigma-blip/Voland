@@ -50,6 +50,8 @@ enum {
    * drawn, copied by the DMA engine, saved as PNGs). The producer waits
    * for the answer (gpu_stream_wait_readback). */
   GPU_REC_READBACK, /* Gpu_Rec_Readback */
+  /* Version 32: bytes of one buffer into another, in stream order. */
+  GPU_REC_BUFFER_COPY, /* Gpu_Rec_Buffer_Copy */
 };
 
 /* The texture `id`'s texels (rows of width * bytes_per_pixel, no padding)
@@ -381,6 +383,12 @@ typedef struct Gpu_Rec_Buffer_Write {
   uint32_t id, offset, bytes;
   uint32_t flags; /* GPU_BUFFER_WRITE_* */
 } Gpu_Rec_Buffer_Write;
+
+/* What the GPU wrote to a mirror that a larger one replaces: guest memory
+ * never had it. Offsets and bytes are multiples of 4. */
+typedef struct Gpu_Rec_Buffer_Copy {
+  uint32_t source, destination, source_offset, destination_offset, bytes;
+} Gpu_Rec_Buffer_Copy;
 
 /* A compute dispatch: shader_id is a SHADER record holding a compute
  * program (gpu/wgsl.h, @compute fn cs); one DATA binding (binding 0, its

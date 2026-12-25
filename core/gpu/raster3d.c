@@ -7586,7 +7586,7 @@ static Raster3d_Program *program_image(const Sm_Program *program) {
 static bool globals_resident(uint32_t count, const uint64_t *base, const uint32_t *size) {
   for (uint32_t k = 0; k < count; k++) {
     uint32_t id = 0, offset = 0;
-    if (gpu_mirror_resident(base[k], size[k], &id, &offset)) return true;
+    if (gpu_mirror_resident(base[k], size[k], 0, &id, &offset)) return true;
   }
   return false;
 }
@@ -7827,11 +7827,12 @@ static void gpu_copy_globals(Draw_Context *ctx, uint32_t *data, uint32_t *scratc
 
 /* Window mode's table words: each buffer's base, size and byte offset in
  * its mirror (created and synced as needed; g->window_id). A later buffer's
- * mirror may replace an earlier overlapping one, so every buffer of both
- * stages is placed first and the ids taken after. False: one cannot be
- * mirrored. */
+ * mirror may replace an earlier overlapping one, so the ids hold once a pass
+ * over the buffers of both stages changed none. False: one cannot be mirrored,
+ * or they keep replacing each other's. */
 static bool gpu_window_globals(Raster3d *r, const Gpu_Memory *mem, Gpu_Draw *g, uint32_t *data) {
-  for (uint32_t pass = 0; pass < 2u; pass++) {
+  for (uint32_t pass = 0; pass <= 2u * WGSL_MAX_GLOBALS; pass++) {
+    const uint64_t before = gpu_mirror_changes();
     for (uint32_t stage = 0; stage < 2u; stage++) {
       const bool on = stage ? g->ps_windows : g->vs_mode && g->vs_windows;
       const uint32_t count = stage ? g->ps_global_count : g->global_count;
@@ -7842,7 +7843,6 @@ static bool gpu_window_globals(Raster3d *r, const Gpu_Memory *mem, Gpu_Draw *g, 
         uint32_t offset = 0;
         const uint32_t id = gpu_mirror_window(r->gpu, mem, base[k], size[k], r->submission, &offset);
         if (!id) return false;
-        if (!pass) continue;
         uint32_t *at = data + table + WGSL_GLOBAL_WORDS * k;
         at[0] = (uint32_t)base[k];
         at[1] = (uint32_t)(base[k] >> 32);
@@ -7851,8 +7851,9 @@ static bool gpu_window_globals(Raster3d *r, const Gpu_Memory *mem, Gpu_Draw *g, 
         g->window_id[stage][k] = id;
       }
     }
+    if (before == gpu_mirror_changes()) return true;
   }
-  return true;
+  return false;
 }
 
 /* A vertex program whose constants (or global memory) are large costs a
@@ -7959,7 +7960,7 @@ static bool draw_streams_resident(const Draw_Context *ctx, const Raster3d_Draw *
   const uint32_t count = draw_stream_ranges(ctx, draw, range);
   for (uint32_t k = 0; k < count; k++) {
     uint32_t id, offset;
-    if (gpu_mirror_resident(range[k].from, range[k].bytes, &id, &offset) ||
+    if (gpu_mirror_resident(range[k].from, range[k].bytes, 0, &id, &offset) ||
         vpool_out_owns(ctx->mem, range[k].from, range[k].bytes, false, &id))
       return true;
   }
@@ -8987,7 +8988,7 @@ static void gpu_emit_record(Raster_State *rs) {
   const uint32_t instances = g->instances ? g->instances : 1u;
   /* Streams a compute dispatch wrote on the GPU are read from its mirror
    * (one per draw), not copied: the guest copy is stale. */
-  uint32_t resident_id = 0, resident_offset[RASTER_STREAMS];
+  uint32_t resident_id = 0, prefer = 0, resident_offset[RASTER_STREAMS];
   bool resident[RASTER_STREAMS];
   if (g->pull) {
     if (!pull_streams(rs->ctx, g, streams, stream_of, &stream_count)) stream_count = 0;
@@ -8997,10 +8998,19 @@ static void gpu_emit_record(Raster_State *rs) {
       const uint64_t from = streams[k].address + (streams[k].instanced ? 0u : (uint64_t)g->id_lo * streams[k].stride);
       vertex_pages_note(r, rs->ctx->mem, from, stream_bytes[k]);
       uint32_t id = 0;
-      resident[k] = gpu_mirror_resident(from, stream_bytes[k], &id, &resident_offset[k]);
+      resident[k] = gpu_mirror_resident(from, stream_bytes[k], prefer, &id, &resident_offset[k]);
       if (resident[k]) { /* unless the game has put something else there since */
-        gpu_mirror_refresh(r->gpu, rs->ctx->mem, from, stream_bytes[k], r->submission);
-        resident[k] = gpu_mirror_resident(from, stream_bytes[k], &id, &resident_offset[k]) && (!resident_id || resident_id == id);
+        gpu_mirror_refresh(r->gpu, rs->ctx->mem, from, stream_bytes[k], id, r->submission);
+        resident[k] = gpu_mirror_resident(from, stream_bytes[k], id, &id, &resident_offset[k]);
+      }
+      if (resident[k] && resident_id && resident_id != id) {
+        resident[k] = false;
+        if (!prefer) { /* again, all from this one if it holds them */
+          prefer = id;
+          resident_id = 0;
+          k = UINT32_MAX; /* + 1: the first */
+          continue;
+        }
       }
       if (resident[k]) {
         resident_id = id;
@@ -9229,7 +9239,7 @@ static void gpu_emit_record(Raster_State *rs) {
   g->records++;
   /* What the pixel program stored is the GPU's now: readers bind the mirrors. */
   for (uint32_t k = 0; g->ps_window_writes && k < ps_windows; k++)
-    gpu_mirror_take(rs->ctx->mem, g->ps_global_base[k], g->ps_global_size[k], 0);
+    gpu_mirror_take(rs->ctx->mem, &g->window_id[1][k], 1, g->ps_global_base[k], g->ps_global_size[k], 0);
   r->gpu_stats.draws++;
   r->gpu_stats.draw_data_bytes += (uint64_t)g->data_words * 4u;
   r->gpu_stats.pulled_bytes += pull_bytes;
@@ -9750,8 +9760,8 @@ static uint32_t gpu_merge_count(const Raster_State *rs, uint32_t wanted) {
   }
   const uint64_t copied = pull_copy_bytes(g, g->id_lo, g->id_hi), budget = pull_budget(g);
   if (strides && copied + (uint64_t)(n - 1u) * strides > budget) n = copied < budget ? (uint32_t)((budget - copied) / strides) + 1u : 1u;
-  /* Elements a dispatch wrote are read from its mirror, where the ones
-   * beside them may be old; guest memory holds an old copy of these. */
+  /* Elements a dispatch wrote are read from its mirror (which must hold
+   * them all): guest memory has an old copy. */
   for (uint32_t k = 0; k < count && n > 1u; k++)
     if (streams[k].instanced && !gpu_mirror_uniform(streams[k].address, pull_instanced_bytes(&streams[k], n))) n = 1;
   if (n < 2u) stats->merge_refused_stream++;
@@ -11784,7 +11794,7 @@ static atomic_uint g_stale_reads_logged;
 static void compute_note_read(uint64_t va, uint32_t size) {
   if (g_stale_reads && atomic_load(&g_stale_reads_logged) < STALE_LOG_LIMIT) {
     uint32_t id = 0, offset = 0;
-    if (gpu_mirror_resident(va, size, &id, &offset) && atomic_fetch_add(&g_stale_reads_logged, 1u) < STALE_LOG_LIMIT)
+    if (gpu_mirror_resident(va, size, 0, &id, &offset) && atomic_fetch_add(&g_stale_reads_logged, 1u) < STALE_LOG_LIMIT)
       log_warn("[gpu] the CPU reads 0x%llx (%u bytes), written on the GPU: a stale guest copy (%s %08x, vertex "
                "program %llx, pixel program %llx)", (unsigned long long)va, size,
                g_cpu_compute_hash ? "compute program" : "no compute", g_cpu_compute_hash,
@@ -11838,34 +11848,33 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   uint32_t ids[WGSL_CS_MAX_WINDOWS], mirrors = 0;
   uint64_t mirror_va[WGSL_CS_MAX_WINDOWS];
   uint32_t mirror_bytes[WGSL_CS_MAX_WINDOWS];
-  /* A later window may grow (replace) an earlier one's mirror: create
-   * them all, then resolve each against the final set. */
-  uint64_t made = gpu_mirror_stats()->created + 1u;
-  for (uint32_t pass = 0; made != gpu_mirror_stats()->created; pass++) {
-    if (pass > n) return false; /* the windows keep replacing each other's mirrors */
-    made = gpu_mirror_stats()->created;
+  /* A later window may grow (replace) an earlier one's mirror: the ids
+   * hold once a pass changed none. */
+  uint64_t before = gpu_mirror_changes() + 1u;
+  for (uint32_t pass = 0; before != gpu_mirror_changes(); pass++) {
+    if (pass > 2u * n) return false; /* the windows keep replacing each other's mirrors */
+    before = gpu_mirror_changes();
+    mirrors = 0;
     for (uint32_t k = 0; k < n; k++) {
       uint32_t offset = 0;
-      if (gpu_mirror_window(r->gpu, mem, win[k].base, win[k].bytes, r->submission, &offset)) continue;
-      if (!prof->mirror_logged)
-        log_info("[gpu] compute program %08x runs on the CPU: window %u (0x%llx, %u bytes) cannot be mirrored",
-                 program->hash, k, (unsigned long long)win[k].base, win[k].bytes);
-      prof->mirror_logged = true;
-      return false;
-    }
-  } /* until a pass makes none: the mirrors have settled */
-  for (uint32_t k = 0; k < n; k++) {
-    uint32_t offset = 0;
-    const uint32_t id = gpu_mirror_window(r->gpu, mem, win[k].base, win[k].bytes, r->submission, &offset);
-    if (!id) return false;
-    uint32_t m = 0;
-    while (m < mirrors && ids[m] != id) m++;
-    if (m == mirrors) {
+      const uint32_t id = gpu_mirror_window(r->gpu, mem, win[k].base, win[k].bytes, r->submission, &offset);
+      if (!id) {
+        if (!prof->mirror_logged)
+          log_info("[gpu] compute program %08x runs on the CPU: window %u (0x%llx, %u bytes) cannot be mirrored",
+                   program->hash, k, (unsigned long long)win[k].base, win[k].bytes);
+        prof->mirror_logged = true;
+        return false;
+      }
+      uint32_t m = 0;
+      while (m < mirrors && ids[m] != id) m++;
+      if (m < mirrors) continue;
       ids[m] = id;
       mirror_va[m] = win[k].base - offset;
       mirror_bytes[m] = gpu_mirror_bytes(id);
       mirrors++;
     }
+    for (uint32_t k = 0; mirrors > 1u && k < n; k++)
+      for (uint32_t m = 0; m < mirrors; m++) gpu_mirror_sync(r->gpu, mem, ids[m], win[k].base, win[k].bytes, r->submission);
   }
   /* The program looks into the uniform buffers first: a mirror is whole pages,
    * and one next to a storage buffer would be read from the mirror, which
@@ -12018,7 +12027,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   }
   gpu_stream_end(r->gpu);
   for (uint32_t k = 0; k < n; k++)
-    if ((prof->written >> k) & 1u) gpu_mirror_take(mem, win[k].base, win[k].bytes, program->hash);
+    if ((prof->written >> k) & 1u) gpu_mirror_take(mem, ids, mirrors, win[k].base, win[k].bytes, program->hash);
   r->gpu_stats.gpu_dispatches++;
   return true;
 }

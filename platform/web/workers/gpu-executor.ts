@@ -53,8 +53,10 @@ import {
   BUFFER_WRITE_BYTES,
   BUFFER_WRITE_UNREAD,
   COMPUTE_BYTES,
+  parseBufferCopy,
   parseCompute,
   REC_BUFFER_CREATE,
+  REC_BUFFER_COPY,
   REC_BUFFER_DESTROY,
   REC_BUFFER_WRITE,
   REC_COMPUTE,
@@ -65,6 +67,7 @@ import {
   CLEAR_DEPTH,
   CLEAR_STENCIL,
   COMPARES,
+  type BufferCopy,
   type Clear,
   type Copy,
   CUBE_FACES,
@@ -873,6 +876,7 @@ export class GpuExecutor {
       case REC_BUFFER_CREATE: this.bufferCreate(view.getUint32(0, true), view.getUint32(4, true)); break;
       case REC_BUFFER_DESTROY: this.bufferDestroy(view.getUint32(0, true)); break;
       case REC_BUFFER_WRITE: this.bufferWrite(view, payload); break;
+      case REC_BUFFER_COPY: this.bufferCopy(parseBufferCopy(view)); break;
       case REC_COMPUTE: this.compute(view, payload); break;
       case REC_POOL_WRITE: this.poolWrite(view, payload); break;
       case REC_TEXTURE_REINTERPRET: this.textureReinterpret(view.getUint32(0, true), view.getUint32(4, true)); break;
@@ -1299,6 +1303,18 @@ export class GpuExecutor {
     this.endPass("buffer-grow");
     this.ensureEncoder().copyBufferToBuffer(old, 0, made, 0, Math.min(old.size, made.size));
     this.flush();
+  }
+
+  private bufferCopy(c: BufferCopy): void {
+    const from = this.buffers.get(c.source), to = this.buffers.get(c.destination);
+    if (!from || !to || c.sourceOffset + c.bytes > from.size || c.destinationOffset + c.bytes > to.size) {
+      this.warnOnce("buffer copy", `buffer copy past an end, or with an unknown buffer (${c.source} -> ${c.destination}, ${c.bytes} bytes)`);
+      return;
+    }
+    this.endPass("buffer-copy");
+    this.ensureEncoder().copyBufferToBuffer(from, c.sourceOffset, to, c.destinationOffset, c.bytes);
+    this.touchedBuffers.add(from); /* later writes to either go in after the copy */
+    this.touchedBuffers.add(to);
   }
 
   private bufferDestroy(id: number): void {

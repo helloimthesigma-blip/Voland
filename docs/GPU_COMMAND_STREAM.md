@@ -1,4 +1,4 @@
-# GPU command stream (version 31)
+# GPU command stream (version 32)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -74,6 +74,7 @@ means none.
 | 9 | BUFFER_CREATE | id, bytes (version 6). An id that exists is made again with what it held, up to the smaller size (version 30: a vertex pool that grew) |
 | 10 | BUFFER_DESTROY | id |
 | 11 | BUFFER_WRITE | id, byte offset, bytes, flags (`GPU_BUFFER_WRITE_UNREAD`, version 28), then the bytes |
+| 18 | BUFFER_COPY | source id, destination id, source offset, destination offset, bytes (version 32) |
 | 12 | COMPUTE | `Gpu_Rec_Compute` (shader id, grid x/y/z, binding count), then its bindings |
 | 7 | COPY | source id, destination id, source rect, destination rect, filter, destination layer (version 7), destination mip level (version 12), sRGB conversion (version 31) |
 | 8 | PRESENT | id, rect, flags (1 flip x, 2 flip y) |
@@ -779,9 +780,8 @@ mirrors instead (`Wgsl_Program_Desc.global_windows`, "window mode"):
 A vertex stream over GPU-owned pages is read from the mirror too. The game
 may have put something else there since, with no dispatch after to find
 out, so the pages a draw reads are compared with guest memory first, once a
-submission (`gpu_mirror_refresh`): a page the guest wrote into within the
-range is the guest's again; what it wrote elsewhere in the page goes up in
-blocks of 256 bytes, beside the dispatch's bytes.
+submission (`gpu_mirror_refresh`). If it wrote any of the range, all the
+range's bytes in that page go up.
 
 Buffer k of the vertex / pixel program is a BUFFER binding at
 `WGSL_VS_WINDOW_BINDING_BASE` / `WGSL_PS_WINDOW_BINDING_BASE` + k
@@ -835,12 +835,26 @@ write is read back as vertex streams (269 of 276 MB in a fight).
 - **Mirrors.** Each window is bound as a GPU buffer mirroring that guest
   memory (`core/gpu/gpu_mirror.{h,c}`), bound once even when several
   windows lie in it. Pages are 4 KiB:
-  - CPU-owned pages are hashed at most once per submission, and changed
-    ones are uploaded (BUFFER_WRITE).
+  - CPU-owned pages are hashed at most once per submission, where a window
+    uses them, and changed ones are uploaded (BUFFER_WRITE).
   - Pages a dispatch writes become GPU-owned. The first two dispatches of
     a program run on the CPU and record which windows it writes.
-  - A GPU-owned page whose guest copy changes was rewritten by the guest,
-    and becomes CPU-owned again.
+  - Where the guest copy of a GPU-owned page changes, the guest wrote
+    there: those blocks of 256 bytes go up, beside the dispatch's bytes
+    (Pokemon Scarlet writes small vertex runs into the pages its particle
+    dispatches write), and are the guest's until the next dispatch. If more
+    than half of the page changed at once, it was put to another use and
+    becomes CPU-owned again.
+  - A mirror is whole aligned chunks of 1 MiB, so small buffers near each
+    other share one (at most 32 exist, and one destroyed to make room takes
+    its GPU-owned pages with it: a Terastallizing Pokemon has more buffers).
+    A window that no mirror holds whole gets a larger mirror over the ones
+    it overlaps, up to a size; further ones stay beside it. A program looks
+    an address up in the mirrors it has bound, in order, and its stores go
+    to the first that holds it: that one owns the page. A mirror that holds
+    it too becomes one with the owner at its next window, or if that would
+    be larger than 8 MiB, copies the page. Either way the GPU's bytes move
+    by BUFFER_COPY (version 32), as guest memory never had them.
 - **Draws.** A pulled vertex stream in GPU-owned pages is read from the
   mirror: its descriptor has `WGSL_VSI_RESIDENT` and the byte offset in
   the mirror, and the draw binds the mirror (BUFFER binding) at

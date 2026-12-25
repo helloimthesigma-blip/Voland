@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 31;
+export const GPU_STREAM_VERSION = 32;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -80,6 +80,9 @@ export const MARK_RECORDING = 1;
  * texels (rows, no padding) go to dest + READBACK_PIXELS, a READBACK_*
  * status to dest, then the header's readback signal = sequence. */
 export const REC_READBACK = 17;
+/* Version 32: bytes of one buffer into another, in stream order
+ * (core/gpu/gpu_records.h Gpu_Rec_Buffer_Copy). */
+export const REC_BUFFER_COPY = 18;
 export const READBACK_PIXELS = 8;
 export const READBACK_OK = 1;
 export const READBACK_FAILED = 2;
@@ -592,6 +595,21 @@ export function parseCopy(v: DataView): Copy {
     srcId: u32(v, 0), dstId: u32(v, 4), srcRect: i32s(v, 8, 4), dstRect: i32s(v, 24, 4), filter: u32(v, 40),
     dstLayer: v.byteLength >= 48 ? u32(v, 44) : 0, dstLevel: v.byteLength >= 52 ? u32(v, 48) : 0,
     convert: v.byteLength >= 56 ? u32(v, 52) : COPY_AS_IT_IS,
+  };
+}
+
+export interface BufferCopy {
+  readonly source: number;
+  readonly destination: number;
+  readonly sourceOffset: number;
+  readonly destinationOffset: number;
+  readonly bytes: number;
+}
+
+export function parseBufferCopy(v: DataView): BufferCopy {
+  return {
+    source: v.getUint32(0, true), destination: v.getUint32(4, true),
+    sourceOffset: v.getUint32(8, true), destinationOffset: v.getUint32(12, true), bytes: v.getUint32(16, true),
   };
 }
 
