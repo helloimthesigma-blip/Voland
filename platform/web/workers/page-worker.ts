@@ -27,24 +27,36 @@ export type ToPageWorker =
   | { readonly kind: "message"; readonly data: unknown }
   | { readonly kind: "terminate" };
 
+/** What an uncaught exception in the worker leaves. In a wasm file `colno`
+ * is the byte the thread stopped at. */
+export interface WorkerFailure {
+  readonly message: string;
+  readonly filename: string;
+  readonly lineno: number;
+  readonly colno: number;
+}
+
 /** Through the port, from the worker. */
 export type FromPageWorker =
   | { readonly kind: "message"; readonly data: unknown }
-  | { readonly kind: "error"; readonly message: string; readonly filename: string; readonly lineno: number };
+  | ({ readonly kind: "error" } & WorkerFailure);
 
 /** The part of Worker that Emscripten's pthreads use. */
 export interface WorkerLike {
   onmessage: ((event: { readonly data: unknown }) => void) | null;
-  onerror: ((event: { readonly message: string; readonly filename: string; readonly lineno: number }) => void) | null;
+  onerror: ((event: WorkerFailure) => void) | null;
   postMessage(data: unknown, transfer?: readonly Transferable[]): void;
   terminate(): void;
 }
 
 export type WorkerLikeConstructor = new (url: string | URL, options?: WorkerOptions) => WorkerLike;
 
-/** A Worker class whose workers the page starts; `request` posts to the page. */
+/** A Worker class whose workers the page starts; `request` posts to the
+ * page. `failed` hears of a worker's uncaught exception before Emscripten
+ * does, whose own report ends as an "[object Object]" in the page's log. */
 export function pageWorkerClass(
   request: (message: SpawnWorkerRequest, transfer: Transferable[]) => void,
+  failed: (failure: WorkerFailure) => void,
 ): WorkerLikeConstructor {
   return class PageWorker implements WorkerLike {
     onmessage: WorkerLike["onmessage"] = null;
@@ -56,8 +68,14 @@ export function pageWorkerClass(
       this.#port = port1;
       port1.onmessage = (event: MessageEvent<FromPageWorker>) => {
         const message = event.data;
-        if (message.kind === "message") this.onmessage?.({ data: message.data });
-        else this.onerror?.({ message: message.message, filename: message.filename, lineno: message.lineno });
+        if (message.kind === "message") {
+          this.onmessage?.({ data: message.data });
+          return;
+        }
+        const { message: text, filename, lineno, colno } = message;
+        const failure: WorkerFailure = { message: text, filename, lineno, colno };
+        failed(failure);
+        this.onerror?.(failure);
       };
       request({ type: "spawn-worker", url: String(url), name: options?.name ?? "", port: port2 }, [port2]);
     }

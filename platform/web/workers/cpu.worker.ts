@@ -656,7 +656,10 @@ async function loadCoreModule(memory: WebAssembly.Memory): Promise<SwitchCoreExp
   const coreUrl = new URL(CORE_MODULE_URL, self.location.origin).href;
   const factory = (await import(/* @vite-ignore */ coreUrl)).default as CoreModuleFactory;
   /* The core's threads, now and later (page-worker.ts). */
-  const threads = pageWorkerClass((message, transfer) => self.postMessage(message satisfies CPUToMainMessage, transfer));
+  const threads = pageWorkerClass(
+    (message, transfer) => self.postMessage(message satisfies CPUToMainMessage, transfer),
+    ({ message, filename, lineno, colno }) => log("error", `a core thread stopped: ${message} (${filename}:${lineno}:${colno})`),
+  );
   Object.defineProperty(self, "Worker", { value: threads, configurable: true, writable: true });
   return factory({ wasmMemory: memory, volandReadGameFile: readGameFile, volandReadModFile: readModFile, volandGuestOutput: guestOutput, volandAlbumPhoto: albumPhoto });
 }

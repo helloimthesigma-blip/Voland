@@ -13,8 +13,8 @@ export function startPageWorker(
   const worker = create(request.url, { type: "module", name: request.name });
   worker.onmessage = (event: MessageEvent<unknown>) =>
     port.postMessage({ kind: "message", data: event.data } satisfies FromPageWorker);
-  worker.onerror = (event: ErrorEvent) =>
-    port.postMessage({ kind: "error", message: event.message, filename: event.filename, lineno: event.lineno } satisfies FromPageWorker);
+  worker.onerror = ({ message, filename, lineno, colno }: ErrorEvent) =>
+    port.postMessage({ kind: "error", message, filename, lineno, colno } satisfies FromPageWorker);
   port.onmessage = (event: MessageEvent<ToPageWorker>) => {
     if (event.data.kind === "message") {
       worker.postMessage(event.data.data);
