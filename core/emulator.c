@@ -2648,6 +2648,7 @@ Error emulator_savestate_finish_restore(Emulator* emulator, bool applied) {
   emulator->video_ready = before->video_ready;
   if (emulator->gpu_stream_ready) raster3d_set_gpu(&emulator->renderer, &emulator->gpu_stream);
   savestate_revalidate_renderer(&emulator->renderer, &emulator->nvdrv);
+  vmm_flat_rebuild(emulator->vmm); /* the page tables are the state's */
 #ifdef SWITCH_CPU_BACKEND_JIT
   jit_hot_set_code(emulator->process.address_space.code.base, emulator->process.code_bytes_mapped);
 #endif

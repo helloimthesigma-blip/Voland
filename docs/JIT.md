@@ -216,50 +216,37 @@ to 0.74, and the ALU loop from 0.09 to 0.11. Super Mario Odyssey's New
 Donk City showed no difference (four alternating pairs on the M1 under
 other load, 23-31 fps on both sides).
 
-**Loads and stores.** The softmmu walk of `vmm_translate_inline()`
-(DESIGN.md §5) runs against the same page tables: the L1 index, the L2
-entry, the permission bits, the host offset. No pointer arithmetic into
-guest RAM happens beyond what that walk produces. The walk is inlined at
-every access that misses its translation cache. It can instead be a
-function of each module (`FUNC_WALK`, `JIT_SHARED_WALK=1`): modules are
-22% smaller, and on Silksong's load under Node the shared walk took CPU
-from 167 to 150 s and wall time from 68 to 65.5 s (Celeste 60 to 57 s,
-Nine Sols 192 to 182 s), so it was the default until 0.5.5. But V8 does
-not inline the call, and Unity gameplay misses the cache about once per
-10 instructions: Hollow Knight's Crossroads fight ran ~53 fps inline
-against ~49-51 with the call, for about 3% more wall time on Silksong's
-load. The walk requires every permission bit asked for, so the SP
-entry's read-and-write walk is the same code.
+**Loads and stores.** An access finds its host address through the flat
+tables (`vmm_flat_table()`, DESIGN.md §5): one entry of 4 bytes for each
+page of the first 32 GB of guest addresses, one table for reading and one
+for writing.
 
-- In front of the walk sits a one-entry translation cache per
-  permission, in locals: an access within the page last translated for
-  the same permission is `host = gva + delta`.
-  - SP-based accesses have an entry of their own (pages both readable
-    and writable, filled by a walk that requires both), carried between
-    regions like the others. A function's stack frame and the heap data
-    it works on no longer evict each other: on Celeste's loading, 3.0 G
-    SP-based accesses missed 0.2 M times.
-  - The two busiest other base registers of a region get slots of their
-    own (A32 too since 0.6.11, with r13 as SP), which start each call
-    from the shared entry and refill it on a miss: a loop reading two buffers keeps both pages.
-    `JIT_TLB_SLOTS_MAX=N` in the environment sets 0 to `JIT_TLB_SLOTS`
-    (4) for A/B runs. Four was the default until 2026-11-25. With 64-block
-    regions, two made Super Mario Odyssey's New Donk City faster in six of
-    six browser pairs (+1.2-1.8%); 0 and 1 measured the same as 2 there.
-    Seaside and Luncheon came out even, and Silksong, Mario Kart 8 Deluxe
-    and Tears of the Kingdom were no slower.
-  - A region loads and stores only the carried entries it uses.
-  - The cache goes from region to region through the state
-    (`Jit_State.tlb_*`). A region's prologue takes it only if the
-    translation generation (`vmm_map_generation`, bumped by every unmap
-    and every permission a page loses) is the one the cache was filled
-    in; otherwise it starts empty. New mappings bump nothing: no cache
-    can describe a page that was unmapped. The code generation that
-    compiled regions and predecoded blocks are checked against moves only
-    when an executable page is unmapped or loses a permission, and on
-    code flushes; Silksong's load used to move it 1831 times in 300k
-    slices (svcUnmapPhysicalMemory frees page by page), sending every
-    region back to rehash its pages, and now moves it once.
+- One `and` with a mask that ARM64 encodes in the instruction, one compare
+  and one branch cover both ways out of the common case: an address above
+  the tables, and an access that crosses a page. Then one load, a test for
+  an unmapped page, and the add with its shift in the same instruction.
+- Whatever that refuses calls the walk of the two-level page tables, a
+  function of each module (`FUNC_WALK`): it serves addresses above 32 GB,
+  and its 0 is a refusal. The call sits in a cold branch, so its spills
+  cost nothing in the common case.
+- The 39-bit address space is laid out so that code, heap, stacks, TLS and
+  the start of the alias region lie in the tables (DESIGN.md §12).
+- SP-based accesses go through one remembered page first, in locals
+  (pages both readable and writable): a frame seldom leaves its page, and
+  that needs no load. Without it (`JIT_NO_TLB=1`: the stack through the
+  tables too) Breath of the Wild ran at 15.9-17.0 host cycles a guest
+  instruction against 12.4-13.9 with it (2026-12-25, three pairs).
+  - It goes from region to region through the state (`Jit_State.tlb_*`). A
+    region's prologue takes it only if the translation generation
+    (`vmm_map_generation`, bumped by every unmap and every permission a
+    page loses) is the one it was found in; otherwise it starts empty. New
+    mappings bump nothing: no translation can describe a page that was
+    unmapped. The code generation that compiled regions and predecoded
+    blocks are checked against moves only when an executable page is
+    unmapped or loses a permission, and on code flushes; Silksong's load
+    used to move it 1831 times in 300k slices (svcUnmapPhysicalMemory
+    frees page by page), sending every region back to rehash its pages,
+    and now moves it once.
   - Mappings only change in SVCs, which leave compiled code, so this is
     exact in serial mode.
   - With guest threads on several host threads, another core may remap
@@ -270,22 +257,29 @@ entry's read-and-write walk is the same code.
     hardware the remapping core's TLB invalidation reaches every core
     before it goes on, barrier or not; guests also order by plain
     dependent loads, so fences alone left about one boot in 15 crashing.
-    Until
-    2026-11-16 a region kept its entries until it exited. A guest thread
-    spinning in one region on another thread's signal then used a page
-    that thread had unmapped and mapped again, through the old physical
-    page, which by then belonged to another allocation. Tears of the
-    Kingdom decommits and recommits heap pages constantly, and about one
-    boot in four crashed in its loader on corrupted data. The
+    Until 2026-11-16 a region kept its translations until it exited. A
+    guest thread spinning in one region on another thread's signal then
+    used a page that thread had unmapped and mapped again, through the old
+    physical page, which by then belonged to another allocation. Tears of
+    the Kingdom decommits and recommits heap pages constantly, and about
+    one boot in four crashed in its loader on corrupted data. The
     interpreter, which walks the tables on every access, never crashed.
-  - Before 2026-10-09 the cache was compiled out in multicore mode, so
-    every access did the full walk; and each region started empty, so a
-    tiny region walked on its first access to each page.
+    The flat tables are read anew by every access, like the interpreter's
+    walk.
   - `tests/jit_tlb_test.c` remaps a page between two regions, serially
-    and in multicore mode.
-  - `tests/jit_tlb_fence_test.c` remaps a page from another host thread
-    while an A64 region spins on a flag, by LDAR and by a plain load; each
-    fails without its recheck.
+    and in multicore mode; `tests/jit_tlb_fence_test.c` remaps a page from
+    another host thread while an A64 region spins on a flag, by LDAR and by
+    a plain load. Both read through SP and through another register, and
+    each fails without its check. `jit_diff_test` runs its streams with the
+    guest's data at low addresses, across the tables' end, and beyond it.
+- Until 0.6.14 the two-level walk was inlined at every access, behind a
+  translation cache in locals: one entry per permission, one for the
+  stack, and one for each of the region's two busiest other base
+  registers, all carried between regions. In Breath of the Wild one access
+  in three missed it: a game's heap accesses jump over a gigabyte. What was
+  tried on it and lost: more entries, a victim entry, an array of entries,
+  and (2026-12-25) entries of 64 KB and 2 MB where a page's neighbours map
+  to one contiguous piece - 8.8 guest instructions per miss became 9.4.
 - When the walk refuses (the access crosses a page, is unmapped, or lacks
   permission), nothing of it has happened yet: the region hands the
   instruction to the interpreter and returns. The interpreter's accesses
@@ -579,10 +573,10 @@ so this shapes the design in two ways:
    `JIT_SHARED_PROBE=1` makes it a module function each exit calls
    (smaller regions for one more call; A/B runs). On the code-size-bound
    workloads (2026-11-28, browser, three alternating pairs each) both
-   smaller-code switches lost: `JIT_SHARED_PROBE=1` Super Mario Odyssey
+   smaller-code switches of that time lost: `JIT_SHARED_PROBE=1` Super Mario Odyssey
    running through Tostarena 49.4 -> 48.0 fps (3 of 3), Tears of the
-   Kingdom at Lookout Landing 13.5 -> 13.3; `JIT_SHARED_WALK=1` 50.1 ->
-   48.3 and 14.1 -> 13.7 (6 of 6). The extra call costs more than the
+   Kingdom at Lookout Landing 13.5 -> 13.3; the walk called instead of
+   inlined 50.1 -> 48.3 and 14.1 -> 13.7 (6 of 6). The extra call costs more than the
    smaller code saves there too.
 
 Compiled code reads the cache's address from `Jit_State.thread_cache`
@@ -810,8 +804,8 @@ The slower cores of an M1 give the same answer:
 guest instruction, by class, and every N regions logs a table against the
 modules' whole size. Tears of the Kingdom's boot (Node, 6000 regions,
 2026-11-27): 17.3 KB a module for 128 guest instructions; loads and stores
-46% of the bytes at ~200 B each (the one-entry translation cache's check
-and refill, and the inlined walk behind it), branches and exits 27% at
+46% of the bytes at ~200 B each (the translation cache of that time, its
+refill, and the inlined walk behind it), branches and exits 27% at
 ~180 B, data processing 23-29 B, the rest (prologue, block heads, shared
 code) 15%. Memory accesses are where code size goes. A32 is split the
 same way (`A32 dp`, `A32 load/store`, ... and the conditional ones
@@ -988,12 +982,11 @@ the same period), not specification guarantees.
   code that runs counts; removed, not kept.
 - **Small functions are not inlined across calls.** A shared softmmu
   walk function (one call per access) made modules smaller, but
-  memory-heavy loops ran 20–90% slower in `tests/jit_bench.c`. The walk
-  is therefore emitted inline. `JIT_SHARED_WALK` in the environment
-  selects the call, for experiments; `JIT_NO_TLB` disables the
-  one-entry translation cache, and `JIT_TLB_VERIFY` walks the tables on
-  every cache hit too and logs hits whose translation is no longer
-  current (`[jit] TLB verify`, also in fault reports). In 25 Tears of the
+  memory-heavy loops ran 20–90% slower in `tests/jit_bench.c`. What
+  every access runs is therefore emitted inline, and only the rare cases
+  call that function. `JIT_NO_TLB` turns the stack's remembered page off,
+  and `JIT_TLB_VERIFY` also walks the page tables on every use of it and
+  logs those whose translation is no longer current (`[jit] TLB verify`, also in fault reports). In 25 Tears of the
   Kingdom boots after the recheck fixes it logged none, and one boot
   still crashed: that crash has another cause.
 - **Declared locals are zeroed on every call.** Only the locals a
@@ -1225,8 +1218,7 @@ shows it next to the backend name.
 - **0.5.5** (2026-11-09) - the softmmu walk is inlined again at each
   access (it was a shared module function since 0.5.0): Unity gameplay
   misses the translation cache about once per 10 instructions, and the
-  call cost Hollow Knight's busiest fight ~3 fps. `JIT_SHARED_WALK=1`
-  restores the call. `VOLAND_JIT_ENTRIES=1` counts region entries and
+  call cost Hollow Knight's busiest fight ~3 fps. `VOLAND_JIT_ENTRIES=1` counts region entries and
   cache misses per guest thread.
 - **0.5.7** (2026-11-10) - smaller spanned callees on A64: leaves of up
   to 4 instructions and callers of up to 12 (were 16 and 48). Hollow
@@ -1435,6 +1427,24 @@ shows it next to the backend name.
   against 8 boots, every one of the 4 above the 8's mean), +2.7%; the
   version with the test everywhere gave the same. Its races are locked
   to 1/60 s a frame, so that is +2.7% game speed.
+- **0.6.14** (2026-12-25) - Accesses translate through the flat tables
+  instead of a translation cache and an inline two-level walk ("Loads and
+  stores"). Breath of the Wild in Kakariko, host cycles per guest
+  instruction over three boots each on an M5 (the game's own speed is
+  capped, and its clock falls as the Mac warms): 12.6 against 13.6, lower
+  in each of three pairs; host instructions 27.1 against 27.6. Tears of
+  the Kingdom at Lookout Landing came out even: 16.2 against 16.5, less
+  than its boots differ among themselves. Pokemon Scarlet in Cortondo:
+  24.3 host instructions a guest instruction against 25.0, and faster in
+  each of three pairs (other programs disturbed the cycle counts). With
+  tables for only 16 GB it had lost (26.4 against 24.8, 12.6 against
+  13.6 fps): games lay out their own heaps in the alias region, and most
+  of Scarlet's data lies 11-13 GB into it, where every access took the
+  walk.
+  A first version that left the walk inline for addresses beyond the
+  tables lost all of the gain, and one that changed a running game's code
+  back and forth measured V8's unoptimized code for a minute after each
+  change: compare separate boots.
 
 ## What a region costs on V8
 

@@ -28,15 +28,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CODE_GVA 0x100000ull
-#define CODE2_GVA 0x101000ull /* a second code page: callees and a PLT-style stub */
+/* Where the guest's pages lie (argv[3]): 0, or further up, so that the
+ * data straddles the end of the flat translation tables (vmm.h) or lies
+ * beyond it. */
+static uint64_t g_gva_base;
+#define CODE_GVA (g_gva_base + 0x100000ull)
+#define CODE2_GVA (g_gva_base + 0x101000ull) /* a second code page: callees and a PLT-style stub */
 /* Large callees in it (words): see code2. */
 #define BIG_LEAF 32u
 #define BIG_LEAF_ADDS 50u
 #define BIG_CALLER 96u
 #define BIG_ELSEWHERE 112u
 #define CODE2_PA 0x1000ull
-#define DATA_GVA 0x200000ull
+#define DATA_GVA (g_gva_base + 0x200000ull)
 #define VCALL_OBJECT 0x10u /* data offsets: the virtual call's object and its vtable */
 #define VCALL_VTABLE 0x20u
 #define CODE_PA 0x0ull
@@ -1049,6 +1053,7 @@ static void run_case(uint32_t iteration) {
 int main(int argc, char **argv) {
   const uint32_t iterations = argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 0) : DEFAULT_ITERATIONS;
   g_rng = argc > 2 ? strtoull(argv[2], NULL, 0) : 0x9E3779B97F4A7C15ull;
+  if (argc > 3) g_gva_base = strtoull(argv[3], NULL, 0);
   if (!g_rng) g_rng = 1;
   CHECK_OK(layout_create());
   g_vmm = vmm_create();

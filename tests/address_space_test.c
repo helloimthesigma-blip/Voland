@@ -11,6 +11,9 @@
 
 static void check_regions(const Address_Space *as, uint64_t start, uint64_t end);
 
+#define LARGE_CODE_BYTES ((uint64_t)0x20000000)     /* 512MB, more than any game's */
+#define ALIAS_BYTES_IN_REACH ((uint64_t)0x400000000) /* 16GB: Pokemon Scarlet uses the first 13 */
+
 static void check_well_formed_36(const Address_Space *as) {
   check_regions(as, ADDRESS_SPACE_36_START, ADDRESS_SPACE_36_END);
   CHECK(as->type == NPDM_ADDRESS_SPACE_64_BIT_36);
@@ -72,10 +75,12 @@ int main(void) {
   const Address_Region map64 = address_space_map_stack_region(&as);
   CHECK(map64.base == as.stack.base && map64.size == as.stack.size);
   CHECK(as.code.size == CODE_BYTES);
-  CHECK(as.alias.base == as.code.base + as.code.size);
-  CHECK(as.heap.base == as.alias.base + ADDRESS_SPACE_39_ALIAS_SIZE);
+  CHECK(as.heap.base >= as.code.base + as.code.size + ADDRESS_SPACE_39_GAP_SIZE); /* not one region to a memory query */
+  CHECK(as.heap.base < as.code.base + as.code.size + 2u * ADDRESS_SPACE_39_GAP_SIZE);
+  CHECK(as.heap.base % ADDRESS_SPACE_39_GAP_SIZE == 0);
   CHECK(as.stack.base == as.heap.base + ADDRESS_SPACE_39_HEAP_SIZE);
   CHECK(as.tls_io.base == as.stack.base + ADDRESS_SPACE_39_STACK_SIZE);
+  CHECK(as.alias.base == as.tls_io.base + ADDRESS_SPACE_39_TLS_IO_SIZE + ADDRESS_SPACE_39_MODULES_SIZE);
 
   /* code_size is rounded up to a page. */
   CHECK_OK(address_space_init(NPDM_ADDRESS_SPACE_64_BIT_39, CODE_BYTES + 1, 0, &as));
@@ -92,15 +97,24 @@ int main(void) {
   CHECK(seeded_a.code.base != seeded_c.code.base);
   CHECK(seeded_a.code.base != ADDRESS_SPACE_39_START);
   CHECK((seeded_a.code.base - ADDRESS_SPACE_39_START) % ADDRESS_SPACE_ASLR_GRANULE == 0);
-  CHECK(seeded_a.alias.base == seeded_a.code.base + seeded_a.code.size);
+  CHECK(seeded_a.heap.base >= seeded_a.code.base + seeded_a.code.size + ADDRESS_SPACE_39_GAP_SIZE);
+  /* Whatever the seed, all but the alias region stays where compiled code
+   * translates with one load (vmm.h), and some of that region too. */
+  for (uint64_t seed = 1; seed <= 1000u; seed++) {
+    CHECK_OK(address_space_init(NPDM_ADDRESS_SPACE_64_BIT_39, LARGE_CODE_BYTES, seed, &as));
+    check_well_formed(&as);
+    CHECK(as.code.base - ADDRESS_SPACE_39_START <= ADDRESS_SPACE_39_SHIFT_MAX);
+    CHECK(as.alias.base + ALIAS_BYTES_IN_REACH <= VMM_FLAT_BYTES);
+  }
 
   /* Largest code region that fits; one page more does not. */
   const uint64_t fixed = ADDRESS_SPACE_39_ALIAS_SIZE + ADDRESS_SPACE_39_HEAP_SIZE +
-                         ADDRESS_SPACE_39_STACK_SIZE + ADDRESS_SPACE_39_TLS_IO_SIZE;
+                         ADDRESS_SPACE_39_STACK_SIZE + ADDRESS_SPACE_39_TLS_IO_SIZE + ADDRESS_SPACE_39_MODULES_SIZE +
+                         2u * ADDRESS_SPACE_39_GAP_SIZE;
   const uint64_t max_code = (ADDRESS_SPACE_39_END - ADDRESS_SPACE_39_START) - fixed;
   CHECK_OK(address_space_init(NPDM_ADDRESS_SPACE_64_BIT_39, max_code, 0, &as));
   check_well_formed(&as);
-  CHECK(as.tls_io.base + as.tls_io.size == ADDRESS_SPACE_39_END);
+  CHECK(as.alias.base + as.alias.size == ADDRESS_SPACE_39_END - ADDRESS_SPACE_39_GAP_SIZE); /* one gap was enough */
   /* With no slack, ASLR has nowhere to go and degrades to the fixed layout. */
   CHECK_OK(address_space_init(NPDM_ADDRESS_SPACE_64_BIT_39, max_code, 0x99, &as));
   CHECK(as.code.base == ADDRESS_SPACE_39_START);

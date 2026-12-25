@@ -45,6 +45,13 @@ set_target_properties(jit_bench_web PROPERTIES OUTPUT_NAME "jit_bench_web" SUFFI
 
 add_test(NAME jit_diff_test_node
   COMMAND ${VOLAND_NODE} $<TARGET_FILE:jit_diff_test_wasm> 20000)
+# The same with the guest's data across the end of the flat translation
+# tables (VMM_FLAT_BYTES, 2^35: its second page is the first beyond), and
+# with everything beyond it.
+add_test(NAME jit_diff_test_edge_node
+  COMMAND ${VOLAND_NODE} $<TARGET_FILE:jit_diff_test_wasm> 10000 0x51ED270B9F3C 0x7FFDFF000)
+add_test(NAME jit_diff_test_far_node
+  COMMAND ${VOLAND_NODE} $<TARGET_FILE:jit_diff_test_wasm> 10000 0x7C15F39CC060 0x1000000000)
 
 # The A32 front end against the A32 interpreter, compiled for real.
 add_executable(a32_jit_diff_test_wasm ../a32_jit_diff_test.c)

@@ -8,7 +8,7 @@ declare global {
   }
 }
 
-const EXPECTED_MEMORY_BYTES = 5_637_144_576; // ~5.25GiB, must match CMakeLists.txt INITIAL_MEMORY
+const EXPECTED_MEMORY_BYTES = 5_670_699_008; // ~5.28GiB, must match CMakeLists.txt INITIAL_MEMORY
 
 test("boots, cross-origin isolation is active, and the full guest memory allocation succeeds", async ({ page }) => {
   const pageErrors: string[] = [];

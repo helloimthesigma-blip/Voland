@@ -1263,6 +1263,8 @@ static void test_sdk_behaviours(void) {
   CHECK(held == 1 && initialized == 1);
 }
 
+static uint64_t g_left_loaded; /* a module test_sdk_startup_services leaves mapped */
+
 static void test_sdk_startup_services(void) {
   const uint32_t lm = service("lm");
   const uint32_t logger = object(lm, 0, NULL, 0);
@@ -1310,6 +1312,29 @@ static void test_sdk_startup_services(void) {
     CHECK_OK(vmm_query(g_emu.vmm, nro, &info));
     CHECK(info.perms == VMM_PERM_RW);
     (void)call_ex(ro, 1, unload_args, sizeof(unload_args), NULL, HLE_RESULT_INVALID_MEMORY_STATE);
+
+    /* In every kind of address space a module lies outside what the guest
+     * fills later: a heap that grew into one was refused. */
+    static const NPDM_Address_Space k_types[] = {NPDM_ADDRESS_SPACE_64_BIT_39, NPDM_ADDRESS_SPACE_64_BIT_36,
+                                                 NPDM_ADDRESS_SPACE_32_BIT, NPDM_ADDRESS_SPACE_32_BIT_NO_RESERVED};
+    const Address_Space own = g_emu.process.address_space;
+    for (size_t i = 0; i < sizeof(k_types) / sizeof(k_types[0]); i++) {
+      Address_Space *as = &g_emu.process.address_space;
+      CHECK_OK(address_space_init(k_types[i], 0x100000, 0, as));
+      const uint64_t at = test_le64(call(ro, 0, args, sizeof(args), NULL).data), size = 0x4000;
+      const Address_Region regions[] = {as->code, as->heap, as->alias, as->stack, as->tls_io};
+      for (size_t k = 0; k < sizeof(regions) / sizeof(regions[0]); k++)
+        CHECK(at + size <= regions[k].base || at >= regions[k].base + regions[k].size);
+      CHECK(at + size <= as->aslr.base + as->aslr.size);
+      const uint64_t unload[2] = {0, at};
+      CHECK(call(ro, 1, unload, sizeof(unload), NULL).result == 0);
+    }
+    g_emu.process.address_space = own;
+
+    /* A program closed with a module loaded leaves none of it behind (main). */
+    g_left_loaded = test_le64(call(ro, 0, args, sizeof(args), NULL).data);
+    CHECK_OK(vmm_query(g_emu.vmm, g_left_loaded, &info));
+    CHECK(info.is_mapped);
   }
   /* Offline answers for what big titles open at start-up (social.h). */
   {
@@ -2782,6 +2807,12 @@ int main(void) {
   test_acc();
   test_capture_button();
   test_album_photo();
+  process_teardown(&g_emu.process, g_emu.vmm, &g_emu.pages);
+  for (uint64_t page = 0; page < 4u; page++) {
+    VMM_Region_Info info;
+    CHECK_OK(vmm_query(g_emu.vmm, g_left_loaded + page * VMM_PAGE_SIZE, &info));
+    CHECK(!info.is_mapped);
+  }
   emulator_destroy(&g_emu);
   printf("[services_test] passed\n");
   return 0;

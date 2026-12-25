@@ -52,7 +52,7 @@ message(STATUS "  Build type:    ${CMAKE_BUILD_TYPE}")
 # creates ONE shared, memory64 WebAssembly.Memory and imports it in, sized
 # to fit guest RAM + every layout.h region + Emscripten's own data/stack/
 # heap. INITIAL_MEMORY here and TOTAL_MEMORY_PAGES in platform/web/src/
-# main.ts must both equal 5_637_144_576 bytes (~5.25GiB) - growth is
+# main.ts must both equal 5_670_699_008 bytes (~5.28GiB) - growth is
 # disabled, so a mismatch is an instantiation-time failure, not silent
 # truncation.
 #
@@ -87,7 +87,7 @@ if(EMSCRIPTEN)
     ${VOLAND_WASM_CODEGEN_FLAGS}
     -sWASM=1
     -sIMPORTED_MEMORY=1        # host creates the single WebAssembly.Memory (§16)
-    -sINITIAL_MEMORY=5637144576   # ~5.25GB; must equal the host's initial; with
+    -sINITIAL_MEMORY=5670699008   # ~5.28GiB; must equal the host's initial; with
                                   # growth disabled this IS the maximum, so no
                                   # separate MAXIMUM_MEMORY - views never detach
     -sALLOW_MEMORY_GROWTH=0       # fixed at boot (§4); never enable

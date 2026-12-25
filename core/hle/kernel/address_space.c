@@ -102,7 +102,8 @@ Error address_space_init(NPDM_Address_Space type, uint64_t code_size,
   }
 
   const uint64_t span = end - start;
-  const uint64_t fixed_regions = alias_size + heap_size + stack_size + tls_io_size;
+  const uint64_t fixed_regions = alias_size + heap_size + stack_size + tls_io_size + ADDRESS_SPACE_39_MODULES_SIZE +
+                                 2u * ADDRESS_SPACE_39_GAP_SIZE;
   const uint64_t code_bytes = align_up_page(code_size);
   if (code_bytes < code_size || code_bytes > span - fixed_regions) {
     return ERR(RESULT_INVALID_ARGUMENT, "address_space_init: code region does not fit");
@@ -110,7 +111,8 @@ Error address_space_init(NPDM_Address_Space type, uint64_t code_size,
 
   /* Everything after the code region is placed back to back, so the
    * slack is the only room ASLR has to shift the whole train. */
-  const uint64_t slack = span - fixed_regions - code_bytes;
+  uint64_t slack = span - fixed_regions - code_bytes;
+  if (slack > ADDRESS_SPACE_39_SHIFT_MAX) slack = ADDRESS_SPACE_39_SHIFT_MAX;
   uint64_t aslr_offset = 0;
   if (aslr_seed != 0) {
     const uint64_t granules = slack / ADDRESS_SPACE_ASLR_GRANULE;
@@ -127,9 +129,7 @@ Error address_space_init(NPDM_Address_Space type, uint64_t code_size,
   out->code.base = cursor;
   out->code.size = code_bytes;
   cursor += code_bytes;
-  out->alias.base = cursor;
-  out->alias.size = alias_size;
-  cursor += alias_size;
+  cursor = (cursor + 2u * ADDRESS_SPACE_39_GAP_SIZE - 1u) & ~(ADDRESS_SPACE_39_GAP_SIZE - 1u);
   out->heap.base = cursor;
   out->heap.size = heap_size;
   cursor += heap_size;
@@ -138,6 +138,9 @@ Error address_space_init(NPDM_Address_Space type, uint64_t code_size,
   cursor += stack_size;
   out->tls_io.base = cursor;
   out->tls_io.size = tls_io_size;
+  cursor += tls_io_size + ADDRESS_SPACE_39_MODULES_SIZE;
+  out->alias.base = cursor;
+  out->alias.size = alias_size;
   return OK;
 }
 

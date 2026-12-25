@@ -1,7 +1,8 @@
 /**
- * The A64 JIT's translation cache within a region, in multicore mode
- * (jit_compile.c emit_tlb_recheck): a guest thread reads a word (its
- * page's translation now cached), spins on a flag with LDAR, and reads the
+ * The A64 JIT's translations within a region, in multicore mode
+ * (jit_compile.c emit_tlb_recheck): a guest thread reads a word (through
+ * SP, whose page's translation is now remembered, or through another
+ * register, translated anew each time), spins on a flag with LDAR, and reads the
  * word again. Meanwhile another host thread maps that page to other
  * physical memory and then sets the flag. After the acquire (or, spinning
  * on a plain load, the next time round the loop) the second read must see
@@ -65,9 +66,28 @@ static const uint32_t k_program[] = {0xB9400001u, 0x88DFFC83u, 0x34FFFFE3u, 0xB9
  *   0x14 svc #0 */
 static const uint32_t k_program_plain[] = {0xB9400001u, 0x2A0303E6u, 0xB9400083u, 0x34FFFFC6u, 0xB9400002u, 0xD4000001u};
 #define PLAIN_GVA (CODE_GVA + 0x100u)
+/* Both again with their data loads (Rn = x0) through SP. */
+#define STACK_GVA_OFFSET 0x200u
+#define LDR_FROM_X0_MASK 0xFFFFFFE0u /* LDR Wt, [x0]: all but Rt */
+#define LDR_FROM_X0 0xB9400000u
+#define RN_SP (31u << 5)
 
 static VMM_Context *g_vmm;
 static volatile bool g_done;
+
+static void write_program(uint64_t gva, const uint32_t *program, uint32_t words) {
+  for (uint32_t stack = 0; stack < 2u; stack++)
+    for (uint32_t i = 0; i < words; i++) {
+      const bool data = (program[i] & LDR_FROM_X0_MASK) == LDR_FROM_X0;
+      const uint32_t insn = program[i] | (stack && data ? RN_SP : 0u);
+      const uint64_t at = gva - CODE_GVA + stack * STACK_GVA_OFFSET + i * sizeof(insn);
+      CHECK_OK(vmm_write_physical(g_vmm, CODE_PA + at, &insn, sizeof(insn)));
+    }
+}
+static void write_programs(void) {
+  write_program(CODE_GVA, k_program, sizeof(k_program) / sizeof(k_program[0]));
+  write_program(PLAIN_GVA, k_program_plain, sizeof(k_program_plain) / sizeof(k_program_plain[0]));
+}
 
 static void on_svc(CPU_State *state, uint32_t imm, void *userdata) {
   (void)state;
@@ -99,6 +119,7 @@ static bool run_once(const CPU_Backend *cpu, CPU_State *s, uint64_t entry) {
   const uint32_t zero = 0;
   CHECK_OK(vmm_write_physical(g_vmm, FLAG_PA, &zero, sizeof(zero)));
   cpu->set_reg(s, 0, DATA_GVA);
+  cpu->set_sp(s, DATA_GVA);
   cpu->set_reg(s, 4, FLAG_GVA);
   cpu->set_reg(s, 1, 0);
   cpu->set_reg(s, 2, 0);
@@ -135,8 +156,7 @@ int main(void) {
   CHECK_OK(vmm_map(g_vmm, CODE_GVA, CODE_PA, VMM_PAGE_SIZE, VMM_PERM_RX));
   CHECK_OK(vmm_map(g_vmm, DATA_GVA, DATA_PA_OLD, VMM_PAGE_SIZE, VMM_PERM_RW));
   CHECK_OK(vmm_map(g_vmm, FLAG_GVA, FLAG_PA, VMM_PAGE_SIZE, VMM_PERM_RW));
-  CHECK_OK(vmm_write_physical(g_vmm, CODE_PA, k_program, sizeof(k_program)));
-  CHECK_OK(vmm_write_physical(g_vmm, CODE_PA + (PLAIN_GVA - CODE_GVA), k_program_plain, sizeof(k_program_plain)));
+  write_programs();
   const uint32_t old_word = OLD_WORD, new_word = NEW_WORD;
   CHECK_OK(vmm_write_physical(g_vmm, DATA_PA_OLD, &old_word, sizeof(old_word)));
   CHECK_OK(vmm_write_physical(g_vmm, DATA_PA_NEW, &new_word, sizeof(new_word)));
@@ -149,8 +169,10 @@ int main(void) {
   CPU_State *s = cpu->create(g_vmm, NULL);
   CHECK(s != NULL);
   cpu->set_svc_handler(s, on_svc);
-  run_rounds(cpu, s, CODE_GVA); /* compiled from the first runs on */
-  run_rounds(cpu, s, PLAIN_GVA);
+  for (uint32_t stack = 0; stack < 2u; stack++) { /* compiled from the first runs on */
+    run_rounds(cpu, s, CODE_GVA + stack * STACK_GVA_OFFSET);
+    run_rounds(cpu, s, PLAIN_GVA + stack * STACK_GVA_OFFSET);
+  }
   cpu->destroy(s);
   cpu_set_multicore(false);
   vmm_destroy(g_vmm);

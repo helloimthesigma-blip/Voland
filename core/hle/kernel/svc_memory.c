@@ -828,8 +828,16 @@ uint32_t hle_ro_map_module(HLE_Context *context, uint64_t nro, uint64_t nro_size
     if (!process->ro_modules[i].base) slot = &process->ro_modules[i];
   if (!slot) return HLE_RESULT_OUT_OF_MEMORY;
   const Address_Space *as = &process->address_space;
-  const uint64_t base = find_free_run(vmm, as->tls_io.base + as->tls_io.size, as->aslr.base + as->aslr.size,
-                                      nro_size + bss_size);
+  /* Between the TLS pages and the alias region where the layout leaves
+   * room there (39-bit), else after every region: never in the heap's or
+   * the alias region's range, which the guest fills later. */
+  const uint64_t tls_end = as->tls_io.base + as->tls_io.size, alias_end = as->alias.base + as->alias.size;
+  const uint64_t heap_end = as->heap.base + as->heap.size, end = as->aslr.base + as->aslr.size;
+  const bool window = as->alias.base > tls_end && as->heap.base < tls_end;
+  uint64_t last = tls_end > heap_end ? tls_end : heap_end;
+  if (alias_end > last) last = alias_end;
+  uint64_t base = window ? find_free_run(vmm, tls_end, as->alias.base, nro_size + bss_size) : 0u;
+  if (!base) base = find_free_run(vmm, last, end, nro_size + bss_size);
   if (!base) return HLE_RESULT_OUT_OF_MEMORY;
   const uint64_t text_end = (uint64_t)text->memory_offset + text->memory_size;
   const uint64_t ro_end = (uint64_t)rodata->memory_offset + rodata->memory_size;
@@ -857,10 +865,7 @@ uint32_t hle_ro_unmap_module(HLE_Context *context, uint64_t base) {
   for (uint32_t i = 0; i < PROCESS_MAX_RO_MODULES; i++) {
     Ro_Module *m = &process->ro_modules[i];
     if (!base || m->base != base) continue;
-    (void)vmm_unmap(context->vmm, m->base, m->nro_size + m->bss_size);
-    (void)vmm_reprotect(context->vmm, m->nro_src, m->nro_size, VMM_PERM_RW);
-    if (m->bss_size) (void)vmm_reprotect(context->vmm, m->bss_src, m->bss_size, VMM_PERM_RW);
-    memset(m, 0, sizeof(*m));
+    process_unmap_ro_module(context->vmm, m);
     return HLE_RESULT_SUCCESS;
   }
   return HLE_RESULT_INVALID_MEMORY_STATE;

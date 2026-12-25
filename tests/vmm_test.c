@@ -602,6 +602,69 @@ static void test_borrow_scopes(VMM_Context *vmm)
   vmm_borrow_scope_end(vmm);
 }
 
+/* The flat tables against the page tables, through random maps, unmaps and
+ * permission changes, then rebuilt from them. */
+static uint32_t check_flat(VMM_Context *vmm, uint64_t first_vpn, uint64_t count) /* the readable pages */
+{
+  uint32_t readable = 0;
+  const uint64_t *l1 = vmm_page_table_l1(vmm);
+  for (uint64_t vpn = first_vpn; vpn < first_vpn + count; vpn++)
+  {
+    const uint64_t *l2 = (const uint64_t *)(uintptr_t)l1[vpn >> VMM_L2_INDEX_BITS];
+    const uint64_t pte = l2 ? l2[vpn & VMM_L2_INDEX_MASK] : 0;
+    readable += (pte & VMM_PERM_R) != 0;
+    for (uint32_t write = 0; write < 2u; write++)
+    {
+      const int64_t pages = vmm_flat_table(write != 0)[vpn];
+      const bool mapped = (pte & (write ? VMM_PERM_W : VMM_PERM_R)) != 0;
+      const int64_t wanted = (int64_t)(pte >> VMM_PAGE_BITS) - (int64_t)vpn;
+      /* 0 where a native host's address does not fit (never in a wasm memory). */
+      CHECK(pages == (mapped && wanted == (int32_t)wanted ? wanted : 0));
+    }
+  }
+  return readable;
+}
+
+static void test_flat(VMM_Context *vmm)
+{
+  enum { PAGES = 96, STEPS = 20000, MAPPED_WANTED = 100000 };
+  /* Over a boundary of two L2 tables, so that tables come and go too; and
+   * over the end of the flat tables. */
+  const uint64_t starts[2] = {VMM_L2_SPAN_BYTES * 3u - PAGES / 2u * VMM_PAGE_SIZE, VMM_FLAT_BYTES - PAGES / 2u * VMM_PAGE_SIZE};
+  uint32_t seed = 12345u, mapped = 0;
+  for (uint32_t step = 0; step < STEPS; step++)
+  {
+    uint32_t r[4];
+    for (uint32_t i = 0; i < 4u; i++)
+    {
+      seed = seed * 1664525u + 1013904223u;
+      r[i] = seed >> 8;
+    }
+    const uint64_t lo = starts[r[3] & 1u], inside = (r[3] & 1u) ? PAGES / 2u : PAGES;
+    const uint64_t first = r[0] % PAGES;
+    uint64_t count = 1u + r[1] % 40u;
+    if (count > PAGES - first) count = PAGES - first;
+    const uint32_t perms = (r[2] >> 4) % 8u;
+    /* Refused where some pages are mapped already (or not yet): fine. */
+    for (uint64_t i = first; i < first + count; i++)
+    {
+      if (r[2] % 4u < 2u) (void)vmm_map(vmm, lo + i * VMM_PAGE_SIZE, PA_B + ((i * 7u) % PAGES) * VMM_PAGE_SIZE, VMM_PAGE_SIZE, perms);
+      else if (r[2] % 4u == 2u) (void)vmm_unmap(vmm, lo + i * VMM_PAGE_SIZE, VMM_PAGE_SIZE);
+      else (void)vmm_reprotect(vmm, lo + i * VMM_PAGE_SIZE, VMM_PAGE_SIZE, perms);
+    }
+    mapped += check_flat(vmm, lo >> VMM_PAGE_BITS, inside);
+    if (step % 5000u != 0) continue;
+    /* A state loaded: the page tables are others. */
+    memset((void *)(uintptr_t)vmm_flat_table(false), 0xA5, VMM_FLAT_PAGES * sizeof(int32_t));
+    memset((void *)(uintptr_t)vmm_flat_table(true), 0xA5, VMM_FLAT_PAGES * sizeof(int32_t));
+    vmm_flat_rebuild(vmm);
+    (void)check_flat(vmm, 0, VMM_FLAT_PAGES);
+  }
+  CHECK(mapped > MAPPED_WANTED);
+  for (uint32_t s = 0; s < 2u; s++)
+    for (uint64_t i = 0; i < PAGES; i++) (void)vmm_unmap(vmm, starts[s] + i * VMM_PAGE_SIZE, VMM_PAGE_SIZE);
+}
+
 int main(void)
 {
   test_lifecycle();
@@ -623,6 +686,7 @@ int main(void)
   test_l2_exhaustion_and_recycling(vmm);
   test_inline_matches_checked(vmm);
   test_borrow_scopes(vmm);
+  test_flat(vmm);
 
   /* Every test leaves the address space empty. */
   for (uint64_t i = 0; i < VMM_L1_ENTRY_COUNT; i++)

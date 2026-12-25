@@ -48,17 +48,10 @@
 /* Branch hints recorded per region (more are dropped). */
 #define JIT_MAX_HINTS 4096u
 
-/* Translation-cache slots for the busiest base registers of a region
- * (emit_walk): room for JIT_TLB_SLOTS, TLB_SLOTS_DEFAULT used (docs/JIT.md
- * "Loads and stores"). */
-#define JIT_TLB_SLOTS 4u
-#define TLB_SLOTS_DEFAULT 2u
-
 enum {
   L_STATE = 0, /* the parameter */
   L_X0 = 1,    /* x0..x30 -> 1..31 */
   L_SP = 32,
-  L_L1 = 33,
   L_NPC = 34,
   L_CYC = 35,  /* cycles retired in this call, not yet in the state (incl. all of the current block) */
   L_T0 = 36,
@@ -78,14 +71,9 @@ enum {
   L_FA = 50,   /* lazy flags: AddWithCarry's operands and result, width-masked */
   L_FB = 51,
   L_FR = 52,
-  L_TLB_RBASE = 53, /* one-entry translation caches (per function): the guest page last read... */
-  L_TLB_RDELTA = 54, /* ...and host - guest for it */
-  L_TLB_WBASE = 55, /* the same for writes */
-  L_TLB_WDELTA = 56,
-  L_TLB_SBASE = 57, /* the same for SP-based accesses (pages both readable and writable) */
-  L_TLB_SDELTA = 58,
-  L_TLB_SLOT = 59, /* JIT_TLB_SLOTS more (base, delta) pairs: one per busy (base register, permission) */
-  L_REGVAL = L_TLB_SLOT + 2 * JIT_TLB_SLOTS, /* set_x's value on its way to a register kept in the state */
+  L_TLB_BASE = 53,  /* the stack's translation (emit_walk): the page last used through SP... */
+  L_TLB_DELTA = 54, /* ...and host - guest for it */
+  L_REGVAL = 55, /* set_x's value on its way to a register kept in the state */
   L_LAST_I64 = L_REGVAL,
   L_NZCV,
   L_STATUS,
@@ -182,12 +170,8 @@ _Static_assert(OFF_SP == OFF_X(31), "spill/reload move x30 and SP as one pair");
 #define OFF_SCRATCH STATE_OFFSET(scratch)
 #define OFF_THREAD_CACHE STATE_OFFSET(thread_cache)
 #define OFF_TLB_GENERATION STATE_OFFSET(tlb_generation)
-#define OFF_TLB_RBASE STATE_OFFSET(tlb_rbase)
-#define OFF_TLB_RDELTA STATE_OFFSET(tlb_rdelta)
-#define OFF_TLB_WBASE STATE_OFFSET(tlb_wbase)
-#define OFF_TLB_WDELTA STATE_OFFSET(tlb_wdelta)
-#define OFF_TLB_SBASE STATE_OFFSET(tlb_sbase)
-#define OFF_TLB_SDELTA STATE_OFFSET(tlb_sdelta)
+#define OFF_TLB_BASE STATE_OFFSET(tlb_base)
+#define OFF_TLB_DELTA STATE_OFFSET(tlb_delta)
 #define OFF_EXCLUSIVE_ADDRESS STATE_OFFSET(interp.exclusive_address)
 #define OFF_EXCLUSIVE_SIZE STATE_OFFSET(interp.exclusive_size)
 #define OFF_EXCLUSIVE_VALUE STATE_OFFSET(interp.exclusive_value)
@@ -209,6 +193,7 @@ _Static_assert(OFF_SP == OFF_X(31), "spill/reload move x30 and SP as one pair");
  * L2 byte offset = ((gva >> page bits) & L2 mask) * 8. */
 #define WALK_L1_SHIFT (VMM_PAGE_BITS + VMM_L2_INDEX_BITS)
 #define WALK_ENTRY_LOG2 3u
+#define FLAT_ENTRY_LOG2 2u /* vmm_flat_table()'s int32_t */
 #define WALK_L2_SHIFT (VMM_PAGE_BITS - WALK_ENTRY_LOG2)
 #define WALK_L2_MASK (VMM_L2_INDEX_MASK << WALK_ENTRY_LOG2)
 
@@ -294,12 +279,9 @@ typedef struct Ctx {
   uint32_t insn;
   uint32_t max_local;     /* highest local used (this pass) */
   uint32_t declared_local; /* how many to declare (the analysis pass's max_local) */
-  bool uses_tlb;           /* an access went through the translation cache (the analysis pass's) */
-  uint32_t tlb_carried;    /* which of g_carried's entries (bit i) it used (this pass; then the analysis pass's) */
-  /* The current instruction's base register for emit_walk's choice of
-   * translation cache (0-30, REG_SP_BASE, or MEM_BASE_NONE); per
-   * (permission, register) the accesses the analysis pass saw, and the
-   * slot (1-based; 0 = the shared cache) the final pass gives them. */
+  bool uses_tlb;           /* an access went through the stack's translation (the analysis pass's) */
+  /* The current instruction's base register (0-30, REG_SP_BASE, or
+   * MEM_BASE_NONE): emit_walk treats the stack's accesses apart. */
   uint32_t mem_base;
   /* Final pass: the region block being compiled and the dispatch
    * br_table's target count (branch_to's direct forward branches). */
@@ -315,9 +297,6 @@ typedef struct Ctx {
    * read and written there directly (reg_in_local). */
   uint32_t reg_uses[32];
   uint64_t in_local;
-  uint32_t tlb_uses[2][31];
-  uint8_t tlb_slot[2][31];
-  uint32_t tlb_slots_used; /* slots 0..n-1 are assigned */
   bool a32;               /* the code is A32 (jit_compile_a32.inc) */
   bool fz;                /* compiled under FPCR = FZ only: FZ-safe fast paths guard on that */
   Fp_Cache fp;            /* scalars of V registers held in locals (fp_cache_*) */
@@ -1927,12 +1906,8 @@ typedef enum Access {
   ACCESS_PREFETCH,
 } Access;
 
-/* The inline softmmu walk (vmm_translate_inline) for `size` bytes at
- * L_ADDR with `perm`: branches to `slow` if the access is out of range,
- * crosses a page, or is unmapped / not permitted; otherwise L_HOST is the
- * host address. */
-/* The walk as a module-local function (FUNC_WALK), so each access site
- * is a call instead of ~70 bytes of inline code:
+/* The page tables' walk (vmm_translate_inline) as a module-local function
+ * (FUNC_WALK), for the accesses the short ways below cannot serve:
  *   walk(l1, gva, limit, perm) = host address, or 0 if gva is out of
  *   range, (gva & 0xFFF) > limit (the access crosses the page), unmapped
  *   or without `perm`. */
@@ -1997,38 +1972,23 @@ static void emit_walk_function(Wasm_Buf *b) {
   wasm_bytes(b, scratch, body.length);
 }
 
-/* The shared walk shrinks modules (~55 bytes less per access; Silksong's
- * load compiles 22% fewer module bytes) but V8 does not inline the call,
- * so a TLB miss costs a call: memory-heavy loops that miss ran 20-90%
- * slower in tests/jit_bench.c. Loads favour the call (Silksong to slice
- * 300k under Node: 10% less CPU, 3.5% less wall time), gameplay does not:
- * Unity code misses about once per 10 instructions (VOLAND_JIT_ENTRIES),
- * and Hollow Knight's busiest fight ran ~53 instead of ~49-51 fps inline,
- * for ~3% more wall time on Silksong's load. Inline by default;
- * JIT_SHARED_WALK set in the environment calls the shared function. */
-static bool shared_walk(void) {
-  static int choice = -1;
-  if (choice < 0) choice = getenv("JIT_SHARED_WALK") != NULL;
-  return choice != 0;
-}
-
-/* The full walk (below) behind a one-entry translation cache per
- * permission, in locals: an access within the page last translated for
- * the same permission is `host = gva + delta`. The cache goes from region
- * to region through the state (Jit_State.tlb_*) while the translation
- * generation (vmm_map_generation: every unmap and lost permission) is the
- * one it was filled in; each region's prologue checks (emit_tlb_load).
+/* How an access finds its host address (emit_walk leaves it in L_HOST, or
+ * branches to `slow`): through the flat tables (vmm_flat_table), one load,
+ * the same few instructions every time. Accesses through SP go through one
+ * remembered page first: a stack frame seldom leaves it, and a register
+ * needs no load at all. That page goes from region to region through the
+ * state (Jit_State.tlb_*) while the translation generation
+ * (vmm_map_generation: every unmap and lost permission) is the one it was
+ * found in; each region's prologue checks (emit_tlb_load).
  *
  * Serially that is exact: mappings change only in SVCs, which leave
  * compiled code. With guest threads on several host threads another core
  * may remap while a region runs: the next region sees the new generation,
  * and so does this one after each fence and on each backward branch
  * (emit_tlb_recheck), as hardware's TLB invalidation reaches every core
- * at once. JIT_NO_TLB=1: no cache. */
+ * at once. The flat tables are read anew by every access.
+ * JIT_NO_TLB=1: SP-based accesses use them too. */
 #define TLB_EMPTY ((uint64_t)1 << 63) /* a page base no address matches */
-#define TLB_CARRIED_R 1u /* Ctx.tlb_carried: g_carried[0], [1], [2] */
-#define TLB_CARRIED_W 2u
-#define TLB_CARRIED_SP 4u
 static bool g_no_tlb_set, g_no_tlb;
 static bool no_tlb(void) {
   if (!g_no_tlb_set) {
@@ -2037,7 +1997,7 @@ static bool no_tlb(void) {
   }
   return g_no_tlb;
 }
-static void emit_walk_full(Ctx *c, uint32_t size, uint32_t perm, uint32_t slow);
+static void emit_walk_call(Ctx *c, uint32_t size, uint32_t perm, uint32_t slow);
 
 /* What an access the inline walk refuses does (it crosses a page, or
  * faults): leave the region and let the interpreter run the instruction
@@ -2060,7 +2020,7 @@ static bool emit_slow_leave(Ctx *c) {
   return true;
 }
 
-/* JIT_TLB_VERIFY=1 (diagnostics): every hit also walks the tables and
+/* JIT_TLB_VERIFY=1 (diagnostics): every use of the stack's translation also walks the tables and
  * counts the hits whose translation is no longer current (Jit_State
  * tlb_stale; jit.c reports them). */
 static bool tlb_verify(void) {
@@ -2068,15 +2028,15 @@ static bool tlb_verify(void) {
   if (on < 0) on = getenv("JIT_TLB_VERIFY") != NULL;
   return on != 0;
 }
-static void emit_tlb_verify(Ctx *c, uint32_t size, uint32_t perm, uint32_t delta) {
+static void emit_tlb_verify(Ctx *c, uint32_t size) {
   open_block(c); /* $match */
   const uint32_t match = c->depth;
   open_block(c); /* $stale: the walk faults now, or finds another page */
   const uint32_t stale = c->depth;
-  emit_walk_full(c, size, perm, stale);
+  emit_walk_call(c, size, VMM_PERM_RW, stale);
   lget(c, L_HOST);
   lget(c, L_ADDR);
-  lget(c, delta);
+  lget(c, L_TLB_DELTA);
   op(c, WASM_OP_I64_ADD);
   op(c, WASM_OP_I64_EQ);
   br_if(c, match);
@@ -2088,37 +2048,9 @@ static void emit_tlb_verify(Ctx *c, uint32_t size, uint32_t perm, uint32_t delta
   mem(c, WASM_OP_I64_STORE, ALIGN_8, OFF_TLB_STALE_PC);
   end_(c); /* $match */
   lget(c, L_ADDR);
-  lget(c, delta);
+  lget(c, L_TLB_DELTA);
   op(c, WASM_OP_I64_ADD);
   lset(c, L_HOST);
-}
-
-/* Which (base, delta) locals cache this access, and whether a miss also
- * refills the shared cache of its permission. Several entries matter
- * because one was not enough: a loop reading two buffers, or a function
- * mixing its stack frame with heap data, missed on nearly every access
- * (Celeste's PNG decoding while it loads). SP-based accesses get an entry
- * carried between regions like the shared ones, for pages that are both
- * readable and writable; the busiest other base registers of the region
- * get slots of their own, which start each call from the shared cache. */
-static void tlb_entry(Ctx *c, uint32_t perm, uint32_t *base, uint32_t *delta, bool *refill_shared) {
-  const bool write = perm == VMM_PERM_W;
-  *base = write ? L_TLB_WBASE : L_TLB_RBASE;
-  *delta = write ? L_TLB_WDELTA : L_TLB_RDELTA;
-  *refill_shared = false;
-  if (c->mem_base == REG_SP_BASE) {
-    *base = L_TLB_SBASE;
-    *delta = L_TLB_SDELTA;
-  } else if (c->mem_base < REG_SP_BASE) {
-    if (c->discover) {
-      c->tlb_uses[write][c->mem_base]++;
-    } else if (c->tlb_slot[write][c->mem_base]) {
-      const uint32_t slot = c->tlb_slot[write][c->mem_base] - 1u;
-      *base = L_TLB_SLOT + 2u * slot;
-      *delta = *base + 1u;
-      *refill_shared = true;
-    }
-  }
 }
 
 /* The exclusive-access watch (cpu.h): an access of `size` bytes whose
@@ -2147,116 +2079,86 @@ static void emit_walk(Ctx *c, uint32_t size, uint32_t perm, uint32_t slow) {
   if (watch && g_cpu_watch_host) emit_watch_branch(c, L_HOST, g_cpu_watch_host, size, slow); /* another mapping of its bytes */
 }
 
+/* The call of FUNC_WALK. */
+static void emit_walk_call(Ctx *c, uint32_t size, uint32_t perm, uint32_t slow) {
+  state_load64(c, OFF_L1);
+  lget(c, L_ADDR);
+  i64c(c, VMM_PAGE_SIZE - size);
+  i64c(c, perm);
+  op(c, WASM_OP_CALL);
+  wasm_uleb(c->b, FUNC_WALK);
+  ltee(c, L_HOST);
+  op(c, WASM_OP_I64_EQZ);
+  hint(c, false);
+  br_if(c, slow);
+}
+
+static void emit_flat_walk(Ctx *c, uint32_t size, uint32_t perm, uint32_t slow) {
+  open_block(c); /* $done */
+  const uint32_t done = c->depth;
+  open_block(c); /* $rare: above the tables, across two pages, or not in them */
+  /* One comparison: the bits above the tables' reach and those of the
+   * offset in the page (a mask one instruction holds on ARM64). */
+  lget(c, L_ADDR);
+  i64c(c, ~(VMM_FLAT_BYTES - 1u) | VMM_PAGE_OFFSET_MASK);
+  op(c, WASM_OP_I64_AND);
+  i64c(c, VMM_PAGE_SIZE - size);
+  op(c, WASM_OP_I64_GT_U);
+  hint(c, false);
+  br_if(c, c->depth);
+  lget(c, L_ADDR);
+  i64c(c, VMM_PAGE_BITS);
+  op(c, WASM_OP_I64_SHR_U);
+  i64c(c, FLAT_ENTRY_LOG2);
+  op(c, WASM_OP_I64_SHL);
+  mem(c, WASM_OP_I64_LOAD32_S, FLAT_ENTRY_LOG2, c->link->flat_address[perm == VMM_PERM_W]);
+  ltee(c, L_HOST);
+  op(c, WASM_OP_I64_EQZ);
+  hint(c, false);
+  br_if(c, c->depth);
+  lget(c, L_ADDR);
+  lget(c, L_HOST);
+  i64c(c, VMM_PAGE_BITS);
+  op(c, WASM_OP_I64_SHL);
+  op(c, WASM_OP_I64_ADD);
+  lset(c, L_HOST);
+  br(c, done);
+  end_(c); /* $rare */
+  if (c->link->count_entries) state_count(c, OFF_TLB_MISSES);
+  emit_walk_call(c, size, perm, slow);
+  end_(c); /* $done */
+}
+
 static void emit_walk_tlb(Ctx *c, uint32_t size, uint32_t perm, uint32_t slow) {
-  if (no_tlb()) {
-    emit_walk_full(c, size, perm, slow);
+  if (c->mem_base != REG_SP_BASE || no_tlb()) {
+    emit_flat_walk(c, size, perm, slow);
     return;
   }
   c->uses_tlb = true;
-  uint32_t base, delta;
-  bool refill_shared;
-  tlb_entry(c, perm, &base, &delta, &refill_shared);
-  c->tlb_carried |= base == L_TLB_SBASE ? TLB_CARRIED_SP : perm == VMM_PERM_W ? TLB_CARRIED_W : TLB_CARRIED_R;
   lget(c, L_ADDR);
-  lget(c, base);
+  lget(c, L_TLB_BASE);
   op(c, WASM_OP_I64_SUB);
   i64c(c, VMM_PAGE_SIZE - size + 1u); /* in the page, and the access does not cross it */
   op(c, WASM_OP_I64_LT_U);
   hint(c, true);
   open_if(c, WASM_BLOCK_VOID);
   lget(c, L_ADDR);
-  lget(c, delta);
+  lget(c, L_TLB_DELTA);
   op(c, WASM_OP_I64_ADD);
   lset(c, L_HOST);
-  if (tlb_verify()) emit_tlb_verify(c, size, base == L_TLB_SBASE ? VMM_PERM_RW : perm, delta);
+  if (tlb_verify()) emit_tlb_verify(c, size);
   else_(c);
   if (c->link->count_entries) state_count(c, OFF_TLB_MISSES);
-  emit_walk_full(c, size, base == L_TLB_SBASE ? VMM_PERM_RW : perm, slow);
+  emit_walk_call(c, size, VMM_PERM_RW, slow); /* one entry for loads and stores */
   lget(c, L_ADDR);
   i64c(c, ~(uint64_t)VMM_PAGE_OFFSET_MASK);
   op(c, WASM_OP_I64_AND);
-  lset(c, base);
+  lset(c, L_TLB_BASE);
   lget(c, L_HOST);
   lget(c, L_ADDR);
   op(c, WASM_OP_I64_SUB);
-  lset(c, delta);
-  if (refill_shared) {
-    const bool write = perm == VMM_PERM_W;
-    lget(c, base);
-    lset(c, write ? L_TLB_WBASE : L_TLB_RBASE);
-    lget(c, delta);
-    lset(c, write ? L_TLB_WDELTA : L_TLB_RDELTA);
-  }
+  lset(c, L_TLB_DELTA);
   end_(c);
-}
-
-static void emit_walk_full(Ctx *c, uint32_t size, uint32_t perm, uint32_t slow) {
-  if (shared_walk()) {
-    lget(c, L_L1);
-    lget(c, L_ADDR);
-    i64c(c, VMM_PAGE_SIZE - size);
-    i64c(c, perm);
-    op(c, WASM_OP_CALL);
-    wasm_uleb(c->b, FUNC_WALK);
-    ltee(c, L_HOST);
-    op(c, WASM_OP_I64_EQZ);
-    hint(c, false);
-    br_if(c, slow);
-    return;
-  }
-  lget(c, L_ADDR);
-  i64c(c, VMM_ADDRESS_SPACE_SIZE);
-  op(c, WASM_OP_I64_GE_U);
-  hint(c, false);
-  br_if(c, slow);
-  if (size > 1u) {
-    lget(c, L_ADDR);
-    i64c(c, VMM_PAGE_OFFSET_MASK);
-    op(c, WASM_OP_I64_AND);
-    i64c(c, VMM_PAGE_SIZE - size);
-    op(c, WASM_OP_I64_GT_U);
-    hint(c, false);
-    br_if(c, slow);
-  }
-  lget(c, L_L1);
-  lget(c, L_ADDR);
-  i64c(c, WALK_L1_SHIFT);
-  op(c, WASM_OP_I64_SHR_U);
-  i64c(c, WALK_ENTRY_LOG2);
-  op(c, WASM_OP_I64_SHL);
-  op(c, WASM_OP_I64_ADD);
-  mem(c, WASM_OP_I64_LOAD, ALIGN_8, 0);
-  ltee(c, L_HOST);
-  op(c, WASM_OP_I64_EQZ);
-  hint(c, false);
-  br_if(c, slow);
-  lget(c, L_HOST);
-  lget(c, L_ADDR);
-  i64c(c, WALK_L2_SHIFT);
-  op(c, WASM_OP_I64_SHR_U);
-  i64c(c, WALK_L2_MASK);
-  op(c, WASM_OP_I64_AND);
-  op(c, WASM_OP_I64_ADD);
-  mem(c, WASM_OP_I64_LOAD, ALIGN_8, 0);
-  ltee(c, L_HOST);
-  i64c(c, perm);
-  op(c, WASM_OP_I64_AND);
-  if (perm == VMM_PERM_RW) { /* both (the SP entry) */
-    i64c(c, perm);
-    op(c, WASM_OP_I64_NE);
-  } else {
-    op(c, WASM_OP_I64_EQZ);
-  }
-  hint(c, false);
-  br_if(c, slow);
-  lget(c, L_HOST);
-  i64c(c, VMM_PTE_HOST_MASK);
-  op(c, WASM_OP_I64_AND);
-  lget(c, L_ADDR);
-  i64c(c, VMM_PAGE_OFFSET_MASK);
-  op(c, WASM_OP_I64_AND);
-  op(c, WASM_OP_I64_OR);
-  lset(c, L_HOST);
 }
 
 /* L_HOST = where the `size` bytes at L_ADDR can be loaded from. A refused
@@ -6591,8 +6493,6 @@ static uint32_t log2_size(uint32_t size) { return size == 8u ? 3u : size == 4u ?
  * barrier makes the other core's page-table changes visible. */
 static void emit_tlb_recheck(Ctx *c) {
   if (c->discover || !c->uses_tlb) return;
-  static const uint32_t carried_base[3] = {L_TLB_RBASE, L_TLB_WBASE, L_TLB_SBASE};
-  static const uint64_t carried_offset[3] = {OFF_TLB_RBASE, OFF_TLB_WBASE, OFF_TLB_SBASE};
   state_load64(c, OFF_TLB_GENERATION);
   i64c(c, c->link->map_generation_address);
   op(c, WASM_ATOMIC_PREFIX);
@@ -6609,15 +6509,9 @@ static void emit_tlb_recheck(Ctx *c) {
   wasm_uleb(c->b, ALIGN_8);
   wasm_uleb(c->b, 0);
   mem(c, WASM_OP_I64_STORE, ALIGN_8, OFF_TLB_GENERATION);
-  for (uint32_t i = 0; i < 3u; i++) {
-    i64c(c, TLB_EMPTY);
-    lset(c, carried_base[i]);
-    state_store64_local(c, carried_offset[i], carried_base[i]);
-  }
-  for (uint32_t slot = 0; slot < c->tlb_slots_used; slot++) { /* the others are never read */
-    i64c(c, TLB_EMPTY);
-    lset(c, L_TLB_SLOT + 2u * slot);
-  }
+  i64c(c, TLB_EMPTY);
+  lset(c, L_TLB_BASE);
+  state_store64_local(c, OFF_TLB_BASE, L_TLB_BASE);
   end_(c);
 }
 
@@ -7135,8 +7029,8 @@ static Outcome c_branch_system(Ctx *c, uint32_t insn) {
 #include "cpu/backends/jit/jit_compile_a32.inc"
 
 /* The base register of an A64 load/store (Rn, bits 9:5; 31 is SP), for
- * emit_walk's choice of translation cache: only a heuristic, any choice
- * is correct. */
+ * emit_walk's choice (the stack's accesses apart): only a heuristic, any
+ * choice is correct. */
 static uint32_t a64_mem_base(uint32_t insn) {
   if ((insn & A64_LDST_MASK) != A64_LDST_VALUE) return MEM_BASE_NONE;
   if ((insn & A64_LDR_LITERAL_MASK) == A64_LDR_LITERAL_VALUE) return MEM_BASE_NONE;
@@ -7496,24 +7390,14 @@ static void emit_probe_function(Wasm_Buf *b, const Jit_Link *link) {
   wasm_patch_size(b, body);
 }
 
-/* The translation caches from the state when its generation is current;
+/* The stack's translation from the state when its generation is current;
  * else empty, and the state takes the current generation (what this
- * region fills is valid in it). Regions with no cached access (known
- * from the analysis pass) skip both ends. Slots start from the shared
- * cache of their permission. */
-static const struct {
-  uint32_t base, delta;
-  uint64_t base_offset, delta_offset;
-} g_carried[3] = {{L_TLB_RBASE, L_TLB_RDELTA, OFF_TLB_RBASE, OFF_TLB_RDELTA},
-                  {L_TLB_WBASE, L_TLB_WDELTA, OFF_TLB_WBASE, OFF_TLB_WDELTA},
-                  {L_TLB_SBASE, L_TLB_SDELTA, OFF_TLB_SBASE, OFF_TLB_SDELTA}};
-
+ * region finds is valid in it). Regions without SP-based accesses (known
+ * from the analysis pass) skip both ends. */
 static void emit_tlb_load(Ctx *c) {
   if (c->discover || !c->uses_tlb) {
-    for (uint32_t i = 0; i < 3u; i++) {
-      i64c(c, TLB_EMPTY);
-      lset(c, g_carried[i].base);
-    }
+    i64c(c, TLB_EMPTY);
+    lset(c, L_TLB_BASE);
     return;
   }
   i64c(c, c->link->map_generation_address);
@@ -7534,51 +7418,27 @@ static void emit_tlb_load(Ctx *c) {
   op(c, WASM_OP_I64_EQ);
   hint(c, true);
   open_if(c, WASM_BLOCK_VOID);
-  for (uint32_t i = 0; i < 3u; i++) {
-    if (!(c->tlb_carried & (1u << i))) continue;
-    state_load64(c, g_carried[i].base_offset);
-    lset(c, g_carried[i].base);
-    state_load64(c, g_carried[i].delta_offset);
-    lset(c, g_carried[i].delta);
-  }
+  state_load64(c, OFF_TLB_BASE);
+  lset(c, L_TLB_BASE);
+  state_load64(c, OFF_TLB_DELTA);
+  lset(c, L_TLB_DELTA);
   else_(c);
-  /* Every entry is stale in the new generation: empty them in the state
-   * too, the ones this region uses as well - the state claims the new
-   * generation from here on, and an exit that does not store the
-   * region's entries back (emit_tlb_store) must not leave older bases
-   * behind it (jit_diff_test: zeroed bases then matched guest page 0, and
-   * a store to it reached host address 0 instead of faulting). */
+  /* Stale in the new generation: emptied in the state too, which claims
+   * that generation from here on - an exit that does not store it back
+   * (emit_tlb_store) must not leave an older page behind it
+   * (jit_diff_test: a zeroed base then matched guest page 0, and a store
+   * to it reached host address 0 instead of faulting). */
   state_store64_local(c, OFF_TLB_GENERATION, L_T0);
-  for (uint32_t i = 0; i < 3u; i++) {
-    i64c(c, TLB_EMPTY);
-    lset(c, g_carried[i].base);
-    state_store64_local(c, g_carried[i].base_offset, g_carried[i].base);
-  }
+  i64c(c, TLB_EMPTY);
+  lset(c, L_TLB_BASE);
+  state_store64_local(c, OFF_TLB_BASE, L_TLB_BASE);
   end_(c);
-  for (uint32_t i = 0; i < 3u; i++) { /* unused: never matches, never stored */
-    if (c->tlb_carried & (1u << i)) continue;
-    i64c(c, TLB_EMPTY);
-    lset(c, g_carried[i].base);
-  }
-  for (uint32_t write = 0; write < 2u; write++) {
-    for (uint32_t r = 0; r < REG_SP_BASE; r++) {
-      if (!c->tlb_slot[write][r]) continue;
-      const uint32_t base = L_TLB_SLOT + 2u * (c->tlb_slot[write][r] - 1u);
-      lget(c, g_carried[write].base);
-      lset(c, base);
-      lget(c, g_carried[write].delta);
-      lset(c, base + 1u);
-    }
-  }
 }
 
 static void emit_tlb_store(Ctx *c) {
   if (c->discover || !c->uses_tlb) return;
-  for (uint32_t i = 0; i < 3u; i++) {
-    if (!(c->tlb_carried & (1u << i))) continue;
-    state_store64_local(c, g_carried[i].base_offset, g_carried[i].base);
-    state_store64_local(c, g_carried[i].delta_offset, g_carried[i].delta);
-  }
+  state_store64_local(c, OFF_TLB_BASE, L_TLB_BASE);
+  state_store64_local(c, OFF_TLB_DELTA, L_TLB_DELTA);
 }
 
 /* Register residency (docs/JIT.md "Guest registers"): only a region's
@@ -7614,38 +7474,6 @@ static void choose_local_registers(Ctx *c, const Ctx *analysis) {
     if (best == 32u) break;
     taken[best] = 1;
     c->in_local |= best == REG_ZR ? MASK_SP : (uint64_t)1 << best;
-  }
-}
-
-/* The analysis pass's busiest (permission, base register) pairs get the
- * slots; an access made once per call gains nothing over the shared
- * cache it would start from. */
-#define TLB_SLOT_MIN_USES 2u
-/* JIT_TLB_SLOTS_MAX=N in the environment: at most N slots, up to
- * JIT_TLB_SLOTS (A/B runs; each slot is two more locals live across the
- * region). */
-static uint32_t tlb_slots_max(void) {
-  static int max = -1;
-  if (max < 0) max = getenv("JIT_TLB_SLOTS_MAX") ? atoi(getenv("JIT_TLB_SLOTS_MAX")) : (int)TLB_SLOTS_DEFAULT;
-  return (uint32_t)max < JIT_TLB_SLOTS ? (uint32_t)max : JIT_TLB_SLOTS;
-}
-
-static void assign_tlb_slots(Ctx *c, const Ctx *analysis) {
-  memset(c->tlb_slot, 0, sizeof(c->tlb_slot));
-  c->tlb_slots_used = 0;
-  for (uint32_t slot = 0; slot < tlb_slots_max(); slot++) {
-    uint32_t best_uses = TLB_SLOT_MIN_USES - 1u, best_write = 0, best_reg = 0;
-    for (uint32_t write = 0; write < 2u; write++) {
-      for (uint32_t r = 0; r < REG_SP_BASE; r++) {
-        if (c->tlb_slot[write][r] || analysis->tlb_uses[write][r] <= best_uses) continue;
-        best_uses = analysis->tlb_uses[write][r];
-        best_write = write;
-        best_reg = r;
-      }
-    }
-    if (best_uses < TLB_SLOT_MIN_USES) return;
-    c->tlb_slot[best_write][best_reg] = (uint8_t)(slot + 1u);
-    c->tlb_slots_used = slot + 1u;
   }
 }
 
@@ -7685,8 +7513,6 @@ static void emit_function(Ctx *c) {
   }
 
   /* Prologue. The caller checked that block 0 fits the budget. */
-  state_load64(c, OFF_L1);
-  lset(c, L_L1);
   refresh_fp_env(c);
   emit_tlb_load(c);
   reload(c);
@@ -8025,8 +7851,6 @@ bool jit_compile_block(uint64_t pc, const Jit_Code_Source *source, uint64_t memo
     c.uses_fp_env = analysis.uses_fp_env;
     c.declared_local = analysis.max_local;
     c.uses_tlb = analysis.uses_tlb;
-    c.tlb_carried = analysis.tlb_carried;
-    assign_tlb_slots(&c, &analysis);
     choose_local_registers(&c, &analysis);
     if (c.declared_local < L_REGVAL) c.declared_local = L_REGVAL; /* reg_set's, final pass only */
     c.all_used = analysis.used | analysis.written;

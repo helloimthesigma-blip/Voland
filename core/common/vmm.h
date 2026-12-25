@@ -104,6 +104,19 @@
 #define VMM_PTE_PERM_MASK ((uint64_t)0x7)
 #define VMM_PTE_HOST_MASK (~VMM_PAGE_OFFSET_MASK)
 
+/* The flat tables, one of the pages mapped for reading and one of those
+ * mapped for writing: for each page of the first VMM_FLAT_BYTES of guest
+ * addresses, its linear-memory page number less its guest page number, or 0
+ * if it is not mapped so (or lies at its own address: the page tables tell).
+ * An address plus that many pages is where it is in linear memory: one load,
+ * where the page tables take two (docs/JIT.md). 4 bytes a page, 64 MiB in
+ * all. 32 GB, because games lay out their own heaps in the alias region:
+ * Pokemon Scarlet keeps most of its data 11-13 GB into it. */
+#define VMM_FLAT_BITS 35u
+#define VMM_FLAT_BYTES ((uint64_t)1 << VMM_FLAT_BITS)
+#define VMM_FLAT_PAGES (VMM_FLAT_BYTES >> VMM_PAGE_BITS)
+const int32_t *vmm_flat_table(bool write);
+
 /* ------------------------------------------------------------------ */
 /* Types.                                                              */
 /* ------------------------------------------------------------------ */
@@ -171,6 +184,10 @@ void vmm_destroy(VMM_Context *ctx);
  * state only restores into the session layout it was taken in. */
 void vmm_state_ranges(const VMM_Context *ctx, uint64_t *context_address, uint64_t *context_bytes,
                       uint64_t *l2_address, uint64_t *l2_bytes, uint64_t *l2_capacity);
+
+/* The flat tables again from the page tables, whose memory was replaced
+ * from outside (a loaded save state). */
+void vmm_flat_rebuild(const VMM_Context *ctx);
 
 /* The L1 table this context walks. Stable for the context's lifetime; the
  * interpreter caches it at run() entry, the JIT receives it as a config

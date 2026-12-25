@@ -43,12 +43,12 @@ typedef struct Jit_State {
    * address in, so a region compiles to the same bytes on every core and
    * the engine shares one compiled module between them (docs/PARALLEL.md). */
   uint64_t thread_cache;
-  /* The one-entry translation caches (jit_compile.c emit_walk), carried
-   * from one compiled region to the next while the page tables are as
-   * they were: valid when tlb_generation is the current vmm generation. */
+  /* The translation of the page last used through SP (jit_compile.c
+   * emit_walk), carried from one compiled region to the next while the
+   * page tables are as they were: valid when tlb_generation is the current
+   * translation generation. */
   uint64_t tlb_generation;
-  uint64_t tlb_rbase, tlb_rdelta, tlb_wbase, tlb_wdelta;
-  uint64_t tlb_sbase, tlb_sdelta; /* SP-based accesses (read-write pages) */
+  uint64_t tlb_base, tlb_delta;
   uint32_t isa; /* JIT_ISA_*: what the state's code is (an A32 state is cpu/backends/a32's A32_State) */
   /* Diagnostics (jit_set_hot_profile): regions entered, by the dispatcher
    * or a chained exit, translation-cache misses (walks), and exits by
@@ -135,6 +135,7 @@ typedef struct Jit_Cache {
  * (both are statics in linear memory, so their addresses are constants). */
 typedef struct Jit_Link {
   uint64_t generation_address; /* the uint64_t generation chained blocks must carry */
+  uint64_t flat_address[2];        /* vmm_flat_table(): for reading, for writing */
   uint64_t map_generation_address; /* the translation generation the carried TLB is checked against */
   bool count_entries;          /* chained entries increment the `entries` of the entry they enter */
   bool span_calls;             /* regions follow BL/RET and predicted PLT branches */

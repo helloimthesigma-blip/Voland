@@ -19,17 +19,23 @@
  *
  *   [ADDRESS_SPACE_39_START, ADDRESS_SPACE_39_END)   the "map"/ASLR region
  *     code      at the ASLR'd base: every NSO image, back to back
- *     alias     ADDRESS_SPACE_39_ALIAS_SIZE   (MapMemory mirrors)
+ *     (a gap of at least ADDRESS_SPACE_39_GAP_SIZE, never mapped: a memory
+ *      query must not run from the last module's .bss into the heap)
  *     heap      ADDRESS_SPACE_39_HEAP_SIZE    (SetHeapSize)
  *     stack     ADDRESS_SPACE_39_STACK_SIZE   (thread stacks)
  *     tls_io    ADDRESS_SPACE_39_TLS_IO_SIZE  (TLS pages, transfer memory)
+ *     modules   ADDRESS_SPACE_39_MODULES_SIZE (what nn::ro loads)
+ *     alias     ADDRESS_SPACE_39_ALIAS_SIZE   (MapMemory mirrors)
  *
  *   Regions follow the code region in that order; ASLR shifts the code
  *   base (and thereby everything after it) by a random multiple of
- *   ADDRESS_SPACE_ASLR_GRANULE. Horizon also randomizes the ORDER of the
- *   four regions; Voland keeps the order fixed - the guest observes region
- *   bases only through GetInfo and never assumes an order, and a fixed
- *   order keeps failures reproducible from a seed.
+ *   ADDRESS_SPACE_ASLR_GRANULE, up to ADDRESS_SPACE_39_SHIFT_MAX. Horizon
+ *   also randomizes the ORDER of the four regions; Voland keeps the order
+ *   fixed - the guest observes region bases only through GetInfo and never
+ *   assumes an order, and a fixed order keeps failures reproducible from a
+ *   seed. This order and the small shift put what games use most, all but
+ *   the end of the 64GB alias region, in the first VMM_FLAT_BYTES (vmm.h),
+ *   where compiled code translates an address with one load.
  *
  * ASLR is seeded by the caller: `aslr_seed == 0` disables it (code at
  * ADDRESS_SPACE_39_START - what tests, traces and the debugger want);
@@ -50,7 +56,10 @@
 #define ADDRESS_SPACE_39_ALIAS_SIZE ((uint64_t)0x1000000000) /* 64GB */
 #define ADDRESS_SPACE_39_HEAP_SIZE ((uint64_t)0x180000000)   /* 6GB */
 #define ADDRESS_SPACE_39_STACK_SIZE ((uint64_t)0x80000000)   /* 2GB */
-#define ADDRESS_SPACE_39_TLS_IO_SIZE ((uint64_t)0x1000000000) /* 64GB */
+#define ADDRESS_SPACE_39_TLS_IO_SIZE ((uint64_t)0x40000000)  /* 1GB (Horizon: 64GB, which no svc tells the guest) */
+#define ADDRESS_SPACE_39_GAP_SIZE ((uint64_t)0x200000)       /* 2MB, and up to as much again to align the heap */
+#define ADDRESS_SPACE_39_MODULES_SIZE ((uint64_t)0x20000000) /* 512MB */
+#define ADDRESS_SPACE_39_SHIFT_MAX ((uint64_t)0x40000000)    /* 1GB */
 
 /* The 36-bit layout (NPDM_ADDRESS_SPACE_64_BIT_36: early titles built
  * before system 2.0), carved like the 32-bit ones: code and thread stacks

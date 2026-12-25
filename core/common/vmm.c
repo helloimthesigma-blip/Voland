@@ -105,10 +105,27 @@ static uint64_t pte_load(const VMM_Context *ctx, uint64_t vpn) {
   return l2 ? l2[vpn & VMM_L2_INDEX_MASK] : 0;
 }
 
+static int32_t *g_flat[2]; /* [write]: vmm_flat_table(); made once, kept over contexts */
+static Arena g_flat_arena;
+#define VMM_FLAT_TABLE_BYTES ((size_t)(VMM_FLAT_PAGES * sizeof(int32_t)))
+
+const int32_t *vmm_flat_table(bool write) {
+  return g_flat[write];
+}
+
+static void flat_store(uint64_t vpn, uint64_t pte) {
+  if (vpn >= VMM_FLAT_PAGES) return;
+  const int64_t pages = (int64_t)((pte & VMM_PTE_HOST_MASK) >> VMM_PAGE_BITS) - (int64_t)vpn;
+  const int32_t delta = pages == (int32_t)pages ? (int32_t)pages : 0; /* 0: a native host's address may not fit */
+  __atomic_store_n(&g_flat[0][vpn], pte & VMM_PERM_R ? delta : 0, __ATOMIC_RELAXED);
+  __atomic_store_n(&g_flat[1][vpn], pte & VMM_PERM_W ? delta : 0, __ATOMIC_RELAXED);
+}
+
 static void pte_store(VMM_Context *ctx, uint64_t vpn, uint64_t pte) {
   uint64_t *l2 = l2_table_for_vpn(ctx, vpn);
   SWITCH_ASSERT(l2 != NULL, "pte_store: L2 absent");
   l2[vpn & VMM_L2_INDEX_MASK] = pte;
+  flat_store(vpn, pte);
 }
 
 static uint64_t make_pte(const VMM_Context *ctx, uint64_t guest_pa, uint32_t perms) {
@@ -215,6 +232,24 @@ void vmm_borrow_scope_end(VMM_Context *ctx) {
 /* Lifecycle.                                                          */
 /* ------------------------------------------------------------------ */
 
+/* Both or neither. */
+static bool flat_tables_make(void) {
+  if (g_flat[0]) return true;
+  if (!arena_create(&g_flat_arena, 2u * VMM_FLAT_TABLE_BYTES)) return false;
+  g_flat[0] = (int32_t *)g_flat_arena.base;
+  g_flat[1] = g_flat[0] + VMM_FLAT_PAGES;
+  return true;
+}
+
+void vmm_flat_rebuild(const VMM_Context *ctx) {
+  memset(g_flat[0], 0, 2u * VMM_FLAT_TABLE_BYTES);
+  for (uint64_t i = 0; i < VMM_FLAT_PAGES >> VMM_L2_INDEX_BITS; i++) {
+    const uint64_t *l2 = (const uint64_t *)(uintptr_t)ctx->l1[i];
+    for (uint64_t p = 0; l2 && p < VMM_L2_ENTRY_COUNT; p++)
+      if (l2[p]) flat_store((i << VMM_L2_INDEX_BITS) + p, l2[p]);
+  }
+}
+
 VMM_Context *vmm_create(void) {
   const Memory_Layout *layout = layout_get();
   if (!layout) {
@@ -236,6 +271,13 @@ VMM_Context *vmm_create(void) {
     return NULL;
   }
 
+  if (!flat_tables_make()) {
+    log_error("[vmm] vmm_create: failed to reserve the flat tables");
+    arena_destroy(&g_vmm.l2_arena);
+    memset(&g_vmm, 0, sizeof(g_vmm));
+    return NULL;
+  }
+
   g_vmm.l1 = (uint64_t *)(uintptr_t)layout->page_table_l1_base;
   g_vmm.guest_ram_base = layout->guest_ram_base;
   g_vmm.guest_ram_size = layout->guest_ram_size;
@@ -245,6 +287,7 @@ VMM_Context *vmm_create(void) {
   memset(g_vmm.l1, 0, (size_t)VMM_L1_TABLE_BYTES);
 
   g_vmm_live = 1;
+  vmm_flat_rebuild(&g_vmm);
   vmm_bump_generation();
   vmm_bump_map_generation();
 

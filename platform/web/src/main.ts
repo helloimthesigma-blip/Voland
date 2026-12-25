@@ -48,15 +48,15 @@ import { readIceServers } from "./net/ice-servers.ts";
 
 /**
  * Total shared linear memory: guest RAM + every layout.h region +
- * Emscripten's own data/stack/heap (~5.25GiB). Fixed at boot -
+ * Emscripten's own data/stack/heap (~5.28GiB). Fixed at boot -
  * `initial === maximum`, growth disabled, so views never detach (§4).
  * This MUST equal CMakeLists.txt's INITIAL_MEMORY in bytes (with growth
  * disabled it is also the maximum; there is no separate MAXIMUM_MEMORY)
- * (5_637_144_576) or the core module fails to instantiate.
+ * (5_670_699_008) or the core module fails to instantiate.
  */
 const WASM_PAGE_BYTES = 65_536n;
-const TOTAL_MEMORY_BYTES = 5_637_144_576n; // ~5.25GiB
-const TOTAL_MEMORY_PAGES = TOTAL_MEMORY_BYTES / WASM_PAGE_BYTES; // 86016n
+const TOTAL_MEMORY_BYTES = 5_670_699_008n; // ~5.28GiB
+const TOTAL_MEMORY_PAGES = TOTAL_MEMORY_BYTES / WASM_PAGE_BYTES; // 86528n
 
 const WORKER_READY_TIMEOUT_MS = 10_000;
 const MS_PER_SECOND = 1000;
@@ -248,7 +248,7 @@ async function boot(): Promise<BootResult | null> {
     fatal(memoryFailureMessage(navigator.userAgent, navigator.maxTouchPoints));
     return null;
   }
-  appendLogLine("debug", `allocated shared memory: ${TOTAL_MEMORY_PAGES} pages (~5.25GiB)`);
+  appendLogLine("debug", `allocated shared memory: ${TOTAL_MEMORY_PAGES} pages (~5.28GiB)`);
   publishBootMilestone(memory);
 
   const canvas = document.getElementById("game") as HTMLCanvasElement | null;

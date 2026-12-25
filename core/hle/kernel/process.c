@@ -429,6 +429,13 @@ static void unmap_alias_region(VMM_Context *vmm, const Address_Region *alias) {
   }
 }
 
+void process_unmap_ro_module(VMM_Context *vmm, Ro_Module *module) {
+  (void)vmm_unmap(vmm, module->base, module->nro_size + module->bss_size);
+  (void)vmm_reprotect(vmm, module->nro_src, module->nro_size, VMM_PERM_RW);
+  if (module->bss_size) (void)vmm_reprotect(vmm, module->bss_src, module->bss_size, VMM_PERM_RW);
+  memset(module, 0, sizeof(*module));
+}
+
 void process_teardown(Process *process, VMM_Context *vmm, Page_Allocator *pages) {
   if (!process || !vmm || !pages) return;
   Mapping_List mapped;
@@ -445,6 +452,10 @@ void process_teardown(Process *process, VMM_Context *vmm, Page_Allocator *pages)
    * from .bss), which unmap_all is about to remove. */
   unwind_heap_borrows(vmm, process);
   process->heap_borrow_count = 0;
+  /* Before the memory they alias: a page left mapped here would lie in the
+   * next program's regions, over physical memory that is no longer its. */
+  for (uint32_t i = 0; i < PROCESS_MAX_RO_MODULES; i++)
+    if (process->ro_modules[i].base) process_unmap_ro_module(vmm, &process->ro_modules[i]);
   unmap_alias_region(vmm, &process->address_space.alias);
   unmap_all(vmm, &mapped);
   if (process->loader_env.size) (void)vmm_unmap(vmm, process->loader_env.base, process->loader_env.size);

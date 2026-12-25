@@ -225,4 +225,8 @@ const Process_Module *process_find_module(const Process *process, uint64_t gva);
  * see page_allocator.h). Zeroes `process`. Safe on a zeroed Process. */
 void process_teardown(Process *process, VMM_Context *vmm, Page_Allocator *pages);
 
+/* Unmaps a module ldr:ro mapped, gives the guest its buffers back
+ * (read-write again) and frees the slot. */
+void process_unmap_ro_module(VMM_Context *vmm, Ro_Module *module);
+
 #endif /* SWITCH_HLE_KERNEL_PROCESS_H */
