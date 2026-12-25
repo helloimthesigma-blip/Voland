@@ -51,6 +51,7 @@ static int g_failures;
 #define PS_LDG_STG_OFFSET 0x2a00u /* the same, then a store to it */
 #define PS_LDG_MOV_OFFSET 0x2c00u /* the same, its address moved straight from c[0] */
 #define PS_LDG_TWO_OFFSET 0x3400u /* its address from one of two descriptors (predicated MOVs) */
+#define PS_STORE_TWO_OFFSET 0x26a000u /* stores to the storage buffer and to a second one, SSBO_DESC + 0x20 */
 #define PS_LDG_BRANCH_OFFSET 0x3c00u /* its address loaded before a branch over other code */
 #define PS_LDG_ENTRY_OFFSET 0x3e00u  /* ... but a branch from before the load reaches the LDG */
 #define PS_BUFFER_OFFSET 0x2e00u /* a pixel program that fetches one texel of a buffer texture */
@@ -320,6 +321,9 @@ static void build_programs(void) {
   const uint64_t pss[] = {MOV32I(12, 0), IADD_C_CC(4, 12, SSBO_DESC), IADD_C_X(5, SSBO_DESC + 4u), MOV32I(0, STORED_WORD),
                           stg_e32, EXIT()};
   write_program(PS_STORE_OFFSET, ps_sph, pss, 6);
+  const uint64_t pss2[] = {MOV32I(12, 0), IADD_C_CC(4, 12, SSBO_DESC), IADD_C_X(5, SSBO_DESC + 4u), MOV32I(0, STORED_WORD),
+                           stg_e32, IADD_C_CC(4, 12, SSBO_DESC + 0x20u), IADD_C_X(5, SSBO_DESC + 0x24u), stg_e32, EXIT()};
+  write_program(PS_STORE_TWO_OFFSET, ps_sph, pss2, 9);
   const uint64_t psu[] = {MOV32I(4, 3), MOV32I(5, 2), MOV32I(6, 1), MOV32I(0, STORED_WORD),
                           SURFACE(SUST_TOP | SURFACE_RAW, 0, 4, 6, SURFACE_B32), EXIT()};
   write_program(PS_SUST_OFFSET, ps_sph, psu, 6);
@@ -1305,6 +1309,7 @@ typedef struct Seen_Draw {
   uint32_t unread_writes; /* of buffer_writes: GPU_BUFFER_WRITE_UNREAD */
   uint32_t resident_binding;    /* the last draw's BUFFER binding (its buffer id), 0: none */
   uint32_t buffer_slot, buffer_flags; /* ... its binding number and flags (stream version 14) */
+  uint32_t writable_buffers; /* the last draw's BUFFER bindings with GPU_BIND_WRITABLE */
   /* Stream version 8: compressed textures uploaded as they are. */
   uint32_t last_texture_format, level_writes;
   uint32_t last_texture_width, last_texture_height;
@@ -1511,6 +1516,7 @@ static void stream_drain(Seen_Draw *seen) {
       seen->data_bytes = data.bytes < SEEN_DATA_BYTES ? data.bytes : SEEN_DATA_BYTES;
       memcpy(g_seen_data, rec.payload + sizeof(Gpu_Rec_Draw) + sizeof(data), seen->data_bytes);
       seen->resident_binding = 0;
+      seen->writable_buffers = 0;
       seen->samplers = seen->sampler_state = seen->texture_flags = 0;
       seen->image_id = seen->image_slot = seen->image_row_bytes = seen->sampled_id = 0;
       const uint8_t *b = rec.payload + sizeof(Gpu_Rec_Draw) + sizeof(data) + data.bytes;
@@ -1521,6 +1527,7 @@ static void stream_drain(Seen_Draw *seen) {
           seen->resident_binding = other.texture_id;
           seen->buffer_slot = other.binding;
           seen->buffer_flags = other.bytes;
+          seen->writable_buffers += other.bytes == GPU_BIND_WRITABLE;
         }
         if (other.kind == GPU_BIND_TEXTURE) {
           seen->texture_flags = other.bytes;
@@ -3681,6 +3688,24 @@ static void test_stores_only(Raster3d *r) {
             reader.resident_binding != 0u,
         "a reader of the stored buffer binds its mirror read-only (binding %u flags %u, buffer %u)", reader.buffer_slot,
         reader.buffer_flags, reader.resident_binding);
+  /* Two buffers stored to: in one mirror they share its binding (WebGPU
+   * refuses a buffer in two writable ones), each with its own place in it;
+   * in two mirrors each has its own. */
+  g_ps_override = PS_STORE_TWO_OFFSET;
+  static const uint64_t k_second[2] = {SSBO + 0x100u, SSBO + 2u * GPU_MIRROR_WINDOW_BYTES};
+  for (uint32_t far = 0; far < 2u; far++) {
+    put32(CBUF + SSBO_DESC + 0x20u, (uint32_t)k_second[far]);
+    put32(CBUF + SSBO_DESC + 0x24u, (uint32_t)(k_second[far] >> 32));
+    put32(CBUF + SSBO_DESC + 0x28u, 16u);
+    const Seen_Draw two = gpu_draw_once(r, FRONT_CW_REG);
+    uint32_t g2[2][WGSL_GLOBAL_WORDS];
+    memcpy(g2, g_seen_data + 4u * WGSL_DRAW_PS_GLOBALS, sizeof(g2));
+    CHECK(two.count == 1 && two.writable_buffers == 1u + far && two.buffer_slot == WGSL_PS_WINDOW_BINDING_BASE + far &&
+              (far || g2[1][3] - g2[0][3] == g2[1][0] - g2[0][0]) && g2[0][0] != g2[1][0],
+          "two stored buffers, %s: %u draws, %u writable bindings, the last %u, offsets 0x%x 0x%x",
+          far ? "two mirrors" : "one mirror", two.count, two.writable_buffers, two.buffer_slot, g2[0][3], g2[1][3]);
+  }
+  g_ps_override = PS_STORE_OFFSET;
   /* A buffer too large to mirror: shaded on the CPU instead. */
   put32(CBUF + SSBO_DESC + 8u, GPU_MIRROR_WINDOW_BYTES + 4u);
   const uint64_t cpu_before = r->gpu_stats.cpu_store_draws;

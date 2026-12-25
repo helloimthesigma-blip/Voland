@@ -325,6 +325,11 @@ typedef struct Wgsl_Program_Desc {
    * hold its base (low, high), size and byte offset in its mirror. A pixel
    * program's STGs then store there (read-write); else they are dropped. */
   bool global_windows;
+  /* Two of a storing pixel program's buffers in one mirror: WebGPU refuses
+   * a buffer in two writable bindings, so buffer k goes through the binding
+   * of buffer window_shares[k] - 1, an earlier one with a binding of its
+   * own; 0: buffer k has its own. */
+  uint8_t window_shares[WGSL_MAX_GLOBALS];
   /* A pixel program whose SUSTs and SUREDs, all sm_image_store forms on one
    * image, go to I0; else they are dropped. */
   bool image_store;

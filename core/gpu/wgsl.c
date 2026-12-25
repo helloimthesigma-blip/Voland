@@ -4208,6 +4208,11 @@ static void emit_compute_cas(Out *o, uint32_t count) {
   out_add(o, "    default: {}\n  }\n  return 0u;\n}\n");
 }
 
+/* The W<n> buffer k is read and written through. */
+static uint32_t window_binding(const Tr *t, uint32_t k) {
+  return !t->vertex && t->d->window_shares[k] ? t->d->window_shares[k] - 1u : k;
+}
+
 /* A pixel program's updates of a word in its windows. In a helper
  * invocation, or past a discard, an atomic changes nothing and WGSL leaves
  * its result open: an exchange may never succeed there, and a loop waiting
@@ -4228,7 +4233,8 @@ static void emit_window_updates(const Tr *t, Out *o) {
     const char *native = native_atomic(op, SM_ATOM_U32);
     out_add(o, "fn w%s(a: vec2<u32>, v: u32) -> u32 {\n  let i = a.y >> 2u;\n  switch (a.x) {\n", native);
     for (uint32_t k = 0; k < count; k++)
-      out_add(o, "    case %uu: { if (i < arrayLength(&W%u)) { return %s(&W%u[i], v); } }\n", k, k, native, k);
+      out_add(o, "    case %uu: { if (i < arrayLength(&W%u)) { return %s(&W%u[i], v); } }\n", k, window_binding(t, k), native,
+              window_binding(t, k));
     out_add(o, "    default: {}\n  }\n  return 0u;\n}\n");
   }
   if (t->uses_window_loop) {
@@ -4240,7 +4246,8 @@ static void emit_window_updates(const Tr *t, Out *o) {
                  "      for (var n = 0u; n < %uu && still < %uu; n = n + 1u) {\n"
                  "        if (atomicCompareExchangeWeak(&W%u[i], o, atom_new(op, size, o, v)).exchanged) { break; }\n"
                  "        let l = atomicLoad(&W%u[i]); still = select(0u, still + 1u, l == o); o = l;\n      } } }\n",
-              k, k, k, ATOM_MAX_ROUNDS, ATOM_STILL_ROUNDS, k, k);
+              k, window_binding(t, k), window_binding(t, k), ATOM_MAX_ROUNDS, ATOM_STILL_ROUNDS, window_binding(t, k),
+              window_binding(t, k));
     out_add(o, "    default: {}\n  }\n  return o;\n}\n");
   }
   if (!t->uses_cas) return;
@@ -4249,7 +4256,7 @@ static void emit_window_updates(const Tr *t, Out *o) {
     out_add(o, "    case %uu: { if (i < arrayLength(&W%u)) {\n      for (var n = 0u; n < %uu; n = n + 1u) {\n"
                "        if (atomicCompareExchangeWeak(&W%u[i], c, v).exchanged) { break; }\n"
                "        let l = atomicLoad(&W%u[i]); if (l != c) { return l; }\n      }\n      return c; } }\n",
-            k, k, ATOM_STILL_ROUNDS, k, k);
+            k, window_binding(t, k), ATOM_STILL_ROUNDS, window_binding(t, k), window_binding(t, k));
   out_add(o, "    default: {}\n  }\n  return 0u;\n}\n");
 }
 
@@ -4314,12 +4321,13 @@ static void emit_window_head(const Tr *t, Out *o) {
   const uint32_t table = t->vertex ? WGSL_DRAW_GLOBALS : WGSL_DRAW_PS_GLOBALS;
   const bool write = wgsl_window_writes(t->p, t->d), atomic = t->uses_atomics;
   for (uint32_t k = 0; k < t->globals.count; k++)
-    out_add(o, "@group(0) @binding(%u) var<storage, %s> W%u: array<%s>;\n", base + k, write ? "read_write" : "read", k,
-            atomic ? "atomic<u32>" : "u32");
+    if (window_binding(t, k) == k)
+      out_add(o, "@group(0) @binding(%u) var<storage, %s> W%u: array<%s>;\n", base + k, write ? "read_write" : "read", k,
+              atomic ? "atomic<u32>" : "u32");
   out_add(o, "fn wload(k: u32, i: u32) -> u32 {\n  switch (k) {\n");
   for (uint32_t k = 0; k < t->globals.count; k++)
     out_add(o, atomic ? "    case %uu: { if (i < arrayLength(&W%u)) { return atomicLoad(&W%u[i]); } }\n"
-                      : "    case %uu: { if (i < arrayLength(&W%u)) { return W%u[i]; } }\n", k, k, k);
+                      : "    case %uu: { if (i < arrayLength(&W%u)) { return W%u[i]; } }\n", k, window_binding(t, k), window_binding(t, k));
   out_add(o, "    default: {}\n  }\n  return 0u;\n}\n");
   out_add(o, "fn wword(k: u32, b: u32) -> u32 {\n"
              "  let s = (b & 3u) * 8u; let lo = wload(k, b >> 2u);\n"
@@ -4329,7 +4337,7 @@ static void emit_window_head(const Tr *t, Out *o) {
   out_add(o, "fn wst(k: u32, b: u32, v: u32) {\n  let i = b >> 2u;\n  switch (k) {\n");
   for (uint32_t k = 0; k < t->globals.count; k++)
     out_add(o, atomic ? "    case %uu: { if (i < arrayLength(&W%u)) { atomicStore(&W%u[i], v); } }\n"
-                      : "    case %uu: { if (i < arrayLength(&W%u)) { W%u[i] = v; } }\n", k, k, k);
+                      : "    case %uu: { if (i < arrayLength(&W%u)) { W%u[i] = v; } }\n", k, window_binding(t, k), window_binding(t, k));
   out_add(o, "    default: {}\n  }\n}\n");
   if (!atomic) return;
   /* (window, byte offset in its mirror) of the word at hi:lo, or window ~0. */
@@ -5262,6 +5270,11 @@ uint64_t wgsl_desc_hash(const Wgsl_Program_Desc *desc, const Sm_Program *program
     MIX(&desc->subgroups, sizeof(desc->subgroups));
   }
   if (desc->stage != SM_STAGE_COMPUTE) MIX(&desc->global_windows, sizeof(desc->global_windows));
+  for (uint32_t k = 1; k < WGSL_MAX_GLOBALS; k++) /* only where set: other descriptors keep their hash */
+    if (desc->window_shares[k]) {
+      MIX(desc->window_shares, sizeof(desc->window_shares));
+      break;
+    }
   if (desc->image_store) MIX(&desc->image_store, sizeof(desc->image_store));
   if (desc->brx_known) {
     MIX(&desc->brx_count, sizeof(desc->brx_count));

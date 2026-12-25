@@ -7856,6 +7856,21 @@ static bool gpu_window_globals(Raster3d *r, const Gpu_Memory *mem, Gpu_Draw *g, 
   return false;
 }
 
+/* Which of a storing pixel program's buffers lie in the mirror of an
+ * earlier one (Wgsl_Program_Desc.window_shares), from g->window_id. */
+static void gpu_window_shares(const Gpu_Draw *g, uint8_t shares[WGSL_MAX_GLOBALS]) {
+  memset(shares, 0, WGSL_MAX_GLOBALS);
+  for (uint32_t k = 1; g->ps_window_writes && k < g->ps_global_count; k++)
+    for (uint32_t j = 0; j < k && !shares[k]; j++)
+      if (g->window_id[1][j] == g->window_id[1][k]) shares[k] = (uint8_t)(j + 1u);
+}
+
+static bool gpu_pixel_writes(const Gpu_Draw *g, uint32_t id) {
+  for (uint32_t k = 0; g->ps_window_writes && k < g->ps_global_count; k++)
+    if (g->window_id[1][k] == id) return true;
+  return false;
+}
+
 /* A vertex program whose constants (or global memory) are large costs a
  * copy per draw on the GPU; below one vertex per this many bytes of them
  * shading on the CPU is cheaper (2-triangle quads of a program indexing a
@@ -8872,6 +8887,10 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
   desc->global_windows = g->ps_windows;
   desc->image_store = rs->image_pass;
   g->ps_window_writes = wgsl_window_writes(ctx->ps, desc);
+  if (g->ps_window_writes && g->ps_global_count > 1u) {
+    if (!gpu_window_globals(r, ctx->mem, g, r->gpu_data)) return false;
+    gpu_window_shares(g, desc->window_shares);
+  }
   g->shader_id = gpu_shader_for(r, ctx->ps, desc);
   if (g->shader_id == GPU_SHADER_FAILED) return false;
   /* A mirror the pixel program writes cannot be read by the vertex stage
@@ -8950,6 +8969,9 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
                      g->ps_global_base, g->ps_global_size);
   if ((g->vs_mode && g->vs_windows) || g->ps_windows) {
     if (!gpu_window_globals(r, ctx->mem, g, data)) return false;
+    uint8_t shares[WGSL_MAX_GLOBALS]; /* a texture bound since may have changed a mirror */
+    gpu_window_shares(g, shares);
+    if (memcmp(shares, desc->window_shares, sizeof(shares)) != 0) return false;
   }
   if (words & 1u) data[words++] = 0; /* records stay 8-aligned */
   g->data_words = words;
@@ -9002,6 +9024,12 @@ static void gpu_emit_record(Raster_State *rs) {
       if (resident[k]) { /* unless the game has put something else there since */
         gpu_mirror_refresh(r->gpu, rs->ctx->mem, from, stream_bytes[k], id, r->submission);
         resident[k] = gpu_mirror_resident(from, stream_bytes[k], id, &id, &resident_offset[k]);
+      }
+      if (resident[k] && gpu_pixel_writes(g, id)) { /* WebGPU: not in one pass (gpu_plan_pixel) */
+        static bool logged;
+        if (!logged) log_warn("[gpu] a draw's vertices lie in a buffer its pixel program writes: they are the guest copy's");
+        logged = true;
+        resident[k] = false;
       }
       if (resident[k] && resident_id && resident_id != id) {
         resident[k] = false;
@@ -9058,6 +9086,7 @@ static void gpu_emit_record(Raster_State *rs) {
   const uint32_t vs_windows = g->vs_mode && g->vs_windows ? g->global_count : 0u;
   const uint32_t ps_windows = g->ps_windows ? g->ps_global_count : 0u;
   bindings += vs_windows + ps_windows;
+  for (uint32_t k = 0; k < ps_windows; k++) bindings -= g->desc.window_shares[k] != 0;
   if (g->image_id) bindings++;
   const uint64_t data_bytes = (uint64_t)g->data_words * 4u + pull_bytes;
   const uint64_t bytes = sizeof(Gpu_Rec_Draw) + sizeof(Gpu_Rec_Binding) * bindings + data_bytes + g->vertex_bytes +
@@ -9212,6 +9241,7 @@ static void gpu_emit_record(Raster_State *rs) {
   for (uint32_t k = 0; k < vs_windows + ps_windows; k++) { /* window mode's mirrors */
     const bool ps = k >= vs_windows;
     const uint32_t i = ps ? k - vs_windows : k;
+    if (ps && g->desc.window_shares[i]) continue;
     const Gpu_Rec_Binding wb = {GPU_BIND_BUFFER, (ps ? WGSL_PS_WINDOW_BINDING_BASE : WGSL_VS_WINDOW_BINDING_BASE) + i,
                                 ps && g->ps_window_writes ? GPU_BIND_WRITABLE : 0u, g->window_id[ps ? 1 : 0][i]};
     memcpy(p, &wb, sizeof(wb));
