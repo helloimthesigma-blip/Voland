@@ -776,6 +776,13 @@ mirrors instead (`Wgsl_Program_Desc.global_windows`, "window mode"):
 - any vertex or pixel program reading a buffer with GPU-owned pages: the
   guest copy is stale, so it reads the mirror.
 
+A vertex stream over GPU-owned pages is read from the mirror too. The game
+may have put something else there since, with no dispatch after to find
+out, so the pages a draw reads are compared with guest memory first, once a
+submission (`gpu_mirror_refresh`): a page the guest wrote into within the
+range is the guest's again; what it wrote elsewhere in the page goes up in
+blocks of 256 bytes, beside the dispatch's bytes.
+
 Buffer k of the vertex / pixel program is a BUFFER binding at
 `WGSL_VS_WINDOW_BINDING_BASE` / `WGSL_PS_WINDOW_BINDING_BASE` + k
 (`core/gpu/wgsl.h`), with `GPU_BIND_WRITABLE` in its `bytes` word when the

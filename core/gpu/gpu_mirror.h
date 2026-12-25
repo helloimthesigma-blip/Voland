@@ -12,7 +12,9 @@
  *     truth and guest memory is stale, since nothing is copied back. Draws
  *     that pull vertex streams from it bind the mirror instead
  *     (gpu_mirror_resident). If the guest's own copy of the page changes,
- *     the guest rewrote it, and the page is CPU-owned again.
+ *     the guest rewrote it, and the page is CPU-owned again: a sync finds
+ *     out, and before a draw's read gpu_mirror_refresh, for the game may
+ *     have freed the memory and never dispatch into it again.
  *
  * One renderer at a time owns the mirrors (its GPU thread).
  */
@@ -38,6 +40,7 @@ typedef struct Gpu_Mirror_Stats {
   uint64_t pages_hashed, pages_uploaded;
   uint64_t pages_taken;    /* pages a dispatch made GPU-owned */
   uint64_t pages_returned; /* GPU-owned pages the guest rewrote */
+  uint64_t pages_refreshed; /* pages found changed before a draw read them (gpu_mirror_refresh) */
 } Gpu_Mirror_Stats;
 
 /* Forgets every mirror (a new stream, or a reset); `stream` may be NULL. */
@@ -62,6 +65,13 @@ bool gpu_mirror_owned(uint64_t va, uint64_t bytes, uint32_t *writer);
 /* Whether every part of [va, va + bytes) is read from the same place: no
  * page of it is GPU-owned, or one mirror holds it and all its pages are. */
 bool gpu_mirror_uniform(uint64_t va, uint64_t bytes);
+
+/* Before a draw reads [va, va + bytes) from the mirror that holds it (if
+ * one does): the pages the guest wrote since are compared and uploaded, once
+ * a submission. A GPU-owned page the guest wrote into within the range is
+ * CPU-owned again; what it wrote elsewhere in the page goes up beside the
+ * dispatch's bytes. */
+void gpu_mirror_refresh(Gpu_Stream *stream, const struct Gpu_Memory *mem, uint64_t va, uint64_t bytes, uint32_t submission);
 
 /* Whether [va, va + bytes) has GPU-owned pages, all inside one mirror:
  * readers must use the mirror (its id, and va's offset in it). */

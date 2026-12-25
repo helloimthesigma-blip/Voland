@@ -4554,6 +4554,56 @@ static void test_gpu_mirror_cold_pages(void) {
   gpu_mirror_reset(&stream);
 }
 
+/* A dispatch wrote two pages, and never runs again. What the guest writes
+ * beside a draw's range leaves the draw the dispatch's bytes; what it writes
+ * into the range is what the draw reads (Pokemon Scarlet puts a quad's
+ * vertices where a dispatch had written: the draw read the old bytes). */
+#define MIRROR_DRAW_BYTES 512u /* a draw's range, at the start of the first page */
+static void test_gpu_mirror_refresh(void) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  gpu_mirror_reset(&stream);
+  const uint32_t bytes = 2u * GPU_MIRROR_PAGE_BYTES;
+  uint32_t submission = 0, offset = 0, id = 0;
+  CHECK(gpu_mirror_window(&stream, &k_mem, MIRROR_TEST_VA, bytes, submission++, &offset) != 0, "mirrored");
+  gpu_mirror_take(&k_mem, MIRROR_TEST_VA, bytes, 0);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  const Gpu_Mirror_Stats before = *gpu_mirror_stats();
+  const uint32_t writes = seen.buffer_writes;
+  put32(MIRROR_TEST_VA + MIRROR_DRAW_BYTES, 0xC0FFEEu);
+  for (uint32_t twice = 0; twice < 2u; twice++) gpu_mirror_refresh(&stream, &k_mem, MIRROR_TEST_VA, MIRROR_DRAW_BYTES, submission);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  CHECK(gpu_mirror_resident(MIRROR_TEST_VA, MIRROR_DRAW_BYTES, &id, &offset) && seen.buffer_writes == writes + 1u &&
+            gpu_mirror_stats()->pages_uploaded == before.pages_uploaded,
+        "a write beside the range: that block goes up, once (%u writes)", seen.buffer_writes - writes);
+  CHECK(gpu_mirror_stats()->pages_hashed == before.pages_hashed + 1u, "a page is compared once a submission");
+  put32(MIRROR_TEST_VA + MIRROR_DRAW_BYTES - 4u, 0xC0FFEEu);
+  gpu_mirror_refresh(&stream, &k_mem, MIRROR_TEST_VA, MIRROR_DRAW_BYTES, ++submission);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  CHECK(!gpu_mirror_resident(MIRROR_TEST_VA, MIRROR_DRAW_BYTES, &id, &offset) &&
+            gpu_mirror_stats()->pages_returned == before.pages_returned + 1u,
+        "a write into the range: the page is the guest's again");
+  CHECK(gpu_mirror_resident(MIRROR_TEST_VA, bytes, &id, &offset), "the next page is still the dispatch's");
+  /* What lies beside a dispatch's page in the mirror is as old as the last
+   * dispatch: a range over both is read there, once it is brought up to date. */
+  const uint64_t refreshed = gpu_mirror_stats()->pages_refreshed, sent = gpu_mirror_stats()->pages_uploaded;
+  put32(MIRROR_TEST_VA, 0xBEEFu);
+  gpu_mirror_refresh(&stream, &k_mem, MIRROR_TEST_VA, bytes, ++submission);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  CHECK(gpu_mirror_resident(MIRROR_TEST_VA, bytes, &id, &offset) && gpu_mirror_stats()->pages_refreshed == refreshed + 1u &&
+            gpu_mirror_stats()->pages_uploaded == sent + 1u,
+        "a page of the guest's in the range goes up again");
+  gpu_mirror_reset(&stream);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+}
+
 /* Mirrors too far apart to merge (their union is past GPU_MIRROR_WINDOW_BYTES)
  * live side by side: Tears of the Kingdom's Depths terrain reads 4 MB
  * windows from pointers a few MB apart, and each used to replace the
@@ -4710,6 +4760,7 @@ static void test_gpu_compute(Raster3d *r) {
   stream_drain(&seen);
   CHECK(r->gpu_stats.resident_streams > resident_before && seen.resident_binding != 0u,
         "the pulled stream reads the mirror (binding buffer %u)", seen.resident_binding);
+  const uint32_t mirror = seen.resident_binding;
   uint32_t vsi[WGSL_VSI_WORDS];
   memcpy(vsi, g_seen_data + 4u * WGSL_DRAW_VS_INPUTS, sizeof(vsi));
   CHECK((vsi[1] & WGSL_VSI_RESIDENT) && vsi[0] == 0u, "input 0 is resident at the mirror's start (0x%x, %u)", vsi[1], vsi[0]);
@@ -4735,6 +4786,24 @@ static void test_gpu_compute(Raster3d *r) {
   }
   g_regs[REG_STREAM_INSTANCED_TEST] = 0u;
   g_regs[0x703] = 0u;
+  /* The guest writes beside the vertices, then over them, with no dispatch
+   * after: the mirror still has them, then guest memory does. */
+  g_regs[0x702] = (uint32_t)GPU_CS_OUT;
+  for (uint32_t over = 0; over < 2u; over++) {
+    const uint64_t word = GPU_CS_OUT + (over ? 0u : GPU_MIRROR_PAGE_BYTES / 2u);
+    uint32_t value = 0;
+    memcpy(&value, g_gpu + (word - GPU_BASE), sizeof(value));
+    put32(word, value ^ 1u);
+    memset(&seen, 0, sizeof(seen));
+    raster3d_begin_submission(r);
+    draw_arrays(r, 4, 3);
+    raster3d_flush(r, &k_mem);
+    gpu_stream_publish(&stream);
+    stream_drain(&seen);
+    CHECK(mirror && seen.count == 1u && (seen.resident_binding == mirror) == !over,
+          "the guest wrote %s a dispatch's vertices: read from buffer %x (the mirror: %x)", over ? "over" : "beside",
+          seen.resident_binding, mirror);
+  }
   /* Many other programs later, the profiled one still runs on the GPU: a
    * forgotten profile ran it on the CPU again, against the guest copy of
    * what dispatches wrote on the GPU. */
@@ -7640,6 +7709,7 @@ int main(void) {
   test_gpu_blend_state(&r);
   test_gpu_stencil_faces(&r);
   test_gpu_mirror_cold_pages();
+  test_gpu_mirror_refresh();
   test_gpu_mirror_neighbours();
   test_gpu_mirror_shared_page();
   test_buffer_texture(&r);

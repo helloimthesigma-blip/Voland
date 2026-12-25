@@ -8997,8 +8997,11 @@ static void gpu_emit_record(Raster_State *rs) {
       const uint64_t from = streams[k].address + (streams[k].instanced ? 0u : (uint64_t)g->id_lo * streams[k].stride);
       vertex_pages_note(r, rs->ctx->mem, from, stream_bytes[k]);
       uint32_t id = 0;
-      resident[k] = gpu_mirror_resident(from, stream_bytes[k], &id, &resident_offset[k]) &&
-                    (!resident_id || resident_id == id);
+      resident[k] = gpu_mirror_resident(from, stream_bytes[k], &id, &resident_offset[k]);
+      if (resident[k]) { /* unless the game has put something else there since */
+        gpu_mirror_refresh(r->gpu, rs->ctx->mem, from, stream_bytes[k], r->submission);
+        resident[k] = gpu_mirror_resident(from, stream_bytes[k], &id, &resident_offset[k]) && (!resident_id || resident_id == id);
+      }
       if (resident[k]) {
         resident_id = id;
         stream_at[k] = 0;
