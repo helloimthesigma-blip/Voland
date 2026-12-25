@@ -104,6 +104,7 @@ set(SWITCH_CORE_SOURCES
   hle/loader/nso.c
   hle/loader/nro.c
   hle/loader/mods.c
+  hle/loader/title_fixes.c
   hle/cheat_vm.c
   gpu/framebuffer.c
   gpu/syncpoint.c

@@ -85,10 +85,15 @@ Yes, and you can check that without taking our word for it:
   emulated kernel, and differential tests that check every JIT block
   against the interpreter. The [design document](docs/DESIGN.md) and
   [JIT.md](docs/JIT.md) explain how the pieces fit.
-- **There are no per-game code paths.** The core never checks which game
-  is running. The one per-game setting is a thread-placement default for
-  Hollow Knight in `platform/web/workers/cpu.worker.ts`. To check, search
-  for game IDs:
+- **There are almost no per-game code paths.** The core emulates the
+  console and does not look at which game is running, with one exception:
+  `core/hle/loader/title_fixes.c`, a table for races in a game's own
+  loading code. It has one entry, for Pokemon Scarlet, which stopped with
+  a script error in about one start in twenty
+  (`VOLAND_TITLE_FIXES=0` turns it off). The one per-game setting is a
+  thread-placement default for Hollow Knight in
+  `platform/web/workers/cpu.worker.ts`. To check, read that table and
+  search for game IDs:
   `grep -rn "0100[0-9A-Fa-f]\{12\}" core platform/web/src platform/web/workers`.
   The other hits are a system archive, a range limit and a comment.
 - **Its bugs are emulator bugs.** The *Known problems* column above lists

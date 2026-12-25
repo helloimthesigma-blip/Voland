@@ -231,6 +231,7 @@ voland/
         nca_parse.{h,c}  romfs.{h,c}  exefs.{h,c}  npdm.{h,c}
         nso.{h,c}              # NSO executables (LZ4 segments) — uses third_party/lz4
         nro.{h,c}              # homebrew format (Phase 2 goal)
+        title_fixes.{h,c}      # built-in fixes for races in a title's own code (§12)
     gpu/
       gpu.h  gpu.c
       command_stream.{h,c}   # versioned command records for the GPU ring (§13)
@@ -1175,6 +1176,10 @@ Dozens of services × dozens of commands makes this the prime candidate for the 
 2. `npdm` supplies address-space type, main-thread priority/core/stack size, and the kernel capability list.
 3. Map NSOs at an ASLR'd base inside the 39-bit space; carve heap/alias/stack regions per the Horizon layout; vmm answers the `GetInfo` region queries from this same layout — one source of truth.
 4. Allocate the main thread: TLS block, stack, and the Horizon entry ABI — **X0 = 0, X1 = main thread handle**, PC = rtld entry. From here the scheduler runs it like any other guest thread.
+
+**Built-in title fixes (`hle/loader/title_fixes.{h,c}`, 2026-12-25).** A game can depend on an order that nothing in it enforces: two chains of loading work a console happens to finish in one order and Voland, whose cores do not run at a console's relative speeds, now and then finishes in the other. No emulated behaviour is wrong there, so no correction of the core removes the race. For such a case, once the cause is established in the title's code, step 3 writes a small routine of Voland's own into the loaded module that adds the missing wait. An entry matches one build by its full module id, checks the instruction it replaces and that the space it uses is empty, and otherwise leaves the module alone; user mods are applied first and win. The table holds no game code or data and no gameplay or graphics changes, so it is not a mod list (§19 ships none). `VOLAND_TITLE_FIXES=0`, read when the program loads, turns it off. Cheats run later and could overwrite a routine, so routines sit at the very end of the code's zero tail; a save state brings back the code it was made with. README.md's "Is it really running the game?" names the table, because it is the one place the core looks at which program it runs.
+
+- *Pokemon Scarlet 1.0.0:* while the title screen loads the game, the TM machine's recipe table and the item table load in two independent groups, and the TM table's start script uses the item table's manager without a check. The groups finish 10-150 ms apart, and in about one start in twenty the wrong way round, which ended the game with a script error. The routine holds the TM table until the item table has started (once per process, without a time limit). Verified by holding the item table back for 90 frames: every start failed without the wait, none with it.
 
 ### hid: is a shared-memory service
 

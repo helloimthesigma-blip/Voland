@@ -7,6 +7,7 @@
 #include "common/assert.h"
 #include "common/layout.h"
 #include "common/log.h"
+#include "hle/loader/title_fixes.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -115,6 +116,7 @@ static Error load_module_image(VMM_Context *vmm, Arena *scratch, size_t scratch_
       (void)mods_patch_module(mods, module->name, module->module_id, (uint8_t *)host, module->image_size, scratch);
       arena_rewind_to(scratch, scratch_mark);
     }
+    if (error_is_ok(err)) title_fixes_patch_module(module->module_id, (uint8_t *)host, module->image_size);
   }
   vmm_borrow_scope_end(vmm);
   if (!error_is_ok(err)) return err;
