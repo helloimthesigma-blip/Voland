@@ -684,6 +684,12 @@ void raster3d_set_gpu(Raster3d *r, struct Gpu_Stream *stream);
  * consumer holds, so a new stream (a recording started mid-run) re-creates
  * them all. Render targets reload from guest memory. */
 void raster3d_gpu_forget(Raster3d *r);
+/* The process whose memory it drew from is gone (no GPU thread call is
+ * queued): render targets, textures and buffers are dropped, here and on
+ * the stream's consumer. They are known by GPU addresses, which the next
+ * process gives to other memory: kept, its draws went into the last one's
+ * targets, and presents found no picture at the address they name. */
+void raster3d_process_ended(Raster3d *r);
 /* At the next present: everything the consumer holds is forgotten (and
  * created again as draws need it) and a GPU_MARK_RECORDING follows, so a
  * tool can record the stream from there and replay it alone. Any thread. */

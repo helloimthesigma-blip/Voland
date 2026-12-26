@@ -3009,6 +3009,38 @@ static float texture_param(uint32_t word) {
   return f;
 }
 
+/* The process ended: what the next one draws at the same GPU address is
+ * another target, and the consumer keeps nothing of the last one's. */
+static void test_gpu_process_ended(Raster3d *r) {
+  raster3d_gpu_forget(r);
+  g_gpu_rt_bl = true;
+  g_gpu_textured = true;
+  (void)gpu_draw_once(r, FRONT_CW_REG);
+  const uint64_t made = r->gpu_stats.surfaces;
+  Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.count == 1 && r->gpu_stats.surfaces == made, "same process: the target is kept");
+  uint32_t held = 0, left = 0, destroys = 0;
+  for (uint32_t i = 0; i < r->texture_slots; i++) held += r->textures[i].gpu_id != 0;
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) held += r->gpu_surfaces[i].in_use;
+  static Gpu_Stream stream;
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  raster3d_process_ended(r);
+  raster3d_set_gpu(r, NULL);
+  Gpu_Stream_Record rec;
+  while (gpu_stream_read(g_stream_header, &rec)) {
+    destroys += rec.type == GPU_REC_TEXTURE_DESTROY;
+    gpu_stream_consume(g_stream_header, &rec);
+  }
+  for (uint32_t i = 0; i < r->texture_slots; i++) left += r->textures[i].gpu_id != 0 || r->textures[i].valid;
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) left += r->gpu_surfaces[i].in_use;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(held >= 2u && left == 0u && seen.count == 1 && r->gpu_stats.surfaces == made + 1u && destroys >= held,
+        "next process: %u held, %u left, %llu made, %u destroyed", held, left,
+        (unsigned long long)(r->gpu_stats.surfaces - made), destroys);
+  g_gpu_rt_bl = false;
+}
+
 /* Each level drawn from the whole chain, all in one frame: one more level
  * is a target at each draw. One gathered texture is left, as deep as the
  * chain, and serves the views of fewer levels too. */
@@ -7995,6 +8027,7 @@ int main(void) {
   test_gpu_depth_larger(&r);
   test_gpu_gathered_cube(&r);
   test_gpu_gathered_chain(&r);
+  test_gpu_process_ended(&r);
   test_gpu_gathered_pyramid(&r);
   test_gpu_reinterpret(&r);
   test_gpu_upload_keeps_bytes(&r);

@@ -6360,7 +6360,6 @@ static uint64_t gpu_surface_size(const Raster3d_Gpu_Surface *s) {
   return (uint64_t)s->width * s->height * s->bytes_per_pixel;
 }
 
-/* Drops surface `slot` (its GPU texture too). */
 /* Destroys every texture, render target and gathered texture the
  * consumer holds, before raster3d_gpu_forget drops their ids: forgetting
  * alone left them all in the GPU worker at each recording mark (Tears of
@@ -6371,6 +6370,18 @@ static void gpu_destroy_all(Raster3d *r) {
   for (uint32_t i = 0; i < RASTER_GPU_GATHERS; i++) gpu_destroy(r, r->gpu_gathers[i].id);
 }
 
+/* The consumer holds nothing of this renderer's any more, and the renderer
+ * knows of nothing there: draws create what they need again. */
+static void gpu_drop_everything(Raster3d *r) {
+  gpu_mirror_reset(r->gpu);
+  gpu_destroy_all(r);
+  raster3d_gpu_forget(r);
+  vpool_reset();
+  cbuf_held_reset();
+  r->gpu_pool_used = GPU_POOL_WORDS;
+}
+
+/* Drops surface `slot` (its GPU texture too). */
 static void gpu_surface_drop(Raster3d *r, uint32_t slot) {
   Raster3d_Gpu_Surface *s = &r->gpu_surfaces[slot];
   r->gpu_stats.surface_drops++;
@@ -9944,12 +9955,7 @@ bool raster3d_gpu_present(Raster3d *r, uint64_t cpu_address, uint32_t width, uin
   __atomic_fetch_add((uint32_t *)(void *)(r->gpu->header + GPU_STREAM_OFF_PRESENTS), 1u, __ATOMIC_RELAXED);
   if (__atomic_exchange_n(&r->gpu_record_requested, 0u, __ATOMIC_ACQ_REL)) {
     /* The old resources' destroys come before the mark, the new ones' creates after it. */
-    gpu_mirror_reset(r->gpu);
-    gpu_destroy_all(r);
-    raster3d_gpu_forget(r);
-    vpool_reset();
-    cbuf_held_reset();
-    r->gpu_pool_used = GPU_POOL_WORDS;
+    gpu_drop_everything(r);
     const uint32_t kind = GPU_MARK_RECORDING;
     gpu_stream_write(r->gpu, GPU_REC_MARK, &kind, sizeof(kind));
     log_info("[gpu] recording mark after present %llu", (unsigned long long)r->gpu_stats.presents + 1u);
@@ -9957,6 +9963,26 @@ bool raster3d_gpu_present(Raster3d *r, uint64_t cpu_address, uint32_t width, uin
   gpu_stream_publish(r->gpu);
   r->gpu_stats.presents++;
   return true;
+}
+
+void raster3d_process_ended(Raster3d *r) {
+  if (!r->ready) return;
+  for (uint32_t i = 0; i < r->texture_slots; i++) r->textures[i].valid = false;
+  r->surface_view_count = 0;
+  for (uint32_t i = 0; i < RASTER_SURFACES; i++) {
+    r->surfaces[i].in_use = false;
+    r->surfaces[i].loaded = false;
+    r->surfaces[i].dirty = false;
+  }
+  r->skip_draws = false; /* frame skip knows frames by their targets' addresses */
+  r->frame_target_count[0] = r->frame_target_count[1] = 0;
+  cbuf_held_reset();
+  if (!r->gpu) { /* no consumer holds anything */
+    raster3d_gpu_forget(r);
+    return;
+  }
+  gpu_drop_everything(r);
+  gpu_stream_publish(r->gpu);
 }
 
 void raster3d_gpu_record(Raster3d *r) { __atomic_store_n(&r->gpu_record_requested, 1u, __ATOMIC_RELEASE); }

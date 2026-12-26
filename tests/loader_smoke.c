@@ -255,8 +255,10 @@ int main(void) {
   CHECK(emulator_run(&emu, 100) == CPU_EXIT_CYCLES_ELAPSED);
   /* One program at a time; unload then reload works. */
   CHECK_CODE(emulator_load_program(&emu, &file, 0), RESULT_INVALID_ARGUMENT);
+  emu.renderer.surfaces[0].in_use = true; /* a render target of the program's memory */
   emulator_unload_program(&emu);
   CHECK(!emu.program_loaded);
+  CHECK(emu.renderer.ready && !emu.renderer.surfaces[0].in_use);
   CHECK_OK(vmm_query(emu.vmm, ADDRESS_SPACE_39_START, &info));
   CHECK(!info.is_mapped);
   CHECK(emu.pages.used_bytes == 0);

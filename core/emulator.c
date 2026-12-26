@@ -1100,6 +1100,7 @@ Error emulator_load(Emulator* emulator, const Byte_Source* source, uint64_t aslr
 void emulator_unload_program(Emulator* emulator) {
   if (!emulator || !emulator->program_loaded) return;
   gpu_thread_drain(&emulator->gpu_thread); /* queued work names this process's memory */
+  raster3d_process_ended(&emulator->renderer);
   const Thread_Env env = {emulator->cpu_backend, emulator->vmm, &emulator->process.tls, &emulator->hle};
   for (uint32_t i = 0; i < SCHEDULER_MAX_THREADS; i++) {
     Sched_Thread* t = &emulator->scheduler.threads[i];
