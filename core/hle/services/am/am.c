@@ -742,6 +742,21 @@ _Static_assert(SWKBD_SUB_TEXT == SWKBD_HEADER_TEXT + 2u * SWKBD_HEADER_UNITS && 
 #define AM_MII_EDIT_CANCEL 1u
 #define AM_MII_EDIT_MODE_APPEND 1u /* AppendMii: create one and add it to the database */
 
+#define FIRST_PRINTABLE 0x20u
+#define DELETE_CHAR 0x7Fu
+
+/* Games mark up the texts above the input line with control characters
+ * (Pokémon Scarlet puts U+0013 around a name). The console draws nothing
+ * for them, a browser draws a blank: they are left out, line breaks stay. */
+static void drop_control_chars(char *utf8) {
+  char *out = utf8;
+  for (const char *in = utf8; *in; in++) {
+    const uint8_t b = (uint8_t)*in; /* bytes of longer characters are 0x80 and up */
+    if ((b >= FIRST_PRINTABLE && b != DELETE_CHAR) || b == '\n') *out++ = *in;
+  }
+  *out = '\0';
+}
+
 static void start_swkbd(Am_State *s, HLE_Context *c, Am_Applet *applet, uint32_t slot) {
   Am_Text_Request *t = &s->text_request;
   memset(t, 0, sizeof(*t));
@@ -760,6 +775,9 @@ static void start_swkbd(Am_State *s, HLE_Context *c, Am_Applet *applet, uint32_t
   utf16_to_utf8(units, SWKBD_SUB_UNITS, t->sub, sizeof(t->sub));
   memcpy(units, arg + SWKBD_GUIDE_TEXT, SWKBD_GUIDE_UNITS * 2u);
   utf16_to_utf8(units, SWKBD_GUIDE_UNITS, t->guide, sizeof(t->guide));
+  drop_control_chars(t->header);
+  drop_control_chars(t->sub);
+  drop_control_chars(t->guide);
   memcpy(&t->max_length, arg + SWKBD_LEN_MAX, 4);
   memcpy(&t->min_length, arg + SWKBD_LEN_MIN, 4);
   uint32_t password = 0, initial_offset = 0, initial_size = 0;

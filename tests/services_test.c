@@ -2020,7 +2020,8 @@ static void test_software_keyboard(void) {
   static uint8_t config[0x4C8];
   memset(config, 0, sizeof(config));
   /* The texts at 0x24 (header), 0xA6 (sub) and 0x1A8 (guide), as Pokemon Scarlet's name prompt sends them. */
-  const uint16_t header[] = {'N', 'a', 'm', 'e', 0}, sub[] = {'S', 'u', 'b', 0}, guide[] = {'G', 'u', 'i', 'd', 'e', 0};
+  /* Its control characters (U+0013 around a name) are not for the player; line breaks and other letters are. */
+  const uint16_t header[] = {'N', 0x13, 'a', 'm', 0xE9, 0x13, 0x7F, 0}, sub[] = {'S', 'u', '\n', 'b', 0}, guide[] = {0x01, 'G', 'u', 'i', 'd', 'e', 0};
   memcpy(config + 0x24, header, sizeof(header));
   memcpy(config + 0xA6, sub, sizeof(sub));
   memcpy(config + 0x1A8, guide, sizeof(guide));
@@ -2047,8 +2048,8 @@ static void test_software_keyboard(void) {
   r = dom(oe, applet, 1, NULL, 0, NULL, 4);
   CHECK(test_le32(r.data) == 0); /* waiting for the host */
   Am_Text_Request request;
-  CHECK(emulator_text_request(&g_emu, &request) && strcmp(request.header, "Name") == 0 && request.max_length == 8);
-  CHECK(strcmp(request.sub, "Sub") == 0 && strcmp(request.guide, "Guide") == 0);
+  CHECK(emulator_text_request(&g_emu, &request) && strcmp(request.header, "Nam\xC3\xA9") == 0 && request.max_length == 8);
+  CHECK(strcmp(request.sub, "Su\nb") == 0 && strcmp(request.guide, "Guide") == 0);
   CHECK(strcmp(request.initial, "Lechonk") == 0);
   emulator_text_respond(&g_emu, "Voland in a browser", true);
   CHECK(!emulator_text_request(&g_emu, NULL));
