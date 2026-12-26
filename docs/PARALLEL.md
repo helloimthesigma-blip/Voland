@@ -1160,6 +1160,19 @@ slicing explains the deterministic repro but not all of the parallel crash.
 Higher-priority wakes still wait for the end of a slice on parallel cores
 (Horizon preempts at once).
 
+**The turn after a call** (2026-12-25, `VOLAND_HOLD_AFTER_SVC=0` turns it
+off): every SVC ends a run, and until then only a spent budget kept the
+turn, so a thread that signalled or unlocked lost its core to an equal
+priority in the middle of what it was doing, which Horizon never does. Now
+a run that ends with a call leaves the thread its turn unless it gave it up
+during the run (`Sched_Thread.gave_way`): it blocked, yielded, or sent a
+request to a service, whose answer the sender waits for on Horizon.
+
+**Pollers that yield** sleep to the next device time while every other
+thread waits, like short sleepers, and like them they poll on as soon as a
+worker can run (`uncoalesce`): the GPU thread can wake one long before that
+time.
+
 **A thread leads one guest core** (2026-10-30). The per-core pick made a
 runnable thread a candidate leader on every core in its affinity mask at
 once. On Horizon it is queued on one core and only suggested on the

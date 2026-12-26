@@ -167,6 +167,7 @@ Sched_Thread *scheduler_thread_by_state(Scheduler *sched, const CPU_State *state
 
 void scheduler_block(Scheduler *sched, Sched_Thread *thread, Wait_Kind kind, uint64_t timeout_ns) {
   thread->wait_began = sched->ticks;
+  thread->gave_way = true;
   thread->state = THREAD_STATE_WAITING;
   thread->wait = kind;
   thread->wait_sequence = ++sched->wait_counter;
@@ -421,6 +422,7 @@ bool scheduler_alone(const Scheduler *sched, const Sched_Thread *self, uint64_t 
 }
 
 void scheduler_poll_sleep(Scheduler *sched, Sched_Thread *self, int64_t ns, uint64_t run_cycles) {
+  if (ns <= 0) self->gave_way = true;
   if (!sched->poll_coalescing) { /* the plain scheduler */
     if (ns > 0) scheduler_block(sched, self, WAIT_SLEEP, (uint64_t)ns);
     return;
@@ -432,8 +434,11 @@ void scheduler_poll_sleep(Scheduler *sched, Sched_Thread *self, int64_t ns, uint
   uint64_t event = SCHEDULER_WAIT_FOREVER;
   if (!scheduler_alone(sched, self, &event) || event == SCHEDULER_WAIT_FOREVER || event <= sched->ticks) return;
   if (yield && self->spinning) { /* a lone polling yield: sleep to the next event (nothing else to rotate to) */
+    if (self->work_epoch_seen != sched->work_epoch) return; /* work finished while it polled */
     scheduler_block(sched, self, WAIT_SLEEP, SCHEDULER_WAIT_FOREVER);
     self->wake_at = event;
+    self->poll_wake_at = sched->ticks ? sched->ticks : 1u; /* polls on as soon as a worker can run (a GPU fence, say) */
+    sched->coalesced_waiting++;
     sched->lone_yields++;
     return;
   }
@@ -532,6 +537,18 @@ static bool hold_core(const Scheduler *sched) {
     on = switch_on("VOLAND_HOLD_CORE");
   }
   return on && (sched->host_cores > 1u || rotate_cores());
+}
+
+/* Whether a call that neither blocked nor yielded leaves the caller its
+ * turn (VOLAND_HOLD_AFTER_SVC=0, A/B runs: only a spent budget does). */
+static bool hold_after_svc(void) {
+  static int parsed;
+  static bool on;
+  if (!parsed) {
+    parsed = 1;
+    on = switch_on("VOLAND_HOLD_AFTER_SVC");
+  }
+  return on;
 }
 
 uint32_t scheduler_guest_core(const Scheduler *sched, const Sched_Thread *t) {
@@ -876,11 +893,16 @@ Scheduler_Status scheduler_finish_run(Scheduler *sched, const CPU_Backend *backe
     const uint64_t end = start_ticks + cycles * TICKS_PER_CYCLE_NUMERATOR / TICKS_PER_CYCLE_DENOMINATOR(sched);
     if (end > sched->ticks) sched->ticks = end;
   }
-  /* VOLAND_HOLD_CORE (=0 turns it off): a thread its budget preempted keeps the
+  /* VOLAND_HOLD_CORE (=0 turns it off): a thread whose run ended because its
+   * budget did, or with a call that neither blocked nor yielded, keeps the
    * front of its priority on its core, as on Horizon, where equal
-   * priorities never time-slice; yields and wakes go to the back. */
+   * priorities never time-slice and waking one does not switch to it;
+   * yields and wakes go to the back. */
+  const bool turn_goes_on =
+      exit_reason == CPU_EXIT_CYCLES_ELAPSED || (exit_reason == CPU_EXIT_SVC && hold_after_svc() && !thread->gave_way);
   thread->last_run = ++sched->run_counter;
-  thread->held = hold_core(sched) && exit_reason == CPU_EXIT_CYCLES_ELAPSED && thread->state == THREAD_STATE_RUNNABLE;
+  thread->held = hold_core(sched) && turn_goes_on && thread->state == THREAD_STATE_RUNNABLE;
+  thread->gave_way = false;
   /* Its budget ran out inside a preemption-disabled region: Horizon would
    * not have switched away, so it runs on (and is told it was deferred). */
   thread->no_preempt = exit_reason == CPU_EXIT_CYCLES_ELAPSED && thread->state == THREAD_STATE_RUNNABLE &&

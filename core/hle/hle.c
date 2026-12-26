@@ -166,6 +166,8 @@ void hle_on_svc(CPU_State *cpu_state, uint32_t swi, void *userdata)
     /* Any SVC but a yield is not polling (svc_thread.c sets the mark). */
     Sched_Thread *self = context->scheduler ? scheduler_current(context->scheduler) : NULL;
     if (self) self->spinning = false;
+    /* On Horizon a request's sender waits for the service's answer. */
+    if (self && swi == HLE_SVC_SEND_SYNC_REQUEST) self->gave_way = true;
   }
   /* A 32-bit process (it runs on the A32 backend) has its arguments
    * rearranged into the AArch64 calling convention around the call

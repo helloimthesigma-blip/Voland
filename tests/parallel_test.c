@@ -418,6 +418,88 @@ static void test_leader_one_core(void) {
   printf("[parallel_test] a thread leads one guest core\n");
 }
 
+/* Equal priorities on one guest core: the thread whose run ended keeps its
+ * turn after a spent budget or a call that neither blocked nor yielded
+ * (waking the other one, say), and gives it up with a yield or a wait. */
+#define TURN_PRIORITY 44
+static uint64_t turn_cycles(CPU_State *state) {
+  (void)state;
+  return SCHEDULER_SPIN_RUN_CYCLES + 1u; /* working, not polling */
+}
+static int32_t pick_after(Scheduler *sched, CPU_ExitReason exit_reason) {
+  CHECK(scheduler_finish_run(sched, sched->backend, &sched->threads[0], sched->ticks, exit_reason) == SCHEDULER_RAN);
+  return scheduler_pick_for_core(sched, 0);
+}
+static void test_turn_after_call(void) {
+  static Scheduler sched;
+  static CPU_Backend backend;
+  memset(&sched, 0, sizeof(sched));
+  memset(&backend, 0, sizeof(backend));
+  backend.get_cycles_consumed = turn_cycles;
+  sched.backend = &backend;
+  sched.host_cores = 3;
+  Sched_Thread *caller = &sched.threads[0], *partner = &sched.threads[1];
+  caller->state = partner->state = THREAD_STATE_RUNNABLE;
+  caller->thread.priority = partner->thread.priority = TURN_PRIORITY;
+  caller->core_mask = partner->core_mask = 0x1;
+  CHECK(pick_after(&sched, CPU_EXIT_CYCLES_ELAPSED) == 0);
+  CHECK(pick_after(&sched, CPU_EXIT_SVC) == 0);
+  /* A better thread still takes the core. */
+  partner->thread.priority = TURN_PRIORITY - 1;
+  CHECK(pick_after(&sched, CPU_EXIT_SVC) == 1);
+  partner->thread.priority = TURN_PRIORITY;
+  /* A yield ends the turn, with and without poll coalescing, once. */
+  for (uint32_t coalescing = 0; coalescing < 2u; coalescing++) {
+    sched.poll_coalescing = coalescing != 0;
+    scheduler_poll_sleep(&sched, caller, 0, turn_cycles(NULL));
+    CHECK(pick_after(&sched, CPU_EXIT_SVC) == 1);
+    CHECK(pick_after(&sched, CPU_EXIT_SVC) == 0);
+  }
+  /* So does a wait, even one that is over before the run ends. */
+  scheduler_block(&sched, caller, WAIT_SLEEP, SCHEDULER_WAIT_FOREVER);
+  caller->state = THREAD_STATE_RUNNABLE;
+  CHECK(pick_after(&sched, CPU_EXIT_SVC) == 1);
+  printf("[parallel_test] a call that does not block leaves the caller its turn\n");
+}
+
+/* A thread that polls with yields sleeps while every other one waits, but
+ * only until one of them can run again: the GPU thread can wake a worker
+ * long before the next device time. Work that finished during its poll
+ * keeps it polling. */
+#define NEXT_DEVICE_TICKS 100000u
+static CPU_Register_File *any_registers(CPU_State *state) {
+  (void)state;
+  static CPU_Register_File regs;
+  return &regs;
+}
+static void test_yield_poller_wakes(void) {
+  static Scheduler sched;
+  static CPU_Backend backend;
+  memset(&sched, 0, sizeof(sched));
+  backend.get_register_file = any_registers;
+  sched.backend = &backend;
+  sched.poll_coalescing = true;
+  sched.ticks = 1000;
+  sched.device_wake_at = sched.ticks + NEXT_DEVICE_TICKS;
+  Sched_Thread *poller = &sched.threads[0], *worker = &sched.threads[1];
+  worker->state = THREAD_STATE_WAITING; /* for a fence */
+  worker->wake_at = SCHEDULER_WAIT_FOREVER;
+  poller->state = THREAD_STATE_RUNNABLE;
+  sched.work_epoch = 1; /* the worker's last run ended after the poller was picked */
+  scheduler_poll_sleep(&sched, poller, 0, 1);
+  CHECK(poller->state == THREAD_STATE_RUNNABLE);
+  poller->work_epoch_seen = sched.work_epoch;
+  scheduler_poll_sleep(&sched, poller, 0, 1);
+  CHECK(poller->state == THREAD_STATE_WAITING && poller->wake_at == sched.device_wake_at);
+  sched.ticks += 10;
+  scheduler_expire_timeouts(&sched);
+  CHECK(poller->state == THREAD_STATE_WAITING);
+  worker->state = THREAD_STATE_RUNNABLE;
+  scheduler_expire_timeouts(&sched);
+  CHECK(poller->state == THREAD_STATE_RUNNABLE && sched.coalesced_waiting == 0);
+  printf("[parallel_test] a thread polling with yields polls on once a worker can run\n");
+}
+
 /* Free placement keeps the Switch's priority rule for threads pinned to
  * one guest core: a worse one does not start beside a better one running
  * there, and a better one first stops the worse ones (Hollow Knight's
@@ -601,6 +683,8 @@ int main(void) {
   test_host_calls();
   test_pinned_cores();
   test_leader_one_core();
+  test_turn_after_call();
+  test_yield_poller_wakes();
   test_free_placement_priority();
   test_gpu_lock();
   printf("[parallel_test] passed\n");

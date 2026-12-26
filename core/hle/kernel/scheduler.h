@@ -92,7 +92,8 @@ typedef struct Sched_Thread {
   uint64_t poll_wake_at;    /* a coalesced poll sleep: the wake it asked for; 0 = not coalesced */
   uint64_t work_epoch_seen; /* Scheduler.work_epoch when it was last picked */
   uint64_t last_run;        /* round-robin stamp */
-  bool held;                /* its budget preempted it: first among its core's equal priorities (VOLAND_HOLD_CORE) */
+  bool held;                /* its run ended but not its turn: first among its core's equal priorities (VOLAND_HOLD_CORE) */
+  bool gave_way;            /* during this run it yielded or blocked: its turn is over */
   bool no_preempt;          /* its slice ended with preemption disabled (TLS): it runs on before anything else */
   uint64_t held_back_at;    /* free placement: ticks + 1 when a better thread pinned to its core first kept it waiting; 0 = not */
   uint64_t cycles_run;      /* guest cycles it has run (diagnostics: where guest time goes) */
