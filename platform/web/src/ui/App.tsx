@@ -20,12 +20,14 @@ import ControlsLegend from "./ControlsLegend";
 import AmiiboPanel, { type AmiiboReader } from "./AmiiboPanel";
 import TextInputDialog from "./TextInputDialog";
 import CaptureNote from "./CaptureNote";
+import GameNote from "./GameNote";
 import LoadPanel from "./LoadPanel";
 import DockedSetting from "./DockedSetting";
 import LanguageSetting from "./LanguageSetting";
 import FrameSkipSetting from "./FrameSkipSetting";
 import ThreadsSetting from "./ThreadsSetting";
 import AutoStateSetting from "./AutoStateSetting";
+import KeyboardPlayerSetting from "./KeyboardPlayerSetting";
 import RumbleSetting from "./RumbleSetting";
 import WirelessPanel from "./WirelessPanel";
 import type { WirelessLink } from "../net/wireless";
@@ -113,6 +115,7 @@ function App(props: AppProps) {
                      libraryMount={libraryMount} advancedMount={advancedMount} />
           <TextInputDialog respond={props.respondText} />
           <CaptureNote />
+          <GameNote />
 
           <nav class="voland-tabs" role="tablist">
             <For each={TABS}>
@@ -143,6 +146,7 @@ function App(props: AppProps) {
                 <LanguageSetting setLanguage={props.setLanguage} />
                 <ThreadsSetting setHostCores={props.setHostCores} />
                 <AutoStateSetting />
+                <KeyboardPlayerSetting />
                 <RumbleSetting />
               </section>
               <details class="voland-panel voland-advanced" data-testid="advanced">

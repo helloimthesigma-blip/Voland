@@ -15,7 +15,7 @@
 
 import type { AlbumPhotoHook, CpuBackendId, GameFileReadHook, GuestOutputHook, ModFileReadHook, SwitchCoreExports } from "@bindings/core";
 import { enabledModFiles } from "./mod-store";
-import { FeedFolder, type StatusSample, statusLine } from "./log-feed";
+import { FeedFolder, playerNote, type StatusSample, statusLine } from "./log-feed";
 import { CPU_BACKEND_DISPLAY_NAMES, backendVersionString } from "@bindings/core";
 import { readMemoryLayout, toByteOffset } from "@bindings/layout";
 import { OFF_WRITE } from "@bindings/gpu-records";
@@ -403,13 +403,26 @@ function statusSample(now: number): StatusSample {
   return { wallSeconds: (now - perf.startedMs) / 1000, virtualSeconds: perf.ticks / TIMER_HZ, frames: perf.frames };
 }
 
+/** Logs the core's events since the last call. `tell`: and shows the
+ * player's notes; without, those of a game (or a time) left behind go. */
+function takeEventFeed(tell: boolean): void {
+  if (!core || !coreMemory) return;
+  const text = readCString(coreMemory.buffer, Number(core._emulator_take_log_events_ffi()), FEED_TEXT_MAX_BYTES);
+  const lines = text.split("\n").filter((l) => l.length > 0);
+  for (const entry of feed.take(lines)) log(entry.level, entry.message);
+  if (!tell) return;
+  for (const line of lines) {
+    const note = playerNote(line);
+    if (note) self.postMessage({ type: "player-note", text: note.text, seconds: note.seconds } satisfies CPUToMainMessage);
+  }
+}
+
 function pollEventFeed(): void {
   if (!core || !coreMemory) return;
   const now = performance.now();
   if (now - lastFeedPoll < FEED_POLL_MS) return;
   lastFeedPoll = now;
-  const text = readCString(coreMemory.buffer, Number(core._emulator_take_log_events_ffi()), FEED_TEXT_MAX_BYTES);
-  for (const entry of feed.take(text.split("\n").filter((l) => l.length > 0))) log(entry.level, entry.message);
+  takeEventFeed(true);
   if (!running || paused) return;
   if (!statusBase) {
     statusBase = statusSample(now);
@@ -632,6 +645,7 @@ function runBurst(): void {
         const recent = readCString((coreMemory as WebAssembly.Memory).buffer, Number(core._emulator_recent_problems_ffi()), RECENT_PROBLEMS_MAX_BYTES);
         for (const line of recent.split("\n").filter((l) => l.length > 0)) log("warn", `core: ${line}`);
       }
+      takeEventFeed(true); /* its last words */
       const relaunch = finished === "exited" && core._emulator_relaunch_wanted_ffi() === 1;
       postRunState(finished, detail, wantedSystemFileNote(core._emulator_wanted_system_data_ffi()), relaunch);
       return;
@@ -1581,6 +1595,7 @@ async function loadState(id: string): Promise<CPUToMainMessage> {
       core._emulator_savestate_finish_restore_ffi(0);
       return { type: "state-loaded", ok: false, error: `This state cannot be loaded: ${mismatch}.` };
     }
+    takeEventFeed(false);
     let restored = false;
     try {
       restored = readState(file, coreMemory.buffer, stored, now, chunkCodec(core, coreMemory));
@@ -1644,6 +1659,7 @@ function unloadGame(): void {
   loadedTitleId = null;
   textRequestShown = false; /* the page closes a keyboard the game had open */
   core?._emulator_unload_program_ffi();
+  takeEventFeed(false);
 }
 
 function loadGame(file: File): CPUToMainMessage {

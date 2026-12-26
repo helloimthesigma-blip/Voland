@@ -37,11 +37,13 @@ import {
   GPU_STREAM_HEADER_BYTES, OFF_PRESENTS,
 } from "@bindings/gpu-records";
 import { appendGuestOutput, getGuestConsole, resetGuestConsole, setGpuTrouble, setGuestFps, setGuestRunState } from "./guest-console";
+import { clearGameNote, gameEndedNote, showGameNote } from "./game-note-store";
 import { clearTextInput, showTextInput } from "./text-input-store";
 import { setAudioMuted, startAudioOutput } from "./audio/audio-output";
 import { startInputLoop } from "./input/input-loop";
 import { getBindings } from "./input/bindings-store";
 import { phoneVibrator } from "./input/rumble";
+import { keyboardIsPlayer } from "./input/keyboard-player-setting";
 import { rumblePlays } from "./input/rumble-setting";
 import { effectiveLanguage, storedLanguageChoice } from "./console-language";
 import { appendLogLine, setStatus } from "./log";
@@ -335,6 +337,7 @@ async function boot(): Promise<BootResult | null> {
         else if (loadingFileName) rememberTitleName(msg.titleId, loadingFileName);
         gpuWorker.postMessage({ type: "title", titleId: msg.titleId } satisfies MainToGPUMessage);
         clearTextInput(); /* the last game's */
+        clearGameNote();
         unmuteWithFirstPicture();
         pendingLoad?.({ success: true, titleId: msg.titleId, entryPoint: msg.entryPoint, title: msg.title, icon: msg.icon });
         pendingLoad = null;
@@ -345,9 +348,12 @@ async function boot(): Promise<BootResult | null> {
         appendGuestOutput(msg.text);
       } else if (msg.type === "text-input-request") {
         showTextInput(msg.request);
+      } else if (msg.type === "player-note") {
+        showGameNote(msg.text, msg.seconds);
       } else if (msg.type === "run-state") {
         appendLogLine(msg.state === "crashed" ? "error" : "info", `guest ${msg.state}${msg.detail ? `: ${msg.detail}` : ""}`);
         setGuestRunState(msg.state, msg.detail, msg.advice, msg.coreLost);
+        if (msg.state === "crashed" || msg.state === "exited") gameEndedNote();
         if (msg.state === "running" && guestPause.mustStop(document.hidden)) {
           cpuWorker.postMessage({ type: "pause" } satisfies MainToCPUMessage);
         }
@@ -365,7 +371,10 @@ async function boot(): Promise<BootResult | null> {
         recordMemoryUse(msg.titleId, msg.guestRamBytes);
       } else if (handleSavestateMessage(msg)) {
         /* save-state replies (src/savestates.ts) */
-        if (msg.type === "state-loaded" && msg.ok) clearTextInput(); /* that of the time left behind */
+        if (msg.type === "state-loaded" && msg.ok) { /* those of the time left behind */
+          clearTextInput();
+          clearGameNote();
+        }
       } else if (handleCaptureMessage(msg)) {
         /* the Capture button (src/captures.ts) */
       } else if (handleModsMessage(msg)) {
@@ -384,6 +393,7 @@ async function boot(): Promise<BootResult | null> {
       } else if (msg.type === "load-failed") {
         appendLogLine("warn", `load failed (${msg.failure.reason}): ${msg.failure.message}`);
         clearTextInput();
+        clearGameNote();
         pendingLoad?.({ success: false, failure: msg.failure });
         pendingLoad = null;
       }
@@ -626,6 +636,7 @@ async function boot(): Promise<BootResult | null> {
       touchTarget: canvas,
       guestFps: () => window.__VOLAND_STATS__?.fps ?? 0,
       bindings: getBindings,
+      keyboardOwnPlayer: keyboardIsPlayer,
       rumble: () => rumblePlays(getGuestConsole().runState),
       onCapture: () => { void takePicture(); },
       phoneVibrator: phoneVibrator(),

@@ -2161,6 +2161,53 @@ static uint32_t open_two_player_setup(const Applet_Session *a) {
   return applet;
 }
 
+/* The error window: the player is told what it says, and it closes. */
+static void check_error_told(const Applet_Session *a, const void *arg, uint32_t bytes, const char *told) {
+  static const uint8_t k_common[0x20];
+  static char events[LOG_EVENT_LINES * LOG_RECENT_LINE_BYTES];
+  const void *const in[] = {k_common, arg};
+  const uint32_t sizes[] = {sizeof(k_common), bytes};
+  const uint32_t applet = applet_open(a, AM_APPLET_ERROR, in, sizes, 2);
+  (void)log_take_events(events, sizeof(events));
+  CHECK(dom(a->oe, applet, 10, NULL, 0, NULL, 0).result == 0);
+  CHECK(applet_completed(a, applet));
+  (void)log_take_events(events, sizeof(events));
+  const char *line = strstr(events, "TELL ");
+  CHECK(line != NULL && strncmp(line, told, strlen(told)) == 0 && line[strlen(told)] == '\n');
+  applet_close(a, applet);
+}
+
+static void put_u32(uint8_t *at, uint32_t value) { memcpy(at, &value, sizeof(value)); }
+
+static void test_error_applet(void) {
+  const Applet_Session a = applet_session();
+  static uint8_t arg[0x1018];
+  /* A title's own: {header, u32 number, u64 language, text, details}. */
+  arg[0] = 2;
+  put_u32(arg + 8, 1234u);
+  strcpy((char *)arg + 0x14, "Could not\nconnect.");
+  check_error_told(&a, arg, 0x1014, "TELL 20 The game shows error 1234: Could not connect.");
+  arg[0x14] = 0;
+  strcpy((char *)arg + 0x814, "Details");
+  check_error_told(&a, arg, 0x1014, "TELL 20 The game shows error 1234: Details");
+  /* The system's, with text: {header, u32 module, u32 description, u64 language, text, details}. */
+  memset(arg, 0, sizeof(arg));
+  arg[0] = 1;
+  put_u32(arg + 8, 2618u);
+  put_u32(arg + 12, 6u);
+  strcpy((char *)arg + 0x18, "No reply");
+  check_error_told(&a, arg, 0x1018, "TELL 20 The game shows error 2618-0006: No reply");
+  /* A code alone, given or made from a result (2002-0001). */
+  memset(arg, 0, sizeof(arg));
+  put_u32(arg + 8, 2110u);
+  put_u32(arg + 12, 3400u);
+  check_error_told(&a, arg, 0x14, "TELL 20 The game shows error 2110-3400");
+  arg[6] = 1;
+  put_u32(arg + 16, 2u | 1u << 9);
+  check_error_told(&a, arg, 0x14, "TELL 20 The game shows error 2002-0001");
+  while (dom(a.oe, a.getter, 1, NULL, 0, NULL, 4).result == 0) {} /* drain the messages */
+}
+
 static void test_controller_applet_players(void) {
   const Applet_Session a = applet_session();
   const Am_Controllers one = {.players = 1}, one_b = {.players = 1, .cancel_held = true}, three = {.players = 3, .first_npad = 1};
@@ -2168,8 +2215,19 @@ static void test_controller_applet_players(void) {
   uint32_t applet = open_two_player_setup(&a);
   am_controller_available(&g_emu.am, &g_emu.hle, &one);
   CHECK(!applet_completed(&a, applet));
+  static char events[LOG_EVENT_LINES * LOG_RECENT_LINE_BYTES];
+  (void)log_take_events(events, sizeof(events));
+  CHECK(strstr(events, "TELL 0 The game asks for 2 controllers and there is 1") != NULL && strstr(events, "TELL 0\n") == NULL);
+  am_controller_available(&g_emu.am, &g_emu.hle, &one);
+  CHECK(log_take_events(events, sizeof(events)) == 0); /* once */
+  am_state_loaded(&g_emu.am); /* the host took it away: told again */
+  am_controller_available(&g_emu.am, &g_emu.hle, &one);
+  (void)log_take_events(events, sizeof(events));
+  CHECK(strncmp(events, "TELL 0 The game asks", strlen("TELL 0 The game asks")) == 0);
   am_controller_available(&g_emu.am, &g_emu.hle, &three);
   CHECK(applet_completed(&a, applet));
+  (void)log_take_events(events, sizeof(events));
+  CHECK(strstr(events, "TELL 0\n") != NULL); /* no longer waiting */
   CHECK(applet_reply(&a, applet, 12) == 12);
   CHECK(rd32(SCRATCH(0xB800)) == 2 && rd32(SCRATCH(0xB804)) == 1 && rd32(SCRATCH(0xB808)) == 0);
   applet_close(&a, applet);
@@ -2184,6 +2242,13 @@ static void test_controller_applet_players(void) {
   (void)applet_reply(&a, applet, 12);
   CHECK(rd32(SCRATCH(0xB800)) == 1 && rd32(SCRATCH(0xB808)) == 1); /* cancelled */
   applet_close(&a, applet);
+  /* Closed by the title while it waits: nothing to connect any more. */
+  applet = open_two_player_setup(&a);
+  am_controller_available(&g_emu.am, &g_emu.hle, &one);
+  (void)log_take_events(events, sizeof(events));
+  applet_close(&a, applet);
+  (void)log_take_events(events, sizeof(events));
+  CHECK(strstr(events, "TELL 0\n") != NULL);
   /* Nobody answers. */
   applet = open_two_player_setup(&a);
   am_controller_available(&g_emu.am, &g_emu.hle, &one);
@@ -3662,6 +3727,7 @@ int main(void) {
   test_mii_edit_append();
   test_web_applet_closes();
   test_controller_applet_players();
+  test_error_applet();
   test_relaunch();
   test_movie_maker();
   test_mii_random();

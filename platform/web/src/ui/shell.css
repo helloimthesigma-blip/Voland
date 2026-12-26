@@ -534,3 +534,10 @@
   font-size: 14px;
   pointer-events: none;
 }
+
+/* What the core tells the player (GameNote): at the top, clear of the capture note. */
+.voland-game-note {
+  inset: 8vh auto auto 50%;
+  border-color: #d9a860;
+  font-size: 16px;
+}

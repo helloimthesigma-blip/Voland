@@ -202,13 +202,14 @@ uint32_t fs_commit_saves(Fs_State *s, const uint32_t *roots, uint32_t count) {
 uint32_t fs_commit_save(Fs_State *s, uint32_t root) { return fs_commit_saves(s, &root, 1); }
 
 #define FS_SAVE_NOTICE_EVERY 25u
+#define FS_SAVE_LOST_SECONDS 30u /* how long the player is told */
 
 /* The title committed `count` filesystems: what persists, and the event log. */
 static void commit_and_tell(Fs_State *s, const uint32_t *roots, uint32_t count) {
   if (fs_commit_saves(s, roots, count)) {
     /* The title goes on (its files are written), but nothing of this save
      * reaches the host: the player has to hear of it. */
-    log_notice("the game saved, but Voland could not keep it: the SD card is full. Free some space on it, then save again");
+    log_tell(FS_SAVE_LOST_SECONDS, "The game saved, but Voland could not keep it: the SD card is full. Free some space on it, then save again.");
     return;
   }
   /* The event log: the first save, then every FS_SAVE_NOTICE_EVERY. */

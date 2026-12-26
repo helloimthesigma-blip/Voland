@@ -79,6 +79,7 @@
 #define AM_SWKBD_OUTPUT_BYTES 0x7D8u
 #define AM_APPLET_SWKBD 0x11u
 #define AM_APPLET_CONTROLLER 0x0Cu
+#define AM_APPLET_ERROR 0x0Eu
 #define AM_APPLET_PLAYER_SELECT 0x10u
 #define AM_APPLET_MII_EDIT 0x12u
 #define AM_APPLET_WEB 0x13u         /* News, a game's web pages */
@@ -112,6 +113,7 @@ typedef struct Am_Applet {
   uint32_t max_players;
   uint64_t give_up_ticks;        /* ...and when it closes with fewer; 0: not waiting for more */
   bool cancel_armed;             /* its B counts: it was up since setup opened */
+  bool player_told;              /* ...what it waits for (log_tell), and not yet that it is over */
   uint32_t result;               /* GetResult */
   uint32_t in[AM_APPLET_STORAGES];   /* storage indices pushed in */
   uint32_t in_count;
@@ -217,6 +219,10 @@ typedef struct Am_Controllers {
  * for more players than there are controllers waits for them, until B or
  * AM_CONTROLLER_WAIT_TICKS closes it as cancelled. */
 void am_controller_available(Am_State *state, HLE_Context *context, const Am_Controllers *controllers);
+
+/* A save state was loaded: the host took down what the player was told
+ * before, so a wait the state holds is told again. */
+void am_state_loaded(Am_State *state);
 
 /* The title ended by asking to be started again (nn::oe::
  * RequestToRelaunchApplication: Super Smash Bros. Ultimate after a change of

@@ -598,10 +598,21 @@ static void release_storage(Am_State *s, uint32_t index) {
   }
 }
 
+/* Takes away what the player was told `applet` waits for. */
+static void wait_is_over(Am_Applet *applet) {
+  if (applet->player_told) log_tell_done();
+  applet->player_told = false;
+}
+
+void am_state_loaded(Am_State *state) {
+  for (uint32_t i = 0; i < AM_APPLET_CAPACITY; i++) state->applets[i].player_told = false;
+}
+
 static void applet_on_close(void *service_state, uint64_t object_state) {
   Am_State *s = (Am_State *)service_state;
   Am_Applet *applet = applet_of(s, object_state);
   if (!applet) return;
+  wait_is_over(applet);
   for (uint32_t i = 0; i < applet->in_count; i++) release_storage(s, applet->in[i]);
   for (uint32_t i = 0; i < applet->out_count; i++) release_storage(s, applet->out[(applet->out_head + i) % AM_APPLET_STORAGES]);
   if (s->text_request.pending && s->text_request.applet == object_state) s->text_request.pending = false;
@@ -705,6 +716,11 @@ _Static_assert(SWKBD_SUB_TEXT == SWKBD_HEADER_TEXT + 2u * SWKBD_HEADER_UNITS && 
 #define SWKBD_INITIAL_OFFSET 0x3C0u
 #define SWKBD_INITIAL_SIZE 0x3C4u
 #define SWKBD_ARG_MIN_BYTES 0x3C8u
+
+/* How long the player is told about a window Voland closed for them. */
+#define AM_TELL_UNTIL_DONE 0u
+#define AM_TELL_SECONDS 8u
+#define AM_TELL_ERROR_SECONDS 20u
 
 #define AM_CONTROLLER_RESULT_BYTES 12u
 /* ControllerSupportResultInfo.result; the SDK turns any other than success
@@ -810,10 +826,11 @@ static void controller_setup_read(Am_State *s, HLE_Context *c, Am_Applet *applet
 
 /* Fewer controllers than it asks for: false while it waits for more. */
 static bool controller_setup_gives_up(const HLE_Context *c, Am_Applet *applet, const Am_Controllers *controllers) {
-  if (!applet->give_up_ticks) {
-    applet->give_up_ticks = am_now_ticks(c) + AM_CONTROLLER_WAIT_TICKS;
-    log_notice("the game asks for %u controllers and there %s %u: connect another and press a button on it, or press B to go on "
-               "without", applet->min_players, controllers->players == 1u ? "is" : "are", controllers->players);
+  if (!applet->give_up_ticks) applet->give_up_ticks = am_now_ticks(c) + AM_CONTROLLER_WAIT_TICKS;
+  if (!applet->player_told) {
+    applet->player_told = true;
+    log_tell(AM_TELL_UNTIL_DONE, "The game asks for %u controllers and there %s %u: connect another and press a button on it (the keyboard can "
+               "be a player beside a gamepad: see the settings), or press B to go on without", applet->min_players, controllers->players == 1u ? "is" : "are", controllers->players);
   }
   if (!controllers->cancel_held) applet->cancel_armed = true;
   return (controllers->cancel_held && applet->cancel_armed) || am_now_ticks(c) >= applet->give_up_ticks;
@@ -828,6 +845,7 @@ void am_controller_available(Am_State *s, HLE_Context *c, const Am_Controllers *
       if (!controller_setup_gives_up(c, applet, controllers)) continue;
       result = AM_CONTROLLER_RESULT_CANCELLED;
     }
+    wait_is_over(applet);
     if (players > applet->max_players) players = applet->max_players;
     /* ControllerSupportResultInfo {s8 player count, pad[3], u32 selected
      * npad id, u32 result}. */
@@ -935,6 +953,59 @@ static void web_closed(Am_State *s, HLE_Context *c, Am_Applet *applet) {
   log_info("[am] web applet 0x%x (shim kind %u): closed at once (no browser)", applet->applet_id, shim_kind);
 }
 
+/* The error window: common arguments, then an argument that begins with
+ * {u8 type, 5 bytes, u8 "the code is a result's", u8} (public headers:
+ * libnx applets/error.h). Voland draws no window: the player is told what
+ * it says, and it closes at once, as if by its button. */
+#define ERROR_ARG_STORAGE 1u
+#define ERROR_TYPE 0x00u
+#define ERROR_TYPE_SYSTEM 1u
+#define ERROR_TYPE_APPLICATION 2u
+#define ERROR_TYPE_EULA 3u
+#define ERROR_TYPE_PARENTAL 4u
+#define ERROR_TYPE_UPDATE_EULA 8u
+#define ERROR_RESULT_FLAG 0x06u
+#define ERROR_CODE 0x08u        /* {u32 module + 2000, u32 description}; a title's: its number */
+#define ERROR_PARENTAL_RESULT 0x08u
+#define ERROR_COMMON_RESULT 0x10u
+#define ERROR_SYSTEM_MESSAGE 0x18u
+#define ERROR_APPLICATION_MESSAGE 0x14u
+#define ERROR_MESSAGE_BYTES 0x800u /* the window's text, then as many of its details */
+#define ERROR_ARG_BYTES (ERROR_SYSTEM_MESSAGE + 2u * ERROR_MESSAGE_BYTES)
+#define ERROR_MODULE_BASE 2000u
+#define RESULT_MODULE_MASK 0x1FFu
+#define RESULT_DESCRIPTION_SHIFT 9u
+#define RESULT_DESCRIPTION_MASK 0x1FFFu
+
+static void error_tell(Am_State *s, HLE_Context *c, const Am_Applet *applet) {
+  static uint8_t arg[ERROR_ARG_BYTES + 1u]; /* services run one at a time (the kernel lock) */
+  memset(arg, 0, sizeof(arg));
+  if (applet->in_count > ERROR_ARG_STORAGE) {
+    const Am_Storage *in = &s->storages[applet->in[ERROR_ARG_STORAGE]];
+    (void)storage_read(c, in, 0, arg, storage_size(in) < ERROR_ARG_BYTES ? storage_size(in) : ERROR_ARG_BYTES);
+  }
+  const uint8_t type = arg[ERROR_TYPE];
+  if (type == ERROR_TYPE_EULA || type == ERROR_TYPE_UPDATE_EULA) {
+    log_tell(AM_TELL_SECONDS, "The game shows an agreement. Voland cannot show it, so it was closed.");
+    return;
+  }
+  uint32_t code[2], result = 0;
+  memcpy(code, arg + ERROR_CODE, sizeof(code));
+  const bool has_message = type == ERROR_TYPE_SYSTEM || type == ERROR_TYPE_APPLICATION;
+  if (type == ERROR_TYPE_PARENTAL) memcpy(&result, arg + ERROR_PARENTAL_RESULT, sizeof(result));
+  else if (!has_message && arg[ERROR_RESULT_FLAG]) memcpy(&result, arg + ERROR_COMMON_RESULT, sizeof(result));
+  if (result) {
+    code[0] = ERROR_MODULE_BASE + (result & RESULT_MODULE_MASK);
+    code[1] = (result >> RESULT_DESCRIPTION_SHIFT) & RESULT_DESCRIPTION_MASK;
+  }
+  static const char k_none[] = "";
+  char *text = (char *)arg + (type == ERROR_TYPE_APPLICATION ? ERROR_APPLICATION_MESSAGE : ERROR_SYSTEM_MESSAGE);
+  text[ERROR_MESSAGE_BYTES - 1u] = '\0';
+  const char *message = !has_message ? k_none : *text ? text : text + ERROR_MESSAGE_BYTES; /* only details */
+  if (type == ERROR_TYPE_APPLICATION) log_tell(AM_TELL_ERROR_SECONDS, "The game shows error %u: %s", code[0], message);
+  else log_tell(AM_TELL_ERROR_SECONDS, "The game shows error %04u-%04u%s%s", code[0], code[1], *message ? ": " : "", message);
+}
+
 static HLE_ServiceResult cmd_applet_start(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                           IPC_Response *res) {
   (void)req;
@@ -948,9 +1019,9 @@ static HLE_ServiceResult cmd_applet_start(HLE_Context *c, Service_Object *self, 
                      : applet->applet_id == AM_APPLET_CONTROLLER ? "controller setup"
                      : applet->applet_id == AM_APPLET_PLAYER_SELECT ? "the user picker"
                      : applet->applet_id == AM_APPLET_MII_EDIT ? "the Mii editor"
-                     : applet->applet_id == AM_APPLET_WEB || applet->applet_id == AM_APPLET_OFFLINE_WEB
-                         ? "a web page (Voland closes it: there is no browser)"
-                     : applet->applet_id == AM_APPLET_SHOP ? "the shop (Voland closes it: there is none)" : NULL;
+                     : applet->applet_id == AM_APPLET_WEB || applet->applet_id == AM_APPLET_OFFLINE_WEB ? "a web page"
+                     : applet->applet_id == AM_APPLET_SHOP ? "the shop"
+                     : applet->applet_id == AM_APPLET_ERROR ? "an error window" : NULL;
     if (what) log_notice("the game opened %s", what);
     else log_notice("the game opened system applet 0x%x (Voland answers it as cancelled or with defaults)", applet->applet_id);
   }
@@ -1005,12 +1076,20 @@ static HLE_ServiceResult cmd_applet_start(HLE_Context *c, Service_Object *self, 
     (void)applet_push_out(s, c, applet, out, sizeof(out));
     log_info("[am] MiiEdit (version %u, mode %u): %s", head[0], mode,
              result == AM_MII_EDIT_SUCCESS ? "a generated Mii was added" : "cancelled (no editor)");
+    log_tell(AM_TELL_SECONDS, result == AM_MII_EDIT_SUCCESS ? "Voland has no Mii editor: it made a Mii for you."
+                                                            : "Voland has no Mii editor, so it was closed.");
     break;
   }
   case AM_APPLET_WEB:
   case AM_APPLET_OFFLINE_WEB:
   case AM_APPLET_SHOP:
     web_closed(s, c, applet);
+    log_tell(AM_TELL_SECONDS, applet->applet_id == AM_APPLET_SHOP
+                                  ? "The game opened the online shop. Voland has none, so it was closed."
+                                  : "The game opened a web page. Voland cannot show those, so it was closed.");
+    break;
+  case AM_APPLET_ERROR:
+    error_tell(s, c, applet);
     break;
   default:
     log_info("[am] library applet 0x%x completes at once (no UI)", applet->applet_id);

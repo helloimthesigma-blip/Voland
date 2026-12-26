@@ -50,7 +50,8 @@ so you can rerun them with your own game files.
 - **Pictures.** "Take picture", key P or the controller's Capture button saves the game's
   screen to your downloads.
 - **Remappable controls.** Keyboard or any standard gamepad, rebound from the
-  controls panel.
+  controls panel. Two people with one gamepad: tick "Keyboard is an extra
+  player" in Settings, and the keyboard is player 2.
 - **Docked or handheld, per game.** Docked games draw at a higher resolution
   (Tears of the Kingdom at 1600x900 instead of 1280x720, with more distant
   detail, at the same frame rate on an M4 Mac mini: its limit is the

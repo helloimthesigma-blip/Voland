@@ -65,6 +65,56 @@ test("game keys work after clicking a checkbox", async ({ page }) => {
   expect(await rumble.isChecked()).toBe(!before);
 });
 
+/* What the core tells the player (log_tell, relayed by the CPU worker as
+ * player-note) shows over the page, also over the fullscreen game. */
+test("a note from the core shows over the game until it is over", async ({ page }) => {
+  await page.addInitScript(() => {
+    const made: Worker[] = [];
+    window.Worker = class extends Worker {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options);
+        made.push(this);
+      }
+    };
+    window.addEventListener("test-note", (event) => {
+      const data: unknown = (event as CustomEvent<unknown>).detail;
+      made.forEach((worker) => worker.dispatchEvent(new MessageEvent("message", { data })));
+    });
+  });
+  const tell = (text: string, seconds: number): Promise<void> => page.evaluate((detail) => {
+    window.dispatchEvent(new CustomEvent("test-note", { detail }));
+  }, { type: "player-note", text, seconds });
+  await page.goto("/");
+  await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("run-demo").click();
+  await expect(page.getByTestId("load-success")).toBeVisible({ timeout: 20_000 });
+
+  const note = page.getByTestId("game-note");
+  await expect(note).toBeHidden();
+  await tell("The game asks for 2 controllers", 0);
+  await expect(note).toBeVisible();
+  await expect(note).toHaveText("The game asks for 2 controllers");
+  await page.getByTestId("fullscreen").click();
+  await expect.poll(() => page.evaluate(() => document.fullscreenElement?.id ?? null)).toBe("game");
+  await expect(note).toBeVisible();
+  await tell("", 0);
+  await expect(note).toBeHidden();
+  await tell("No browser", 1);
+  await expect(note).toBeVisible();
+  await expect(note).toBeHidden({ timeout: 5_000 });
+});
+
+test("the keyboard as an extra player is off at first and remembered", async ({ page }) => {
+  await page.goto("/");
+  await openTab(page, "settings");
+  const own = page.getByTestId("keyboard-player").locator('input[type="checkbox"]');
+  await expect(own).not.toBeChecked();
+  await own.check();
+  await page.reload();
+  await openTab(page, "settings");
+  await expect(own).toBeChecked();
+});
+
 test("fullscreen shows the game canvas", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });

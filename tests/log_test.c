@@ -34,6 +34,23 @@ int main(void) {
   char last[64];
   snprintf(last, sizeof(last), "distinct %u\n", LOG_DISTINCT_PROBLEMS + 4u);
   CHECK(strlen(g_out) >= strlen(last) && strcmp(g_out + strlen(g_out) - strlen(last), last) == 0);
+  /* Lines for the player's eyes: one line each, cut between characters. */
+  (void)log_take_events(g_out, sizeof(g_out));
+  log_tell(8u, "No %s\nhere", "browser");
+  log_tell_done();
+  (void)log_take_events(g_out, sizeof(g_out));
+  CHECK(strcmp(g_out, "TELL 8 No browser here\nTELL 0\n") == 0);
+  char wide[LOG_RECENT_LINE_BYTES * 2u];
+  for (uint32_t shift = 0; shift < 2u; shift++) { /* 2-byte characters, at even and odd places */
+    memset(wide, 'x', shift);
+    for (size_t i = shift; i + 2u < sizeof(wide); i += 2u) memcpy(wide + i, "\xC3\xA9", 2);
+    wide[shift + (sizeof(wide) - 1u - shift) / 2u * 2u - 2u] = '\0';
+    log_tell(20u, "%s", wide);
+    const size_t length = log_take_events(g_out, sizeof(g_out));
+    CHECK(length > 100u && length <= LOG_RECENT_LINE_BYTES + 8u);
+    CHECK(strcmp(g_out + length - 4u, "...\n") == 0);
+    CHECK((unsigned char)g_out[length - 5u] == 0xA9u); /* a whole character before them */
+  }
   printf("[log_test] passed\n");
   return 0;
 }

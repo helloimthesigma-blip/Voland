@@ -20,6 +20,7 @@
 #endif
 
 #include <stddef.h>
+#include <stdint.h>
 
 typedef enum Log_Level
 {
@@ -57,11 +58,18 @@ void log_message(Log_Level level, const char *format, ...)
  * cares about: the game loaded, its first picture, a save written, mods
  * applied, why it stopped. log_take_events returns the lines added since
  * the previous call, oldest first, one per line, as "<level> <text>"
- * with level NOTE, WARN or ERROR; if more than LOG_EVENT_LINES arrived in
+ * with level NOTE, TELL, WARN or ERROR; if more than LOG_EVENT_LINES arrived in
  * between, the oldest are dropped and a "(N earlier events dropped)" line
  * leads. Returns the bytes written (NUL-terminated). */
 #define LOG_EVENT_LINES 64u
 void log_notice(const char *format, ...) SWITCH_PRINTF_FORMAT(1, 2);
+/* What the player has to see now, over the game's picture: the game waits
+ * for them, or shows a window Voland has no picture of. The feed line is
+ * "TELL <seconds> <text>": the host shows it that long, or, for 0 seconds,
+ * until log_tell_done (a line "TELL 0" without text). The text is one
+ * line, cut at a character with "..." when too long. */
+void log_tell(uint32_t seconds, const char *format, ...) SWITCH_PRINTF_FORMAT(2, 3);
+void log_tell_done(void);
 size_t log_take_events(char *out, size_t capacity);
 
 #define log_trace(...) log_message(LOG_LEVEL_TRACE, __VA_ARGS__)

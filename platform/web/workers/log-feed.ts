@@ -96,9 +96,18 @@ const RULES: readonly Rule[] = [
   },
 ];
 
-/** One raw feed line ("NOTE text", "WARN [x] text", "ERROR ...") as a log
+/** A feed line meant for the player's eyes now, "TELL seconds text"
+ * (common/log.h log_tell; no text: the last one is over), or null. Pure. */
+export function playerNote(line: string): { readonly text: string; readonly seconds: number } | null {
+  const m = /^TELL (\d+)(?: (.*))?$/.exec(line);
+  return m ? { seconds: Number(m[1]), text: (m[2] ?? "").trim() } : null;
+}
+
+/** One raw feed line ("NOTE text", "TELL seconds text", "WARN [x] text", "ERROR ...") as a log
  * entry and the family it belongs to (null: always shown). Pure. */
 export function explainLine(line: string): { readonly entry: FeedEntry; readonly family: string | null; readonly more: string | null } | null {
+  const told = playerNote(line);
+  if (told) return told.text ? { entry: { level: "info", message: told.text }, family: null, more: null } : null;
   const space = line.indexOf(" ");
   if (space < 0) return null;
   const tag = line.slice(0, space);

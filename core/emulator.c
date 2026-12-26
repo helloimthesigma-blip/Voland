@@ -2748,6 +2748,7 @@ Error emulator_savestate_finish_restore(Emulator* emulator, bool applied) {
   emulator->frame_skip = before->frame_skip;
   emulator->vi.frame_skip = before->frame_skip;
   network_state_loaded(&emulator->network, &g_savestate_before.network, before->scheduler.ticks);
+  am_state_loaded(&emulator->am);
   emulator->console_id = before->console_id;
   if (before->console_id) network_set_console_id(&emulator->network, before->console_id);
   /* The host stored what the title wrote to a figure since: it stays. */

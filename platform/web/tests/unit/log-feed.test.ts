@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { FeedFolder, explainLine, statusLine } from "../../workers/log-feed.ts";
+import { FeedFolder, explainLine, playerNote, statusLine } from "../../workers/log-feed.ts";
 
 test("notes pass through; known problems are explained", () => {
   assert.deepEqual(explainLine("NOTE first picture from the game (1280x720)")?.entry,
@@ -17,6 +17,16 @@ test("notes pass through; known problems are explained", () => {
   assert.equal(explainLine("WARN [ipc] IFileSystem:OpenFile failed: 0x202")?.entry.level, "info");
   assert.equal(explainLine("ERROR something odd")?.entry.level, "error");
   assert.equal(explainLine("garbage"), null);
+});
+
+test("lines for the player's eyes: how long, and the end of the last one", () => {
+  assert.deepEqual(playerNote("TELL 0 The game asks for 2 controllers"), { text: "The game asks for 2 controllers", seconds: 0 });
+  assert.deepEqual(playerNote("TELL 8 No browser"), { text: "No browser", seconds: 8 });
+  assert.deepEqual(playerNote("TELL 0"), { text: "", seconds: 0 });
+  assert.equal(playerNote("NOTE TELL 3 no"), null);
+  assert.equal(playerNote("WARN [x] TELL 3 no"), null);
+  /* The log has them too, but not the end of one. */
+  assert.deepEqual(new FeedFolder().take(["TELL 8 No browser", "TELL 0"]), [{ level: "info", message: "No browser" }]);
 });
 
 test("a family is told once, then counted", () => {

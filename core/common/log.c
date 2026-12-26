@@ -93,6 +93,10 @@ static uint32_t g_distinct_count;
 static uint64_t g_distinct_dropped;
 static bool g_distinct_lock;
 
+/* UTF-8's continuation bytes: 10xxxxxx. */
+#define UTF8_KIND_MASK 0xC0u
+#define UTF8_CONTINUATION 0x80u
+
 /* The event feed ring (log.h). */
 static char g_events[LOG_EVENT_LINES][LOG_RECENT_LINE_BYTES];
 static uint64_t g_events_head; /* lines ever added */
@@ -138,6 +142,34 @@ void log_notice(const char *format, ...) {
   push_event("NOTE", text);
   log_message(LOG_LEVEL_INFO, "%s", text);
 }
+
+/* Cuts `text` before the character that `at` falls into. */
+static void cut_utf8(char *text, size_t at) {
+  while (at > 0 && ((unsigned char)text[at] & UTF8_KIND_MASK) == UTF8_CONTINUATION) at--;
+  text[at] = '\0';
+}
+
+void log_tell(uint32_t seconds, const char *format, ...) {
+  static const char k_more[] = "...";
+  /* Room for "NNNN " before it in the feed's line. */
+  char text[LOG_RECENT_LINE_BYTES - 24u], line[LOG_RECENT_LINE_BYTES];
+  va_list args;
+  va_start(args, format);
+  const int n = vsnprintf(text, sizeof(text), format, args);
+  va_end(args);
+  if (n < 0) return;
+  if ((size_t)n >= sizeof(text)) {
+    cut_utf8(text, sizeof(text) - sizeof(k_more));
+    memcpy(text + strlen(text), k_more, sizeof(k_more));
+  }
+  for (char *p = text; *p; p++)
+    if ((unsigned char)*p < ' ') *p = ' ';
+  (void)snprintf(line, sizeof(line), "%u %s", seconds, text);
+  push_event("TELL", line);
+  log_message(LOG_LEVEL_INFO, "%s", text);
+}
+
+void log_tell_done(void) { push_event("TELL", "0"); }
 
 static void count_problem(const char *line) {
   uint32_t hash = 0x811c9dc5u;

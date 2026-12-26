@@ -20,7 +20,7 @@ import {
 } from "../../src/input/input-region.ts";
 import { type GamepadLike, mapStandardGamepad, toStickUnits } from "../../src/input/gamepad-mapping.ts";
 import { KEYBOARD_PROFILE_ID, mapKeyboard } from "../../src/input/keyboard-mapping.ts";
-import { collectSlotStates, mapPointerToTouch } from "../../src/input/input-loop.ts";
+import { type KeyboardPlace, collectSlotStates, keyboardSlot, mapPointerToTouch, placeKeyboard } from "../../src/input/input-loop.ts";
 
 const VECTORS = fileURLToPath(new URL("../../../../tests/data/input_region_vectors.txt", import.meta.url));
 const REGION_BASE = 256;
@@ -126,17 +126,53 @@ test("keyboard profile: buttons and digital sticks", () => {
 
 test("slot policy: gamepads by index, keyboard on slot 0 only when free", () => {
   const keys = new Set(["KeyZ"]);
-  const noPads = collectSlotStates([], true, keys);
+  const noPads = collectSlotStates([], keyboardSlot([], false), keys);
   assert.equal(noPads[0]?.deviceKind, InputDeviceKind.Keyboard);
   assert.equal(noPads[1]?.connected, false);
 
-  const withPad = collectSlotStates([pad([1])], true, keys);
+  const withPad = collectSlotStates([pad([1])], keyboardSlot([pad([1])], false), keys);
   assert.equal(withPad[0]?.deviceKind, InputDeviceKind.StandardGamepad);
 
-  const inactive = collectSlotStates([null, pad([])], false, keys);
+  const inactive = collectSlotStates([null, pad([])], null, keys);
   assert.equal(inactive[0]?.connected, false);
   assert.equal(inactive[1]?.connected, true);
   assert.equal(inactive.length, 8);
+});
+
+test("keyboard as a player of its own: the first slot without a gamepad", () => {
+  const keys = new Set(["KeyZ"]);
+  assert.equal(keyboardSlot([], true), 0);
+  assert.equal(keyboardSlot([pad([])], true), 1);
+  assert.equal(keyboardSlot([null, pad([])], true), 0);
+  assert.equal(keyboardSlot([pad([]), pad([]), null, pad([])], true), 2);
+  assert.equal(keyboardSlot([{ ...pad([]), connected: false }], true), 0);
+  assert.equal(keyboardSlot(Array.from({ length: 8 }, () => pad([])), true), null);
+  assert.equal(keyboardSlot([pad([])], false), null, "off: a gamepad replaces the keyboard");
+
+  const states = collectSlotStates([pad([1])], keyboardSlot([pad([1])], true), keys);
+  assert.equal(states[0]?.deviceKind, InputDeviceKind.StandardGamepad);
+  assert.equal(states[1]?.deviceKind, InputDeviceKind.Keyboard);
+  assert.equal(states[1]?.buttons, InputButton.A);
+  assert.equal(states[2]?.connected, false);
+
+  const alone = collectSlotStates([], keyboardSlot([], true), keys);
+  assert.equal(alone[0]?.deviceKind, InputDeviceKind.Keyboard);
+  assert.equal(alone[1]?.connected, false, "without a gamepad it is player 1 only");
+});
+
+test("the keyboard keeps its player while the other's gamepad drops out for a moment", () => {
+  const nowhere: KeyboardPlace = { slot: null, lowerFreeSince: null };
+  const second = placeKeyboard(nowhere, [pad([])], true, 0);
+  assert.equal(second.slot, 1);
+  const dropped = placeKeyboard(second, [null], true, 1_000);
+  assert.equal(dropped.slot, 1);
+  const waiting = placeKeyboard(dropped, [null], true, 15_900);
+  assert.equal(waiting.slot, 1);
+  assert.deepEqual(placeKeyboard(waiting, [pad([])], true, 15_950), { slot: 1, lowerFreeSince: null }, "back in time");
+  assert.equal(placeKeyboard(waiting, [null], true, 16_000).slot, 0, "gone for good: the keyboard is player 1");
+  assert.equal(placeKeyboard(second, [pad([]), pad([])], true, 1).slot, 2, "its slot was taken");
+  assert.equal(placeKeyboard(second, [null], false, 1).slot, 0, "switched off");
+  assert.equal(placeKeyboard({ slot: 0, lowerFreeSince: null }, [pad([])], false, 1).slot, null);
 });
 
 test("touch block: seqlock, count, packed points, clamped", () => {

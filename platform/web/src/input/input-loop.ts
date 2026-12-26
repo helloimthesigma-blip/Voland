@@ -9,6 +9,9 @@
  * slot 0 while no gamepad occupies it - connected from the start, as a
  * Switch always has its handheld controller (games that find none keep
  * asking for one with the controller applet, and stay silent meanwhile).
+ * As a player of its own (keyboardOwnPlayer) it drives the first slot no
+ * gamepad occupies: two people, one gamepad. It keeps that slot while a
+ * lower one is free only for a moment (placeKeyboard).
  *
  * Short taps: a press shows at once, but its release waits until the
  * press has lasted a minimum hold (two guest frames at the measured frame
@@ -94,6 +97,8 @@ export interface InputLoopOptions {
   readonly touchTarget?: HTMLElement;
   /** The guest's frames per second (for the tap minimum hold); 0 = unknown. */
   readonly guestFps?: () => number;
+  /** The keyboard is a player beside the gamepads (read every frame; default off). */
+  readonly keyboardOwnPlayer?: () => boolean;
   /** The player's current control bindings (read every frame). */
   readonly bindings?: () => Bindings;
   /** Whether games may rumble the controllers (read every frame; default on). */
@@ -130,17 +135,47 @@ export function mapPointerToTouch(clientX: number, clientY: number, box: ScreenB
   return { x: Math.floor(x), y: Math.floor(y) };
 }
 
-/** One frame's worth of slot states from the current sources. Pure. */
+/** The slot the keyboard drives, or null: slot 0 while it has no gamepad,
+ * or, as a player of its own, the first slot without one. Pure. */
+export function keyboardSlot(gamepads: readonly (GamepadLike | null)[], ownPlayer: boolean): number | null {
+  const slots = Array.from({ length: ownPlayer ? INPUT_REGION_SLOT_COUNT : 1 }, (_, slot) => slot);
+  return slots.find((slot) => !gamepads[slot]?.connected) ?? null;
+}
+
+/** Where the keyboard is, and since when a lower slot is free for it (ms). */
+export interface KeyboardPlace {
+  readonly slot: number | null;
+  readonly lowerFreeSince: number | null;
+}
+
+/* A gamepad that drops out for a moment (asleep, a weak battery) is still
+ * the other player's: the keyboard keeps its own slot this long before it
+ * moves down into the free one. */
+const KEYBOARD_KEEPS_SLOT_MS = 15_000;
+
+/** The keyboard's place this frame, from the last one's. Pure. */
+export function placeKeyboard(before: KeyboardPlace, gamepads: readonly (GamepadLike | null)[], ownPlayer: boolean,
+                              now: number): KeyboardPlace {
+  const first = keyboardSlot(gamepads, ownPlayer);
+  const { slot } = before;
+  const keeps = ownPlayer && slot !== null && first !== null && first < slot && !gamepads[slot]?.connected;
+  if (!keeps) return { slot: first, lowerFreeSince: null };
+  const since = before.lowerFreeSince ?? now;
+  return now - since < KEYBOARD_KEEPS_SLOT_MS ? { slot, lowerFreeSince: since } : { slot: first, lowerFreeSince: null };
+}
+
+/** One frame's worth of slot states from the current sources; the
+ * keyboard drives slot `keyboardAt` (null: none). Pure. */
 export function collectSlotStates(
   gamepads: readonly (GamepadLike | null)[],
-  keyboardActive: boolean,
+  keyboardAt: number | null,
   pressedKeys: ReadonlySet<string>,
   bindings: Bindings = DEFAULT_BINDINGS,
 ): readonly ControllerState[] {
   return Array.from({ length: INPUT_REGION_SLOT_COUNT }, (_, slot) => {
     const pad = gamepads[slot];
     if (pad && pad.connected) return mapStandardGamepad(pad, bindings.gamepad);
-    if (slot === 0 && keyboardActive) return mapKeyboard(pressedKeys, bindings.keyboard);
+    if (slot === keyboardAt) return mapKeyboard(pressedKeys, bindings.keyboard);
     return DISCONNECTED;
   });
 }
@@ -224,7 +259,7 @@ export function startInputLoop(options: InputLoopOptions): () => void {
   let rumble: readonly RumbleSlotState[] = Array.from({ length: INPUT_REGION_SLOT_COUNT }, () => RUMBLE_IDLE);
   let phoneRumble: PhoneRumbleState = PHONE_RUMBLE_IDLE;
   const keys = new SeenPresses<string, true>();
-  const keyboardActive = true;
+  let keyboard: KeyboardPlace = { slot: null, lowerFreeSince: null };
   let previous: readonly ControllerState[] = Array.from({ length: INPUT_REGION_SLOT_COUNT }, () => DISCONNECTED);
   let frame = 0;
   const currentBindings = options.bindings ?? ((): Bindings => DEFAULT_BINDINGS);
@@ -278,7 +313,8 @@ export function startInputLoop(options: InputLoopOptions): () => void {
     target.addEventListener("pointercancel", onPointerEnd);
   }
 
-  // Motion: right mouse button held on the screen turns the first controller.
+  // Motion: right mouse button held on the screen turns the first controller,
+  // or the keyboard's where that is a player of its own.
   const mouseMotion = target ? startMouseMotion(target) : null;
   let lastTick = performance.now();
   let captureWasDown = false;
@@ -295,12 +331,15 @@ export function startInputLoop(options: InputLoopOptions): () => void {
     const bindings = currentBindings();
     const pressedKeys = new Set(keys.held.keys());
     keys.read();
-    const states = collectSlotStates(gamepads, keyboardActive, pressedKeys, bindings).map((state, slot) => {
+    const ownPlayer = options.keyboardOwnPlayer?.() ?? false;
+    keyboard = placeKeyboard(keyboard, gamepads, ownPlayer, now);
+    const mouseSlot = keyboard.slot ?? 0;
+    const states = collectSlotStates(gamepads, keyboard.slot, pressedKeys, bindings).map((state, slot) => {
       if (unplugged) return DISCONNECTED;
       const held = applyMinimumHold(holds[slot] ?? new Map(), state.buttons, now, holdMs);
       holds[slot] = held.state;
       const pressed = held.buttons === state.buttons ? state : { ...state, buttons: held.buttons };
-      return slot === 0 ? applyMouseMotion(pressed, motion, frameMs) : pressed;
+      return slot === mouseSlot ? applyMouseMotion(pressed, motion, frameMs) : pressed;
     });
     states.forEach((state, slot) => {
       writer.writeSlot(slot, state);

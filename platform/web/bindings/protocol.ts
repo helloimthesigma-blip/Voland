@@ -223,6 +223,8 @@ export type CPUToMainMessage =
    * the title ended asking to be started again. */
   | { readonly type: "run-state"; readonly state: RunState; readonly detail: string; readonly advice: string; readonly relaunch?: boolean; readonly coreLost?: boolean }
   | { readonly type: "text-input-request"; readonly request: TextInputRequest }
+  /* What the player has to see now, for `seconds` (0: until the next); no text takes it away. */
+  | { readonly type: "player-note"; readonly text: string; readonly seconds: number }
   /* screen: the page saves the picture on screen; game: the title was told
    * and saves its own photo; refused: the title allows none now. */
   | { readonly type: "capture-answer"; readonly answer: "screen" | "game" | "refused" }

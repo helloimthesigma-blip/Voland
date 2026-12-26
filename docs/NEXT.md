@@ -218,6 +218,12 @@ for the CPU profile, `voland-cli ... --jit-hot 25` for region entries.
 - Next: a real two-machine test (needs a second machine with a game);
   ACNH local play (two ACNH tabs need more
   memory than the one-ACNH-run rule on the M1 allows).
+- Open in the service itself (found by reading, 2026-12-26): a station has
+  no timeout on a host that went without a word, and a host none on a
+  station: a tab closed in a room keeps its place there (a page loaded
+  again is another console). It needs a keep-alive both ways. `Connect`
+  answers at once and does not wait for the host's list, and a console's
+  address is its place in the room, so it changes when it joins again.
 - DESIGN.md §20 already describes the design (LDN transport, room codes,
   signalling, optional TURN, the first-use disclosure).
 
