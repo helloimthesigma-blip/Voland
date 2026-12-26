@@ -1,5 +1,6 @@
 #include "hle/services/audio/audren.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -751,7 +752,7 @@ static void delay_frame(Audren_Renderer *s, HLE_Context *c, Audren_Effect *fx, c
   }
   const float lp_fb = fx->delay_lowpass_amount * DELAY_LOWPASS_SCALE, lp_in = 1.0f - lp_fb;
   const uint32_t len = fx->line_length;
-  float line[AUDREN_DELAY_CHANNELS][AUDREN_FRAME_SAMPLES];
+  float line[AUDREN_DELAY_CHANNELS][AUDREN_FRAME_SAMPLES], next[AUDREN_DELAY_CHANNELS][AUDREN_FRAME_SAMPLES];
   for (uint32_t done = 0; done < n;) {
     uint32_t k = n - done;
     if (k > len) k = len;
@@ -760,19 +761,23 @@ static void delay_frame(Audren_Renderer *s, HLE_Context *c, Audren_Effect *fx, c
       const uint64_t at = fx->workbuffer + 4ull * ((uint64_t)ch * len + fx->line_pos);
       if (!error_is_ok(vmm_read_block(c->vmm, at, line[ch], 4u * k))) memset(line[ch], 0, 4u * k);
     }
-    for (uint32_t i = 0; i < k; i++) {
-      float d[AUDREN_DELAY_CHANNELS];
-      for (uint32_t ch = 0; ch < C; ch++) d[ch] = line[ch][i];
-      for (uint32_t ch = 0; ch < C; ch++) {
-        float in = fx->delay_in_gain * x[ch][done + i];
-        for (uint32_t j = 0; j < C; j++) in += d[j] * m[j][ch];
-        fx->delay_lowpass[ch] = in * lp_in + fx->delay_lowpass[ch] * lp_fb;
-        line[ch][i] = fx->delay_lowpass[ch];
-        y[ch][done + i] = fx->delay_dry * x[ch][done + i] + fx->delay_wet * d[ch];
+    for (uint32_t ch = 0; ch < C; ch++) {
+      const float *restrict in = &x[ch][done];
+      float *restrict to = next[ch], *restrict out = &y[ch][done];
+      for (uint32_t i = 0; i < k; i++) to[i] = fx->delay_in_gain * in[i];
+      for (uint32_t j = 0; j < C; j++) {
+        const float *restrict from = line[j];
+        const float gain = m[j][ch];
+        for (uint32_t i = 0; i < k; i++) to[i] += from[i] * gain;
       }
+      float low = fx->delay_lowpass[ch];
+      for (uint32_t i = 0; i < k; i++) to[i] = low = to[i] * lp_in + low * lp_fb;
+      fx->delay_lowpass[ch] = low;
+      const float *restrict delayed = line[ch];
+      for (uint32_t i = 0; i < k; i++) out[i] = fx->delay_dry * in[i] + fx->delay_wet * delayed[i];
     }
     for (uint32_t ch = 0; ch < C; ch++)
-      (void)vmm_write_block(c->vmm, fx->workbuffer + 4ull * ((uint64_t)ch * len + fx->line_pos), line[ch], 4u * k);
+      (void)vmm_write_block(c->vmm, fx->workbuffer + 4ull * ((uint64_t)ch * len + fx->line_pos), next[ch], 4u * k);
     fx->line_pos = (fx->line_pos + k) % len;
     done += k;
   }
@@ -1008,25 +1013,109 @@ static uint32_t tap_back(float ms, float per_ms, uint32_t capacity) {
   return (uint32_t)n + 1u;
 }
 
-static inline float line_read(const Audren_Reverb *r, const Audren_DelayLine *l) {
-  return r->samples[l->offset + (l->pos + l->capacity - l->delay) % l->capacity];
+/* The reverbs work their frame in blocks no longer than any of their
+ * network's delays, so a block's reads never need its own writes; each
+ * line then moves as one or two straight copies. The early line is read
+ * further back than a block or less: line_tap_add takes both. */
+
+/* Where the sample written `back` ticks ago is (1..capacity). */
+static inline uint32_t line_index(const Audren_DelayLine *l, uint32_t back) {
+  const uint32_t at = l->pos + l->capacity - back;
+  return at >= l->capacity ? at - l->capacity : at;
 }
 
-/* The sample written `back` ticks ago (1..capacity). */
-static inline float line_tap(const Audren_Reverb *r, const Audren_DelayLine *l, uint32_t back) {
-  return r->samples[l->offset + (l->pos + l->capacity - back) % l->capacity];
+/* The line's next `m` outputs (m <= its delay). */
+static void line_get(const Audren_Reverb *r, const Audren_DelayLine *l, float *restrict out, uint32_t m) {
+  const uint32_t at = line_index(l, l->delay), first = m < l->capacity - at ? m : l->capacity - at;
+  memcpy(out, &r->samples[l->offset + at], sizeof(float) * first);
+  memcpy(out + first, &r->samples[l->offset], sizeof(float) * (m - first));
 }
 
-static inline void line_write(Audren_Reverb *r, Audren_DelayLine *l, float x) {
-  r->samples[l->offset + l->pos] = x;
-  l->pos = l->pos + 1u == l->capacity ? 0u : l->pos + 1u;
+static void line_put(Audren_Reverb *r, Audren_DelayLine *l, const float *restrict in, uint32_t m) {
+  const uint32_t first = m < l->capacity - l->pos ? m : l->capacity - l->pos;
+  memcpy(&r->samples[l->offset + l->pos], in, sizeof(float) * first);
+  memcpy(&r->samples[l->offset], in + first, sizeof(float) * (m - first));
+  l->pos = m >= l->capacity - l->pos ? m - first : l->pos + m;
 }
 
-static inline float allpass(Audren_Reverb *r, Audren_DelayLine *l, float g, float x) {
-  const float w = line_read(r, l);
-  const float v = x - g * w;
-  line_write(r, l, v);
-  return w + g * v;
+static inline void add_scaled(float *restrict out, const float *restrict in, float gain, uint32_t m) {
+  for (uint32_t i = 0; i < m; i++) out[i] += in[i] * gain;
+}
+
+/* out[i] += gain x the sample written `back` ticks before tick i, for the
+ * block of `m` ticks whose own inputs are `fresh` (not in the line yet). */
+static void line_tap_add(const Audren_Reverb *r, const Audren_DelayLine *l, uint32_t back, const float *restrict fresh, float gain,
+                         float *restrict out, uint32_t m) {
+  const uint32_t old = back < m ? back : m, at = line_index(l, back);
+  const uint32_t first = old < l->capacity - at ? old : l->capacity - at;
+  add_scaled(out, &r->samples[l->offset + at], gain, first);
+  add_scaled(out + first, &r->samples[l->offset], gain, old - first);
+  add_scaled(out + old, fresh, gain, m - old);
+}
+
+/* An all-pass over a block, in place. */
+static void line_allpass(Audren_Reverb *r, Audren_DelayLine *l, float g, float *restrict x, uint32_t m) {
+  float w[AUDREN_FRAME_SAMPLES], v[AUDREN_FRAME_SAMPLES];
+  line_get(r, l, w, m);
+  for (uint32_t i = 0; i < m; i++) {
+    v[i] = x[i] - g * w[i];
+    x[i] = w[i] + g * v[i];
+  }
+  line_put(r, l, v, m);
+}
+
+/* The longest block: `n`, or the shortest delay of the first `lines` lines
+ * (and of `center`, with 6 channels). */
+static uint32_t reverb_block(const Audren_Reverb *r, uint32_t lines, const Audren_DelayLine *center, uint32_t n) {
+  uint32_t m = center && center->delay < n ? center->delay : n;
+  for (uint32_t l = 0; l < lines; l++)
+    if (r->lines[l].delay < m) m = r->lines[l].delay;
+  return m;
+}
+
+/* The late network's matrix: its four lines' outputs `p` and what the early
+ * line feeds in, to the four inputs `a`. */
+static void reverb_matrix(float p[4][AUDREN_FRAME_SAMPLES], const float *restrict u, float a[4][AUDREN_FRAME_SAMPLES], uint32_t m) {
+  for (uint32_t i = 0; i < m; i++) {
+    a[0][i] = p[1][i] + p[2][i] + u[i];
+    a[1][i] = -p[0][i] - p[3][i] + u[i];
+    a[2][i] = p[0][i] - p[3][i] + u[i];
+    a[3][i] = p[1][i] - p[2][i] + u[i];
+  }
+}
+
+/* The late network's outputs per channel, from its lines' inputs `a`; the
+ * centre channel's go through a short line of their own. */
+static void reverb_late(Audren_Reverb *r, Audren_DelayLine *center, float a[4][AUDREN_FRAME_SAMPLES], float *restrict mid,
+                        const float *late[AUDREN_DELAY_CHANNELS], uint32_t m) {
+  for (uint32_t l = 0; l < 4u; l++) late[l] = a[l];
+  if (!center) return;
+  float in[AUDREN_FRAME_SAMPLES];
+  for (uint32_t i = 0; i < m; i++) in[i] = 0.5f * (a[2][i] - a[3][i]);
+  line_get(r, center, mid, m);
+  line_put(r, center, in, m);
+  late[2] = mid;
+  late[3] = a[3];
+  late[4] = a[2];
+  late[5] = a[3];
+}
+
+/* The mono sum of a block's channels. */
+static void reverb_sum(float x[AUDREN_DELAY_CHANNELS][AUDREN_FRAME_SAMPLES], uint32_t channels, uint32_t at, float *restrict sum, uint32_t m) {
+  memset(sum, 0, sizeof(float) * m);
+  for (uint32_t ch = 0; ch < channels; ch++)
+    for (uint32_t i = 0; i < m; i++) sum[i] += x[ch][at + i];
+}
+
+/* A block of output within the limit; false when a sample was not finite. */
+static bool reverb_out(const float *restrict in, float *restrict out, uint32_t m) {
+  uint32_t bad = 0;
+  for (uint32_t i = 0; i < m; i++) {
+    const float v = in[i];
+    bad |= !(fabsf(v) <= FLT_MAX);
+    out[i] = v > I3DL2_OUT_LIMIT ? I3DL2_OUT_LIMIT : (v < -I3DL2_OUT_LIMIT ? -I3DL2_OUT_LIMIT : v);
+  }
+  return !bad;
 }
 
 /* An I3DL2 or plain reverb's parameters (the same channel fields; the
@@ -1140,7 +1229,7 @@ static void i3dl2_init(Audren_Reverb *r, const uint8_t *q) {
   i3dl2_set(r, q);
 }
 
-/* One I3DL2 frame. Per sample: the early line's 20 taps (before this
+/* One I3DL2 frame. For each sample: the early line's 20 taps (before this
  * sample goes in) make the reflections; the mono sum, low-passed, goes
  * into the early line; a tap further back feeds the late network - four
  * lines, each through a high-frequency shelf, a mixing matrix, and two
@@ -1158,47 +1247,42 @@ static void i3dl2_frame(Audren_Renderer *s, Audren_Reverb *r, const Audren_Effec
     y[ch] = s->mix_buffers[to];
   }
   Audren_DelayLine *early = &r->lines[I3DL2_LINE_EARLY];
+  Audren_DelayLine *center = C == 6u ? &r->lines[I3DL2_LINE_CENTER] : NULL;
   const float g0 = r->allpass_gain, g1 = r->allpass_gain * I3DL2_ALLPASS1_SCALE;
   bool finite = true;
-  for (uint32_t i = 0; i < n; i++) {
-    float e[AUDREN_DELAY_CHANNELS] = {0};
-    const float to_late = line_tap(r, early, r->early_to_late);
+  const uint32_t block = reverb_block(r, I3DL2_LINE_CENTER, center, n);
+  for (uint32_t at = 0, m; at < n; at += m) {
+    m = block < n - at ? block : n - at;
+    float in[AUDREN_FRAME_SAMPLES], u[AUDREN_FRAME_SAMPLES] = {0}, e[AUDREN_DELAY_CHANNELS][AUDREN_FRAME_SAMPLES] = {{0}};
+    reverb_sum(x, C, at, in, m);
+    for (uint32_t i = 0; i < m; i++) in[i] = r->lowpass = in[i] * r->lowpass_input + r->lowpass * r->lowpass_feedback;
+    line_tap_add(r, early, r->early_to_late, in, r->late_gain, u, m);
     for (uint32_t j = 0; j < AUDREN_I3DL2_TAPS; j++) {
-      const float t = line_tap(r, early, r->taps[j]) * k_i3dl2_tap_gain[j];
-      e[k_i3dl2_tap_route[layout][j]] += t;
-      if (C == 6u) e[DELAY_LFE] += t;
+      line_tap_add(r, early, r->taps[j], in, k_i3dl2_tap_gain[j], e[k_i3dl2_tap_route[layout][j]], m);
+      if (C == 6u) line_tap_add(r, early, r->taps[j], in, k_i3dl2_tap_gain[j], e[DELAY_LFE], m);
     }
-    float sum = 0.0f;
-    for (uint32_t ch = 0; ch < C; ch++) sum += x[ch][i];
-    r->lowpass = sum * r->lowpass_input + r->lowpass * r->lowpass_feedback;
-    line_write(r, early, r->lowpass);
-    float f[4], a[4];
+    line_put(r, early, in, m);
+    float p[4][AUDREN_FRAME_SAMPLES], a[4][AUDREN_FRAME_SAMPLES], mid[AUDREN_FRAME_SAMPLES];
+    for (uint32_t l = 0; l < 4u; l++) line_get(r, &r->lines[l], p[l], m);
+    for (uint32_t i = 0; i < m; i++) {
+      for (uint32_t l = 0; l < 4u; l++) {
+        const float rd = p[l][i];
+        p[l][i] = rd * r->c0[l] + r->shelf[l];
+        r->shelf[l] = p[l][i] * r->c2[l] + rd * r->c1[l];
+      }
+    }
+    reverb_matrix(p, u, a, m);
     for (uint32_t l = 0; l < 4u; l++) {
-      const float rd = line_read(r, &r->lines[l]);
-      f[l] = rd * r->c0[l] + r->shelf[l];
-      r->shelf[l] = f[l] * r->c2[l] + rd * r->c1[l];
+      line_allpass(r, &r->lines[I3DL2_LINE_AP0 + l], g0, a[l], m);
+      line_allpass(r, &r->lines[I3DL2_LINE_AP1 + l], g1, a[l], m);
+      line_put(r, &r->lines[l], a[l], m);
     }
-    const float u = to_late * r->late_gain;
-    const float m[4] = {f[1] + f[2] + u, -f[0] - f[3] + u, f[0] - f[3] + u, f[1] - f[2] + u};
-    for (uint32_t l = 0; l < 4u; l++) {
-      const float v = allpass(r, &r->lines[I3DL2_LINE_AP0 + l], g0, m[l]);
-      a[l] = allpass(r, &r->lines[I3DL2_LINE_AP1 + l], g1, v);
-      line_write(r, &r->lines[l], a[l]);
-    }
-    float late[AUDREN_DELAY_CHANNELS] = {a[0], a[1], a[2], a[3], 0.0f, 0.0f};
-    if (C == 6u) {
-      Audren_DelayLine *center = &r->lines[I3DL2_LINE_CENTER];
-      late[2] = line_read(r, center);
-      line_write(r, center, 0.5f * (a[2] - a[3]));
-      late[3] = a[3];
-      late[4] = a[2];
-      late[5] = a[3];
-    }
+    const float *late[AUDREN_DELAY_CHANNELS];
+    reverb_late(r, center, a, mid, late, m);
     for (uint32_t ch = 0; ch < C; ch++) {
-      float out = e[ch] * r->early_gain + late[ch] + r->dry * x[ch][i];
-      if (!isfinite(out)) finite = false;
-      out = out > I3DL2_OUT_LIMIT ? I3DL2_OUT_LIMIT : (out < -I3DL2_OUT_LIMIT ? -I3DL2_OUT_LIMIT : out);
-      y[ch][i] = out;
+      float out[AUDREN_FRAME_SAMPLES];
+      for (uint32_t i = 0; i < m; i++) out[i] = e[ch][i] * r->early_gain + late[ch][i] + r->dry * x[ch][at + i];
+      if (!reverb_out(out, y[ch] + at, m)) finite = false;
     }
   }
   if (!finite) {
@@ -1329,7 +1413,7 @@ static void reverb_init(Audren_Reverb *r, const uint8_t *q, uint32_t channels) {
   reverb_set(r, q, channels);
 }
 
-/* One plain reverb frame. Per sample: ten early taps off the pre-delay
+/* One plain reverb frame. For each sample: ten early taps off the pre-delay
  * line (before this sample goes in), the base-gained mono sum into it, a
  * tap further back into the four-line network (damped, mixed, an
  * all-pass per line, back in), out: dry + wet x (early + late). */
@@ -1345,45 +1429,38 @@ static void reverb_frame(Audren_Renderer *s, Audren_Reverb *r, const Audren_Effe
     y[ch] = s->mix_buffers[to];
   }
   Audren_DelayLine *pre = &r->lines[REVERB_LINE_PRE];
-  const float k = r->allpass_gain;
+  Audren_DelayLine *center = C == 6u ? &r->lines[REVERB_LINE_CENTER] : NULL;
   const uint32_t route = C == 2u ? 0u : (C == 4u ? 1u : 2u);
   bool finite = true;
-  for (uint32_t i = 0; i < n; i++) {
-    float e[AUDREN_DELAY_CHANNELS] = {0};
+  const uint32_t block = reverb_block(r, REVERB_LINE_PRE, center, n);
+  for (uint32_t at = 0, m; at < n; at += m) {
+    m = block < n - at ? block : n - at;
+    float in[AUDREN_FRAME_SAMPLES], u[AUDREN_FRAME_SAMPLES] = {0}, e[AUDREN_DELAY_CHANNELS][AUDREN_FRAME_SAMPLES] = {{0}};
+    reverb_sum(x, C, at, in, m);
+    for (uint32_t i = 0; i < m; i++) in[i] *= r->base;
     for (uint32_t j = 0; j < AUDREN_REVERB_TAPS; j++) {
-      const float t = line_tap(r, pre, r->taps[j]) * r->tap_gain[j];
-      e[C == 1u ? 0u : k_reverb_tap_route[route][j]] += t;
-      if (C == 6u) e[DELAY_LFE] += t;
+      line_tap_add(r, pre, r->taps[j], in, r->tap_gain[j], e[C == 1u ? 0u : k_reverb_tap_route[route][j]], m);
+      if (C == 6u) line_tap_add(r, pre, r->taps[j], in, r->tap_gain[j], e[DELAY_LFE], m);
     }
-    if (C == 6u) e[DELAY_LFE] *= REVERB_LFE_GAIN;
-    const float to_late = line_tap(r, pre, r->early_to_late) * r->late_gain;
-    float sum = 0.0f;
-    for (uint32_t ch = 0; ch < C; ch++) sum += x[ch][i];
-    line_write(r, pre, sum * r->base);
-    float p[4], a[4];
+    if (C == 6u)
+      for (uint32_t i = 0; i < m; i++) e[DELAY_LFE][i] *= REVERB_LFE_GAIN;
+    line_tap_add(r, pre, r->early_to_late, in, r->late_gain, u, m);
+    line_put(r, pre, in, m);
+    float p[4][AUDREN_FRAME_SAMPLES], a[4][AUDREN_FRAME_SAMPLES], mid[AUDREN_FRAME_SAMPLES];
+    for (uint32_t l = 0; l < 4u; l++) line_get(r, &r->lines[l], p[l], m);
+    for (uint32_t i = 0; i < m; i++)
+      for (uint32_t l = 0; l < 4u; l++) p[l][i] = r->shelf[l] = r->shelf[l] * r->c0[l] + p[l][i] * r->c1[l];
+    reverb_matrix(p, u, a, m);
     for (uint32_t l = 0; l < 4u; l++) {
-      r->shelf[l] = r->shelf[l] * r->c0[l] + line_read(r, &r->lines[l]) * r->c1[l];
-      p[l] = r->shelf[l];
+      line_allpass(r, &r->lines[4u + l], r->allpass_gain, a[l], m);
+      line_put(r, &r->lines[l], a[l], m);
     }
-    const float m[4] = {p[2] + p[1] + to_late, -p[0] - p[3] + to_late, p[0] - p[3] + to_late, p[1] - p[2] + to_late};
-    for (uint32_t l = 0; l < 4u; l++) {
-      a[l] = allpass(r, &r->lines[4u + l], k, m[l]);
-      line_write(r, &r->lines[l], a[l]);
-    }
-    float late[AUDREN_DELAY_CHANNELS] = {a[0], a[1], a[2], a[3], 0.0f, 0.0f};
-    if (C == 6u) {
-      Audren_DelayLine *center = &r->lines[REVERB_LINE_CENTER];
-      late[2] = line_read(r, center);
-      line_write(r, center, 0.5f * (a[2] - a[3]));
-      late[3] = a[3];
-      late[4] = a[2];
-      late[5] = a[3];
-    }
+    const float *late[AUDREN_DELAY_CHANNELS];
+    reverb_late(r, center, a, mid, late, m);
     for (uint32_t ch = 0; ch < C; ch++) {
-      float out = x[ch][i] * r->dry + (e[ch] + late[ch]) * r->wet;
-      if (!isfinite(out)) finite = false;
-      out = out > I3DL2_OUT_LIMIT ? I3DL2_OUT_LIMIT : (out < -I3DL2_OUT_LIMIT ? -I3DL2_OUT_LIMIT : out);
-      y[ch][i] = out;
+      float out[AUDREN_FRAME_SAMPLES];
+      for (uint32_t i = 0; i < m; i++) out[i] = x[ch][at + i] * r->dry + (e[ch][i] + late[ch][i]) * r->wet;
+      if (!reverb_out(out, y[ch] + at, m)) finite = false;
     }
   }
   if (!finite) {

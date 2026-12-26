@@ -1608,6 +1608,9 @@ Applied now:
   matrix and two all-passes (diffusion) back into itself. Out:
   reflections x reflection gain + late (+ a 5 ms delayed centre in 6
   channels) + dry. Gains are millibels (10^(mB/2000), never above 1).
+  Both reverbs are worked in blocks no longer than the network's
+  shortest delay (a block's reads never need its own writes): the same
+  samples as one at a time, at about a quarter of the time.
   The ~50k samples of lines per reverb are host state - two reverbs per
   renderer, in the renderer (saved with it) - since the taps read lines
   sample by sample. The console's off-by-one line quirks are not kept; its
