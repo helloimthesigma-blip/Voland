@@ -33,7 +33,7 @@
     {
       "name": "native-asan",
       "displayName": "Native (noop backend) with memory and undefined-behaviour checks",
-      "description": "native-ubsan and AddressSanitizer: reads and writes past an allocation, and use after free. CI runs it on Linux (Xcode 15's runtime does not start on macOS 27).",
+      "description": "native-ubsan and AddressSanitizer: reads and writes past an allocation, and use after free. CI runs it on Linux. On macOS 27 Xcode 15's runtime does not start; Homebrew's LLVM 22 works (-DCMAKE_C_COMPILER=<llvm>/bin/clang -DCMAKE_OSX_SYSROOT=$(xcrun --show-sdk-path)).",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/native-asan",
       "cacheVariables": {

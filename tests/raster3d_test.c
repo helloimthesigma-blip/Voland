@@ -1348,7 +1348,9 @@ static uint32_t g_pool_writes_since_draw;
 /* The last COMPUTE record and its data; every record as it came, for
  * tools/stream-out-vectors.mjs (g_record_file: u32 type, u32 bytes, payload). */
 static Gpu_Rec_Compute g_seen_compute;
-static uint32_t g_seen_compute_data[WGSL_DRAW_CONSTANT_WORDS];
+/* What a dispatch's constants may hold here: the fixed words, then constant and uniform buffers. */
+#define SEEN_COMPUTE_WORDS (WGSL_DRAW_CONSTANT_WORDS + 0x4000u)
+static uint32_t g_seen_compute_data[SEEN_COMPUTE_WORDS];
 static uint32_t g_seen_compute_buffer;
 static Gpu_Rec_Buffer_Write g_seen_buffer_write;
 static FILE *g_record_file;
@@ -1482,9 +1484,11 @@ static void stream_drain(Seen_Draw *seen) {
       for (uint32_t i = 0; i < compute.binding_count; i++) {
         Gpu_Rec_Binding binding;
         memcpy(&binding, b, sizeof(binding));
-        if (binding.kind == GPU_BIND_DATA)
+        if (binding.kind == GPU_BIND_DATA) {
+          CHECK(binding.bytes <= sizeof(g_seen_compute_data), "a dispatch's constants fit the test's copy (%u bytes)", binding.bytes);
           memcpy(g_seen_compute_data, b + sizeof(binding),
                  binding.bytes < sizeof(g_seen_compute_data) ? binding.bytes : sizeof(g_seen_compute_data));
+        }
         if (binding.kind == GPU_BIND_BUFFER) g_seen_compute_buffer = binding.texture_id;
         b += sizeof(binding) + (binding.kind == GPU_BIND_DATA ? binding.bytes : 0u);
         if (binding.kind == GPU_BIND_TEXTURE) seen->compute_texture_flags = binding.bytes;

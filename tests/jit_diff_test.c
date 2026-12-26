@@ -559,7 +559,7 @@ static void set_state(const CPU_Backend *cpu, CPU_State *s, const uint64_t *x, u
   for (uint8_t i = 0; i < 31; i++) cpu->set_reg(s, i, x[i]);
   for (uint8_t i = 0; i < CPU_VECTOR_REGISTER_COUNT; i++) {
     CPU_Vector_Register v = {x[i % 31] * 3u, x[(i + 7) % 31]};
-    const int64_t small = (int64_t)(x[i] & 0xFFFF) - 32768;
+    const int64_t small = (int64_t)(x[i % 31] & 0xFFFF) - 32768;
     if (i < 8) { /* ordinary doubles: the FP fast paths */
       double d = (i & 1) ? (double)small : (double)small / 3.0;
       if (((x[i] >> 40) & 3u) == 0) d = (i & 2) ? -0.0 : 0.0;
