@@ -45,6 +45,43 @@ static void consumer_wait(void *user, volatile int32_t *word, int32_t expected) 
   drain();
 }
 
+/* A consumer with a readback to answer: it reads a record every
+ * `per_record` waits and answers after the last, or never. */
+typedef struct Slow_Consumer {
+  uint32_t per_record, waits;
+  int32_t answer; /* 0: gone, it reads nothing */
+} Slow_Consumer;
+
+static void slow_wait(void *user, volatile int32_t *word, int32_t expected) {
+  Slow_Consumer *c = (Slow_Consumer *)user;
+  (void)expected;
+  c->waits++;
+  if (!c->answer || c->waits % c->per_record != 0) return;
+  Gpu_Stream_Record r;
+  if (gpu_stream_read(g_header, &r)) gpu_stream_consume(g_header, &r);
+  else __atomic_store_n(word, c->answer, __ATOMIC_RELEASE);
+}
+
+/* A readback waits for a consumer that is slow (pipelines to compile), and
+ * gives up on one that is gone. */
+static void test_wait_for_a_slow_consumer(void) {
+  static const uint8_t payload[8] = {0};
+  Slow_Consumer slow = {GPU_STREAM_GONE_WAITS - 1u, 0, 5}, gone = {1u, 0, 0};
+  Gpu_Stream s;
+  gpu_stream_init(&s, g_header, (uint8_t *)g_ring_storage, RING_BYTES, slow_wait, &slow);
+  for (uint32_t i = 0; i < 4u; i++) gpu_stream_write(&s, TYPE_DATA, payload, sizeof(payload));
+  CHECK(gpu_stream_wait_readback(&s, 5));
+  CHECK(slow.waits == 5u * slow.per_record);
+
+  gpu_stream_init(&s, g_header, (uint8_t *)g_ring_storage, RING_BYTES, slow_wait, &gone);
+  gpu_stream_write(&s, TYPE_DATA, payload, sizeof(payload));
+  CHECK(!gpu_stream_wait_readback(&s, 6));
+  CHECK(gone.waits <= GPU_STREAM_GONE_WAITS);
+
+  gpu_stream_init(&s, g_header, (uint8_t *)g_ring_storage, RING_BYTES, NULL, NULL);
+  CHECK(!gpu_stream_wait_readback(&s, 7)); /* nobody to wait for */
+}
+
 int main(void) {
   Gpu_Stream s;
   gpu_stream_init(&s, g_header, (uint8_t *)g_ring_storage, RING_BYTES, consumer_wait, NULL);
@@ -73,6 +110,7 @@ int main(void) {
   drain();
   CHECK(g_next_expected == RECORDS);
   CHECK(s.stalls > 0); /* the ring really filled and wrapped */
+  test_wait_for_a_slow_consumer();
   printf("[gpu_stream_test] passed (%llu records, %llu stalls)\n", (unsigned long long)s.records,
          (unsigned long long)s.stalls);
   return 0;

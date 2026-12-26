@@ -5789,11 +5789,6 @@ bool raster3d_writeback(Raster3d *r, const Gpu_Memory *mem, uint32_t id, const u
   return false;
 }
 
-/* How many waits (the stream's, ~20 ms each on the web) a readback gets:
- * past that the GPU worker is taken to be gone and the copy goes on with
- * what guest memory holds. */
-#define READBACK_MAX_WAITS 100u
-
 /* Targets over one range read back by one call. Where targets alias (a
  * title reusing transient memory within a frame) they are read back in the
  * order they were drawn, so the guest bytes end as the last one left them:
@@ -5839,7 +5834,8 @@ static uint32_t read_back_list(const Raster3d *r, uint64_t address, uint64_t byt
   return count;
 }
 
-/* One target's texels into guest memory, waited for; [address, address +
+/* One target's texels into guest memory, waited for (only a GPU worker that
+ * is gone leaves the copy with what guest memory holds); [address, address +
  * bytes) is what the copy asked for (the log). */
 static void surface_read_back(Raster3d *r, const Gpu_Memory *mem, Raster3d_Gpu_Surface *s, uint64_t address, uint64_t bytes) {
   const uint64_t texel_bytes = (uint64_t)s->width * s->height * s->bytes_per_pixel;
@@ -5853,7 +5849,7 @@ static void surface_read_back(Raster3d *r, const Gpu_Memory *mem, Raster3d_Gpu_S
   memcpy(r->readback, &pending, sizeof(pending));
   gpu_stream_write(r->gpu, GPU_REC_READBACK, &rec, sizeof(rec));
   uint32_t status = 0;
-  if (gpu_stream_wait_readback(r->gpu, rec.sequence, READBACK_MAX_WAITS)) memcpy(&status, r->readback, sizeof(status));
+  if (gpu_stream_wait_readback(r->gpu, rec.sequence)) memcpy(&status, r->readback, sizeof(status));
   if (status != GPU_READBACK_OK ||
       !write_surface_texels(r, mem, s, r->readback + GPU_READBACK_PIXELS, texel_bytes)) {
     log_readback_skip(s, address, bytes, status != GPU_READBACK_OK ? "read back failed" : "guest write failed");
@@ -5914,7 +5910,6 @@ void raster3d_gpu_read_back(Raster3d *r, const Gpu_Memory *mem, uint64_t address
  * by then, and keep what they hold. VOLAND_SMALL_READBACK=0 turns it off. */
 #define SMALL_TARGET_LAG 3u /* frames, tiled targets */
 #define SMALL_LINEAR_LAG 1u /* frames, every one while a pitch-linear one is asked for */
-#define SMALL_TARGET_MAX_WAITS 64u /* of the consumer's signal, then the answer is given up */
 #define SMALL_TARGET_LOG_LIMIT 24u
 _Static_assert(SMALL_TARGET_STRIDE % 64u == 0u, "small target slots are cache-line aligned");
 _Static_assert(ROWS_TARGET_STRIDE % 64u == 0u, "and those of larger targets in rows");
@@ -6044,15 +6039,16 @@ static bool small_target_land(Raster3d *r, const Gpu_Memory *mem, const Raster3d
  * waiting for it (counted in *waited) if `overdue`. */
 static int32_t later_answer(Raster3d *r, uint8_t *answer, int32_t sequence, bool overdue, uint64_t *waited) {
   volatile int32_t *status = (volatile int32_t *)(uintptr_t)answer;
-  for (uint32_t waits = 0;; waits++) {
+  Gpu_Stream_Patience patience = {0};
+  for (bool first = true;; first = false) {
     int32_t got = __atomic_load_n(status, __ATOMIC_ACQUIRE), answered = 0;
     memcpy(&answered, answer + GPU_READBACK_SEQUENCE, sizeof(answered));
     if (got && answered != sequence) { /* a late answer to the slot's last user */
       __atomic_store_n(status, 0, __ATOMIC_RELEASE);
       got = 0;
     }
-    if (got || !overdue || waits >= SMALL_TARGET_MAX_WAITS || !r->gpu->wait) return got;
-    if (!waits) {
+    if (got || !overdue || !gpu_stream_patient(r->gpu, &patience)) return got;
+    if (first) {
       gpu_stream_publish(r->gpu);
       (*waited)++;
     }

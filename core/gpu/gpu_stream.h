@@ -105,10 +105,25 @@ void gpu_stream_write(Gpu_Stream *s, uint32_t type, const void *payload, uint32_
 /* Whether the attached consumer offers GPU_CONSUMER_* `feature`. */
 bool gpu_stream_consumer_has(const Gpu_Stream *s, uint32_t feature);
 
+/* How long the consumer has read nothing, for a producer waiting on it. */
+typedef struct Gpu_Stream_Patience {
+  uint64_t read;  /* its read position at the last look */
+  uint32_t waits; /* waits since that last moved */
+} Gpu_Stream_Patience;
+
+/* Waits (the wait function's, ~20 ms each on the web) without the consumer
+ * reading a record, after which it is taken to be gone: ~10 s. A slow one is
+ * not: Tears of the Kingdom's weapon menu, opened for the first time, held
+ * the GPU worker 4.7 s in one frame's pipelines. */
+#define GPU_STREAM_GONE_WAITS 500u
+
+/* Called before each wait, from a zeroed `patience`: false once the consumer
+ * is taken to be gone, or there is no wait function. */
+bool gpu_stream_patient(const Gpu_Stream *s, Gpu_Stream_Patience *patience);
+
 /* Publishes, then waits until the consumer has answered the readback
- * record numbered `sequence`: true, or false after `max_waits` waits
- * (each the wait function's, a few milliseconds) without its answer. */
-bool gpu_stream_wait_readback(Gpu_Stream *s, int32_t sequence, uint32_t max_waits);
+ * record numbered `sequence`: true, or false when it is gone. */
+bool gpu_stream_wait_readback(Gpu_Stream *s, int32_t sequence);
 
 /* Consumer side (tests; the GPU worker reimplements it in TypeScript):
  * the next published record, or false. Advances past PAD records. */

@@ -120,13 +120,23 @@ bool gpu_stream_consumer_has(const Gpu_Stream *s, uint32_t feature) {
           feature) != 0;
 }
 
-bool gpu_stream_wait_readback(Gpu_Stream *s, int32_t sequence, uint32_t max_waits) {
+bool gpu_stream_patient(const Gpu_Stream *s, Gpu_Stream_Patience *patience) {
+  const uint64_t read = load64(s->header, GPU_STREAM_OFF_READ);
+  if (read != patience->read) {
+    patience->read = read;
+    patience->waits = 0;
+  }
+  return s->wait && patience->waits++ < GPU_STREAM_GONE_WAITS;
+}
+
+bool gpu_stream_wait_readback(Gpu_Stream *s, int32_t sequence) {
+  Gpu_Stream_Patience patience = {0};
   gpu_stream_publish(s);
   volatile int32_t *word = signal_word(s->header, GPU_STREAM_OFF_READBACK_SIGNAL);
-  for (uint32_t i = 0;; i++) {
+  for (;;) {
     const int32_t seen = __atomic_load_n(word, __ATOMIC_ACQUIRE);
     if (seen == sequence) return true;
-    if (i >= max_waits || !s->wait) return false;
+    if (!gpu_stream_patient(s, &patience)) return false;
     timeline_note(TIMELINE_LAND, 1, 1);
     s->wait(s->wait_user, word, seen);
     timeline_note(TIMELINE_LAND, 0, 1);

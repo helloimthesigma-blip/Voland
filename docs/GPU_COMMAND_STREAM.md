@@ -630,8 +630,11 @@ weapon into a 256x144 target, copies it out and saves it as the
 inventory's icon PNG - would copy stale bytes. `dma_launch` calls
 `raster3d_gpu_read_back` on its source first: each GPU surface there that
 was drawn since its last readback, at most `RASTER_READBACK_BYTES`, gets a
-READBACK record, and the producer waits (`gpu_stream_wait_readback`,
-bounded) for the answer. The consumer executes everything before it,
+READBACK record, and the producer waits (`gpu_stream_wait_readback`) for
+the answer. It gives up only on a consumer that reads nothing for
+`GPU_STREAM_GONE_WAITS` waits (~10 s): with a limit of 2 s, a weapon menu
+opened with a cold shader cache (4.7 s of pipelines in one frame) copied
+out a stale piece of the scene as an icon, and the game saved it. The consumer executes everything before it,
 copies the texture to a buffer, maps it, writes the texels (rows of width
 x bytes per pixel, no padding) to `dest + 8` and a status to `dest` (1
 ok, 2 failed), then stores the sequence in the header's readback signal
