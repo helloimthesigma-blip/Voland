@@ -342,6 +342,14 @@ static int32_t status_of(const uint8_t *payload, uint32_t size) {
   return v;
 }
 
+/* A call's status alone. (Not status_of(transact(..., &n), n): which argument
+ * is worked out first is the compiler's choice.) */
+static int32_t transact_status(uint32_t relay, int32_t binder, uint32_t code, Parcel *p) {
+  uint32_t size = 0;
+  const uint8_t *out = transact(relay, binder, code, p, &size);
+  return status_of(out, size);
+}
+
 /* Work a GPU thread is still busy with at a frame's end. */
 #define SLOW_CALL_NS 50000000L
 static uint32_t g_slow_call_done;
@@ -2424,7 +2432,7 @@ static void test_movie_maker(void) {
   p_i32(&p, (int32_t)sizeof(gbfr));
   p_i32(&p, 0);
   p_bytes(&p, gbfr, sizeof(gbfr));
-  CHECK(status_of(transact(relay, binder, 14 /* SET_PREALLOCATED */, &p, &n), n) == 0);
+  CHECK(transact_status(relay, binder, 14 /* SET_PREALLOCATED */, &p) == 0);
   const uint64_t shown = g_emu.vi.frames_presented, queued = g_emu.vi.frames_queued;
   for (uint32_t frame = 0; frame < 3u; frame++) {
     memset(&p, 0, sizeof(p));
@@ -2442,8 +2450,8 @@ static void test_movie_maker(void) {
     p_i32(&p, (int32_t)sizeof(input));
     p_i32(&p, 0);
     p_bytes(&p, input, sizeof(input));
-    CHECK(status_of(transact(relay, binder, 7 /* QUEUE */, &p, &n), n) == 0);
-    CHECK(status_of(transact(relay, binder, 3, &again, &n), n) == -11); /* not back before the vsync */
+    CHECK(transact_status(relay, binder, 7 /* QUEUE */, &p) == 0);
+    CHECK(transact_status(relay, binder, 3, &again) == -11); /* not back before the vsync */
     vi_update(&g_emu.vi, &g_emu.hle, g_emu.vi.next_vsync_ticks);
   }
   CHECK(g_emu.vi.frames_presented == shown && g_emu.vi.frames_queued == queued);
