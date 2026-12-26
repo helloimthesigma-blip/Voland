@@ -121,10 +121,55 @@ static void test_commit_snapshot(void) {
   CHECK(fs_commit_save(&fs, fs.sd_root) == 0 && fs.save_commits == 1u);
 }
 
+/* Bytes only `root`'s archive holds: whether its snapshot has them. */
+static bool snapshot_is(const Fs_State *fs, uint32_t save, const char *expected) {
+  char path[FS_SAVE_NAME_BYTES + 1u];
+  path[0] = '/';
+  fs_save_name(&fs->saves[save], path + 1);
+  uint32_t node = 0, check = 0;
+  uint64_t read = 0;
+  CHECK(ramfs_lookup(&g_pool, fs->committed_root, path, &node) == 0);
+  CHECK(ramfs_read(&g_pool, node, 0, g_buffer, g_pool.nodes[node].size, &read) == 0);
+  CHECK(ramfs_create_filesystem(&g_pool, &check) == 0);
+  CHECK(save_archive_restore(&g_pool, check, g_buffer, read) == 0);
+  const bool is = file_is(check, "/save.dat", expected);
+  CHECK(ramfs_delete_file(&g_pool, check, "/save.dat") == 0);
+  return is;
+}
+
+/* Two saves committed as one (nn::fs::Commit): both snapshots change, or,
+ * when the second does not fit, neither. */
+static void test_commit_together(void) {
+  static Fs_State fs;
+  fs_init(&fs, &g_pool);
+  uint8_t key[FS_SAVE_ATTRIBUTE_BYTES];
+  memset(key, 0, sizeof(key));
+  uint32_t roots[2];
+  for (uint32_t i = 0; i < 2u; i++) {
+    key[0] = (uint8_t)(0x21u + i);
+    CHECK(fs_save_root(&fs, 1, key, true, &roots[i]) == 0);
+    put_file(roots[i], "/save.dat", "one");
+  }
+  CHECK(fs_commit_saves(&fs, roots, 2) == 0 && fs.save_commits == 2u);
+  CHECK(snapshot_is(&fs, 0, "one") && snapshot_is(&fs, 1, "one"));
+  /* The second save now takes most of the pool: its archive has no room. */
+  for (uint32_t i = 0; i < 2u; i++) put_file(roots[i], "/save.dat", "two");
+  uint32_t node = 0;
+  const uint64_t half = ramfs_total_bytes(&g_pool) / 2u + RAMFS_BLOCK_BYTES;
+  CHECK(ramfs_create_file(&g_pool, roots[1], "/large.dat", (int64_t)half) == 0);
+  CHECK(ramfs_lookup(&g_pool, roots[1], "/large.dat", &node) == 0);
+  CHECK(fs_commit_saves(&fs, roots, 2) == FS_RESULT_USABLE_SPACE_NOT_ENOUGH && fs.save_commits == 2u);
+  CHECK(snapshot_is(&fs, 0, "one") && snapshot_is(&fs, 1, "one"));
+  CHECK(ramfs_delete_file(&g_pool, roots[1], "/large.dat") == 0);
+  CHECK(fs_commit_saves(&fs, roots, 2) == 0 && fs.save_commits == 4u);
+  CHECK(snapshot_is(&fs, 0, "two") && snapshot_is(&fs, 1, "two"));
+}
+
 int main(void) {
   CHECK(ramfs_pool_init(&g_pool, 64u * RAMFS_BLOCK_BYTES));
   test_round_trip();
   test_commit_snapshot();
+  test_commit_together();
   printf("[save_archive_test] passed\n");
   return 0;
 }

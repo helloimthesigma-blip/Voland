@@ -1806,6 +1806,62 @@ static Test_Ipc_Reply dom(uint32_t session, uint32_t object, uint32_t command, c
   return reply;
 }
 
+/* nn::fs::Commit over a domain session, as Animal Crossing saves: the
+ * save filesystems added to one IMultiCommitManager, then committed. */
+#define FSP_OPEN_SAVE_DATA 51u
+#define FSP_OPEN_MULTI_COMMIT 1200u
+#define MULTI_COMMIT_ADD 1u
+#define MULTI_COMMIT_COMMIT 2u
+static void test_fs_multi_commit(void) {
+  const uint32_t fsp = service("fsp-srv");
+  Test_Ipc_Message control;
+  memset(&control, 0, sizeof(control));
+  control.framing = TEST_IPC_CONTROL;
+  control.command_id = IPC_CONTROL_CONVERT_CURRENT_OBJECT_TO_DOMAIN;
+  CHECK(ipc_fixture_send(&g_emu, fsp, &control, g_reply) == 0);
+  uint8_t open_in[8u + FS_SAVE_ATTRIBUTE_BYTES];
+  memset(open_in, 0, sizeof(open_in));
+  open_in[0] = 1;       /* the user space */
+  open_in[8] = 0x6c;    /* a program of its own */
+  Test_Ipc_Message add[2];
+  memset(add, 0, sizeof(add));
+  for (uint32_t i = 0; i < 2u; i++) {
+    open_in[8u + 0x20u] = i ? 3 : 1; /* SaveDataType: account, then device */
+    const Test_Ipc_Reply r = dom(fsp, 1, FSP_OPEN_SAVE_DATA, open_in, sizeof(open_in), NULL, 0);
+    CHECK(r.result == 0 && r.object_count == 1);
+    add[i].in_objects[0] = r.object_ids[0];
+    add[i].in_object_count = 1;
+  }
+  const uint64_t before = g_emu.fs.save_commits;
+  Test_Ipc_Reply r = dom(fsp, 1, FSP_OPEN_MULTI_COMMIT, NULL, 0, NULL, 0);
+  CHECK(r.result == 0 && r.object_count == 1);
+  const uint32_t manager = r.object_ids[0];
+  CHECK(dom(fsp, manager, MULTI_COMMIT_ADD, NULL, 0, &add[0], 0).result == 0);
+  CHECK(dom(fsp, manager, MULTI_COMMIT_ADD, NULL, 0, &add[1], 0).result == 0);
+  CHECK(dom(fsp, manager, MULTI_COMMIT_ADD, NULL, 0, &add[1], 0).result == 0); /* again: still one */
+  CHECK(g_emu.fs.save_commits == before);
+  CHECK(dom(fsp, manager, MULTI_COMMIT_COMMIT, NULL, 0, NULL, 0).result == 0);
+  CHECK(g_emu.fs.save_commits == before + 2u);
+  /* No object, or one that is no filesystem (the proxy itself). */
+  CHECK(dom(fsp, manager, MULTI_COMMIT_ADD, NULL, 0, NULL, 0).result == IPC_RESULT_SF_INVALID_IN_OBJECT);
+  add[0].in_objects[0] = 1;
+  CHECK(dom(fsp, manager, MULTI_COMMIT_ADD, NULL, 0, &add[0], 0).result == IPC_RESULT_SF_INVALID_IN_OBJECT);
+  /* Closed managers free their slot: more than fit at once, one by one. */
+  Test_Ipc_Message close;
+  memset(&close, 0, sizeof(close));
+  close.framing = TEST_IPC_CMIF;
+  close.domain = true;
+  close.domain_type = 2;
+  close.object_id = manager;
+  CHECK(ipc_fixture_send(&g_emu, fsp, &close, g_reply) == 0);
+  for (uint32_t i = 0; i < 2u * FS_MAX_MULTI_COMMITS; i++) {
+    r = dom(fsp, 1, FSP_OPEN_MULTI_COMMIT, NULL, 0, NULL, 0);
+    CHECK(r.result == 0 && r.object_count == 1);
+    close.object_id = r.object_ids[0];
+    CHECK(ipc_fixture_send(&g_emu, fsp, &close, g_reply) == 0);
+  }
+}
+
 static uint32_t dom_storage(uint32_t session, uint32_t creator, const void *data, uint32_t size) {
   const uint64_t size64 = size;
   Test_Ipc_Reply r = dom(session, creator, 10, &size64, sizeof(size64), NULL, 0);
@@ -3150,6 +3206,7 @@ int main(void) {
   test_thread_reclaim();
   test_sdk_startup_services();
   test_sdk_behaviours();
+  test_fs_multi_commit();
   test_software_keyboard();
   test_controller_applet();
   test_mii_edit_append();

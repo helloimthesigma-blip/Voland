@@ -12,7 +12,7 @@
  *   ByCurrentProcess (same as 200; no updates yet), 400 OpenDevice-
  *   Operator (IDeviceOperator: SD card inserted with the ramfs capacity,
  *   no game card), 1003/1004/1005/1006/1011 access-log and auto-creation
- *   knobs.
+ *   knobs, 1200 OpenMultiCommitManager.
  * IFileSystem: Create/Delete File/Directory(+Recursively), Rename*,
  *   GetEntryType, OpenFile, OpenDirectory, Commit, Get{Free,Total}Space-
  *   Size, CleanDirectoryRecursively, GetFileTimeStampRaw (zero times).
@@ -20,6 +20,7 @@
  *   GetSize, OperateRange (zeros).
  * IDirectory: Read (0x310-byte DirectoryEntry records), GetEntryCount.
  * IStorage: Read, GetSize (read-only; Write is UnsupportedOperation).
+ * IMultiCommitManager: Add (an IFileSystem), Commit (all of them, or none).
  *
  * Backing store: ramfs (hle/fs/ramfs.h) - the SD card and every save
  * live in one pool owned by the Emulator, so they persist across program
@@ -83,6 +84,15 @@ typedef struct Fs_System_Data {
   Byte_Source source;
 } Fs_System_Data;
 
+#define FS_MULTI_COMMIT_SAVES 10u /* filesystems in one nn::fs::Commit, as on Horizon */
+#define FS_MAX_MULTI_COMMITS 4u   /* open at once; a title opens one per save */
+
+typedef struct Fs_Multi_Commit {
+  bool used;
+  uint32_t count;
+  uint32_t roots[FS_MULTI_COMMIT_SAVES]; /* added so far */
+} Fs_Multi_Commit;
+
 #define FS_MAX_BIS_PARTITIONS 8u
 
 typedef struct Fs_Bis {
@@ -98,6 +108,7 @@ typedef struct Fs_State {
   Service_Interface storage;     /* object state: FS_STORAGE_* */
   uint64_t commits;              /* save commits this process (event log) */
   Service_Interface device_operator;
+  Service_Interface multi_commit; /* object state: multi-commit slot */
   Ramfs_Pool *pool;              /* the Emulator's; outlives processes */
   uint32_t sd_root;
   Fs_Save saves[FS_MAX_SAVES];   /* survive reloads with the pool */
@@ -122,6 +133,7 @@ typedef struct Fs_State {
   uint64_t program_id;           /* the running program's; fills attribute program id 0 */
   Fs_Open_File files[FS_MAX_OPEN_FILES];
   Fs_Open_Directory directories[FS_MAX_OPEN_DIRECTORIES];
+  Fs_Multi_Commit multi_commits[FS_MAX_MULTI_COMMITS];
   uint8_t bounce[FS_BOUNCE_BYTES];
 } Fs_State;
 
@@ -133,6 +145,9 @@ void fs_save_name(const Fs_Save *save, char out[FS_SAVE_NAME_BYTES]);
  * Commit does). Returns 0 or a Horizon fs result; the previous snapshot
  * stays if this one cannot be stored. */
 uint32_t fs_commit_save(Fs_State *s, uint32_t root);
+/* The same for up to FS_MULTI_COMMIT_SAVES saves as one: when one of them
+ * cannot be stored, every one keeps its previous snapshot. */
+uint32_t fs_commit_saves(Fs_State *s, const uint32_t *roots, uint32_t count);
 
 /* Once per Emulator: interfaces, the SD card root, no saves. */
 void fs_init(Fs_State *state, Ramfs_Pool *pool);

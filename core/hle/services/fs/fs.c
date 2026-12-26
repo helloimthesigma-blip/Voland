@@ -121,63 +121,154 @@ static bool commit_sink_write(void *user, const void *bytes, uint64_t size) {
   return true;
 }
 
+/* The snapshots a commit is writing: this and the save's place in it. */
 #define COMMIT_TEMP_PATH "/.commit"
+#define COMMIT_TEMP_BYTES (sizeof(COMMIT_TEMP_PATH) + 1u)
+_Static_assert(FS_MULTI_COMMIT_SAVES <= 10u, "one digit tells a commit's snapshots apart");
 
-uint32_t fs_commit_save(Fs_State *s, uint32_t root) {
-  const Fs_Save *save = NULL;
-  for (uint32_t i = 0; i < FS_MAX_SAVES; i++)
-    if (s->saves[i].used && s->saves[i].root == root) save = &s->saves[i];
-  if (!save || !s->pool || s->committed_root == RAMFS_NO_NODE) return 0; /* the SD card or a BIS partition */
+static void commit_temp_path(uint32_t index, char out[COMMIT_TEMP_BYTES]) {
+  memcpy(out, COMMIT_TEMP_PATH, sizeof(COMMIT_TEMP_PATH));
+  out[sizeof(COMMIT_TEMP_PATH) - 1u] = (char)('0' + index);
+  out[sizeof(COMMIT_TEMP_PATH)] = '\0';
+}
+
+/* The save's current tree as an archive in the temporary file `temp`. */
+static uint32_t snapshot_write(Fs_State *s, uint32_t root, const char *temp) {
+  (void)ramfs_delete_file(s->pool, s->committed_root, temp);
+  uint32_t rc = ramfs_create_file(s->pool, s->committed_root, temp, 0);
+  Commit_Sink sink = {s->pool, 0, 0};
+  if (!rc) rc = ramfs_lookup(s->pool, s->committed_root, temp, &sink.node);
+  const Save_Archive_Sink archive = {&sink, commit_sink_write};
+  if (!rc && !save_archive_write(s->pool, root, &archive)) rc = FS_RESULT_USABLE_SPACE_NOT_ENOUGH;
+  return rc;
+}
+
+/* `temp` takes the place of the save's last snapshot. */
+static uint32_t snapshot_publish(Fs_State *s, const Fs_Save *save, const char *temp) {
   char path[FS_SAVE_NAME_BYTES + 1u];
   path[0] = '/';
   fs_save_name(save, path + 1);
-  /* Into a temporary file, then over the old snapshot: a full pool keeps
-   * the previous commit intact. */
-  (void)ramfs_delete_file(s->pool, s->committed_root, COMMIT_TEMP_PATH);
-  uint32_t rc = ramfs_create_file(s->pool, s->committed_root, COMMIT_TEMP_PATH, 0);
-  Commit_Sink sink = {s->pool, 0, 0};
-  if (!rc) rc = ramfs_lookup(s->pool, s->committed_root, COMMIT_TEMP_PATH, &sink.node);
-  const Save_Archive_Sink archive = {&sink, commit_sink_write};
-  if (!rc && !save_archive_write(s->pool, root, &archive)) rc = FS_RESULT_USABLE_SPACE_NOT_ENOUGH;
-  if (!rc) {
-    /* The new snapshot's version goes past the one it replaces: version and
-     * size are the host's manifest key, and most games' files keep their
-     * sizes, so with the old version it would never be stored again. */
-    uint32_t old = 0, version = 0;
-    if (ramfs_lookup(s->pool, s->committed_root, path, &old) == 0) version = s->pool->nodes[old].version;
-    (void)ramfs_delete_file(s->pool, s->committed_root, path);
-    rc = ramfs_rename(s->pool, s->committed_root, COMMIT_TEMP_PATH, path, false);
-    uint32_t made = 0;
-    if (!rc && ramfs_lookup(s->pool, s->committed_root, path, &made) == 0 && s->pool->nodes[made].version <= version)
-      s->pool->nodes[made].version = version + 1u;
-  }
-  if (rc) {
-    (void)ramfs_delete_file(s->pool, s->committed_root, COMMIT_TEMP_PATH);
-    log_warn("[fs] save commit not snapshotted (0x%x): it will not survive a reload", rc);
-    return rc;
-  }
-  s->save_commits++;
-  return 0;
+  /* The new snapshot's version goes past the one it replaces: version and
+   * size are the host's manifest key, and most games' files keep their
+   * sizes, so with the old version it would never be stored again. */
+  uint32_t old = 0, version = 0;
+  if (ramfs_lookup(s->pool, s->committed_root, path, &old) == 0) version = s->pool->nodes[old].version;
+  (void)ramfs_delete_file(s->pool, s->committed_root, path);
+  const uint32_t rc = ramfs_rename(s->pool, s->committed_root, temp, path, false);
+  uint32_t made = 0;
+  if (!rc && ramfs_lookup(s->pool, s->committed_root, path, &made) == 0 && s->pool->nodes[made].version <= version)
+    s->pool->nodes[made].version = version + 1u;
+  return rc;
 }
 
+uint32_t fs_commit_saves(Fs_State *s, const uint32_t *roots, uint32_t count) {
+  if (!s->pool || s->committed_root == RAMFS_NO_NODE) return 0;
+  const Fs_Save *saves[FS_MULTI_COMMIT_SAVES];
+  uint32_t n = 0;
+  for (uint32_t r = 0; r < count; r++) /* the SD card and BIS partitions are none of these */
+    for (uint32_t i = 0; i < FS_MAX_SAVES && n < FS_MULTI_COMMIT_SAVES; i++)
+      if (s->saves[i].used && s->saves[i].root == roots[r]) saves[n++] = &s->saves[i];
+  /* All into temporary files, and only then over the old snapshots: a full
+   * pool keeps the previous commit of every one of them. */
+  char temp[COMMIT_TEMP_BYTES];
+  uint32_t rc = 0;
+  for (uint32_t i = 0; i < n && !rc; i++) {
+    commit_temp_path(i, temp);
+    rc = snapshot_write(s, saves[i]->root, temp);
+  }
+  for (uint32_t i = 0; i < n && !rc; i++) {
+    commit_temp_path(i, temp);
+    rc = snapshot_publish(s, saves[i], temp);
+    if (!rc) s->save_commits++;
+  }
+  if (rc) {
+    for (uint32_t i = 0; i < n; i++) {
+      commit_temp_path(i, temp);
+      (void)ramfs_delete_file(s->pool, s->committed_root, temp);
+    }
+    log_warn("[fs] save commit not snapshotted (0x%x): it will not survive a reload", rc);
+  }
+  return rc;
+}
+
+uint32_t fs_commit_save(Fs_State *s, uint32_t root) { return fs_commit_saves(s, &root, 1); }
+
 #define FS_SAVE_NOTICE_EVERY 25u
+
+/* The title committed `count` filesystems: what persists, and the event log. */
+static void commit_and_tell(Fs_State *s, const uint32_t *roots, uint32_t count) {
+  if (fs_commit_saves(s, roots, count)) {
+    /* The title goes on (its files are written), but nothing of this save
+     * reaches the host: the player has to hear of it. */
+    log_notice("the game saved, but Voland could not keep it: the SD card is full. Free some space on it, then save again");
+    return;
+  }
+  /* The event log: the first save, then every FS_SAVE_NOTICE_EVERY. */
+  s->commits++;
+  if (s->commits == 1 || s->commits % FS_SAVE_NOTICE_EVERY == 0)
+    log_notice("the game saved its progress (%llu save%s so far)", (unsigned long long)s->commits, s->commits == 1 ? "" : "s");
+}
 
 /* IFileSystem::Commit: the save's current tree becomes what persists. */
 static HLE_ServiceResult cmd_commit(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)c;
   (void)req;
   (void)res;
-  Fs_State *s = (Fs_State *)self->interface->service_state;
-  if (fs_commit_save(s, (uint32_t)self->state)) {
-    /* The title goes on (its files are written), but nothing of this save
-     * reaches the host: the player has to hear of it. */
-    log_notice("the game saved, but Voland could not keep it: the SD card is full. Free some space on it, then save again");
+  const uint32_t root = (uint32_t)self->state;
+  commit_and_tell(state_of(self), &root, 1);
+  return HLE_RESULT_SUCCESS;
+}
+
+/* ------------------------------------------------------------------ */
+/* IMultiCommitManager: several filesystems committed as one           */
+/* (nn::fs::Commit). Animal Crossing saves its island this way, and     */
+/* stopped at its first save without it.                               */
+/* ------------------------------------------------------------------ */
+
+static void multi_commit_on_close(void *service_state, uint64_t object_state) {
+  Fs_State *s = (Fs_State *)service_state;
+  if (object_state < FS_MAX_MULTI_COMMITS) s->multi_commits[object_state].used = false;
+}
+
+static HLE_ServiceResult cmd_open_multi_commit(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                               IPC_Response *res) {
+  (void)c;
+  (void)req;
+  Fs_State *s = state_of(self);
+  for (uint32_t i = 0; i < FS_MAX_MULTI_COMMITS; i++) {
+    if (s->multi_commits[i].used) continue;
+    s->multi_commits[i] = (Fs_Multi_Commit){.used = true};
+    (void)ipc_response_push_object(res, &s->multi_commit, i);
     return HLE_RESULT_SUCCESS;
   }
-  /* The event log: the first save, then every FS_SAVE_NOTICE_EVERY. */
-  s->commits++;
-  if (s->commits == 1 || s->commits % FS_SAVE_NOTICE_EVERY == 0)
-    log_notice("the game saved its progress (%llu save%s so far)", (unsigned long long)s->commits, s->commits == 1 ? "" : "s");
+  return FS_RESULT_ALLOCATION_TABLE_FULL;
+}
+
+/* Add: the IFileSystem in input object 0. */
+static HLE_ServiceResult cmd_multi_commit_add(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                              IPC_Response *res) {
+  (void)c;
+  (void)res;
+  Fs_State *s = state_of(self);
+  Fs_Multi_Commit *m = &s->multi_commits[self->state];
+  const Service_Object *filesystem = ipc_request_in_object(self, req, 0);
+  if (!filesystem || filesystem->interface != &s->filesystem) return IPC_RESULT_SF_INVALID_IN_OBJECT;
+  const uint32_t root = (uint32_t)filesystem->state;
+  for (uint32_t i = 0; i < m->count; i++)
+    if (m->roots[i] == root) return HLE_RESULT_SUCCESS;
+  if (m->count == FS_MULTI_COMMIT_SAVES) return FS_RESULT_UNSUPPORTED_OPERATION;
+  m->roots[m->count++] = root;
+  return HLE_RESULT_SUCCESS;
+}
+
+static HLE_ServiceResult cmd_multi_commit_commit(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                 IPC_Response *res) {
+  (void)c;
+  (void)req;
+  (void)res;
+  Fs_State *s = state_of(self);
+  const Fs_Multi_Commit *m = &s->multi_commits[self->state];
+  commit_and_tell(s, m->roots, m->count);
   return HLE_RESULT_SUCCESS;
 }
 
@@ -814,6 +905,12 @@ static const Service_Command k_proxy_commands[] = {
     {1005, cmd_get_access_log_mode, "GetGlobalAccessLogMode"},
     {1006, service_cmd_ok, "OutputAccessLogToSdCard_stub"},
     {1011, cmd_get_program_index, "GetProgramIndexForAccessLog"},
+    {1200, cmd_open_multi_commit, "OpenMultiCommitManager"},
+};
+
+static const Service_Command k_multi_commit_commands[] = {
+    {1, cmd_multi_commit_add, "Add"},
+    {2, cmd_multi_commit_commit, "Commit"},
 };
 
 static const Service_Command k_filesystem_commands[] = {
@@ -868,6 +965,8 @@ void fs_init(Fs_State *s, Ramfs_Pool *pool) {
   s->directory.on_close = directory_on_close;
   s->storage = SERVICE_INTERFACE("IStorage", k_storage_commands, 0, s);
   s->device_operator = SERVICE_INTERFACE("IDeviceOperator", k_device_operator_commands, 0, s);
+  s->multi_commit = SERVICE_INTERFACE("IMultiCommitManager", k_multi_commit_commands, 0, s);
+  s->multi_commit.on_close = multi_commit_on_close;
   s->sd_root = RAMFS_NO_NODE;
   if (pool && ramfs_create_filesystem(pool, &s->sd_root) != 0) s->sd_root = RAMFS_NO_NODE;
   s->committed_root = RAMFS_NO_NODE;
@@ -881,6 +980,7 @@ void fs_reset_process(Fs_State *s, const Byte_Source *romfs, uint64_t program_id
   }
   memset(s->files, 0, sizeof(s->files));
   memset(s->directories, 0, sizeof(s->directories));
+  memset(s->multi_commits, 0, sizeof(s->multi_commits));
   memset(s->system_data, 0, sizeof(s->system_data));
   s->wanted_data = 0;
   s->wanted_refused = false;
