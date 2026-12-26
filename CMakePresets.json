@@ -31,6 +31,19 @@
       }
     },
     {
+      "name": "native-asan",
+      "displayName": "Native (noop backend) with memory and undefined-behaviour checks",
+      "description": "native-ubsan and AddressSanitizer: reads and writes past an allocation, and use after free. CI runs it on Linux (Xcode 15's runtime does not start on macOS 27).",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/native-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CPU_BACKEND": "noop",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined,integer-divide-by-zero -fno-sanitize=alignment -fno-sanitize-recover=undefined,integer-divide-by-zero -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
+      }
+    },
+    {
       "name": "native-interpreter",
       "displayName": "Native (interpreter backend)",
       "description": "Runs guest ARM64 code on the interpreter (\u00a78, \u00a725 Phase 2) - what the web build ships.",
@@ -110,6 +123,10 @@
       "configurePreset": "native-ubsan"
     },
     {
+      "name": "native-asan",
+      "configurePreset": "native-asan"
+    },
+    {
       "name": "native-interpreter",
       "configurePreset": "native-interpreter"
     },
@@ -149,6 +166,19 @@
     {
       "name": "native-ubsan",
       "configurePreset": "native-ubsan",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "native-asan",
+      "configurePreset": "native-asan",
+      "environment": {
+        "ASAN_OPTIONS": "detect_leaks=0"
+      },
       "output": {
         "outputOnFailure": true
       },

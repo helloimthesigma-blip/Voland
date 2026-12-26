@@ -28,6 +28,19 @@ jobs:
       - name: Build (interpreter, release CLI)
         run: cmake --preset native-release && cmake --build --preset native-release
 
+  checks:
+    name: Native tests with memory checks
+    runs-on: ubuntu-latest
+    continue-on-error: true # until its first run is clean
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Build (AddressSanitizer, UndefinedBehaviorSanitizer)
+        run: cmake --preset native-asan && cmake --build --preset native-asan
+      - name: Test (all but the three long ones, which the job above runs)
+        run: ctest --preset native-asan -j 4 -E "^(parallel_test|a64_diff_test|softfloat_test)$"
+
   web:
     name: Web build + tests
     runs-on: ubuntu-latest

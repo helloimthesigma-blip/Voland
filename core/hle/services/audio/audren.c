@@ -400,12 +400,12 @@ static void fill_adpcm(Audren_Voice *v, HLE_Context *c, int64_t first) {
       const uint8_t byte = data[f * ADPCM_FRAME_BYTES + 1u + s / 2u];
       int32_t nibble = (s & 1u) ? (byte & 0xF) : (byte >> 4);
       if (nibble >= 8) nibble -= 16;
-      int32_t sample = ((nibble * (int32_t)scale) << 11) + 1024 + c1 * v->hist1 + c2 * v->hist2;
+      int64_t sample = (int64_t)nibble * scale * 2048 + 1024 + (int64_t)c1 * v->hist1 + (int64_t)c2 * v->hist2;
       sample >>= 11;
       if (sample > 32767) sample = 32767;
       if (sample < -32768) sample = -32768;
       v->hist2 = v->hist1;
-      v->hist1 = sample;
+      v->hist1 = (int32_t)sample;
       if (v->cache_count < (int64_t)AUDREN_CACHE_SAMPLES) v->cache[v->cache_count++] = (float)sample / 32768.0f;
     }
   }
