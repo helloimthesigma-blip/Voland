@@ -14,6 +14,8 @@
  *      controllers were still stops one that rumbles when it is loaded.
  *   5. What a state must not take back: the time of day, and the amiibo
  *      data the host stored since.
+ *   6. The session's settings (frame skip, cheats) stay, the page's movie
+ *      decoder is set up anew, and every texture is looked at again.
  */
 #define CHECK_NAME "savestate_test"
 #include "check.h"
@@ -256,11 +258,48 @@ static void test_state_of_yesterday(void) {
   printf("[savestate_test] a state of yesterday runs on today, and keeps the newer amiibo data\n");
 }
 
+/* 6. The player's settings are the session's, and so is the decoder a movie
+ * plays on: with the state's word for "set up", every movie after a
+ * "Continue" stayed black. */
+#define TEXTURES_LOOKED_AT 4u
+static void test_settings_and_decoder(void) {
+  guest_boot(&g_run, &CPU_BACKEND_INTERPRETER, k_guest_threads, sizeof(k_guest_threads));
+  Emulator *const emu = &g_run.emu;
+  Mm_Video *const movie = &emu->nvdrv.mm_video;
+  movie->codec = MM_CODEC_H264;
+  movie->configured = true;
+  movie->surface_iova[0] = 1u;
+  movie->surface_sequence[0] = 9u;
+  emu->renderer.texture_slots = TEXTURES_LOOKED_AT;
+  emulator_set_frame_skip(emu, 0);
+  emu->cheats.count = 1;
+  emu->cheats.entries[0].enabled = true;
+  emu->cheats.static_registers[0] = 7;
+  save_state();
+  emulator_set_frame_skip(emu, 2);
+  emu->cheats.count = 2;
+  emu->cheats.entries[0].enabled = false;
+  emu->cheats.entries[1].enabled = true;
+  emu->cheats.static_registers[0] = 8;
+  load_state();
+  CHECK(emu->frame_skip == 2u && emu->vi.frame_skip == 2u);
+  CHECK(emu->cheats.count == 2u && !emu->cheats.entries[0].enabled && emu->cheats.entries[1].enabled);
+  CHECK(emu->cheats.static_registers[0] == 7u); /* what a cheat found in memory is of the memory */
+  CHECK(movie->codec == MM_CODEC_NONE && !movie->configured && !movie->surface_iova[0] && !movie->surface_sequence[0]);
+  for (uint32_t i = 0; i < TEXTURES_LOOKED_AT; i++) CHECK(emu->renderer.texture_epoch - emu->renderer.textures[i].full_epoch >= RASTER_TEXTURE_OVERDUE);
+  emulator_set_frame_skip(emu, 0);
+  emu->cheats.count = 0;
+  guest_shutdown(&g_run);
+  drop_state();
+  printf("[savestate_test] frame skip and cheats stay the session's, the movie decoder starts anew\n");
+}
+
 int main(void) {
   test_latency_ring_from_another_session();
   test_identity_matches_a_plan();
   test_rumble_stops_with_a_load();
   test_state_of_yesterday();
+  test_settings_and_decoder();
   for (uint32_t cores = 0; cores <= MAX_CORES; cores += MAX_CORES) {
     for (uint32_t free_running = 0; free_running <= (cores ? 1u : 0u); free_running++) {
       test_saves_and_loads("atomics", k_guest_atomics, sizeof(k_guest_atomics), "counters 150000 ok", cores, free_running != 0u);

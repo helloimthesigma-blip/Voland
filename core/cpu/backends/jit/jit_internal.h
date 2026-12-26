@@ -210,6 +210,9 @@ typedef struct Jit_Code_Source {
   uint32_t fpcr;
 } Jit_Code_Source;
 
+/* jit_process_ended's part: the FPCR modes seen were the ended process's. */
+void jit_compile_process_ended(void);
+
 /* Compiles the region at `pc` - the block there plus blocks it reaches by
  * direct branches, calls (with their returns) and predicted PLT branches,
  * in up to JIT_MAX_REGION_PAGES pages read through `source` - into a

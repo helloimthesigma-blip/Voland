@@ -2688,6 +2688,7 @@ static void emit_fpcr_mode(Ctx *c, bool fz_safe) {
  * code: a region compiled under FPCR 0 sent its FZ callers to the exact
  * arm every time). */
 static bool g_fz_seen;
+void jit_compile_process_ended(void) { __atomic_store_n(&g_fz_seen, false, __ATOMIC_RELAXED); }
 
 /* Under FZ only: AND the i32 on the stack with "local is not subnormal"
  * (zero, normal, infinite or NaN). Nothing when FZ is not compiled in. */

@@ -108,12 +108,23 @@ static void count_nodes(Ldn_Network_Info *n) {
   n->node_count = count;
 }
 
+static void free_node(Ldn_Net *net, uint32_t node) {
+  memset(&net->network.nodes[node], 0, sizeof(net->network.nodes[node]));
+  net->node_console[node] = 0;
+  net->node_updates[node] |= LDN_NODE_DISCONNECTED;
+}
+
 static void host_join(Ldn_Net *net, uint64_t from, const Join_Body *join, uint64_t now) {
   const uint32_t node = join->node;
   if (node == 0 || node >= net->network.node_count_max || node >= LDN_NODES_MAX ||
       (net->network.nodes[node].is_connected && net->node_console[node] != from)) {
     (void)ldn_net_send(net, LDN_NET_TO_ALL, LDN_MSG_REJECT, &from, sizeof(from));
     return;
+  }
+  /* A console whose LEAVE was lost and that joins again: the place it had is
+   * free. (A page loaded again is another console: its old place stays.) */
+  for (uint32_t i = 1; i < LDN_NODES_MAX; i++) {
+    if (i != node && net->node_console[i] == from && net->network.nodes[i].is_connected) free_node(net, i);
   }
   Ldn_Node_Info *n = &net->network.nodes[node];
   memset(n, 0, sizeof(*n));
@@ -135,9 +146,7 @@ static void host_join(Ldn_Net *net, uint64_t from, const Join_Body *join, uint64
 static void host_leave(Ldn_Net *net, uint64_t from, uint64_t now) {
   for (uint32_t i = 1; i < LDN_NODES_MAX; i++) {
     if (net->node_console[i] != from || !net->network.nodes[i].is_connected) continue;
-    memset(&net->network.nodes[i], 0, sizeof(net->network.nodes[i]));
-    net->node_console[i] = 0;
-    net->node_updates[i] |= LDN_NODE_DISCONNECTED;
+    free_node(net, i);
     count_nodes(&net->network);
     net->changed = true;
     log_info("[ldn] node %u left", i);
@@ -229,6 +238,17 @@ void ldn_net_leave(Ldn_Net *net) {
   net->own_node = -1;
   memset(&net->network, 0, sizeof(net->network));
   memset(net->node_console, 0, sizeof(net->node_console));
+}
+
+void ldn_net_others_gone(Ldn_Net *net) {
+  if (net->role == LDN_NET_JOINED) station_lost(net, LDN_DISCONNECT_DESTROYED_BY_USER);
+  if (net->role != LDN_NET_HOSTING) return;
+  for (uint32_t i = 1; i < LDN_NODES_MAX; i++) {
+    if (!net->network.nodes[i].is_connected) continue;
+    free_node(net, i);
+    net->changed = true;
+  }
+  count_nodes(&net->network);
 }
 
 /* ------------------------------------------------------------------ */

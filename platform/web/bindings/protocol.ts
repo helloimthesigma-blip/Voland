@@ -221,7 +221,7 @@ export type CPUToMainMessage =
   | { readonly type: "guest-output"; readonly text: string }
   /* `advice`: what the player can do about a stop, or empty. `relaunch`:
    * the title ended asking to be started again. */
-  | { readonly type: "run-state"; readonly state: RunState; readonly detail: string; readonly advice: string; readonly relaunch?: boolean }
+  | { readonly type: "run-state"; readonly state: RunState; readonly detail: string; readonly advice: string; readonly relaunch?: boolean; readonly coreLost?: boolean }
   | { readonly type: "text-input-request"; readonly request: TextInputRequest }
   /* screen: the page saves the picture on screen; game: the title was told
    * and saves its own photo; refused: the title allows none now. */

@@ -255,6 +255,11 @@ int main(void) {
   const CPU_Backend *cpu = emu.cpu_backend;
   cpu->set_reg(emu.cpu_state, 5, 0xDEADBEEF);
   cpu->set_pstate(emu.cpu_state, 0xF0000000u);
+  /* What the last process's main thread left: rounding up, flush to zero. */
+  cpu->set_sys_reg(emu.cpu_state, CPU_SYSREG_FPCR, 0x01400000u);
+  cpu->set_sys_reg(emu.cpu_state, CPU_SYSREG_FPSR, 0x1Fu);
+  cpu->set_sys_reg(emu.cpu_state, CPU_SYSREG_TPIDR_EL0, 0x1234u);
+  cpu->set_vector_reg(emu.cpu_state, 9, (CPU_Vector_Register){1, 2});
   CHECK_OK(process_enter_main_thread(&process, cpu, emu.cpu_state));
   const CPU_Register_File *regs = cpu->get_register_file(emu.cpu_state);
   CHECK(regs->x[0] == 0);
@@ -264,6 +269,10 @@ int main(void) {
   CHECK(regs->sp == process.main_thread_stack.base + STACK_BYTES);
   CHECK(regs->pc == process.entry_point);
   CHECK(regs->pstate == 0);
+  CHECK(cpu->get_sys_reg(emu.cpu_state, CPU_SYSREG_FPCR) == 0 && cpu->get_sys_reg(emu.cpu_state, CPU_SYSREG_FPSR) == 0);
+  CHECK(cpu->get_sys_reg(emu.cpu_state, CPU_SYSREG_TPIDR_EL0) == 0);
+  const CPU_Vector_Register v9 = cpu->get_vector_reg(emu.cpu_state, 9), zero = {0};
+  CHECK(memcmp(&v9, &zero, sizeof(zero)) == 0);
   CHECK(cpu->get_sys_reg(emu.cpu_state, CPU_SYSREG_TPIDRRO_EL0) == process.main_thread_tls_gva);
   CHECK_CODE(process_enter_main_thread(NULL, cpu, emu.cpu_state), RESULT_INVALID_ARGUMENT);
 

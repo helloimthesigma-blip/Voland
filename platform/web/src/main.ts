@@ -334,6 +334,8 @@ async function boot(): Promise<BootResult | null> {
         if (msg.title) rememberTitleName(msg.titleId, msg.title);
         else if (loadingFileName) rememberTitleName(msg.titleId, loadingFileName);
         gpuWorker.postMessage({ type: "title", titleId: msg.titleId } satisfies MainToGPUMessage);
+        clearTextInput(); /* the last game's */
+        unmuteWithFirstPicture();
         pendingLoad?.({ success: true, titleId: msg.titleId, entryPoint: msg.entryPoint, title: msg.title, icon: msg.icon });
         pendingLoad = null;
       } else if (msg.type === "gpu-readback-request") {
@@ -345,7 +347,7 @@ async function boot(): Promise<BootResult | null> {
         showTextInput(msg.request);
       } else if (msg.type === "run-state") {
         appendLogLine(msg.state === "crashed" ? "error" : "info", `guest ${msg.state}${msg.detail ? `: ${msg.detail}` : ""}`);
-        setGuestRunState(msg.state, msg.detail, msg.advice);
+        setGuestRunState(msg.state, msg.detail, msg.advice, msg.coreLost);
         if (msg.state === "running" && guestPause.mustStop(document.hidden)) {
           cpuWorker.postMessage({ type: "pause" } satisfies MainToCPUMessage);
         }
@@ -363,6 +365,7 @@ async function boot(): Promise<BootResult | null> {
         recordMemoryUse(msg.titleId, msg.guestRamBytes);
       } else if (handleSavestateMessage(msg)) {
         /* save-state replies (src/savestates.ts) */
+        if (msg.type === "state-loaded" && msg.ok) clearTextInput(); /* that of the time left behind */
       } else if (handleCaptureMessage(msg)) {
         /* the Capture button (src/captures.ts) */
       } else if (handleModsMessage(msg)) {
@@ -380,6 +383,7 @@ async function boot(): Promise<BootResult | null> {
         pendingSd.shift()?.({ added: msg.added, failed: msg.failed });
       } else if (msg.type === "load-failed") {
         appendLogLine("warn", `load failed (${msg.failure.reason}): ${msg.failure.message}`);
+        clearTextInput();
         pendingLoad?.({ success: false, failure: msg.failure });
         pendingLoad = null;
       }
@@ -688,11 +692,15 @@ async function boot(): Promise<BootResult | null> {
     const stream = new Int32Array(memory.buffer, toByteOffset(current.gpuRingBase), GPU_STREAM_HEADER_BYTES / 4);
     return (Atomics.load(counters, PUBLISH_INDEX) + Atomics.load(stream, OFF_PRESENTS / 4)) | 0;
   };
-  function muteUntilFirstPicture(): void {
-    const current = layout as MemoryLayout | null;
-    if (!current) return;
+  /* From the request on, while the game before it still draws... */
+  function muteForLoad(): void {
     cancelAnimationFrame(soundWaitFrame);
     setAudioMuted(true);
+  }
+  /* ...until the new game, loaded by now, has drawn. */
+  function unmuteWithFirstPicture(): void {
+    const current = layout as MemoryLayout | null;
+    if (!current) return;
     const before = publishedNow(current);
     const poll = (): void => {
       if (publishedNow(current) !== before) setAudioMuted(false);
@@ -718,7 +726,7 @@ async function boot(): Promise<BootResult | null> {
     if (refusal !== null) {
       return Promise.resolve<GameLoadOutcome>({ success: false, failure: { reason: "internal", message: refusal } });
     }
-    muteUntilFirstPicture();
+    muteForLoad();
     /* A load is a user gesture: the moment browsers allow audio to start. */
     if (finalLayout && memory) {
       /* ?audiofill=F: a fixed ring fill for the worklet to steer to, as a fraction (default: adaptive, §14). */

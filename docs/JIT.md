@@ -455,6 +455,12 @@ executable and not writable.
   writable, and the same hash. Compiled code depends on nothing else.
   Games map and unmap data constantly, and retiring every region on
   every mapping change meant recompiling everything.
+- When a process ends (`jit_process_ended`), each host thread removes the
+  regions it compiled for it before it runs the next one; before 2026-12-26
+  they went one by one, as new ones took their places, and a large game left
+  gigabytes behind. A host thread that exits removes its own from its table,
+  the one with the static state included: Emscripten keeps the worker, and
+  its table with it, for the next thread.
 - Decoded and compiled code is flushed only by IC IVAU, not by every
   `SYS` with CRn = 7. DC ZVA, which `memset` runs constantly, used to
   flush it.

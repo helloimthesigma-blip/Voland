@@ -323,6 +323,12 @@ Error process_enter_main_thread(const Process *process, const CPU_Backend *backe
   backend->set_pc(state, process->entry_point);
   backend->set_pstate(state, 0);
   backend->set_sys_reg(state, CPU_SYSREG_TPIDRRO_EL0, process->main_thread_tls_gva);
+  /* The state was the last process's main thread's too: its rounding and
+   * flush-to-zero mode are not this one's. */
+  backend->set_sys_reg(state, CPU_SYSREG_FPCR, 0);
+  backend->set_sys_reg(state, CPU_SYSREG_FPSR, 0);
+  backend->set_sys_reg(state, CPU_SYSREG_TPIDR_EL0, 0);
+  for (uint8_t v = 0; v < CPU_VECTOR_REGISTER_COUNT; v++) backend->set_vector_reg(state, v, (CPU_Vector_Register){0});
   return OK;
 }
 

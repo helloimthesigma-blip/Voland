@@ -137,9 +137,9 @@ static uint64_t jit_now_ns(void) {
  * them, so with parallel guest threads (docs/PARALLEL.md) every core
  * compiles into its own cache - and each module bakes in its own thread's
  * cache and generation addresses (Jit_Link), so chaining never leaves the
- * thread either. The first thread to run uses the static instance; any
- * other allocates one once, released (functions removed from its table)
- * when the thread exits. */
+ * thread either. The first thread to run uses the static instance (free
+ * again when it exits); any other allocates one once. Both are released,
+ * functions removed from the thread's table, when the thread exits. */
 typedef struct Jit_Thread {
   /* Compiled blocks only; cold code is counted in hits (hashed, untagged:
    * an alias just makes a block hot a little early). */
@@ -164,6 +164,7 @@ typedef struct Jit_Thread {
    * JIT_MAX_LIVE_REGIONS (whole-cache second chance). */
   uint32_t live;
   uint32_t sweep;
+  uint32_t process; /* g_process when its regions were compiled */
 } Jit_Thread;
 
 #define JIT_RECENT_COMPILED (1ull << 63)
@@ -713,11 +714,19 @@ static pthread_once_t g_jit_key_once = PTHREAD_ONCE_INIT;
  * reused), then its cache goes. */
 static void release_thread_jit(void *data) {
   Jit_Thread *t = (Jit_Thread *)data;
-  register_thread(t, false);
   for (uint32_t i = 0; i < JIT_CACHE_ENTRIES; i++) {
-    if (t->cache.entries[i].function) uninstall(t->cache.entries[i].function);
+    if (!t->cache.entries[i].function) continue;
+    uninstall(t->cache.entries[i].function);
+    t->stats.evictions++;
   }
-  free(t);
+  register_thread(t, false);
+  t_jit = NULL;
+  if (t != &g_main_thread) {
+    free(t);
+    return;
+  }
+  memset(t, 0, sizeof(*t)); /* its counts are in g_retired now */
+  __atomic_store_n(&g_main_claimed, false, __ATOMIC_RELEASE); /* the next thread takes it */
 }
 
 static void make_jit_key(void) { (void)pthread_key_create(&g_jit_key, release_thread_jit); }
@@ -725,15 +734,16 @@ static void make_jit_key(void) { (void)pthread_key_create(&g_jit_key, release_th
 /* NULL only if an extra thread cannot get memory for its cache. */
 static Jit_Thread *thread_jit(void) {
   if (t_jit) return t_jit;
+  (void)pthread_once(&g_jit_key_once, make_jit_key);
   if (!__atomic_exchange_n(&g_main_claimed, true, __ATOMIC_ACQ_REL)) {
     t_jit = &g_main_thread;
+    (void)pthread_setspecific(g_jit_key, t_jit);
     register_thread(t_jit, true);
     return t_jit;
   }
   Jit_Thread *t = (Jit_Thread *)aligned_alloc(_Alignof(Jit_Thread), sizeof(Jit_Thread)); /* once per extra host thread */
   if (!t) return NULL;
   memset(t, 0, sizeof(*t));
-  (void)pthread_once(&g_jit_key_once, make_jit_key);
   (void)pthread_setspecific(g_jit_key, t);
   register_thread(t, true);
   t_jit = t;
@@ -1167,6 +1177,37 @@ static void trim_live(Jit_Thread *t) {
   }
 }
 
+/* Guest processes ended so far. Only the thread that installed a function
+ * can take it out of its table, so each does when it sees the count move. */
+static uint32_t g_process;
+
+void jit_process_ended(void) {
+  jit_compile_process_ended();
+  __atomic_add_fetch(&g_process, 1u, __ATOMIC_RELEASE);
+}
+
+/* The regions of an ended process would only go when a new one's took their
+ * places: gigabytes, after a large game. */
+static void drop_ended_process(Jit_Thread *t) {
+  const uint32_t process = __atomic_load_n(&g_process, __ATOMIC_ACQUIRE);
+  if (t->process == process) return;
+  t->process = process;
+  for (uint32_t i = 0; i < JIT_CACHE_ENTRIES; i++) {
+    Jit_Entry *e = &t->cache.entries[i];
+    if (!e->function && !e->pending) continue;
+    if (e->function) {
+      uninstall(e->function);
+      t->stats.evictions++;
+    }
+    e->function = 0;
+    e->pending = 0; /* finish_pending finds no entry for it, and removes what arrives */
+    e->pc = 0;
+    publish(t, e);
+  }
+  memset(t->hits, 0, sizeof(t->hits));
+  t->live = 0;
+}
+
 /* Diagnostics: entry PCs compiled so far, any thread (lossy: a slot holds
  * the last PC hashed to it; racy reads and writes only miscount). */
 #define JIT_SEEN_PCS (1u << 16)
@@ -1431,6 +1472,7 @@ static CPU_ExitReason jit_run(CPU_State *state, uint64_t cycle_budget) {
   if (!t || !interp_predecode_enabled() || !can_install()) {
     return j->isa == JIT_ISA_A32 ? CPU_BACKEND_A32.run(state, cycle_budget) : CPU_BACKEND_INTERPRETER.run(state, cycle_budget);
   }
+  drop_ended_process(t);
   if (async_compile_possible()) finish_pending(t, s, interp_code_generation());
   interp_start_run(s);
   s->exclusive_valid = false; /* a potential context switch (§7) */

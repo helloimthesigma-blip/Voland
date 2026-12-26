@@ -74,13 +74,13 @@ target_link_options(jit_tlb_test_wasm PRIVATE
 set_target_properties(jit_tlb_test_wasm PROPERTIES OUTPUT_NAME "jit_tlb_test" SUFFIX ".js")
 add_test(NAME jit_tlb_test_node COMMAND ${VOLAND_NODE} $<TARGET_FILE:jit_tlb_test_wasm>)
 
-# Regions removed while others still jump to them.
+# Regions removed while others still jump to them; threads that exit (a pool of one).
 add_executable(jit_evict_test_wasm ../jit_evict_test.c)
 target_link_libraries(jit_evict_test_wasm PRIVATE switch_core)
 target_include_directories(jit_evict_test_wasm PRIVATE ..)
 target_link_options(jit_evict_test_wasm PRIVATE
   -sENVIRONMENT=node,worker -sIMPORTED_MEMORY=0 -sMODULARIZE=0 -sEXPORT_ES6=0 -sEXIT_RUNTIME=1
-  -sPTHREAD_POOL_SIZE=0 -sNODERAWFS=1 "-sEXPORTED_FUNCTIONS=['_main']")
+  -sPTHREAD_POOL_SIZE=1 -sNODERAWFS=1 "-sEXPORTED_FUNCTIONS=['_main']")
 set_target_properties(jit_evict_test_wasm PROPERTIES OUTPUT_NAME "jit_evict_test" SUFFIX ".js")
 add_test(NAME jit_evict_test_node COMMAND ${VOLAND_NODE} $<TARGET_FILE:jit_evict_test_wasm>)
 

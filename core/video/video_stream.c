@@ -125,6 +125,9 @@ static void fill_frame(Video_Stream *v, uint32_t slot, Video_Frame *out) {
 }
 
 bool video_frame_for(Video_Stream *v, uint32_t sequence, Video_Frame *out) {
+  /* Pictures of the stream before that arrived after its end: filling every
+   * slot, they kept the new one's out for good. */
+  release_old_generations(v);
   /* The exact frame, else the newest one (decoding runs behind: a frame
    * late beats black). */
   int32_t chosen = -1;

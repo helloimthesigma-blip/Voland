@@ -1092,7 +1092,10 @@ export class GpuExecutor {
     const began = performance.now();
     this.endPass("flush");
     this.writePoolGather();
-    if (!this.encoder) return;
+    if (!this.encoder) {
+      this.destroyPending(); /* a closed game's: no command comes after them */
+      return;
+    }
     const t0 = performance.now();
     const bytes = this.vertexUsed + this.dataUsed;
     if (this.vertexUsed) this.writeBuffer(this.vertexBuffer, 0, this.vertexStaging, 0, this.vertexUsed);
@@ -1119,6 +1122,11 @@ export class GpuExecutor {
     this.dataUsed = 0;
     this.touched.clear();
     this.touchedBuffers.clear();
+    this.destroyPending();
+  }
+
+  /** What commands not yet submitted may have named: once there are none. */
+  private destroyPending(): void {
     for (const t of this.pendingDestroy) t.destroy();
     this.pendingDestroy = [];
     for (const b of this.pendingBufferDestroy) b.destroy();

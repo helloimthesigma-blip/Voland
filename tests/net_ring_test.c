@@ -103,6 +103,16 @@ int main(void) {
   CHECK(bsd_udp_recvfrom(&g_net.udp, fd, BSD_MSG_DONTWAIT, out, sizeof(out), &from, &port, &err) == 4);
   CHECK(!memcmp(out, "race", 4) && from == TO_NODE && port == GAME_PORT);
 
+  /* A game that leaves its room and ends at once: the message goes out. */
+  uint32_t left = 0, bytes = 0;
+  while (net_ring_read(ring, &to, out, sizeof(out)) != 0) {}
+  g_net.ldn.net.role = LDN_NET_JOINED;
+  ldn_net_leave(&g_net.ldn.net);
+  CHECK(g_net.ldn.net.role == LDN_NET_IDLE);
+  network_process_ended(&g_net, NOW);
+  while ((bytes = net_ring_read(ring, &to, out, sizeof(out))) != 0) left += out[0] == LDN_MSG_LEAVE;
+  CHECK(left == 1u);
+
   printf("[net_ring_test] passed\n");
   return 0;
 }

@@ -1553,6 +1553,7 @@ _Static_assert(VPOOL_CHUNKS_LARGE < UINT16_MAX && IPOOL_CHUNKS <= VPOOL_CHUNKS &
 typedef struct Vpool {
   uint32_t buffer_id, chunk_count;
   bool created;
+  bool on_gpu;              /* the consumer holds a buffer of this id (also while `created` asks for a larger one) */
   uint64_t tick;
   uint64_t frame_tick;      /* `tick` at this frame's start (vpool_frame) */
   uint64_t draw_tick;       /* `tick` at this draw's start (its first window) */
@@ -1752,6 +1753,19 @@ static void vpool_reset(void) {
     for (uint32_t c = 0; c < pools[k]->chunk_count; c++) pools[k]->chunks[c].used = false;
     memset(pools[k]->hint, 0, sizeof(pools[k]->hint));
     pools[k]->runs_from = 0;
+    pools[k]->loads = pools[k]->presents = pools[k]->most_used = pools[k]->frame_used = pools[k]->missed_count = 0;
+  }
+}
+
+/* The pools of a closed game: the next one starts at the usual size (Tears
+ * of the Kingdom grows them to 384 MiB each), nothing held in between. */
+static void vpool_process_ended(Gpu_Stream *stream) {
+  Vpool *pools[2] = {&g_vpool, &g_ipool};
+  const uint32_t chunks[2] = {VPOOL_CHUNKS, IPOOL_CHUNKS};
+  for (uint32_t k = 0; k < 2u; k++) {
+    if (pools[k]->on_gpu) gpu_stream_write(stream, GPU_REC_BUFFER_DESTROY, &pools[k]->buffer_id, sizeof(pools[k]->buffer_id));
+    pools[k]->on_gpu = false;
+    pools[k]->chunk_count = chunks[k];
   }
 }
 
@@ -2003,7 +2017,7 @@ static bool vpool_ready(Vpool *pool, Raster3d *r, uint64_t bytes) {
   if (!pool->created) {
     const uint32_t create[2] = {pool->buffer_id, VPOOL_SLOT_BYTES * pool->chunk_count};
     gpu_stream_write(r->gpu, GPU_REC_BUFFER_CREATE, create, sizeof(create));
-    pool->created = true;
+    pool->created = pool->on_gpu = true;
   }
   if (pool->draw_serial != r->draw_serial) {
     pool->draw_serial = r->draw_serial;
@@ -2827,6 +2841,7 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
   if (watch) memcpy(t->stripe_hash, stripes, sizeof(t->stripe_hash));
   t->last_used = r->draw_serial;
   t->used_epoch = r->texture_epoch;
+  t->forced = false; /* the slot's last texture may have been */
   t->valid = true;
   r->texture_span[t - r->textures][0] = h.address;
   r->texture_span[t - r->textures][1] = h.address + raw_bytes;
@@ -5046,9 +5061,13 @@ static void small_targets_reset(Raster3d *r) { /* the answers went to another st
 
 void raster3d_set_gpu(Raster3d *r, Gpu_Stream *stream) {
   if (!r->ready) return;
+  /* The same stream goes on (a save state's load): its consumer still holds
+   * the mirrors' buffers. Another one's went with the old stream. */
+  const bool same = stream && r->gpu == stream;
+  gpu_mirror_reset(same ? stream : NULL);
+  if (!same) g_vpool.on_gpu = g_ipool.on_gpu = false;
   r->gpu = stream;
   small_targets_reset(r);
-  gpu_mirror_reset(NULL); /* the old stream's buffers went with it */
   vpool_reset();
   cbuf_held_reset(); /* a restore replaced guest memory */
   r->gpu_pool_used = GPU_POOL_WORDS; /* the next draw starts a new epoch */
@@ -10041,8 +10060,11 @@ bool raster3d_gpu_present(Raster3d *r, uint64_t cpu_address, uint32_t width, uin
   return true;
 }
 
+static void compute_profiles_reset(void);
+
 void raster3d_process_ended(Raster3d *r) {
   if (!r->ready) return;
+  compute_profiles_reset();
   for (uint32_t i = 0; i < r->texture_slots; i++) r->textures[i].valid = false;
   r->surface_view_count = 0;
   for (uint32_t i = 0; i < RASTER_SURFACES; i++) {
@@ -10058,6 +10080,7 @@ void raster3d_process_ended(Raster3d *r) {
     return;
   }
   gpu_drop_everything(r);
+  vpool_process_ended(r->gpu);
   gpu_stream_publish(r->gpu);
 }
 
@@ -11869,6 +11892,16 @@ typedef struct Compute_Profile {
 } Compute_Profile;
 static Compute_Profile g_compute_profiles[COMPUTE_PROFILE_SETS][COMPUTE_PROFILE_WAYS];
 static uint64_t g_compute_profile_clock;
+
+/* The game was closed. Started again it gets the same addresses, and a
+ * program found profiled there went to the GPU at its first dispatch: what
+ * it left stayed off guest memory, where the first start had it. (A save
+ * state's load keeps them: profiled in mid-game, a program would run on the
+ * CPU against guest memory the GPU is ahead of.) */
+static void compute_profiles_reset(void) {
+  memset(g_compute_profiles, 0, sizeof(g_compute_profiles));
+  g_compute_profile_clock = 0;
+}
 
 static Compute_Profile *compute_profile(const Sm_Program *program) {
   /* The set: address and hash mixed (murmur3's 64-bit finalizer), so that

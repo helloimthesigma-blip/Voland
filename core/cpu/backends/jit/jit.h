@@ -62,6 +62,11 @@ void jit_set_span_calls(bool enabled);
  * CPU_BACKEND_A32_JIT (the UI shows it; docs/JIT.md "Versions"). */
 #define JIT_VERSION "0.6.15"
 
+/* The guest process ended (its threads run no more): each host thread
+ * removes the regions it compiled for it before it runs the next, and the
+ * next one's code is compiled for the FPCR modes it uses itself. */
+void jit_process_ended(void);
+
 /* Interpreted executions of a block before it is compiled. */
 void jit_set_hot_threshold(uint32_t executions);
 

@@ -177,6 +177,61 @@ int main(void) {
   CHECK(ldn_net_scan(&b->ldn.net, MK8_LOCAL_ID, now, found, LDN_NET_SCAN_MAX) == 1);
   CHECK(ldn_net_scan(&b->ldn.net, MK8_LOCAL_ID, now + LDN_NET_FOUND_TICKS + 1u, found, LDN_NET_SCAN_MAX) == 0);
 
+  /* B's LEAVE is lost and it joins again: one place, not two. Then its game
+   * is closed, and A hears of it. */
+  b->ldn.status = LDN_STATE_STATION;
+  CHECK(join(b, "Bee", now) && b->ldn.net.own_node == 1);
+  (void)carry(now);
+  network_init(b);
+  network_set_console_id(b, ID_B);
+  now += LDN_NET_ADVERTISE_TICKS;
+  (void)carry(now);
+  CHECK(join(b, "Bee", now) && b->ldn.net.own_node == 2);
+  (void)carry(now);
+  CHECK(a->ldn.net.network.node_count == 2 && !a->ldn.net.network.nodes[1].is_connected && a->ldn.net.node_console[2] == ID_B);
+  CHECK(a->ldn.net.node_updates[1] & LDN_NODE_DISCONNECTED);
+  network_process_ended(b, now);
+  (void)carry(now);
+  CHECK(b->ldn.net.role == LDN_NET_IDLE);
+  CHECK(a->ldn.net.network.node_count == 1 && !a->ldn.net.network.nodes[2].is_connected);
+  network_process_ended(b, now); /* in no room: nobody to tell */
+  CHECK(carry(now) == 0);
+
+  /* Save states around a room. B in it, a state of now: nothing happens. */
+  static Network_State state, before;
+  CHECK(join(b, "Bee", now) && b->ldn.net.own_node == 1);
+  (void)carry(now);
+  b->ldn.net.changed = false;
+  state = before = *b;
+  network_state_loaded(&state, &before, now);
+  CHECK(state.ldn.net.role == LDN_NET_JOINED && !state.ldn.net.changed && before.ldn.net.role == LDN_NET_JOINED);
+  /* B loads a state of before it joined: A hears that it left. */
+  network_init(&state);
+  network_set_console_id(&state, ID_B);
+  network_state_loaded(&state, b, now);
+  (void)carry(now);
+  CHECK(state.ldn.net.role == LDN_NET_IDLE && a->ldn.net.network.node_count == 1);
+  /* B, in no room, loads the state of the room: it is over for its game. */
+  state = before;
+  network_state_loaded(&state, b, now);
+  CHECK(state.ldn.net.role == LDN_NET_IDLE && state.ldn.net.changed && state.ldn.net.own_node == -1);
+  /* The host loads a state of the time B was in, then of before it came. */
+  now += LDN_NET_ADVERTISE_TICKS;
+  (void)carry(now);
+  static Network_State alone;
+  alone = *a;
+  CHECK(join(b, "Bee", now));
+  (void)carry(now);
+  CHECK(a->ldn.net.network.node_count == 2);
+  state = *a;
+  before = alone;
+  network_state_loaded(&state, &before, now);
+  CHECK(state.ldn.net.role == LDN_NET_HOSTING && state.ldn.net.network.node_count == 1 && state.ldn.net.changed);
+  CHECK(!state.ldn.net.network.nodes[1].is_connected && state.ldn.net.network.nodes[0].is_connected);
+  network_state_loaded(&alone, a, now);
+  (void)carry(now);
+  CHECK(alone.ldn.net.role == LDN_NET_HOSTING && b->ldn.net.role == LDN_NET_IDLE);
+
   printf("[ldn_net_test] passed\n");
   return 0;
 }

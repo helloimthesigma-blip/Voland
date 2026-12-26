@@ -1078,11 +1078,14 @@ const CPU_Backend CPU_BACKEND_A32 = {
 };
 
 uint32_t a32_cpsr(const CPU_State *state) { return read_cpsr((const A32_State *)state); }
-uint32_t a32_fpscr_of(const CPU_State *state) { return a32_fpscr((const A32_State *)state); }
-
-void a32_set_state_for_test(CPU_State *state, uint32_t cpsr, uint32_t fpscr) {
+void a32_set_q_ge(CPU_State *state, uint32_t cpsr) {
   A32_State *a = (A32_State *)state;
   a->q = (cpsr >> 27) & 1u;
   a->ge = (cpsr >> 16) & 0xFu;
-  a32_set_fpscr(a, fpscr);
+}
+uint32_t a32_fpscr_of(const CPU_State *state) { return a32_fpscr((const A32_State *)state); }
+
+void a32_set_state_for_test(CPU_State *state, uint32_t cpsr, uint32_t fpscr) {
+  a32_set_q_ge(state, cpsr);
+  a32_set_fpscr((A32_State *)state, fpscr);
 }

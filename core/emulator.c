@@ -446,6 +446,7 @@ static bool chain_load(Emulator* emulator) {
   snprintf(home, sizeof(home), "%s", emulator->home_path);
   char argv[EMULATOR_ARGV_BYTES];
   memcpy(argv, emulator->next_argv, sizeof(argv));
+  memset(emulator->next_argv, 0, sizeof(emulator->next_argv)); /* for this one load, not for what is started later */
   emulator_unload_program(emulator);
   uint32_t node = 0;
   if (!emulator->ramfs_ready || ramfs_lookup(&emulator->ramfs, emulator->fs.sd_root, target, &node) != 0 ||
@@ -458,9 +459,11 @@ static bool chain_load(Emulator* emulator) {
   memcpy(emulator->next_argv, argv, sizeof(argv));
   const Byte_Source source = {emulator, emulator->ramfs.nodes[node].size, ramfs_source_read};
   const Error err = emulator_load_nro(emulator, &source, 0);
+  memset(emulator->next_argv, 0, sizeof(emulator->next_argv));
   snprintf(emulator->home_path, sizeof(emulator->home_path), "%s", home);
   if (!error_is_ok(err)) {
     log_warn("[emulator] chain-load of sdmc:%s failed: %s", target, err.message ? err.message : "");
+    emulator->content_node = RAMFS_NO_NODE; /* the next program is not this one */
     return false;
   }
   return true;
@@ -770,6 +773,7 @@ static Error finish_load(Emulator* emulator, const Byte_Source* source, bool is_
   } else {
     emulator->addon_count = 0;
     emulator->has_control = false;
+    emulator->hle.supported_languages = 0; /* no list: the console's language */
     emulator->title_name[0] = '\0';
     ns_set_loaded_title(&emulator->ns, 0, NULL, NULL, 0);
   }
@@ -1122,6 +1126,7 @@ void emulator_unload_program(Emulator* emulator) {
   if (!emulator || !emulator->program_loaded) return;
   gpu_thread_drain(&emulator->gpu_thread); /* queued work names this process's memory */
   raster3d_process_ended(&emulator->renderer);
+  network_process_ended(&emulator->network, emulator->scheduler.ticks);
   const Thread_Env env = {emulator->cpu_backend, emulator->vmm, &emulator->process.tls, &emulator->hle};
   for (uint32_t i = 0; i < SCHEDULER_MAX_THREADS; i++) {
     Sched_Thread* t = &emulator->scheduler.threads[i];
@@ -1150,6 +1155,7 @@ void emulator_unload_program(Emulator* emulator) {
   emulator->program_loaded = false;
 #ifdef SWITCH_CPU_BACKEND_JIT
   jit_hot_set_code(0, 0);
+  jit_process_ended();
 #endif
   const Error backend_err = use_backend(emulator, emulator->base_backend);
   if (!error_is_ok(backend_err)) log_warn("[emulator] %s; keeping %s", backend_err.message, emulator->cpu_backend->name);
@@ -2489,7 +2495,7 @@ static void savestate_capture_cpu(const CPU_Backend *b, CPU_State *s, Savestate_
   for (uint8_t r = CPU_REG_X0; r <= CPU_REG_X30; r++) out->x[r] = b->get_reg(s, r);
   out->sp = b->get_sp(s);
   out->pc = b->get_pc(s);
-  out->pstate = b->get_pstate(s);
+  out->pstate = b->aarch32 ? a32_cpsr(s) : b->get_pstate(s); /* with Q and GE */
   out->fpcr = b->get_sys_reg(s, CPU_SYSREG_FPCR);
   out->fpsr = b->get_sys_reg(s, CPU_SYSREG_FPSR);
   out->tpidr = b->get_sys_reg(s, CPU_SYSREG_TPIDR_EL0);
@@ -2502,6 +2508,7 @@ static void savestate_apply_cpu(const CPU_Backend *b, CPU_State *s, const Savest
   b->set_sp(s, in->sp);
   b->set_pc(s, in->pc);
   b->set_pstate(s, (uint32_t)in->pstate);
+  if (b->aarch32) a32_set_q_ge(s, (uint32_t)in->pstate);
   b->set_sys_reg(s, CPU_SYSREG_FPCR, in->fpcr);
   b->set_sys_reg(s, CPU_SYSREG_FPSR, in->fpsr);
   b->set_sys_reg(s, CPU_SYSREG_TPIDR_EL0, in->tpidr);
@@ -2641,13 +2648,15 @@ Error emulator_savestate_begin_restore(Emulator* emulator, Savestate_Plan* plan)
 }
 
 /* The renderer is the session's, not the state's: its decoded textures
- * re-check their guest bytes (restored) before next use, render targets
+ * re-check all their guest bytes (restored) at their next use, render targets
  * reload from guest memory, GPU ones are re-uploaded. */
 static void savestate_revalidate_renderer(Raster3d *r, const Nvdrv_State *nvdrv) {
   for (uint32_t i = 0; i < r->texture_slots; i++) {
     Raster3d_Texture *t = &r->textures[i];
     t->validated = r->texture_epoch - 1u;
-    t->full_epoch = r->texture_epoch - RASTER_TEXTURE_FULL_EVERY;
+    /* Overdue: all of it, whatever this frame has hashed already. (Not
+     * `forced`, after which a change found is not watched for more.) */
+    t->full_epoch = r->texture_epoch - RASTER_TEXTURE_OVERDUE;
   }
   r->surface_view_count = 0;
   for (uint32_t i = 0; i < RASTER_SURFACES; i++) {
@@ -2681,6 +2690,10 @@ static void savestate_keep_content(Emulator *emulator, const Emulator *before) {
   emulator->content_arena = before->content_arena;
   emulator->content_arena_live = before->content_arena_live;
   emulator->romfs_compressed = before->romfs_compressed;
+  /* The player's cheats, on or off as they are now. What their static
+   * registers hold can be addresses in the restored memory: the state's. */
+  memcpy(emulator->cheats.entries, before->cheats.entries, sizeof(emulator->cheats.entries));
+  emulator->cheats.count = before->cheats.count;
   if (emulator->is_homebrew) {
     locate_romfs(emulator, true); /* the state's NRO can be another one, chain-loaded from its SD card */
   } else {
@@ -2733,6 +2746,8 @@ Error emulator_savestate_finish_restore(Emulator* emulator, bool applied) {
   emulator->free_placement = before->free_placement;
   emulator->scheduler.free_placement = before->free_placement;
   emulator->frame_skip = before->frame_skip;
+  emulator->vi.frame_skip = before->frame_skip;
+  network_state_loaded(&emulator->network, &g_savestate_before.network, before->scheduler.ticks);
   emulator->console_id = before->console_id;
   if (before->console_id) network_set_console_id(&emulator->network, before->console_id);
   /* The host stored what the title wrote to a figure since: it stays. */
@@ -2764,6 +2779,10 @@ Error emulator_savestate_finish_restore(Emulator* emulator, bool applied) {
   emulator->mirror_stats_reported = before->mirror_stats_reported;
   memcpy(&emulator->video, &before->video, sizeof(Video_Stream));
   emulator->video_ready = before->video_ready;
+  /* This session's decoder was never given the stream the state's movie
+   * engine had set up: it is, with the next key frame. "Continue" after a
+   * reload left every later movie black. */
+  mm_video_forget_decoder(&emulator->nvdrv.mm_video);
   if (emulator->gpu_stream_ready) raster3d_set_gpu(&emulator->renderer, &emulator->gpu_stream);
   savestate_revalidate_renderer(&emulator->renderer, &emulator->nvdrv);
   vmm_flat_rebuild(emulator->vmm); /* the page tables are the state's */

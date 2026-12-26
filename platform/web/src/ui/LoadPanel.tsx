@@ -170,9 +170,11 @@ function LoadPanel(props: LoadPanelProps) {
     const deviceMemory = (navigator as Navigator & { readonly deviceMemory?: number }).deviceMemory ?? null;
     setMemoryNote(memoryWarning(titleId ? memoryUseOf(titleId) : null, file.size, deviceMemory));
     setState({ kind: "loading", fileName: file.name });
+    setRecoverNote(null); /* about the game before */
     /* A library game's own settings go out before it boots: the console
-     * mode only reaches a title that has not asked for it yet. */
-    if (entry && titleId) setCurrentGame({ titleId, name: entry.name });
+     * mode only reaches a title that has not asked for it yet. One not
+     * known yet starts with the usual ones, not the last game's. */
+    setCurrentGame(entry && titleId ? { titleId, name: entry.name } : null);
     const outcome = await props.loadGame(file, extras);
     /* The game's own settings (frame skip, threads) apply from here. */
     setCurrentGame(outcome.success
@@ -201,6 +203,7 @@ function LoadPanel(props: LoadPanelProps) {
    * they changed on the disk since (reading them then fails) is the game
    * opened anew. */
   async function startAgain(file: File, gameId: string | null, extras: readonly File[], game: LibraryGame | null): Promise<boolean> {
+    pendingContinue = null; /* from the start, not from a state */
     const readable = await Promise.all([file, ...extras].map((f) => f.slice(0, 1).arrayBuffer())).then(() => true, () => false);
     if (readable) return load(file, gameId, extras);
     return game ? launch(game) : false;
@@ -296,7 +299,8 @@ function LoadPanel(props: LoadPanelProps) {
   async function applyContinue(saved: SavestateInfo): Promise<void> {
     setRecoverNote("Going back to where you were…");
     const result = await loadState(saved.id);
-    setRecoverNote(result.ok ? null : `Could not continue: ${result.error} The game started from the beginning instead.`);
+    const instead = guest().coreLost ? "" : " The game started from the beginning instead.";
+    setRecoverNote(result.ok ? null : `Could not continue: ${result.error}${instead}`);
   }
 
   /* After a crash or a hang: the newest save state of the running game. */
@@ -307,7 +311,7 @@ function LoadPanel(props: LoadPanelProps) {
   const stopped = createMemo(() => guest().runState === "crashed" || guest().runState === "deadlock");
   createEffect(() => {
     const s = state();
-    if (s.kind !== "loaded" || !stopped()) {
+    if (s.kind !== "loaded" || !stopped() || guest().coreLost) {
       setCrashState(null);
       return;
     }
@@ -442,7 +446,8 @@ function LoadPanel(props: LoadPanelProps) {
                 <div class="voland-recover" role="alert" data-testid="crash-recover" ref={bringIntoView}>
                   <p>
                     <strong>{guest().runState === "crashed" ? "The game crashed." : "The game is stuck."}</strong>{" "}
-                    <Show when={crashState()} fallback={<>There is no save state of it to go back to{guest().advice ? "." : "; load the game again."}</>}>
+                    <Show when={crashState()} fallback={guest().coreLost ? <>Reload the page to go on. Your saves and save states are kept.</>
+                      : <>There is no save state of it to go back to{guest().advice ? "." : "; load the game again."}</>}>
                       {(saved) => <>You can go back to {saved().auto ? "the automatic save state" : "your save state"} from{" "}
                         {new Date(saved().createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.</>}
                     </Show>

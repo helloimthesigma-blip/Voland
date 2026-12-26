@@ -112,6 +112,9 @@ typedef struct Mm_Context {
 
 void mm_engine_init(Mm_Engine *engine, uint32_t class_id);
 void mm_video_init(Mm_Video *video);
+/* The host's decoder is not the one these streams were set up on (a loaded
+ * save state): the next key frame sets it up again. */
+void mm_video_forget_decoder(Mm_Video *video);
 
 /* Runs one command buffer's words on `engine`. */
 void mm_engine_submit(Mm_Engine *engine, const Mm_Context *context, const uint32_t *words, uint32_t count);

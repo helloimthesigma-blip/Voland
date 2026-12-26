@@ -1,7 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import { expect, test } from "@playwright/test";
+import { type Page, expect, test } from "@playwright/test";
+
+import { CHUNK_BYTES, STORED_PLAN_END, parseStoredPlan } from "../workers/savestate.ts";
 
 /**
  * Save states across a page reload: a state saved in one session is
@@ -135,4 +137,83 @@ test("a state whose save never finished is removed when the page opens", async (
   await page.reload();
   await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
   await expect.poll(() => files(false), { timeout: 20_000 }).toHaveLength(0);
+});
+
+/** The demo started, and one state of it saved. */
+async function saveDemoState(page: Page): Promise<void> {
+  const demo = readFileSync(new URL("../public/demo/hello.nro", import.meta.url));
+  await page.goto("/");
+  await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("load-input").setInputFiles({ name: "hello.nro", mimeType: "application/octet-stream", buffer: demo });
+  await page.getByTestId("state-save").click();
+  await expect(page.getByTestId("state-status")).toContainText("State saved", { timeout: 30_000 });
+}
+
+test("a state file cut short is refused and the game goes on", async ({ page }) => {
+  await saveDemoState(page);
+  await page.evaluate(async () => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("savestates");
+    for await (const [name, handle] of dir.entries()) {
+      if (!name.endsWith(".vstate") || handle.kind !== "file") continue;
+      const size = (await (handle as FileSystemFileHandle).getFile()).size;
+      const writable = await (handle as FileSystemFileHandle).createWritable({ keepExistingData: true });
+      await writable.truncate(size - 1);
+      await writable.close();
+    }
+  });
+  const before = await page.getByTestId("run-state").textContent();
+  await page.getByTestId("state-load").first().click();
+  await expect(page.getByTestId("state-status")).toContainText("damaged", { timeout: 30_000 });
+  await expect(page.getByTestId("run-state")).toHaveText(before ?? "");
+  await expect(page.getByTestId("crash-recover")).toHaveCount(0);
+  /* The core is as it was: another state is saved. */
+  await page.getByTestId("state-save").click();
+  await expect(page.getByTestId("state-entry")).toHaveCount(2, { timeout: 30_000 });
+});
+
+test("a state that breaks off half-way: the page says to load it again and offers nothing that cannot work", async ({ page }) => {
+  await saveDemoState(page);
+  const head = await page.evaluate(async (bytes) => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("savestates");
+    for await (const [name, handle] of dir.entries()) {
+      if (!name.endsWith(".vstate") || handle.kind !== "file") continue;
+      return Array.from(new Uint8Array(await (await (handle as FileSystemFileHandle).getFile()).slice(0, bytes).arrayBuffer()));
+    }
+    return [];
+  }, STORED_PLAN_END);
+  const ranges = parseStoredPlan(new Uint8Array(head))?.ranges.length ?? 0;
+  expect(ranges).toBeGreaterThan(0);
+  /* The first compressed chunk becomes nonsense; every size stays right
+   * (workers/savestate.ts: bitmaps with their lengths, then the chunks
+   * with theirs; one of CHUNK_BYTES is not compressed). */
+  const spoiled = await page.evaluate(async ({ start, count, chunk }) => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("savestates");
+    for await (const [name, handle] of dir.entries()) {
+      if (!name.endsWith(".vstate") || handle.kind !== "file") continue;
+      const bytes = new Uint8Array(await (await (handle as FileSystemFileHandle).getFile()).arrayBuffer());
+      const view = new DataView(bytes.buffer);
+      let at = start;
+      for (let r = 0; r < count; r++) at += 4 + view.getUint32(at, true);
+      while (at < bytes.length && view.getUint32(at, true) === chunk) at += 4 + chunk;
+      const kept = view.getUint32(at, true);
+      const writable = await (handle as FileSystemFileHandle).createWritable({ keepExistingData: true });
+      await writable.write({ type: "write", position: at + 4, data: new Uint8Array(kept).fill(0xff) });
+      await writable.close();
+      return kept;
+    }
+    return 0;
+  }, { start: STORED_PLAN_END, count: ranges, chunk: CHUNK_BYTES });
+  expect(spoiled).toBeGreaterThan(0);
+
+  await page.getByTestId("state-load").first().click();
+  await expect(page.getByTestId("state-status")).toContainText("reload the page", { timeout: 30_000 });
+  await expect(page.getByTestId("crash-recover")).toContainText("Reload the page to go on");
+  await expect(page.getByTestId("crash-go-back")).toHaveCount(0);
+
+  await page.reload();
+  await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
+  const demo = readFileSync(new URL("../public/demo/hello.nro", import.meta.url));
+  await page.getByTestId("load-input").setInputFiles({ name: "hello.nro", mimeType: "application/octet-stream", buffer: demo });
+  await expect(page.getByTestId("state-entry")).toHaveCount(1, { timeout: 20_000 });
+  await expect(page.getByTestId("crash-recover")).toHaveCount(0);
 });

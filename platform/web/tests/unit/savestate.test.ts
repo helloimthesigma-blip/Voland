@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  CHUNK_BYTES, type ChunkCodec, PLAN_BYTES, STORED_PLAN_END, buildMismatch, coreBuildKey, newStateId, parsePlan, parseStoredPlan,
+  CHUNK_BYTES, type ChunkCodec, PLAN_BYTES, STORED_PLAN_END, buildMismatch, coreBuildKey, isWholeState, newStateId, parsePlan, parseStoredPlan,
   planMismatch, readState, readStoredPlan, withBuildKey, writeState,
 } from "../../workers/savestate.ts";
 
@@ -112,6 +112,39 @@ test("states round-trip packed, raw and zero chunks", () => {
   view.fill(0xFF);
   assert.ok(readState(file, memory, stored, plan, fillCodec(memory)));
   assert.deepEqual(new Uint8Array(memory, base, bytes), expected);
+});
+
+test("a file cut short, or with more after its end, is not a whole state", () => {
+  const base = 0x10000;
+  const bytes = 5 * CHUNK_BYTES + 100;
+  const plan = parsePlan(planBytes(1n, [[base, bytes, bytes, 1], [0, 16, 16, 9]]));
+  const memory = new ArrayBuffer(base + 6 * CHUNK_BYTES);
+  const view = new Uint8Array(memory, base, bytes);
+  view.fill(0xAB, 0, CHUNK_BYTES);
+  for (let i = 2 * CHUNK_BYTES; i < 3 * CHUNK_BYTES; i++) view[i] = i * 7;
+  view.fill(0x5A, 5 * CHUNK_BYTES);
+  new Uint8Array(memory, 0, 16).set([1, 2, 3]);
+  const file = memoryFile();
+  const written = writeState(file, memory, plan, fillCodec(memory));
+  assert.equal(file.getSize(), written);
+  assert.ok(isWholeState(file, plan));
+  file.write(new Uint8Array(1), { at: written });
+  assert.equal(isWholeState(file, plan), false);
+  for (let size = written - 1; size >= STORED_PLAN_END; size = size > written - 200 ? size - 1 : size - 997) {
+    file.truncate(size);
+    assert.equal(isWholeState(file, plan), false, `${size} of ${written} bytes`);
+  }
+  file.truncate(0);
+  assert.equal(isWholeState(file, plan), false);
+});
+
+test("a write the storage does not take in full fails the save", () => {
+  const plan = parsePlan(planBytes(1n, [[0, CHUNK_BYTES, CHUNK_BYTES, 1]]));
+  const memory = new ArrayBuffer(CHUNK_BYTES);
+  new Uint8Array(memory).fill(3);
+  const file = memoryFile();
+  const full = { ...file, write: (data: Uint8Array, options: { at: number }): number => Math.min(data.byteLength, Math.max(0, STORED_PLAN_END - options.at)) };
+  assert.throws(() => writeState(full as unknown as FileSystemSyncAccessHandle, memory, plan, fillCodec(memory)), /storage is full/);
 });
 
 test("a packed chunk that does not decode refuses the load", () => {

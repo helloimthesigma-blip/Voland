@@ -207,6 +207,15 @@ void mm_video_init(Mm_Video *video) {
   video->frames = video->conversions = video->missing = 0;
 }
 
+void mm_video_forget_decoder(Mm_Video *video) {
+  video->codec = MM_CODEC_NONE;
+  video->configured = false;
+  nvdec_vp9_stream_init(&video->vp9);
+  /* Sequence numbers count that decoder's pictures. */
+  memset(video->surface_iova, 0, sizeof(video->surface_iova));
+  memset(video->surface_sequence, 0, sizeof(video->surface_sequence));
+}
+
 static uint32_t rd32(const uint8_t *p) {
   uint32_t v;
   memcpy(&v, p, 4);

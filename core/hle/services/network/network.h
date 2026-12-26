@@ -73,6 +73,14 @@ void network_set_console_id(Network_State *state, uint64_t console_id);
  * left), link_deliver takes one from another console. */
 void network_pump(Network_State *state, uint64_t now);
 
+/* The process ended: a console in a wireless room tells the others that it
+ * leaves, and what was still to be sent goes out. */
+void network_process_ended(Network_State *state, uint64_t now);
+/* A save state took the place of `before`. Unless both hold the same place
+ * in the same wireless room, this console leaves the one it was in, and the
+ * room the state remembers is over for its game. */
+void network_state_loaded(Network_State *state, Network_State *before, uint64_t now);
+
 /* From the emulator's device updates: at most every NETWORK_POLL_TICKS,
  * the traffic and its effects on the guest (ldn_sync) even while no
  * network call is made - a host waiting on its state event must see a

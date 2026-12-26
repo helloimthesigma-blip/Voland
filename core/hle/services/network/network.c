@@ -534,6 +534,27 @@ static void exchange(Network_State *s, uint64_t now) {
   }
 }
 
+void network_process_ended(Network_State *s, uint64_t now) {
+  if (s->tx.base) exchange(s, now); /* a LEAVE of the game's own, or room for this one */
+  if (s->ldn.net.role == LDN_NET_IDLE) return;
+  ldn_net_leave(&s->ldn.net);
+  if (s->tx.base) exchange(s, now);
+}
+
+/* A station's list of the others is the host's to correct; a host's is not. */
+static bool same_place(const Ldn_Net *x, const Ldn_Net *y) {
+  if (x->role != y->role) return false;
+  if (x->role == LDN_NET_IDLE) return true;
+  return x->own_node == y->own_node && memcmp(x->network.session_id, y->network.session_id, sizeof(x->network.session_id)) == 0 &&
+         (x->role != LDN_NET_HOSTING || memcmp(x->node_console, y->node_console, sizeof(x->node_console)) == 0);
+}
+
+void network_state_loaded(Network_State *s, Network_State *before, uint64_t now) {
+  if (same_place(&s->ldn.net, &before->ldn.net)) return;
+  network_process_ended(before, now);
+  ldn_net_others_gone(&s->ldn.net);
+}
+
 uint32_t network_link_take(Network_State *s, uint32_t *to, void *out, uint32_t capacity) {
   return ldn_net_take(&s->ldn.net, to, out, capacity);
 }

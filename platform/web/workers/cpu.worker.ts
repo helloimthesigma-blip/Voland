@@ -27,7 +27,7 @@ import { describeSaveName, writeSaveArchive } from "@bindings/save-archive";
 import {
   CHUNK_BYTES, type ChunkCodec, PLAN_BYTES, coreBuildKey, createStateFile, deleteState, listStates, newStateId, openStateFile, sweepUnfinishedStates,
   parsePlan, planMismatch,
-  readState, readStoredPlan, stateInfo, withBuildKey, writeState, writeStateInfo,
+  isWholeState, readState, readStoredPlan, stateInfo, withBuildKey, writeState, writeStateInfo,
 } from "./savestate";
 import { pageWorkerClass } from "./page-worker";
 import { parseTextInputRequest } from "./text-input";
@@ -1536,7 +1536,21 @@ function chunkCodec(c: SwitchCoreExports, memory: WebAssembly.Memory): ChunkCode
   };
 }
 
+/* A state that broke off while it was written over the machine: the core's
+ * memory is of no time at all. Nothing may run on it, start in it or store
+ * a save from it, so it is let go of; a reload brings a new one. */
+let coreLost = false;
+const CORE_LOST = "loading a save state failed half-way: reload the page to go on";
+function loseCore(): void {
+  running = false;
+  loadedTitleId = null;
+  core = null;
+  coreLost = true;
+  self.postMessage({ type: "run-state", state: "crashed", detail: CORE_LOST, advice: "", coreLost: true } satisfies CPUToMainMessage);
+}
+
 async function loadState(id: string): Promise<CPUToMainMessage> {
+  if (coreLost) return { type: "state-loaded", ok: false, error: CORE_LOST };
   if (!core || !coreMemory || !loadedTitleId) return { type: "state-loaded", ok: false, error: "start the game first, then load its state" };
   if (stateBusy) return { type: "state-loaded", ok: false, error: "another save state is in progress" };
   stateBusy = true;
@@ -1549,7 +1563,7 @@ async function loadState(id: string): Promise<CPUToMainMessage> {
       return { type: "state-loaded", ok: false, error: "what the game saved last is not in the browser's storage yet (is it full?), and loading a state now would lose it" };
     }
     const stored = readStoredPlan(file);
-    if (!stored) return { type: "state-loaded", ok: false, error: "the state file is damaged" };
+    if (!stored || !isWholeState(file, stored)) return { type: "state-loaded", ok: false, error: "the state file is damaged" };
     const key = await buildKey;
     const started = performance.now();
     const now = corePlan(core._emulator_savestate_begin_restore_ffi(), key);
@@ -1567,13 +1581,13 @@ async function loadState(id: string): Promise<CPUToMainMessage> {
       core._emulator_savestate_finish_restore_ffi(0);
       return { type: "state-loaded", ok: false, error: `This state cannot be loaded: ${mismatch}.` };
     }
-    if (!readState(file, coreMemory.buffer, stored, now, chunkCodec(core, coreMemory))) {
-      /* Memory is half written: the running game cannot continue as it was. */
-      core._emulator_savestate_finish_restore_ffi(0);
-      running = false;
-      postRunState("crashed", "a save state could not be read completely; reload the page");
-      return { type: "state-loaded", ok: false, error: "the state file is truncated" };
+    let restored = false;
+    try {
+      restored = readState(file, coreMemory.buffer, stored, now, chunkCodec(core, coreMemory));
+    } finally {
+      if (!restored) loseCore();
     }
+    if (!restored) return { type: "state-loaded", ok: false, error: CORE_LOST };
     const code = core._emulator_savestate_finish_restore_ffi(1);
     sdRolledBack = savesRolledBack = true;
     core._emulator_pacing_resync_ffi();
@@ -1583,6 +1597,7 @@ async function loadState(id: string): Promise<CPUToMainMessage> {
     baselineSdMirror();
     log("info", `save state loaded in ${((performance.now() - started) / 1000).toFixed(1)} s`);
     if (code !== CoreResult.Ok) log("warn", `save state: ${coreErrorMessage()}`);
+    textRequestShown = false; /* the page closed its keyboard: a request of the state's is asked anew */
     if (!running) startRunning(); /* e.g. back from a crash */
     return { type: "state-loaded", ok: true, error: "" };
   } catch (e) {
@@ -1627,12 +1642,13 @@ function controlData(target: SwitchCoreExports, memory: WebAssembly.Memory): { t
 function unloadGame(): void {
   running = false;
   loadedTitleId = null;
+  textRequestShown = false; /* the page closes a keyboard the game had open */
   core?._emulator_unload_program_ffi();
 }
 
 function loadGame(file: File): CPUToMainMessage {
   if (!core || !coreMemory) {
-    return { type: "load-failed", failure: { reason: "internal", message: "the emulator core is not loaded" } };
+    return { type: "load-failed", failure: { reason: "internal", message: coreLost ? CORE_LOST : "the emulator core is not loaded" } };
   }
   log("info", `loading ${file.name} (${file.size} bytes)`);
 

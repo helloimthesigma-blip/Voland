@@ -18,11 +18,14 @@ export interface GuestConsoleState {
   /** Game time per real time while the game runs in slow motion (the
    * audio worklet's measure, 0..1); 1 at full speed or when unknown. */
   readonly speed: number;
+  /** No game can run until the page is loaded again. */
+  readonly coreLost: boolean;
 }
 
 const MAX_LINES = 1000;
 
-let state: GuestConsoleState = { lines: [], runState: "idle", detail: "", advice: "", fps: 0, gpuTrouble: "", speed: 1 };
+const NOTHING_YET: GuestConsoleState = { lines: [], runState: "idle", detail: "", advice: "", fps: 0, gpuTrouble: "", speed: 1, coreLost: false };
+let state = NOTHING_YET;
 const subscribers = new Set<(next: GuestConsoleState) => void>();
 
 function publish(next: GuestConsoleState): void {
@@ -35,7 +38,7 @@ export function getGuestConsole(): GuestConsoleState {
 }
 
 export function resetGuestConsole(): void {
-  publish({ lines: [], runState: "idle", detail: "", advice: "", fps: 0, gpuTrouble: "", speed: 1 });
+  publish({ ...NOTHING_YET, coreLost: state.coreLost }); /* that stays until the page is loaded again */
 }
 
 export function appendGuestOutput(text: string): void {
@@ -43,8 +46,8 @@ export function appendGuestOutput(text: string): void {
   publish({ ...state, lines: lines.length > MAX_LINES ? lines.slice(lines.length - MAX_LINES) : lines });
 }
 
-export function setGuestRunState(runState: RunState, detail: string, advice: string): void {
-  publish({ ...state, runState, detail, advice });
+export function setGuestRunState(runState: RunState, detail: string, advice: string, coreLost = false): void {
+  publish({ ...state, runState, detail, advice, coreLost: state.coreLost || coreLost });
 }
 
 export function setGpuTrouble(gpuTrouble: string): void {

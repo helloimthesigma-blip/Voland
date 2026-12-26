@@ -1331,7 +1331,7 @@ typedef struct Seen_Draw {
   /* Stream version 6: compute and the buffers mirroring guest memory. */
   bool compute_shader;
   uint32_t computes, buffer_creates, buffer_writes;
-  uint32_t buffer_copies;
+  uint32_t buffer_copies, buffer_destroys;
   Gpu_Rec_Buffer_Copy buffer_copy; /* the last one */
   uint32_t unread_writes; /* of buffer_writes: GPU_BUFFER_WRITE_UNREAD */
   uint32_t resident_binding;    /* the last draw's BUFFER binding (its buffer id), 0: none */
@@ -1520,6 +1520,7 @@ static void stream_drain(Seen_Draw *seen) {
       }
     }
     if (rec.type == GPU_REC_BUFFER_CREATE) seen->buffer_creates++;
+    if (rec.type == GPU_REC_BUFFER_DESTROY) seen->buffer_destroys++;
     if (rec.type == GPU_REC_BUFFER_COPY) {
       memcpy(&seen->buffer_copy, rec.payload, sizeof(seen->buffer_copy));
       seen->buffer_copies++;
@@ -5682,6 +5683,56 @@ static void test_gpu_compute_profile(Raster3d *r) {
   memcpy(g_gpu, saved, sizeof(saved));
 }
 
+/* What of the GPU's buffers outlives what. A save state's load goes on with
+ * the same stream, whose consumer is told to drop the mirrors (each load
+ * left hundreds of MB behind). A closed game's profiles are forgotten: the
+ * next one, or the same one again, may have another program there. */
+static void test_gpu_buffers_let_go(Raster3d *r) {
+  static Gpu_Stream stream, other;
+  static uint8_t saved[GPU_BYTES];
+  memcpy(saved, g_gpu, sizeof(saved));
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  const bool no_memo = r->no_compute_memo;
+  r->no_compute_memo = true;
+  uint8_t no_sph[SM_SPH_BYTES];
+  memset(no_sph, 0, sizeof(no_sph));
+  Compute_Launch launch;
+  static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+  cs_profile_begin(&launch, cregs, 1u << 0);
+  const uint64_t code[] = {S2R(0, SR_TID_X), SHL_I(2, 0, 2), CS_STORE_BUFFER(0u), STG_E32(0, 6), MOV32I(20, 0x1E7), EXIT()};
+  write_program(COMPUTE_CODE, no_sph, code, sizeof(code) / sizeof(code[0]));
+  CHECK(cs_profile_run(r, &launch, cregs, CS_PROFILE_RUNS + 1u, &seen) == 1u && cs_buffer_on_gpu(0), "the program runs on the GPU");
+  const uint32_t held = seen.buffer_creates - seen.buffer_destroys;
+  CHECK(held >= 1u, "with a mirror (%u buffers)", held);
+
+  raster3d_set_gpu(r, &stream);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  CHECK(seen.buffer_creates == seen.buffer_destroys, "a state's load drops the mirrors (%u made, %u dropped)", seen.buffer_creates,
+        seen.buffer_destroys);
+  CHECK(cs_profile_run(r, &launch, cregs, 1u, &seen) == 1u, "and keeps what is known of the program");
+  raster3d_process_ended(r);
+  stream_drain(&seen);
+  CHECK(seen.buffer_creates == seen.buffer_destroys, "a closed game leaves no buffer (%u made, %u dropped)", seen.buffer_creates,
+        seen.buffer_destroys);
+  CHECK(cs_profile_run(r, &launch, cregs, 1u, &seen) == 0u, "and the next one's programs start on the CPU");
+
+  /* Another stream's consumer knows none of them. */
+  (void)cs_profile_run(r, &launch, cregs, CS_PROFILE_RUNS, &seen);
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&other, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &other);
+  raster3d_process_ended(r);
+  stream_drain(&seen);
+  CHECK(!seen.buffer_destroys, "nothing is dropped of what it never made (%u)", seen.buffer_destroys);
+  r->no_compute_memo = no_memo;
+  raster3d_set_gpu(r, NULL);
+  memcpy(g_gpu, saved, sizeof(saved));
+}
+
 /* The memo of a dispatch that stores to an image: skipped when nothing
  * changed, but not when its handle names another image; and in GPU mode what
  * the GPU drew, or a dispatch wrote, over its output since is replaced. */
@@ -8741,6 +8792,7 @@ int main(void) {
   test_gpu_compute(&r);
   test_gpu_compute_uniforms(&r);
   test_gpu_compute_profile(&r);
+  test_gpu_buffers_let_go(&r);
   test_compute_memo_shows(&r);
   test_gpu_compute_cube(&r);
   test_gpu_compute_reads_back(&r);

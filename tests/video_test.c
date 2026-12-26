@@ -215,6 +215,30 @@ static void test_stand_in_frees_left_behind(void) {
   CHECK(freed == VIDEO_SLOT_COUNT - 1u); /* all but the one shown */
 }
 
+/* Pictures of the last stream that were still being decoded at its end come
+ * after the new one began, one in every slot: they show nowhere, and asking
+ * for a picture gives their places back. */
+static void test_late_pictures_of_the_last_stream(void) {
+  Video_Stream v;
+  Backend_Log log = {0};
+  const Video_Backend backend = {&log, log_configure, log_decode};
+  video_stream_init(&v, g_region, NULL, &backend);
+  video_configure(&v, 1280, 720, "avc1.640033");
+  const uint32_t last = v.generation;
+  int32_t slots[VIDEO_SLOT_COUNT];
+  for (uint32_t i = 0; i < VIDEO_SLOT_COUNT; i++) CHECK((slots[i] = video_slot_acquire(&v)) >= 0);
+  video_configure(&v, 1280, 720, "avc1.640033");
+  for (uint32_t i = 0; i < VIDEO_SLOT_COUNT; i++)
+    video_slot_publish(&v, (uint32_t)slots[i], i + 1u, i + 1u, last, 16, 16, 16, 256);
+  CHECK(video_slot_acquire(&v) < 0);
+  Video_Frame f;
+  CHECK(!video_frame_for(&v, 1, &f));
+  const int32_t slot = video_slot_acquire(&v);
+  CHECK(slot >= 0);
+  video_slot_publish(&v, (uint32_t)slot, 1, 1, v.generation, 16, 16, 16, 256);
+  CHECK(video_frame_for(&v, 1, &f) && f.slot == (uint32_t)slot);
+}
+
 /* No consumer (Node, no WebCodecs): the producer must never wait. A
  * ring filled to the brim drops further requests and counts them; once
  * the consumer frees room, a pending CONFIGURE goes out first. */
@@ -252,6 +276,7 @@ int main(void) {
   test_stream_ring();
   test_slots();
   test_stand_in_frees_left_behind();
+  test_late_pictures_of_the_last_stream();
   test_no_consumer_never_blocks();
   printf("[video_test] passed\n");
   return 0;

@@ -237,7 +237,8 @@ export function writeState(file: FileSystemSyncAccessHandle, memory: ArrayBuffer
   header.setUint32(12, CHUNK_BYTES, true);
   let at = 0;
   const put = (bytes: Uint8Array): void => {
-    at += file.write(bytes, { at });
+    if (file.write(bytes, { at }) !== bytes.byteLength) throw new Error("the browser's storage is full");
+    at += bytes.byteLength;
   };
   put(new Uint8Array(header.buffer));
   put(plan.raw);
@@ -306,28 +307,70 @@ export function readStoredPlan(file: FileSystemSyncAccessHandle): Plan | null {
   return parseStoredPlan(head);
 }
 
+/** Whether the file's chunks are compressed, each with its size. */
+function hasSizedChunks(file: FileSystemSyncAccessHandle): boolean | null {
+  const header = new Uint8Array(HEADER_BYTES);
+  if (file.read(header, { at: 0 }) !== HEADER_BYTES) return null;
+  return new DataView(header.buffer).getUint32(4, true) === FORMAT_VERSION;
+}
+
+/** Each stored range's bitmap and where the chunks start, or null. */
+function readBitmaps(file: FileSystemSyncAccessHandle, stored: Plan): { readonly bitmaps: readonly Uint8Array[]; readonly end: number } | null {
+  let at = STORED_PLAN_END;
+  const bitmaps: Uint8Array[] = [];
+  for (const range of stored.ranges) {
+    const length = new Uint8Array(4);
+    if (file.read(length, { at }) !== 4) return null;
+    at += 4;
+    const bytes = new DataView(length.buffer).getUint32(0, true);
+    if (bytes !== Math.ceil(chunkCount(range.bytes) / 8)) return null;
+    const bitmap = new Uint8Array(bytes);
+    if (file.read(bitmap, { at }) !== bytes) return null;
+    at += bytes;
+    bitmaps.push(bitmap);
+  }
+  return { bitmaps, end: at };
+}
+
+/** Whether every chunk the file says it holds is there and it ends with
+ * the last one. Reads the bitmaps and sizes only: asked before readState
+ * writes anything, so that a file cut short leaves the game as it was. */
+export function isWholeState(file: FileSystemSyncAccessHandle, stored: Plan): boolean {
+  const sized = hasSizedChunks(file);
+  const head = readBitmaps(file, stored);
+  if (sized === null || !head) return false;
+  let at = head.end;
+  const size = new Uint8Array(CHUNK_SIZE_BYTES);
+  const sizeView = new DataView(size.buffer);
+  for (const [r, range] of stored.ranges.entries()) {
+    const bitmap = head.bitmaps[r] as Uint8Array;
+    for (let c = 0; c < chunkCount(range.bytes); c++) {
+      if (!((bitmap[c >> 3] ?? 0) & (1 << (c & 7)))) continue;
+      const length = Math.min(CHUNK_BYTES, range.bytes - c * CHUNK_BYTES);
+      if (!sized) {
+        at += length;
+        continue;
+      }
+      if (file.read(size, { at }) !== CHUNK_SIZE_BYTES) return false;
+      const kept = sizeView.getUint32(0, true);
+      if (kept > length) return false;
+      at += CHUNK_SIZE_BYTES + kept;
+    }
+  }
+  return at === file.getSize();
+}
+
 /** Writes the stored ranges back into `memory`: stored chunks are read,
  * missing ones zeroed, and what the current timeline used beyond the
  * stored extent (`now`) is zeroed too. Synchronous; false on a short read
  * (memory is then partly written: the caller must not resume it as is). */
 export function readState(file: FileSystemSyncAccessHandle, memory: ArrayBufferLike, stored: Plan, now: Plan,
                           codec: ChunkCodec): boolean {
-  const header = new Uint8Array(HEADER_BYTES);
-  if (file.read(header, { at: 0 }) !== HEADER_BYTES) return false;
-  const sized = new DataView(header.buffer).getUint32(4, true) === FORMAT_VERSION;
-  let at = HEADER_BYTES + PLAN_BYTES;
-  const bitmaps: Uint8Array[] = [];
-  for (const range of stored.ranges) {
-    const length = new Uint8Array(4);
-    if (file.read(length, { at }) !== 4) return false;
-    at += 4;
-    const bytes = new DataView(length.buffer).getUint32(0, true);
-    if (bytes !== Math.ceil(chunkCount(range.bytes) / 8)) return false;
-    const bitmap = new Uint8Array(bytes);
-    if (file.read(bitmap, { at }) !== bytes) return false;
-    at += bytes;
-    bitmaps.push(bitmap);
-  }
+  const sized = hasSizedChunks(file);
+  const head = readBitmaps(file, stored);
+  if (sized === null || !head) return false;
+  const bitmaps = head.bitmaps;
+  let at = head.end;
   const scratch = new Uint8Array(CHUNK_BYTES);
   for (let r = 0; r < stored.ranges.length; r++) {
     const range = stored.ranges[r] as PlanRange;

@@ -107,6 +107,9 @@ uint32_t ldn_net_scan(const Ldn_Net *net, uint64_t local_id, uint64_t now, Ldn_N
 bool ldn_net_join(Ldn_Net *net, const Ldn_Network_Info *target, const char *user_name, uint16_t version, uint64_t now);
 /* Leaves (station) or ends (host) the network. */
 void ldn_net_leave(Ldn_Net *net);
+/* Nobody of the network this console remembers is there: a station is
+ * disconnected, a host is alone. Sends nothing. */
+void ldn_net_others_gone(Ldn_Net *net);
 
 /* Periodic work (advertising, forgetting old scan results). */
 void ldn_net_tick(Ldn_Net *net, uint64_t now);
