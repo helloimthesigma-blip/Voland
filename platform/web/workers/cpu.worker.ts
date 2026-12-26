@@ -19,7 +19,7 @@ import { FeedFolder, type StatusSample, statusLine } from "./log-feed";
 import { CPU_BACKEND_DISPLAY_NAMES, backendVersionString } from "@bindings/core";
 import { readMemoryLayout, toByteOffset } from "@bindings/layout";
 import { OFF_WRITE } from "@bindings/gpu-records";
-import { CoreResult, SYSTEM_FILES, formatTitleId, loadFailureFromResult, readCString, runStateAfterSlice } from "@bindings/load";
+import { CoreResult, SYSTEM_FILES, formatTitleId, loadFailureFromResult, readCString, runStateAfterSlice, wantedSystemFileNote } from "@bindings/load";
 import type { CheatInfo, CPUToMainMessage, MainToCPUMessage } from "@bindings/protocol";
 import { clearSdFiles, diffManifests, parseManifest, persistSdFile, removeSdFile, restoreSdFiles } from "./sd-persistence";
 import { canStoreSaves, isSaveName, loadSaveArchives, readTar, removeSaveArchive, saveNameOfTar, storeSaveArchive, tarNameOfSave, writeTar } from "./save-store";
@@ -569,8 +569,8 @@ function applyHostCores(target: SwitchCoreExports): void {
   log("info", `guest threads on ${inEffect === 0 ? "the serial scheduler" : `${inEffect} host core(s)`}`);
 }
 
-function postRunState(state: "running" | "exited" | "crashed" | "deadlock" | "paused", detail: string): void {
-  const msg: CPUToMainMessage = { type: "run-state", state, detail };
+function postRunState(state: "running" | "exited" | "crashed" | "deadlock" | "paused", detail: string, advice = ""): void {
+  const msg: CPUToMainMessage = { type: "run-state", state, detail, advice };
   self.postMessage(msg);
 }
 
@@ -632,7 +632,7 @@ function runBurst(): void {
         const recent = readCString((coreMemory as WebAssembly.Memory).buffer, Number(core._emulator_recent_problems_ffi()), RECENT_PROBLEMS_MAX_BYTES);
         for (const line of recent.split("\n").filter((l) => l.length > 0)) log("warn", `core: ${line}`);
       }
-      postRunState(finished, detail);
+      postRunState(finished, detail, wantedSystemFileNote(core._emulator_wanted_system_data_ffi()));
       return;
     }
   }

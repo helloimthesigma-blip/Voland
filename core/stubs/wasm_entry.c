@@ -71,6 +71,7 @@ EXPORT int emulator_run_slice_ffi(uint64_t cycle_budget);
 EXPORT uint64_t emulator_virtual_ticks_ffi(void);
 EXPORT uint32_t emulator_perf_counters_ffi(uint64_t out, uint32_t capacity);
 EXPORT uint64_t emulator_crash_pc_ffi(void);
+EXPORT uint64_t emulator_wanted_system_data_ffi(void);
 EXPORT uint64_t emulator_recent_problems_ffi(void);
 EXPORT uint64_t emulator_distinct_problems_ffi(void);
 EXPORT uint64_t emulator_take_log_events_ffi(void);
@@ -624,6 +625,13 @@ EXPORT uint32_t emulator_perf_counters_ffi(uint64_t out, uint32_t capacity)
 EXPORT uint64_t emulator_crash_pc_ffi(void)
 {
   return g_initialised ? g_emulator.scheduler.crash_pc : 0;
+}
+
+/* The console's archive the title asked for that the user has not added
+ * (Fs_State.wanted_data), or 0. */
+EXPORT uint64_t emulator_wanted_system_data_ffi(void)
+{
+  return g_initialised ? g_emulator.fs.wanted_data : 0;
 }
 
 /* Linear-memory address of a NUL-terminated static string, or 0. */

@@ -22,7 +22,7 @@ export async function buildReportText(props: CompatReportProps): Promise<string>
   return formatReport(core, {
     gameName: titleNames()[props.titleId] ?? props.fileName,
     runState: guest.runState,
-    runDetail: guest.detail,
+    runDetail: [guest.detail, guest.advice].filter((part) => part !== "").join(". "),
     fps: guest.fps,
     gpuAdapter: props.gpuAdapter,
     userAgent: navigator.userAgent,

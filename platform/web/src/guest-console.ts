@@ -9,6 +9,8 @@ export interface GuestConsoleState {
   readonly lines: readonly string[];
   readonly runState: RunState | "idle";
   readonly detail: string;
+  /** What the player can do about a stop; empty when there is nothing to say. */
+  readonly advice: string;
   /** Guest frames presented in the last second (vi -> framebuffer slots). */
   readonly fps: number;
   /** Why the GPU stopped (out of memory, device lost); empty when it is fine. */
@@ -20,7 +22,7 @@ export interface GuestConsoleState {
 
 const MAX_LINES = 1000;
 
-let state: GuestConsoleState = { lines: [], runState: "idle", detail: "", fps: 0, gpuTrouble: "", speed: 1 };
+let state: GuestConsoleState = { lines: [], runState: "idle", detail: "", advice: "", fps: 0, gpuTrouble: "", speed: 1 };
 const subscribers = new Set<(next: GuestConsoleState) => void>();
 
 function publish(next: GuestConsoleState): void {
@@ -33,7 +35,7 @@ export function getGuestConsole(): GuestConsoleState {
 }
 
 export function resetGuestConsole(): void {
-  publish({ lines: [], runState: "idle", detail: "", fps: 0, gpuTrouble: "", speed: 1 });
+  publish({ lines: [], runState: "idle", detail: "", advice: "", fps: 0, gpuTrouble: "", speed: 1 });
 }
 
 export function appendGuestOutput(text: string): void {
@@ -41,8 +43,8 @@ export function appendGuestOutput(text: string): void {
   publish({ ...state, lines: lines.length > MAX_LINES ? lines.slice(lines.length - MAX_LINES) : lines });
 }
 
-export function setGuestRunState(runState: RunState, detail: string): void {
-  publish({ ...state, runState, detail });
+export function setGuestRunState(runState: RunState, detail: string, advice: string): void {
+  publish({ ...state, runState, detail, advice });
 }
 
 export function setGpuTrouble(gpuTrouble: string): void {

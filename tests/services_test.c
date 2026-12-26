@@ -679,6 +679,15 @@ static void test_fs_storages_open_together(uint32_t fsp) {
   storage_read(mii, 0, sizeof(mii_head), back);
   CHECK(memcmp(back, mii_head, sizeof(mii_head)) == 0);
 
+  /* The archive the shell names if the title stops: one it had to refuse
+   * before one Voland has a stand-in for; the user's own, or add-ons
+   * they do not have (refused above), never. */
+  CHECK(g_emu.fs.wanted_data == SYSTEM_DATA_MII_MODEL);
+  const struct { uint8_t space, pad[7]; uint64_t id; } absent = {1, {0}, 0x0100000000000823ull};
+  (void)call_ex(fsp, 202, &absent, sizeof(absent), NULL, FS_RESULT_TARGET_NOT_FOUND);
+  (void)open_data(fsp, SYSTEM_DATA_MII_MODEL);
+  CHECK(g_emu.fs.wanted_data == absent.id);
+
   /* Opened again and again, an archive keeps its one slot. */
   for (uint32_t i = 0; i < 2u * FS_MAX_SYSTEM_DATA; i++) CHECK(storage_size(open_data(fsp, own_id)) == sizeof(own));
 

@@ -344,7 +344,7 @@ async function boot(): Promise<BootResult | null> {
         showTextInput(msg.request);
       } else if (msg.type === "run-state") {
         appendLogLine(msg.state === "crashed" ? "error" : "info", `guest ${msg.state}${msg.detail ? `: ${msg.detail}` : ""}`);
-        setGuestRunState(msg.state, msg.detail);
+        setGuestRunState(msg.state, msg.detail, msg.advice);
         if (msg.state === "running" && guestPause.mustStop(document.hidden)) {
           cpuWorker.postMessage({ type: "pause" } satisfies MainToCPUMessage);
         }

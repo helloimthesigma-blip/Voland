@@ -311,6 +311,12 @@ function LoadPanel(props: LoadPanelProps) {
     setRecoverNote(result.ok ? null : `Could not go back: ${result.error}`);
   }
 
+  /* Why a game stopped is said below the picture: scrolled to, or the
+   * player sees a still picture and no reason. */
+  function bringIntoView(element: HTMLElement): void {
+    queueMicrotask(() => element.scrollIntoView({ block: "nearest" })); /* once it is in the page */
+  }
+
   async function copyCrashReport(titleId: string, fileName: string): Promise<void> {
     const text = await buildReportText({ titleId, fileName, gpuAdapter: props.gpuAdapter });
     await navigator.clipboard?.writeText(text).then(() => setReportCopied(true)).catch(() => setReportCopied(false));
@@ -413,6 +419,39 @@ function LoadPanel(props: LoadPanelProps) {
                   </span>
                 </Show>
               </h3>
+              <Show when={guest().gpuTrouble !== ""}>
+                <p class="voland-load-detail" role="alert" data-testid="gpu-trouble" ref={bringIntoView}>
+                  {guest().gpuTrouble === "out-of-memory"
+                    ? "Paused: the graphics card ran out of memory. Close other tabs or apps, then press Resume; a save state first is safest."
+                    : guest().gpuTrouble === "stalled"
+                      ? "Paused: the graphics driver stopped drawing (older macOS versions do this in a few scenes). Reload the page; the game's own saves are kept. Updating macOS may fix it."
+                      : "Paused: the browser reset the graphics device, so the picture cannot continue. Make a save state, then reload the page."}
+                </p>
+              </Show>
+              <Show when={guest().runState === "crashed" || guest().runState === "deadlock"}>
+                <div class="voland-recover" role="alert" data-testid="crash-recover" ref={bringIntoView}>
+                  <p>
+                    <strong>{guest().runState === "crashed" ? "The game crashed." : "The game is stuck."}</strong>{" "}
+                    <Show when={crashState()} fallback={<>There is no save state of it to go back to{guest().advice ? "." : "; load the game again."}</>}>
+                      {(saved) => <>You can go back to {saved().auto ? "the automatic save state" : "your save state"} from{" "}
+                        {new Date(saved().createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.</>}
+                    </Show>
+                  </p>
+                  <Show when={guest().advice}>{(advice) => <p data-testid="crash-advice">{advice()}</p>}</Show>
+                  <div class="voland-player-bar">
+                    <Show when={crashState()}>
+                      {(saved) => (
+                        <button type="button" data-testid="crash-go-back" onClick={() => { void goBack(saved()); }}>Go back</button>
+                      )}
+                    </Show>
+                    <button type="button" data-testid="crash-report"
+                            onClick={() => { void copyCrashReport(loaded().titleId, loaded().fileName); }}>
+                      {reportCopied() ? "Report copied" : "Copy crash report"}
+                    </button>
+                  </div>
+                  <p class="voland-load-detail">{guest().detail}</p>
+                </div>
+              </Show>
               <div class="voland-player-bar">
                 <Show when={guest().runState === "running" || guest().runState === "paused"}>
                   <button
@@ -452,38 +491,6 @@ function LoadPanel(props: LoadPanelProps) {
                   logos and the title screen can take several minutes. The frame counter
                   shows it is working; sound is slowed down to match.
                 </p>
-              </Show>
-              <Show when={guest().gpuTrouble !== ""}>
-                <p class="voland-load-detail" role="alert" data-testid="gpu-trouble">
-                  {guest().gpuTrouble === "out-of-memory"
-                    ? "Paused: the graphics card ran out of memory. Close other tabs or apps, then press Resume; a save state first is safest."
-                    : guest().gpuTrouble === "stalled"
-                      ? "Paused: the graphics driver stopped drawing (older macOS versions do this in a few scenes). Reload the page; the game's own saves are kept. Updating macOS may fix it."
-                      : "Paused: the browser reset the graphics device, so the picture cannot continue. Make a save state, then reload the page."}
-                </p>
-              </Show>
-              <Show when={guest().runState === "crashed" || guest().runState === "deadlock"}>
-                <div class="voland-recover" role="alert" data-testid="crash-recover">
-                  <p>
-                    <strong>{guest().runState === "crashed" ? "The game crashed." : "The game is stuck."}</strong>{" "}
-                    <Show when={crashState()} fallback={<>There is no save state of it to go back to; load the game again.</>}>
-                      {(saved) => <>You can go back to {saved().auto ? "the automatic save state" : "your save state"} from{" "}
-                        {new Date(saved().createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.</>}
-                    </Show>
-                  </p>
-                  <div class="voland-player-bar">
-                    <Show when={crashState()}>
-                      {(saved) => (
-                        <button type="button" data-testid="crash-go-back" onClick={() => { void goBack(saved()); }}>Go back</button>
-                      )}
-                    </Show>
-                    <button type="button" data-testid="crash-report"
-                            onClick={() => { void copyCrashReport(loaded().titleId, loaded().fileName); }}>
-                      {reportCopied() ? "Report copied" : "Copy crash report"}
-                    </button>
-                  </div>
-                  <p class="voland-load-detail">{guest().detail}</p>
-                </div>
               </Show>
               <Show when={recoverNote()}>{(text) => <p class="voland-load-note" data-testid="recover-note">{text()}</p>}</Show>
             </div>

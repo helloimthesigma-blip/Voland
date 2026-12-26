@@ -21,6 +21,10 @@
 
 #include "hle/loader/byte_source.h"
 
+/* The console's own data archives; other ids are a title's add-ons. */
+#define SYSTEM_DATA_ID_FIRST ((uint64_t)0x0100000000000800ull)
+#define SYSTEM_DATA_ID_LAST ((uint64_t)0x0100000000000FFFull)
+
 #define SYSTEM_DATA_MII_MODEL ((uint64_t)0x0100000000000802ull)
 
 /* True (and *out set) when Voland synthesizes `data_id`. */

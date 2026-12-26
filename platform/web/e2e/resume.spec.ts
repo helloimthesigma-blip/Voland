@@ -46,6 +46,7 @@ test("a crash offers a crash report and a way back", async ({ page, context }) =
   await page.getByTestId("load-input").setInputFiles({ name: "program.nca", mimeType: "application/octet-stream", buffer: readFileSync(PROGRAM_NCA) });
   const panel = page.getByTestId("crash-recover");
   await expect(panel).toContainText("The game crashed.", { timeout: 20_000 });
+  await expect(panel).toBeInViewport({ ratio: 1 });
   await expect(panel).toContainText("no save state");
   await page.getByTestId("crash-report").click();
   await expect(page.getByTestId("crash-report")).toHaveText("Report copied");

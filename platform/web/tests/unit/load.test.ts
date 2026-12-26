@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { CoreResult, formatTitleId, loadFailureFromResult, readCString } from "../../bindings/load.ts";
+import { CoreResult, formatTitleId, loadFailureFromResult, readCString, wantedSystemFileNote } from "../../bindings/load.ts";
 import { DUMPING_GUIDE_URL, describeLoadFailure } from "../../src/ui/load-failure-copy.ts";
 
 test("CoreResult mirrors core/common/result.h", () => {
@@ -57,4 +57,12 @@ test("readCString stops at NUL, honours the bound, and treats 0 as empty", () =>
   assert.equal(readCString(memory.buffer, 64, 1024), "encrypted");
   assert.equal(readCString(memory.buffer, 64, 4), "encr");
   assert.equal(readCString(memory.buffer, 0, 1024), "");
+});
+
+test("a stopped game names the system file it asked for", () => {
+  assert.equal(wantedSystemFileNote(0n), "");
+  const known = wantedSystemFileNote(0x0100000000000823n);
+  assert.match(known, /NG word list 2 \(0100000000000823\)/);
+  assert.match(known, /"System files"/);
+  assert.match(wantedSystemFileNote(0x0100000000000805n), /system data 0100000000000805/);
 });

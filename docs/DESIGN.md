@@ -2728,6 +2728,7 @@ The format of this register is "what could go wrong," not "what will go wrong." 
   - Only then does Voland's stand-in apply.
   - MK8DX used to need this: with the header-only stand-in its Mii library read past the files' ends and, once they were full size but empty, NVN faulted on a zero-size texture (~9 s after boot, in the title demo). With the full stand-in (2026-10-31) MK8DX plays its title demo without the user's MiiModel; the user's own file still gives real Miis.
   - **"System files" in the web shell.** The load panel lists the archives games may ask for (`SYSTEM_FILES` in `bindings/load.ts`) and whether each was added.
+    - When a game stops after asking for one that was not added (`Fs_State.wanted_data`: refused, or served as a stand-in), the crash notice and the copied report name it. Only the console's own ids count; add-on content a player does not own is refused the same way.
     - "Add system files…" (one or several files) and "Choose firmware folder…" (a whole decrypted firmware dump) ask the core what each file is from its first 64 KiB (`emulator_identify_system_data_ffi`).
       - A data NCA names its own id.
       - A lone raw RomFS takes the kind picked beside the button.

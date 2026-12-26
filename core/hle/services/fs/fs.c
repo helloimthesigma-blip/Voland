@@ -304,6 +304,7 @@ static HLE_ServiceResult cmd_open_data_storage_by_id(HLE_Context *c, Service_Obj
   bool stand_in = false;
   if (slot && find_system_data(s, data_id, &slot->source, &stand_in)) {
     slot->data_id = data_id;
+    if (stand_in && !s->wanted_refused) s->wanted_data = data_id;
     if (stand_in)
       log_warn("[fs] OpenDataStorageByDataId(%016llx): Voland's stand-in (no model data). A title that draws Miis "
                "needs your console's copy: add it under \"System files\" (a pre-decrypted %016llx .nca or a RomFS dump)",
@@ -314,6 +315,10 @@ static HLE_ServiceResult cmd_open_data_storage_by_id(HLE_Context *c, Service_Obj
   log_warn("[fs] OpenDataStorageByDataId(%016llx): system archives are not shipped (§1.6); add your console's "
            "copy under \"System files\" (a pre-decrypted %016llx .nca)",
            (unsigned long long)data_id, (unsigned long long)data_id);
+  if (data_id >= SYSTEM_DATA_ID_FIRST && data_id <= SYSTEM_DATA_ID_LAST) {
+    s->wanted_data = data_id;
+    s->wanted_refused = true;
+  }
   return FS_RESULT_TARGET_NOT_FOUND;
 }
 
@@ -877,6 +882,8 @@ void fs_reset_process(Fs_State *s, const Byte_Source *romfs, uint64_t program_id
   memset(s->files, 0, sizeof(s->files));
   memset(s->directories, 0, sizeof(s->directories));
   memset(s->system_data, 0, sizeof(s->system_data));
+  s->wanted_data = 0;
+  s->wanted_refused = false;
   s->romfs = romfs;
   s->program_id = program_id;
   s->commits = 0;

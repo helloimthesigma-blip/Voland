@@ -114,6 +114,11 @@ typedef struct Fs_State {
   const Byte_Source *addon_romfs;
   uint32_t addon_count;
   Fs_System_Data system_data[FS_MAX_SYSTEM_DATA];
+  /* The console's archive the program asked for last that the user has not
+   * added: refused, or (unless one was refused) served as Voland's
+   * stand-in. 0: none. What the shell names when the program then stops. */
+  uint64_t wanted_data;
+  bool wanted_refused;
   uint64_t program_id;           /* the running program's; fills attribute program id 0 */
   Fs_Open_File files[FS_MAX_OPEN_FILES];
   Fs_Open_Directory directories[FS_MAX_OPEN_DIRECTORIES];

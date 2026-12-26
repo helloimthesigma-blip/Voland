@@ -124,6 +124,15 @@ export function systemFileName(id: string): string {
   return SYSTEM_FILES.find((f) => f.id === id)?.name ?? `system data ${id}`;
 }
 
+/** What a stopped game's player is told when the game had asked for an
+ * archive of the console that they have not added (0: it had not). */
+export function wantedSystemFileNote(dataId: bigint): string {
+  if (dataId === 0n) return "";
+  const id = formatTitleId(dataId);
+  return `The game asked for a system file of the Switch that has not been added: ${systemFileName(id)} (${id}). ` +
+    "Add your own console's copy under \"System files\", then load the game again.";
+}
+
 /** What adding system files did: the archives stored (data ids), how
  * many files were not ones games need (the rest of a firmware folder),
  * and why any file that looked usable could not be used. */
