@@ -22,9 +22,21 @@ export function registerModsWorker(cpuWorker: Worker): void {
   worker = cpuWorker;
 }
 
+/* A game is starting: its mods' files are open, and which they are is known once it runs. */
+let starting = false;
+export function noteGameStarting(): void {
+  starting = true;
+}
+
 /** The CPU worker's "cheats" report; true if `msg` was one. */
 export function handleModsMessage(msg: CPUToMainMessage): boolean {
+  if (msg.type === "load-failed") { /* the game before it is closed; the loader handles the message too */
+    current = null;
+    starting = false;
+    for (const listener of listeners) listener(null);
+  }
   if (msg.type !== "cheats") return false;
+  starting = false;
   current = { titleId: msg.titleId, buildId: msg.buildId, mods: msg.mods, cheats: msg.cheats };
   for (const listener of listeners) listener(current);
   return true;
@@ -32,6 +44,15 @@ export function handleModsMessage(msg: CPUToMainMessage): boolean {
 
 export function runningMods(): RunningMods | null {
   return current;
+}
+
+export const MOD_IN_USE_NOTE =
+  "The game that is running, or starting, uses this mod and reads its files while it plays. Turn the mod off, restart the game, then delete or replace it.";
+
+/** Whether the running game (or one that is starting) reads its files from mod `name` (its stored
+ * name) of `titleId`: deleting or replacing it then fails those reads. */
+export function modInUse(titleId: string, name: string, running: RunningMods | null = current): boolean {
+  return starting || running !== null && running.titleId.toUpperCase() === titleId.toUpperCase() && running.mods.includes(name);
 }
 
 export function subscribeRunningMods(listener: (state: RunningMods | null) => void): () => void {

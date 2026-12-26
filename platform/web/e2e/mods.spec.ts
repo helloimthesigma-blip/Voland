@@ -133,3 +133,32 @@ test("a repository offers a game's mods and installs one after its hash checks",
   await expect(panel).toContainText("Installed New Levels");
   await expect(panel.getByTestId("mod-row")).toContainText("1.2.0 from a repository");
 });
+
+test("an unreadable archive says so, and the mods picked with it still install", async ({ page }) => {
+  await page.goto("/");
+  await openTab(page, "mods");
+  const panel = page.getByTestId("mods-panel");
+  await expect(panel).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("mods-add-zip").setInputFiles([
+    { name: "Torn.zip", mimeType: "application/zip", buffer: Buffer.from("not a zip at all") },
+    { name: "Good.zip", mimeType: "application/zip", buffer: zip({ "romfs/a.bin": "a" }) },
+  ]);
+  await expect(panel.getByTestId("mod-row")).toHaveCount(1);
+  await expect(panel.getByTestId("mod-row")).toContainText("Good");
+  await expect(page.getByTestId("mods-note")).toContainText("Could not install Torn.zip");
+  await expect(page.getByTestId("mods-note")).toContainText("Installed Good");
+});
+
+test("an update .nca installs for its own game, an encrypted one not at all", async ({ page }) => {
+  await page.goto("/");
+  await openTab(page, "mods");
+  await expect(page.getByTestId("mods-panel")).toBeVisible({ timeout: 20_000 });
+  const update = Buffer.alloc(0x400);
+  update.write("NCA3", 0x200, "latin1");
+  update.writeBigUInt64LE(0x0100dcba00000800n, 0x210);
+  await page.getByTestId("mods-add-zip").setInputFiles({ name: "0f1e2d.nca", mimeType: "application/octet-stream", buffer: update });
+  await expect(page.getByTestId("mods-note")).toContainText("Installed 0f1e2d.nca");
+  await expect(page.getByTestId("mods-game")).toHaveValue("0100DCBA00000000");
+  await page.getByTestId("mods-add-zip").setInputFiles({ name: "locked.nca", mimeType: "application/octet-stream", buffer: Buffer.alloc(0x400, 0x5a) });
+  await expect(page.getByTestId("mods-note")).toContainText("encrypted or damaged");
+});

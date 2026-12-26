@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { bindKey, DEFAULT_BINDINGS } from "../../src/input/bindings.ts";
 import { DISCONNECTED, InputButton } from "../../src/input/input-region.ts";
-import { applyMinimumHold, type HoldState, minimumHoldMs, captureDown, SeenPresses } from "../../src/input/input-loop.ts";
+import { applyMinimumHold, type HoldState, isBrowserShortcut, minimumHoldMs, captureDown, SeenPresses } from "../../src/input/input-loop.ts";
 
 test("minimumHoldMs is two guest frames, bounded", () => {
   assert.equal(minimumHoldMs(10), 200);
@@ -77,4 +77,15 @@ test("SeenPresses: a tap between two reads is held until one has seen it", () =>
   assert.equal(keys.held.has("D"), false);
   keys.clear(); /* the page lost focus */
   assert.deepEqual(held(), []);
+});
+
+test("Ctrl with a letter is the browser's shortcut, unless Ctrl is a game key", () => {
+  const { keyboard } = DEFAULT_BINDINGS;
+  const keys = (ctrlKey: boolean, metaKey: boolean) => ({ ctrlKey, metaKey });
+  assert.equal(isBrowserShortcut(keys(true, false), keyboard), true);
+  assert.equal(isBrowserShortcut(keys(false, true), keyboard), true);
+  assert.equal(isBrowserShortcut(keys(false, false), keyboard), false);
+  assert.equal(isBrowserShortcut(keys(true, false), { ...keyboard, A: ["ControlLeft"] }), false);
+  assert.equal(isBrowserShortcut(keys(false, true), { ...keyboard, A: ["MetaRight"] }), false);
+  assert.equal(isBrowserShortcut(keys(false, true), { ...keyboard, A: ["ControlLeft"] }), true);
 });

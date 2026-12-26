@@ -16,6 +16,13 @@ const pendingLoads: ((result: StateResult) => void)[] = [];
 const pendingLists: ((states: readonly SavestateInfo[]) => void)[] = [];
 const pendingDeletes: (() => void)[] = [];
 
+const listeners = new Set<() => void>();
+/** Called whenever a state was saved or deleted, by the player or by itself. */
+export function subscribeStates(fn: () => void): () => void {
+  listeners.add(fn);
+  return () => { listeners.delete(fn); };
+}
+
 export function registerSavestateWorker(cpuWorker: Worker): void {
   worker = cpuWorker;
 }
@@ -25,6 +32,7 @@ export function handleSavestateMessage(msg: CPUToMainMessage): boolean {
   switch (msg.type) {
     case "state-saved":
       pendingSaves.shift()?.({ ok: msg.info !== null, error: msg.error, info: msg.info });
+      if (msg.info !== null) listeners.forEach((fn) => fn());
       return true;
     case "state-loaded":
       pendingLoads.shift()?.({ ok: msg.ok, error: msg.error, info: null });
@@ -34,6 +42,7 @@ export function handleSavestateMessage(msg: CPUToMainMessage): boolean {
       return true;
     case "state-deleted":
       pendingDeletes.shift()?.();
+      listeners.forEach((fn) => fn());
       return true;
     default:
       return false;

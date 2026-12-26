@@ -62,3 +62,66 @@ test("a crash offers a crash report and a way back", async ({ page, context }) =
   await page.getByTestId("crash-go-back").click();
   await restored;
 });
+
+test("a cancelled Continue is not carried into the next start", async ({ page }) => {
+  const demo = readFileSync(new URL("../public/demo/hello.nro", import.meta.url));
+  const file = { name: "hello.nro", mimeType: "application/octet-stream", buffer: demo };
+  await page.addInitScript(() => { delete (window as { showOpenFilePicker?: unknown }).showOpenFilePicker; });
+  await page.goto("/");
+  await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("load-input").setInputFiles(file);
+  await page.getByTestId("state-save").click();
+  await expect(page.getByTestId("state-status")).toContainText("State saved", { timeout: 30_000 });
+  await page.reload();
+  const loads: string[] = [];
+  page.on("console", (m) => { if (m.text().includes("save state loaded")) loads.push(m.text()); });
+  const asked = page.waitForEvent("filechooser");
+  await page.getByTestId("library-continue").click({ timeout: 20_000 });
+  await asked; /* and the player closes it without a file */
+  const chooser = page.waitForEvent("filechooser");
+  await page.locator(".voland-game-play").first().click();
+  await (await chooser).setFiles(file);
+  await expect(page.getByTestId("load-success")).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId("state-entry")).toHaveCount(1, { timeout: 20_000 });
+  expect(loads).toEqual([]);
+});
+
+test("Continue appears on the tile once a state is saved", async ({ page }) => {
+  const demo = readFileSync(new URL("../public/demo/hello.nro", import.meta.url));
+  await page.goto("/");
+  await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("load-input").setInputFiles({ name: "hello.nro", mimeType: "application/octet-stream", buffer: demo });
+  await expect(page.getByTestId("state-save")).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId("library-continue")).toHaveCount(0);
+  await page.getByTestId("state-save").click();
+  await expect(page.getByTestId("library-continue")).toHaveCount(1, { timeout: 30_000 });
+  await page.getByTestId("state-delete").first().click();
+  await expect(page.getByTestId("library-continue")).toHaveCount(0);
+});
+
+test("a paused game stays paused when its tab comes back", async ({ page }) => {
+  /* The demo with a branch to itself for its first instruction: it runs until it is closed. */
+  const demo = Buffer.from(readFileSync(new URL("../public/demo/hello.nro", import.meta.url)));
+  demo.writeUInt32LE(0x14000000, 0);
+  await page.goto("/");
+  await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("load-input").setInputFiles({ name: "hello.nro", mimeType: "application/octet-stream", buffer: demo });
+  const state = page.getByTestId("run-state");
+  await expect(state).toHaveAttribute("data-state", "running", { timeout: 20_000 });
+  /* A headless page never hides: say it did, and that it is back. */
+  const lookAway = (): Promise<void> => page.evaluate(() => {
+    for (const hidden of [true, false]) {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }
+  });
+  await lookAway();
+  await expect(state).toHaveAttribute("data-state", "running");
+  await page.getByTestId("pause").click();
+  await expect(state).toHaveAttribute("data-state", "paused");
+  await lookAway();
+  await page.waitForTimeout(500);
+  await expect(state).toHaveAttribute("data-state", "paused");
+  await page.getByTestId("pause").click();
+  await expect(state).toHaveAttribute("data-state", "running");
+});

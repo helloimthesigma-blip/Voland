@@ -202,15 +202,17 @@ async function waitForChange(word: Int32Array, index: number, seen: number): Pro
  * exists and the main thread has said which title is running. */
 let activeExecutor: GpuExecutor | null = null;
 let runningTitle: string | null = null;
-let cacheAttached = false;
+let attachedTitle: string | null = null;
+let cacheOff = false; /* ?shadersalt */
 
 function attachShaderCache(): void {
   const executor = activeExecutor;
   const titleId = runningTitle;
-  if (!executor || !titleId || cacheAttached) return;
-  cacheAttached = true;
+  if (!executor || !titleId || cacheOff || attachedTitle === titleId) return;
+  attachedTitle = titleId;
+  executor.detachPersistentCache();
   void ShaderCacheStore.open(titleId).then(async (opened) => {
-    if (!opened) return;
+    if (!opened || runningTitle !== titleId) return; /* or yet another game started meanwhile */
     const { shaders, pipelines } = opened.contents;
     if (shaders.size > 0) log("info", `shader cache: ${shaders.size} shader(s), ${pipelines.length} pipeline(s) for ${titleId}; building them in the background`);
     const started = performance.now();
@@ -1040,7 +1042,7 @@ self.addEventListener("message", (event: MessageEvent<MainToGPUMessage>) => {
     if (event.data.skipBuilding) (globalThis as { SKIP_BUILDING?: number }).SKIP_BUILDING = event.data.skipBuilding;
     if (event.data.shaderSalt) {
       (globalThis as { SHADER_SALT?: number }).SHADER_SALT = event.data.shaderSalt;
-      cacheAttached = true; /* a first visit every time: nothing kept, nothing built from what was */
+      cacheOff = true; /* a first visit every time: nothing kept, nothing built from what was */
     }
     init(event.data.canvas, event.data.memory, event.data.layout).catch((e: unknown) => {
       const err: GPUToMainMessage = {

@@ -55,6 +55,9 @@
  * emulator_load_program() only, then freed. */
 #define EMULATOR_LOADER_ARENA_BYTES ((size_t)96 * 1024 * 1024)
 #define EMULATOR_RAMFS_BYTES ((uint64_t)128 * 1024 * 1024) /* SD card + saves */
+/* The host's SD card files leave this much of it to game saves: a commit
+ * holds the save's files, its last snapshot and the new one at once. */
+#define EMULATOR_SAVE_RESERVE_BYTES ((uint64_t)48 * 1024 * 1024)
 #define EMULATOR_SERVICE_ARENA_BYTES ((size_t)20 * 1024 * 1024)
 #define EMULATOR_ARGV_BYTES 0x800u
 #define EMULATOR_DEFAULT_NRO_PATH "/switch/homebrew.nro"
@@ -439,6 +442,10 @@ void emulator_set_video_backend(Emulator *emulator, const Video_Backend *backend
  * persists and restores saves exactly like SD files. Writing creates the
  * save; reading never does. */
 Error emulator_sd_card_write_file(Emulator *emulator, const char *path, const void *data, uint64_t size);
+/* Whether a new file of `size` bytes at `path`, replacing what is there,
+ * leaves game saves their room (EMULATOR_SAVE_RESERVE_BYTES): asked before
+ * the player adds one, not when stored ones are restored. */
+bool emulator_sd_card_has_room(const Emulator *emulator, const char *path, uint64_t size);
 Error emulator_sd_card_create_directory(Emulator *emulator, const char *path);
 /* Empties the SD card (every file and directory). */
 Error emulator_sd_card_clear(Emulator *emulator);
@@ -466,7 +473,8 @@ int64_t emulator_sd_card_read_file(Emulator *emulator, const char *path, void *o
  * file per save, atomically - rather than the live tree. */
 uint64_t emulator_save_commits(const Emulator *emulator);
 uint64_t emulator_save_committed_manifest(const Emulator *emulator, char *out, uint64_t max);
-/* Replaces save `name` ("SS-<attribute hex>") with an archive's contents. */
+/* Replaces save `name` ("SS-<attribute hex>") with an archive's contents.
+ * On failure (RESULT_OUT_OF_MEMORY: no room for it) the save stays as it is. */
 Error emulator_save_restore_archive(Emulator *emulator, const char *name, const void *bytes, uint64_t size);
 
 /* Where the next NRO loaded from the host appears on the SD card (and so

@@ -996,6 +996,38 @@ static void putf(uint8_t *p, float v) { memcpy(p, &v, 4); }
 static void put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 
 
+/* The host's SD card files leave EMULATOR_SAVE_RESERVE_BYTES to saves: a
+ * full card used to make every later commit fail, unseen by the player. */
+static void test_sd_leaves_room_for_saves(void) {
+  static uint8_t chunk[8 * 1024 * 1024];
+  char path[32];
+  uint32_t files = 0;
+  while (files < 32u) {
+    snprintf(path, sizeof(path), "/full/%u.bin", files);
+    if (!emulator_sd_card_has_room(&g_emu, path, sizeof(chunk))) break;
+    CHECK_OK(emulator_sd_card_write_file(&g_emu, path, chunk, sizeof(chunk)));
+    files++;
+  }
+  CHECK(files > 0 && files < 32u);
+  CHECK(ramfs_free_bytes(&g_emu.ramfs) >= EMULATOR_SAVE_RESERVE_BYTES);
+  /* A save of a third of the room still commits, again and again. */
+  uint8_t attribute[FS_SAVE_ATTRIBUTE_BYTES] = {0x5b};
+  attribute[0x20] = 1; /* SaveDataType Account */
+  uint32_t root = 0, node = 0;
+  CHECK(fs_save_root(&g_emu.fs, 1, attribute, true, &root) == 0);
+  CHECK(ramfs_create_file(g_emu.fs.pool, root, "/slot.bin", 0) == 0);
+  CHECK(ramfs_lookup(g_emu.fs.pool, root, "/slot.bin", &node) == 0);
+  CHECK(ramfs_write(g_emu.fs.pool, node, 0, chunk, sizeof(chunk)) == 0);
+  for (uint32_t i = 0; i < 3; i++) CHECK(fs_commit_save(&g_emu.fs, root) == 0);
+  /* A file is replaced by one no larger, though the card is full. */
+  CHECK(emulator_sd_card_has_room(&g_emu, "/full/0.bin", sizeof(chunk)) &&
+        !emulator_sd_card_has_room(&g_emu, "/full/new.bin", sizeof(chunk)));
+  for (uint32_t i = 0; i < files; i++) {
+    snprintf(path, sizeof(path), "/full/%u.bin", i);
+    CHECK(ramfs_delete_file(g_emu.fs.pool, g_emu.fs.sd_root, path) == 0);
+  }
+}
+
 /* Guest-write mirroring support (§15): the SD manifest lists files with a
  * version that changes on every write, and the generation counter moves. */
 static void test_sd_manifest(void) {
@@ -2793,6 +2825,7 @@ int main(void) {
   test_audren(AUDREN_MIXER);
   test_audren_sessions();
   test_sd_manifest();
+  test_sd_leaves_room_for_saves();
   test_system_queries();
   test_pctl();
   test_thread_activity();

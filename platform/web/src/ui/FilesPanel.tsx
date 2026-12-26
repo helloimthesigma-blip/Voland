@@ -12,6 +12,7 @@ import { SYSTEM_FILES, systemFileName } from "@bindings/load";
 import type { SystemFilesApi } from "@bindings/load";
 import { archiveFiles, installMod, listMods, recordModSource, removeMod, safeModName } from "@workers/mod-store";
 import { type LibraryGame, canKeepFolders, forgetGame, shownNameOf } from "../library";
+import { modInUse } from "../mods";
 import { exportFileName, exportSaves, titleNames } from "../saves";
 import {
   FOLDER_SOURCE, type FolderScan, MODS_DIR, askFolderPermission, folderPermission, inputFiles, keepFolder, keptFolder, modTitleId,
@@ -49,6 +50,8 @@ interface ModResult {
   readonly installed: readonly string[];
   readonly removed: readonly string[];
   readonly unmatched: readonly string[];
+  /** Changed or gone, but the running game reads them: left as they are. */
+  readonly inUse: readonly string[];
 }
 
 function titleIdHex(programId: bigint): string {
@@ -142,6 +145,7 @@ function FilesPanel(props: FilesPanelProps) {
     const known = knownTitles(scan);
     const installed: string[] = [];
     const unmatched: string[] = [];
+    const inUse: string[] = [];
     const present = new Map<string, Set<string>>();
     for (const mod of scan.mods) {
       const titleId = modTitleId(mod.key, known);
@@ -153,6 +157,10 @@ function FilesPanel(props: FilesPanelProps) {
       present.set(titleId, (present.get(titleId) ?? new Set()).add(name));
       const before = (await listMods(titleId)).find((m) => m.name === name);
       if (before?.source?.repo === FOLDER_SOURCE && before.source.version === mod.fingerprint) continue;
+      if (before && modInUse(titleId, name)) { /* the next scan replaces it */
+        inUse.push(`${mod.key}/${mod.name}`);
+        continue;
+      }
       setNote(`Installing ${mod.key}/${mod.name}…`);
       const first = mod.files[0];
       const files = mod.archive && first ? archiveFiles(mod.name, first.file) : mod.files.map((f) => ({ path: f.path.join("/"), data: f.file }));
@@ -169,11 +177,15 @@ function FilesPanel(props: FilesPanelProps) {
     for (const titleId of new Set(known.map((k) => k.titleId))) {
       for (const mod of await listMods(titleId)) {
         if (mod.source?.repo !== FOLDER_SOURCE || present.get(titleId)?.has(mod.name)) continue;
+        if (modInUse(titleId, mod.name)) { /* gone at the next scan */
+          inUse.push(mod.source.modId);
+          continue;
+        }
         await removeMod(titleId, mod.name);
         removed.push(mod.source.modId);
       }
     }
-    return { installed, removed, unmatched: [...new Set(unmatched)] };
+    return { installed, removed, unmatched: [...new Set(unmatched)], inUse };
   };
 
   const applyScan = async (name: string, handle: FileSystemDirectoryHandle | null, scan: FolderScan): Promise<void> => {
@@ -370,6 +382,7 @@ function FilesPanel(props: FilesPanelProps) {
                     <>
                       {m().installed.length > 0 ? `; installed ${m().installed.join(", ")}` : ""}
                       {m().removed.length > 0 ? `; removed ${m().removed.join(", ")} (gone from the folder)` : ""}
+                      {m().inUse.length > 0 ? `; left ${m().inUse.join(", ")} as it was: the running game uses it. Scan again once the game is closed` : ""}
                       <Show when={m().unmatched.length > 0}>
                         <span class="voland-missing" data-testid="files-mods-unmatched">
                           {" "}- no game found for {m().unmatched.join(", ")}: name the folder after the game (as the library

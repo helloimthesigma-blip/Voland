@@ -200,6 +200,12 @@ function isTextEntry(target: EventTarget | null): boolean {
     (target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA");
 }
 
+/** Ctrl+C, Command+C and the like are the browser's, unless Ctrl or Command itself is a game key. Pure. */
+export function isBrowserShortcut(event: Pick<KeyboardEvent, "ctrlKey" | "metaKey">, keyboard: Bindings["keyboard"]): boolean {
+  const free = (left: string, right: string): boolean => !isMappedKey(left, keyboard) && !isMappedKey(right, keyboard);
+  return (event.ctrlKey && free("ControlLeft", "ControlRight")) || (event.metaKey && free("MetaLeft", "MetaRight"));
+}
+
 /** Starts the pump; returns a stop function. */
 export function startInputLoop(options: InputLoopOptions): () => void {
   const writer = createInputRegionWriter(options.buffer, options.regionBase);
@@ -214,6 +220,9 @@ export function startInputLoop(options: InputLoopOptions): () => void {
   const holds: HoldState[] = Array.from({ length: INPUT_REGION_SLOT_COUNT }, () => new Map<number, number>());
 
   const onKeyDown = (event: KeyboardEvent): void => {
+    const browsers = isBrowserShortcut(event, currentBindings().keyboard);
+    if (browsers && event.metaKey) keys.clear(); /* macOS sends no keyup for a key let go while Command is held */
+    if (browsers) return;
     if (isTextEntry(event.target) || !isMappedKey(event.code, currentBindings().keyboard)) return;
     /* A repeat is no press: the key just bound to Capture is still down. */
     if (!event.repeat || !(currentBindings().keyboard["Capture"] ?? []).includes(event.code)) keys.press(event.code, true);

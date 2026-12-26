@@ -90,11 +90,13 @@ export async function restoreSdFiles(restore: (path: string, bytes: Uint8Array) 
   return restored;
 }
 
-/** Removes every stored SD file. */
-export async function clearSdFiles(): Promise<void> {
-  if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return;
-  const root = await navigator.storage.getDirectory();
-  await root.removeEntry(SD_DIRECTORY, { recursive: true }).catch(() => undefined);
+/** Removes every stored SD file but those in the card's top directory `keep`. */
+export async function clearSdFiles(keep: string): Promise<void> {
+  const card = await topDirectory(SD_DIRECTORY);
+  if (!card) return;
+  const names: string[] = [];
+  for await (const [name] of card.entries()) if (name !== keep) names.push(name);
+  for (const name of names) await card.removeEntry(name, { recursive: true }).catch(() => undefined);
 }
 
 /** Removes one stored file (missing files are fine). */

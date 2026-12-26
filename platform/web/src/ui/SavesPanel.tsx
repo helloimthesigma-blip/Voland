@@ -5,7 +5,7 @@
  * at once: the save is rewritten (src/saves.ts -> the CPU worker loads it
  * into the core and stores it), so the game sees it the next time it reads.
  */
-import { For, Show, createEffect, createSignal, onMount } from "solid-js";
+import { For, Show, createEffect, createSignal, onMount, untrack } from "solid-js";
 import type { StoredSave } from "@bindings/protocol";
 import {
   type SaveTree, addSaveDirectory, describeSaveName, normalizeSavePath, parseSaveArchive,
@@ -91,7 +91,13 @@ async function droppedFiles(transfer: DataTransfer): Promise<(readonly [string, 
   return all.flat();
 }
 
-function SaveBrowser(props: { readonly save: SaveView; readonly onChanged: () => void; readonly note: (text: string) => void }) {
+/** The last edit of each save: they are applied one after another, as files
+ * can be dropped, or the save opened anew, while one waits to be stored. */
+const editing = new Map<string, Promise<void>>();
+
+function SaveBrowser(props: { readonly save: SaveView; readonly onChanged: () => void; readonly note: (text: string) => void;
+  /** The save as an edit left it (what the panel shows when it is opened again). */
+  readonly onEdited: (tree: SaveTree) => void }) {
   const [tree, setTree] = createSignal<SaveTree>(props.save.tree ?? new Map());
   const [target, setTarget] = createSignal("/");
   const [dragging, setDragging] = createSignal(false);
@@ -103,13 +109,24 @@ function SaveBrowser(props: { readonly save: SaveView; readonly onChanged: () =>
   let replaceInput: HTMLInputElement | undefined;
   let replacing = "";
 
-  async function commit(next: SaveTree, done: string, touched: readonly string[] = []): Promise<void> {
+  /** Applies `edit` to the save as it is stored now: the game may have
+   * saved since this list was read, and a save is written back whole. */
+  function commit(edit: (current: SaveTree) => SaveTree, done: string, touched: readonly string[] = []): Promise<void> {
+    const work = (editing.get(props.save.name) ?? Promise.resolve()).catch(() => undefined).then(() => store(edit, done, touched));
+    editing.set(props.save.name, work);
+    return work;
+  }
+
+  async function store(edit: (current: SaveTree) => SaveTree, done: string, touched: readonly string[]): Promise<void> {
     setBusy(true);
     setStatus({ ok: true, text: "Saving…" });
+    const stored = (await listSaves()).find((save) => save.name === props.save.name);
+    const next = edit((stored ? parseSaveArchive(new Uint8Array(stored.archive)) : null) ?? tree());
     const ok = await putSave(props.save.name, writeSaveArchive(next));
     setBusy(false);
     if (ok) {
       setTree(next);
+      props.onEdited(next);
       setChanged(new Set(touched));
       const text = `✓ ${done} Saved - the game reads it the next time it loads this save.`;
       setStatus({ ok: true, text });
@@ -122,16 +139,15 @@ function SaveBrowser(props: { readonly save: SaveView; readonly onChanged: () =>
   }
 
   async function addFiles(files: readonly (readonly [string, File])[], directory: string): Promise<void> {
-    let next = tree();
-    const added: string[] = [];
+    const added: (readonly [string, Uint8Array])[] = [];
     for (const [relative, file] of files) {
       const path = joinPath(directory, relative);
       if (!path) continue;
-      next = putSaveFile(next, path, new Uint8Array(await file.arrayBuffer()));
-      added.push(path);
+      added.push([path, new Uint8Array(await file.arrayBuffer())]);
     }
     if (added.length === 0) return;
-    await commit(next, `Added ${added.length} file${added.length === 1 ? "" : "s"} to ${directory}.`, added);
+    await commit((current) => added.reduce((next, [path, bytes]) => putSaveFile(next, path, bytes), current),
+      `Added ${added.length} file${added.length === 1 ? "" : "s"} to ${directory}.`, added.map(([path]) => path));
   }
 
   async function onDrop(event: DragEvent, directory: string): Promise<void> {
@@ -147,7 +163,7 @@ function SaveBrowser(props: { readonly save: SaveView; readonly onChanged: () =>
     if (!name) return;
     const path = joinPath(target(), name);
     if (!path) return;
-    void commit(addSaveDirectory(tree(), path), `Created ${path}.`, [path]);
+    void commit((current) => addSaveDirectory(current, path), `Created ${path}.`, [path]);
   }
 
   function downloadAll(): void {
@@ -217,7 +233,7 @@ function SaveBrowser(props: { readonly save: SaveView; readonly onChanged: () =>
                   onClick={(e) => {
                     e.stopPropagation();
                     if (data === null && !window.confirm(`Delete ${path} and everything in it?`)) return;
-                    void commit(removeSavePath(tree(), path), `Deleted ${path}.`);
+                    void commit((current) => removeSavePath(current, path), `Deleted ${path}.`);
                   }}>Delete</button>
               </span>
             </div>
@@ -254,7 +270,7 @@ function SaveBrowser(props: { readonly save: SaveView; readonly onChanged: () =>
           if (!file || !replacing) return;
           const path = replacing;
           void file.arrayBuffer().then((buffer) =>
-            commit(putSaveFile(tree(), path, new Uint8Array(buffer)), `Replaced ${path} with ${file.name} (${formatBytes(buffer.byteLength)}).`, [path]));
+            commit((current) => putSaveFile(current, path, new Uint8Array(buffer)), `Replaced ${path} with ${file.name} (${formatBytes(buffer.byteLength)}).`, [path]));
         }} />
     </div>
   );
@@ -265,11 +281,17 @@ function SavesPanel(props: { readonly shown: () => boolean }) {
   const [note, setNote] = createSignal<string | null>(null);
   const [saves, setSaves] = createSignal<readonly SaveView[]>([]);
   const [open, setOpen] = createSignal<string | null>(null);
+  /* Trees edited since the list was read. Beside the list, not in it: a
+   * changed entry would close and reopen the save being edited. */
+  const [edited, setEdited] = createSignal<ReadonlyMap<string, SaveTree>>(new Map());
+  const current = (save: SaveView): SaveView => ({ ...save, tree: edited().get(save.name) ?? save.tree });
   let input: HTMLInputElement | undefined;
 
   async function refresh(): Promise<void> {
     const names = titleNames();
-    setSaves((await listSaves()).map((save) => toView(save, names)));
+    const listed = (await listSaves()).map((save) => toView(save, names));
+    setEdited(new Map<string, SaveTree>());
+    setSaves(listed);
   }
   onMount(() => void refresh());
   createEffect(() => { if (props.shown()) void refresh(); });
@@ -320,11 +342,12 @@ function SavesPanel(props: { readonly shown: () => boolean }) {
             <button type="button" class="voland-save-head" onClick={() => setOpen(open() === save.name ? null : save.name)}>
               <span class="voland-save-title">{save.title}</span>
               <span class="voland-save-meta">
-                {save.detail} · {save.tree ? `${[...save.tree.values()].filter((d) => d !== null).length} files, ${formatBytes(treeBytes(save.tree))}` : "damaged"}
+                {save.detail} · {(() => { const { tree } = current(save); return tree ? `${[...tree.values()].filter((d) => d !== null).length} files, ${formatBytes(treeBytes(tree))}` : "damaged"; })()}
               </span>
             </button>
             <Show when={open() === save.name}>
-              <SaveBrowser save={save} note={setNote} onChanged={() => { setOpen(null); void refresh(); }} />
+              <SaveBrowser save={untrack(() => current(save))} note={setNote}
+                onEdited={(tree) => setEdited(new Map(edited()).set(save.name, tree))} onChanged={() => { setOpen(null); void refresh(); }} />
             </Show>
           </div>
         )}

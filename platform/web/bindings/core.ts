@@ -110,6 +110,8 @@ export interface SwitchCoreExports {
   /** System_Data_Kind of the bytes (0 unknown, 1 data NCA, 2 RomFS, 3 encrypted NCA); a data NCA's id to out_id (u64). */
   readonly _emulator_identify_system_data_ffi: (bytes: bigint, available: bigint, total: number, outId: bigint) => number;
   readonly _emulator_sd_clear_ffi:         () => number; /* Result */
+  /* 1: a file of `size` bytes there leaves game saves their room. */
+  readonly _emulator_sd_has_room_ffi:      (path: bigint, size: number) => number;
   /* Guest-write mirroring (v3.50): the filesystem change counter, the SD
    * manifest ("version size path\n" lines; returns the bytes needed) and
    * a file read (returns the file's size, or -1). */

@@ -169,7 +169,12 @@ static HLE_ServiceResult cmd_commit(HLE_Context *c, Service_Object *self, const 
   (void)req;
   (void)res;
   Fs_State *s = (Fs_State *)self->interface->service_state;
-  (void)fs_commit_save(s, (uint32_t)self->state);
+  if (fs_commit_save(s, (uint32_t)self->state)) {
+    /* The title goes on (its files are written), but nothing of this save
+     * reaches the host: the player has to hear of it. */
+    log_notice("the game saved, but Voland could not keep it: the SD card is full. Free some space on it, then save again");
+    return HLE_RESULT_SUCCESS;
+  }
   /* The event log: the first save, then every FS_SAVE_NOTICE_EVERY. */
   s->commits++;
   if (s->commits == 1 || s->commits % FS_SAVE_NOTICE_EVERY == 0)

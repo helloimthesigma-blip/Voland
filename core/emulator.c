@@ -1738,7 +1738,7 @@ CPU_ExitReason emulator_run(Emulator* emulator, uint64_t cycle_budget) {
 }
 
 static Error sd_result(uint32_t rc, const char *what) {
-  return rc ? ERR(rc == FS_RESULT_USABLE_SPACE_NOT_ENOUGH ? RESULT_OUT_OF_MEMORY : RESULT_INVALID_ARGUMENT, what) : OK;
+  return rc ? ERR(rc == FS_RESULT_USABLE_SPACE_NOT_ENOUGH || rc == FS_RESULT_ALLOCATION_TABLE_FULL ? RESULT_OUT_OF_MEMORY : RESULT_INVALID_ARGUMENT, what) : OK;
 }
 
 /* Host paths (§15): "/..." is the SD card; "save:SS:<128 hex>/..." is
@@ -1817,6 +1817,14 @@ Error emulator_sd_card_clear(Emulator* emulator) {
   if (!emulator || !emulator->ramfs_ready) return ERR(RESULT_INVALID_ARGUMENT, "sd card unavailable");
   return sd_result(ramfs_delete_directory(&emulator->ramfs, emulator->fs.sd_root, "/", true, true),
                    "sd card: clear failed (a file is open)");
+}
+
+bool emulator_sd_card_has_room(const Emulator* emulator, const char* path, uint64_t size) {
+  if (!emulator || !path || !emulator->ramfs_ready) return false;
+  const Ramfs_Pool* pool = &emulator->ramfs;
+  uint32_t node = 0;
+  const uint64_t back = ramfs_lookup(pool, emulator->fs.sd_root, path, &node) == 0 ? pool->nodes[node].size : 0;
+  return size <= back || size + EMULATOR_SAVE_RESERVE_BYTES <= ramfs_free_bytes(pool) + back;
 }
 
 Error emulator_sd_card_write_file(Emulator* emulator, const char* path, const void* data, uint64_t size) {
@@ -1938,13 +1946,17 @@ uint64_t emulator_save_committed_manifest(const Emulator* emulator, char* out, u
   return manifest_tree(&emulator->ramfs, emulator->fs.committed_root, COMMIT_PATH_PREFIX, NULL, out, max, 0);
 }
 
+/* "SS-<attribute hex>" -> its space and attribute. */
+static bool parse_save_name(const char* name, uint8_t* space, uint8_t key[FS_SAVE_ATTRIBUTE_BYTES]) {
+  return strlen(name) == FS_SAVE_NAME_BYTES - 1u && parse_hex_bytes(name, space, 1) && name[2] == '-' &&
+         parse_hex_bytes(name + 3, key, FS_SAVE_ATTRIBUTE_BYTES);
+}
+
 Error emulator_save_restore_archive(Emulator* emulator, const char* name, const void* bytes, uint64_t size) {
   if (!emulator || !name || !emulator->ramfs_ready) return ERR(RESULT_INVALID_ARGUMENT, "saves unavailable");
-  /* "SS-<attribute hex>" -> the save (created if new). */
-  uint8_t space = 0;
+  uint8_t space = 0; /* the save is created if new */
   uint8_t key[FS_SAVE_ATTRIBUTE_BYTES];
-  if (strlen(name) != FS_SAVE_NAME_BYTES - 1u || !parse_hex_bytes(name, &space, 1) || name[2] != '-' ||
-      !parse_hex_bytes(name + 3, key, sizeof(key)))
+  if (!parse_save_name(name, &space, key))
     return ERR(RESULT_INVALID_ARGUMENT, "save archive: bad name");
   uint32_t root = 0;
   uint32_t rc = fs_save_root(&emulator->fs, space, key, true, &root);

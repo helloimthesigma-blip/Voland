@@ -67,6 +67,25 @@ static void test_round_trip(void) {
   uint32_t node = 0;
   CHECK(ramfs_lookup(&g_pool, b, "/empty", &node) == 0 && g_pool.nodes[node].is_dir);
   CHECK(ramfs_lookup(&g_pool, b, "/stale.dat", &node) != 0); /* replaced, not merged */
+  /* So is one there is no room for, beside its own snapshot; with that much room it is taken. */
+  uint32_t filler = 0;
+  put_file(b, "/settings.dat", "volume 3");
+  CHECK(ramfs_create_file(&g_pool, a, "/filler", 0) == 0 && ramfs_lookup(&g_pool, a, "/filler", &filler) == 0);
+  while (g_pool.free_block_count > 0) CHECK(ramfs_write(&g_pool, filler, g_pool.nodes[filler].size, "x", 1) == 0 &&
+                                            ramfs_set_size(&g_pool, filler, g_pool.nodes[filler].size + RAMFS_BLOCK_BYTES - 1u) == 0);
+  CHECK(save_archive_restore(&g_pool, b, g_buffer, size) == FS_RESULT_USABLE_SPACE_NOT_ENOUGH);
+  CHECK(file_is(b, "/slot1/user1.dat", "progress: bench 3") && file_is(b, "/settings.dat", "volume 3"));
+  CHECK(ramfs_set_size(&g_pool, filler, g_pool.nodes[filler].size - RAMFS_BLOCK_BYTES) == 0);
+  CHECK(save_archive_restore(&g_pool, b, g_buffer, size) == 0 && file_is(b, "/settings.dat", "volume 8"));
+  CHECK(ramfs_delete_file(&g_pool, a, "/filler") == 0);
+  /* And one with a path ramfs refuses, here a file under a file. */
+  uint8_t *inner = g_buffer;
+  while (inner < g_buffer + size && memcmp(inner, "/slot1/user1.dat", 16) != 0) inner++;
+  CHECK(inner < g_buffer + size);
+  memcpy(inner, "/zero.dat/r1.dat", 16);
+  CHECK(save_archive_valid(g_buffer, size) && save_archive_restore(&g_pool, b, g_buffer, size) != 0);
+  CHECK(file_is(b, "/slot1/user1.dat", "progress: bench 3"));
+  memcpy(inner, "/slot1/user1.dat", 16);
   /* Damaged archives are refused whole: nothing changes. */
   for (uint64_t cut = 1; cut < size; cut += 7u) CHECK(!save_archive_valid(g_buffer, size - cut));
   g_buffer[SAVE_ARCHIVE_HEADER_BYTES + 4] = 0xFF; /* a path length far past the end */

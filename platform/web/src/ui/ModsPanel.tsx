@@ -12,9 +12,10 @@ import {
   ARCHIVE_PATTERN, type ModFileSource, type ModInfo, archiveFiles, installMod, listMods, moveMod, peekTitleId, removeMod,
   safeModName, safeParts, setModEnabled,
 } from "@workers/mod-store";
+import { gameOfNca } from "../game-folder";
 import { restartGame, restartableTitle } from "../restart";
 import { titleNames } from "../saves";
-import { type RunningMods, runningMods, setCheatEnabled, subscribeRunningMods } from "../mods";
+import { MOD_IN_USE_NOTE, type RunningMods, modInUse, runningMods, setCheatEnabled, subscribeRunningMods } from "../mods";
 import ModRepos from "./ModRepos";
 import { FOLDER_SOURCE } from "../voland-folder";
 
@@ -92,57 +93,93 @@ function ModsPanel() {
   /* The game a mod was last installed for, while it waits for a restart. */
   const [installedFor, setInstalledFor] = createSignal<string | null>(null);
 
-  const install = async (name: string, source: AsyncIterable<ModFileSource> | Iterable<ModFileSource>): Promise<void> => {
-    const { titleId: found, files } = await peekTitleId(source);
-    const id = found ?? title();
-    if (!id) {
-      setNote(`${name}: Voland could not tell which game it is for. Start the game once, then add the mod again.`);
-      return;
-    }
-    if (id !== title()) {
-      setTitle(id);
-      if (!names()[id]) setNames({ ...names(), [id]: id });
-    }
+  /** Installs one mod for `owner`, the game its files name, or the one
+   * shown. Says what became of it; true if it is installed. */
+  const install = async (name: string, source: AsyncIterable<ModFileSource> | Iterable<ModFileSource>,
+                         owner: string | null = null): Promise<boolean> => {
     setBusy(`Installing ${name}...`);
     try {
+      const { titleId: found, files } = await peekTitleId(source);
+      const id = owner ?? found ?? title();
+      if (!id) {
+        setNote(`${name}: Voland could not tell which game it is for. Start the game once, then add the mod again.`);
+        return false;
+      }
+      if (modInUse(id, safeModName(name))) {
+        setNote(`${name}: ${MOD_IN_USE_NOTE}`);
+        return false;
+      }
+      if (id !== title()) {
+        setTitle(id);
+        if (!names()[id]) setNames({ ...names(), [id]: id });
+      }
       const written = await installMod(id, name, files, (n) => setBusy(`Installing ${name}: ${n} file(s)...`));
       const game = names()[id] ?? id;
       setNote(`Installed ${safeModName(name)} for ${game} (${written} file(s)).` +
         (restartableTitle() === id ? "" : " It applies the next time you start the game."));
       setInstalledFor(id);
+      return true;
     } catch (e) {
       setNote(`Could not install ${name}: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
     } finally {
       setBusy(null);
       await refresh();
     }
   };
 
+  const installNca = async (name: string, file: Blob): Promise<boolean> => {
+    const game = await gameOfNca(file).catch((e: unknown) => e instanceof Error ? e : new Error(String(e)));
+    if (game instanceof Error) {
+      setNote(`Could not install ${name}: ${game.message}`);
+      return false;
+    }
+    if (game) return install(name, [{ path: name, data: file }], game);
+    setNote(`${name}: this .nca is encrypted or damaged. Voland reads decrypted ones only.`);
+    return false;
+  };
+
+  /** Installs one after another; what went wrong with any of them stays on
+   * screen after the last. */
+  const installAll = async (installs: readonly (() => Promise<boolean>)[]): Promise<void> => {
+    const failed: string[] = [];
+    let installed = "";
+    for (const one of installs) {
+      const ok = await one().catch((e: unknown) => {
+        setNote(`Could not install a mod: ${e instanceof Error ? e.message : String(e)}`);
+        return false;
+      });
+      if (ok) installed = note() ?? "";
+      else failed.push(note() ?? "");
+    }
+    if (failed.length > 0) setNote([...failed, installed].filter((text) => text !== "").join(" "));
+  };
+  const refuse = (text: string) => (): Promise<boolean> => {
+    setNote(text);
+    return Promise.resolve(false);
+  };
+
   /* "Add mod…": archives, and update / DLC NCAs (each a mod of its own). */
   const installPicked = async (files: readonly File[]): Promise<void> => {
-    for (const file of files) {
-      if (ARCHIVE_PATTERN.test(file.name)) await install(file.name, archiveFiles(file.name, file));
-      else if (/\.nca$/i.test(file.name)) await install(file.name, [{ path: file.name, data: file }]);
-      else setNote(`${file.name}: a mod is a .zip / .7z, a folder, or an update / DLC .nca.`);
-    }
+    await installAll(files.map((file) => {
+      if (ARCHIVE_PATTERN.test(file.name)) return () => install(file.name, archiveFiles(file.name, file));
+      if (/\.nca$/i.test(file.name)) return () => installNca(file.name, file);
+      return refuse(`${file.name}: a mod is a .zip / .7z, a folder, or an update / DLC .nca.`);
+    }));
   };
 
   const onDrop = async (items: DataTransferItemList): Promise<void> => {
     const entries = Array.from(items).map((item) => item.webkitGetAsEntry()).filter((e): e is FileSystemEntry => e !== null);
-    for (const entry of entries) {
+    await installAll(entries.map((entry) => async () => {
       if (entry.isDirectory) {
         const files = await entryFiles(entry, "");
-        await install(entry.name, files.map((f) => ({ path: safeParts(f.path).slice(1).join("/"), data: f.data })));
-      } else if (ARCHIVE_PATTERN.test(entry.name)) {
-        const [file] = await entryFiles(entry, "");
-        if (file) await install(entry.name, archiveFiles(entry.name, file.data));
-      } else if (/\.nca$/i.test(entry.name)) {
-        const [file] = await entryFiles(entry, "");
-        if (file) await install(entry.name, [{ path: entry.name, data: file.data }]);
-      } else {
-        setNote(`${entry.name}: drop a mod folder, a .zip / .7z archive or an update / DLC .nca.`);
+        return install(entry.name, files.map((f) => ({ path: safeParts(f.path).slice(1).join("/"), data: f.data })));
       }
-    }
+      const archive = ARCHIVE_PATTERN.test(entry.name);
+      const file = archive || /\.nca$/i.test(entry.name) ? (await entryFiles(entry, ""))[0] : undefined;
+      if (!file) return refuse(`${entry.name}: drop a mod folder, a .zip / .7z archive or an update / DLC .nca.`)();
+      return archive ? install(entry.name, archiveFiles(entry.name, file.data)) : installNca(entry.name, file.data);
+    }));
   };
 
   const act = async (fn: () => Promise<void>): Promise<void> => {
@@ -215,7 +252,10 @@ function ModsPanel() {
                   <button type="button" title="Lower priority" disabled={index() === mods().length - 1}
                           onClick={() => void act(() => moveMod(title(), mod.name, 1))}>▼</button>
                   <button type="button" title="Delete this mod from the browser"
-                          onClick={() => { if (confirm(`Delete the mod "${mod.name}"?`)) void act(() => removeMod(title(), mod.name)); }}>×</button>
+                          onClick={() => {
+                            if (modInUse(title(), mod.name)) setNote(`${mod.name}: ${MOD_IN_USE_NOTE}`);
+                            else if (confirm(`Delete the mod "${mod.name}"?`)) void act(() => removeMod(title(), mod.name));
+                          }}>×</button>
                 </span>
               </li>
             )}

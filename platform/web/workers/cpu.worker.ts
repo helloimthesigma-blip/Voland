@@ -22,10 +22,10 @@ import { OFF_WRITE } from "@bindings/gpu-records";
 import { CoreResult, SYSTEM_FILES, formatTitleId, loadFailureFromResult, readCString, runStateAfterSlice } from "@bindings/load";
 import type { CheatInfo, CPUToMainMessage, MainToCPUMessage } from "@bindings/protocol";
 import { clearSdFiles, diffManifests, parseManifest, persistSdFile, removeSdFile, restoreSdFiles } from "./sd-persistence";
-import { isSaveName, loadSaveArchives, readTar, removeSaveArchive, saveNameOfTar, storeSaveArchive, tarNameOfSave, writeTar } from "./save-store";
-import { writeSaveArchive } from "@bindings/save-archive";
+import { canStoreSaves, isSaveName, loadSaveArchives, readTar, removeSaveArchive, saveNameOfTar, storeSaveArchive, tarNameOfSave, writeTar } from "./save-store";
+import { describeSaveName, writeSaveArchive } from "@bindings/save-archive";
 import {
-  CHUNK_BYTES, type ChunkCodec, PLAN_BYTES, coreBuildKey, createStateFile, deleteState, listStates, newStateId, openStateFile,
+  CHUNK_BYTES, type ChunkCodec, PLAN_BYTES, coreBuildKey, createStateFile, deleteState, listStates, newStateId, openStateFile, sweepUnfinishedStates,
   parsePlan, planMismatch,
   readState, readStoredPlan, stateInfo, withBuildKey, writeState, writeStateInfo,
 } from "./savestate";
@@ -40,6 +40,10 @@ const self: DedicatedWorkerGlobalScope =
 function log(level: "debug" | "info" | "warn" | "error", message: string): void {
   const msg: CPUToMainMessage = { type: "log", level, message };
   self.postMessage(msg);
+}
+
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
 }
 
 /** Emscripten EXPORT_ES6+MODULARIZE factory shape: a default export that
@@ -736,7 +740,19 @@ function writeSdFile(path: string, bytes: Uint8Array): boolean {
     ok = sdCore._emulator_sd_write_file_ffi(pathPointer, BigInt(data), BigInt(bytes.byteLength)) === CoreResult.Ok;
   });
   sdCore._free(data);
+  if (!ok) log("warn", `SD card: no room for ${path}`);
   return ok;
+}
+
+/** Adds a file of the player's, if game saves keep their room beside it. */
+function addSdFile(path: string, bytes: Uint8Array): boolean {
+  let room = false;
+  if (core) {
+    const sdCore = core;
+    withCString(path, (at) => { room = sdCore._emulator_sd_has_room_ffi(at, bytes.byteLength) === 1; });
+  }
+  if (!room) log("warn", `SD card: no room for ${path} (some space is kept for game saves)`);
+  return room && writeSdFile(path, bytes);
 }
 
 async function addToSdCard(files: readonly File[]): Promise<CPUToMainMessage> {
@@ -748,7 +764,7 @@ async function addToSdCard(files: readonly File[]): Promise<CPUToMainMessage> {
     let ok = false;
     try {
       const bytes = new Uint8Array(fileReader.readAsArrayBuffer(file));
-      ok = writeSdFile(path, bytes);
+      ok = addSdFile(path, bytes);
       if (ok && !(await persistSdFile(path, bytes))) log("warn", `SD card: ${path} will not survive a reload (no OPFS)`);
     } catch (e) {
       log("warn", `SD card: ${file.name}: ${e instanceof Error ? e.message : String(e)}`);
@@ -795,7 +811,7 @@ async function storeSystemFile(file: File, id: string, nca: boolean): Promise<st
   const bytes = new Uint8Array(fileReader.readAsArrayBuffer(file));
   const path = `${SYSTEM_DATA_DIR}/${id}.${nca ? "nca" : "romfs"}`;
   const other = `${SYSTEM_DATA_DIR}/${id}.${nca ? "romfs" : "nca"}`;
-  if (!writeSdFile(path, bytes)) return `could not store ${file.name} (too large or out of space)`;
+  if (!addSdFile(path, bytes)) return `could not store ${file.name} (too large or out of space)`;
   if (readSdManifest()?.has(other)) {
     withCString(other, (p) => { core?._emulator_sd_write_file_ffi(p, 0n, 0n); }); /* empty: the core skips it */
     await removeSdFile(other);
@@ -982,6 +998,10 @@ function readSdFile(path: string): Uint8Array | null {
   return bytes;
 }
 
+/** A save state brought back the SD card of its moment (refreshSaves). */
+let sdRolledBack = false;
+let savesRolledBack = false; /* ... and every game's saves (or they were never read from storage) */
+
 /** Records the current SD contents as already stored (after a restore). */
 function baselineSdMirror(): void {
   if (!core) return;
@@ -989,14 +1009,28 @@ function baselineSdMirror(): void {
   mirrorGeneration = core._emulator_sd_generation_ffi();
 }
 
-async function mirrorSdChanges(): Promise<void> {
-  if (!core || mirroring || mirrorGeneration < 0) return;
+/** Stores what changed on the SD card since the last time; a call while
+ * that is going on waits for it (it may miss the newest change: flushSd). */
+let mirrorWork: Promise<boolean> = Promise.resolve(true);
+function mirrorSdChanges(): Promise<boolean> {
+  if (!mirroring) mirrorWork = storeSdChanges();
+  return mirrorWork;
+}
+
+/** Stores every change of the SD card up to now; false: storage did not take it. */
+async function flushSd(): Promise<boolean> {
+  await mirrorSdChanges();
+  return mirrorSdChanges();
+}
+
+async function storeSdChanges(): Promise<boolean> {
+  if (!core || mirrorGeneration < 0) return true;
   const generation = core._emulator_sd_generation_ffi();
-  if (generation === mirrorGeneration) return;
+  if (generation === mirrorGeneration) return true;
   mirroring = true;
   try {
     const after = readSdManifest();
-    if (!after) return;
+    if (!after) return false;
     const diff = diffManifests(mirrorManifest, after);
     /* Saves persist when the game commits them (mirrorCommittedSaves),
      * whole; the live save trees are not mirrored file by file. */
@@ -1009,8 +1043,10 @@ async function mirrorSdChanges(): Promise<void> {
     for (const path of removed) await removeSdFile(path);
     mirrorManifest = after;
     mirrorGeneration = generation;
+    return true;
   } catch (e) {
     log("warn", `SD card: could not store guest changes: ${e instanceof Error ? e.message : String(e)}`);
+    return false;
   } finally {
     mirroring = false;
   }
@@ -1042,15 +1078,49 @@ function readCommittedManifest(): ReadonlyMap<string, string> | null {
   }
 }
 
-/** Records what the core holds as already stored (after a restore). */
-function baselineCommittedSaves(): void {
+/** Records what the core holds as already stored (after a restore), but for the commits at the paths `pending`. */
+function baselineCommittedSaves(pending: ReadonlySet<string> = new Set()): void {
   if (!core) return;
-  savedArchives = readCommittedManifest() ?? new Map();
-  savedCommits = core._emulator_save_commits_ffi();
+  savedArchives = new Map([...(readCommittedManifest() ?? new Map<string, string>())].filter(([path]) => !pending.has(path)));
+  savedCommits = core._emulator_save_commits_ffi() - (pending.size > 0 ? 1 : 0); /* one behind: stored at the next look */
 }
 
-async function mirrorCommittedSaves(): Promise<void> {
-  if (!core || savingCommits || savedCommits < 0) return;
+/** Records save `name` alone as stored, or not: the running game may have
+ * committed another one meanwhile, which still has to be stored. */
+function markSaveStored(name: string, stored: boolean): void {
+  const path = COMMIT_PATH_PREFIX + name;
+  const key = stored ? readCommittedManifest()?.get(path) : undefined;
+  const others = [...savedArchives].filter(([other]) => other !== path);
+  savedArchives = new Map(key === undefined ? others : [...others, [path, key]]);
+}
+
+/** Stores what the game committed since the last time. A call while that
+ * is going on waits for it (it may miss the newest commit: flushSaves). */
+let savingWork: Promise<void> = Promise.resolve();
+function mirrorCommittedSaves(): Promise<void> {
+  if (!savingCommits) savingWork = storeCommittedSaves();
+  return savingWork;
+}
+
+/** Stores every commit made up to now; false: storage does not take them
+ * (or the game commits faster than it does). */
+const FLUSH_PASSES = 4;
+async function flushSaves(): Promise<boolean> {
+  for (let pass = 0; pass < FLUSH_PASSES; pass++) {
+    await mirrorCommittedSaves();
+    if (core?._emulator_save_commits_ffi() === savedCommits) return true;
+  }
+  return false;
+}
+
+/** The paths of the commits storage has not got: newer than what it has. */
+function pendingCommits(): ReadonlySet<string> {
+  if (core?._emulator_save_commits_ffi() === savedCommits) return new Set();
+  return new Set([...(readCommittedManifest() ?? [])].filter(([path, key]) => savedArchives.get(path) !== key).map(([path]) => path));
+}
+
+async function storeCommittedSaves(): Promise<void> {
+  if (!core || savedCommits < 0) return;
   const commits = core._emulator_save_commits_ffi();
   if (commits === savedCommits) return;
   savingCommits = true;
@@ -1080,32 +1150,106 @@ async function mirrorCommittedSaves(): Promise<void> {
   }
 }
 
-/** Loads one archive into the core's save `name`. */
-function restoreSaveArchive(name: string, bytes: Uint8Array): boolean {
-  if (!core || !coreMemory) return false;
+/** Loads one archive into the core's save `name`; on failure the core's stays as it is. */
+function restoreSaveArchive(name: string, bytes: Uint8Array): number {
+  if (!core || !coreMemory) return CoreResult.InvalidArgument;
   const saveCore = core;
-  let ok = false;
+  let code: number = CoreResult.OutOfMemory;
   withCString(name, (namePointer) => {
     const buffer = saveCore._malloc(bytes.byteLength || 1);
     if (buffer === 0 || !coreMemory) return;
     new Uint8Array(coreMemory.buffer, buffer, bytes.byteLength).set(bytes);
-    ok = saveCore._emulator_save_restore_archive_ffi(namePointer, BigInt(buffer), bytes.byteLength) === CoreResult.Ok;
+    code = saveCore._emulator_save_restore_archive_ffi(namePointer, BigInt(buffer), bytes.byteLength);
     saveCore._free(buffer);
   });
-  return ok;
+  return code;
 }
 
-async function restoreSaves(): Promise<void> {
-  const archives = await loadSaveArchives();
+/** The stored saves into the core, but for those whose last commit storage
+ * has not got (`pending`, their paths); with `alone`, the core's others are
+ * emptied first. Returns why, for each stored save the core has not got. */
+async function restoreSaves(pending: ReadonlySet<string> = new Set(), alone = false): Promise<ReadonlyMap<string, string>> {
+  const { archives, unreadable } = await loadSaveArchives();
+  if (alone) dropSavesNotIn(new Set([...archives.keys(), ...unreadable]), pending);
+  const missing = new Map([...unreadable].map((name) => [name, "the game's save is in this browser's storage, but could not be read. Reload the page, then try again"]));
   let restored = 0;
-  for (const [name, bytes] of archives) if (restoreSaveArchive(name, bytes)) restored++;
+  let kept = 0;
+  for (const [name, bytes] of archives) {
+    if (pending.has(COMMIT_PATH_PREFIX + name)) {
+      kept++;
+      continue;
+    }
+    const code = restoreSaveArchive(name, bytes);
+    if (code === CoreResult.Ok) restored++;
+    else if (code === CoreResult.OutOfMemory && !sameBytes(readSdFile(COMMIT_PATH_PREFIX + name), bytes)) {
+      missing.set(name, "there is no room for the game's save beside what is on the SD card. Remove files from the SD card (Settings, Advanced), then start the game again");
+    }
+  }
   if (restored > 0) log("info", `saves: restored ${restored} game save(s) from browser storage`);
-  if (restored < archives.size) log("warn", `saves: ${archives.size - restored} stored save(s) could not be loaded`);
+  const failed = archives.size - restored - kept + unreadable.size;
+  if (failed > 0) log("warn", `saves: ${failed} stored save(s) could not be loaded`);
+  if (kept > 0) log("warn", `saves: ${kept} save(s) kept as this session has them: storage has not got the last commit`);
+  return missing;
+}
+
+function sameBytes(a: Uint8Array | null, b: Uint8Array): boolean {
+  return a !== null && a.byteLength === b.byteLength && a.every((byte, i) => byte === b[i]);
+}
+
+/** Before a game starts, with none loaded: the saves as browser storage has
+ * them. The core's can be older - a save state brings back every game's
+ * saves of its moment, not only its own game's, and another tab may have
+ * played since this page opened - and the first save the game makes would
+ * replace the newer one in storage. Returns why, for each the core has not
+ * got; throws if its saves are old and storage cannot be read. */
+async function refreshSaves(): Promise<ReadonlyMap<string, string>> {
+  if (!core) return new Map();
+  const saveCore = core;
+  await flushSd();
+  await flushSaves();
+  const sdStored = saveCore._emulator_sd_generation_ffi() === mirrorGeneration;
+  const pending = pendingCommits(); /* storage is full, say */
+  const commits = savedCommits;
+  savedCommits = -1; /* no mirror pass until all of it is as storage has it */
+  if (sdRolledBack && sdStored) {
+    /* The state's SD card goes first: what is no longer in storage would take the saves' room. */
+    mirrorGeneration = -1;
+    try {
+      saveCore._emulator_sd_clear_ffi();
+      const restored = await restoreSdFiles(writeSdFile);
+      sdRolledBack = false;
+      if (restored > 0) log("info", `SD card: restored ${restored} file(s) from browser storage`);
+    } catch (e) {
+      log("warn", `SD card: could not restore stored files: ${errorText(e)}`);
+    }
+    baselineSdMirror();
+  }
+  try {
+    const missing = await restoreSaves(pending, savesRolledBack && (await canStoreSaves()));
+    savesRolledBack = false;
+    baselineCommittedSaves(pending);
+    return missing;
+  } catch (e) {
+    savedCommits = commits;
+    if (savesRolledBack && (await canStoreSaves())) throw new Error(`the stored saves could not be read (${errorText(e)}); try again`);
+    log("warn", `saves: could not read them again from browser storage: ${errorText(e)}`);
+    return new Map();
+  }
+}
+
+/** Empties the saves of the save state's moment that were deleted since. */
+function dropSavesNotIn(stored: ReadonlySet<string>, pending: ReadonlySet<string>): void {
+  const gone = [...(readCommittedManifest()?.keys() ?? [])]
+    .filter((path) => path.startsWith(COMMIT_PATH_PREFIX) && !pending.has(path))
+    .map((path) => path.slice(COMMIT_PATH_PREFIX.length))
+    .filter((name) => isSaveName(name) && !stored.has(name))
+    .filter((name) => restoreSaveArchive(name, writeSaveArchive(new Map())) === CoreResult.Ok).length;
+  if (gone > 0) log("info", `saves: ${gone} save(s) of the save state's time are not in browser storage any more: left out`);
 }
 
 async function exportSaves(): Promise<CPUToMainMessage> {
-  await mirrorCommittedSaves(); /* the latest commit first */
-  const archives = await loadSaveArchives();
+  await flushSaves(); /* the latest commit first */
+  const { archives } = await loadSaveArchives();
   const files = new Map<string, Uint8Array>();
   for (const [name, bytes] of archives) files.set(tarNameOfSave(name), bytes);
   const tar = writeTar(files);
@@ -1113,24 +1257,39 @@ async function exportSaves(): Promise<CPUToMainMessage> {
 }
 
 async function importSaves(tarBytes: ArrayBuffer): Promise<CPUToMainMessage> {
+  await flushSaves();
   let imported = 0;
   let rejected = 0;
   for (const [entry, bytes] of readTar(new Uint8Array(tarBytes))) {
     const name = saveNameOfTar(entry);
     if (!name) continue;
     /* Into the core first: it validates the archive; only good ones are stored. */
-    if (restoreSaveArchive(name, bytes) && (await storeSaveArchive(name, bytes))) imported++;
+    if (await replaceSave(name, bytes)) imported++;
     else rejected++;
   }
-  baselineCommittedSaves();
   log("info", `saves: imported ${imported}${rejected ? `, ${rejected} rejected (damaged, or in use by the running game)` : ""}`);
   return { type: "saves-imported", imported, rejected };
 }
 
+/** Save `name` becomes `bytes`, in the core and then in storage. */
+async function replaceSave(name: string, bytes: Uint8Array): Promise<boolean> {
+  if (pendingCommits().has(COMMIT_PATH_PREFIX + name)) return false; /* what is edited is older than the core's */
+  const before = readSdFile(COMMIT_PATH_PREFIX + name) ?? writeSaveArchive(new Map());
+  if (restoreSaveArchive(name, bytes) !== CoreResult.Ok) return false;
+  markSaveStored(name, true); /* before the await: a mirror pass meanwhile need not store it too */
+  if (await storeSaveArchive(name, bytes).catch(() => false)) return true;
+  if (restoreSaveArchive(name, before) === CoreResult.Ok) markSaveStored(name, true);
+  return false;
+}
+
 /* The save browser: list, replace, delete (src/ui/SavesPanel.tsx). */
 async function listSaves(): Promise<CPUToMainMessage> {
-  await mirrorCommittedSaves(); /* the latest commit first */
-  const archives = await loadSaveArchives();
+  await flushSaves(); /* the latest commit first */
+  const { archives, unreadable } = await loadSaveArchives().catch((e: unknown) => {
+    log("warn", `saves: could not read browser storage: ${errorText(e)}`);
+    return { archives: new Map<string, Uint8Array>(), unreadable: new Set<string>() };
+  });
+  if (unreadable.size > 0) log("warn", `saves: ${unreadable.size} stored save(s) could not be read`);
   const saves = [...archives].map(([name, bytes]) => ({ name, archive: bytes.slice().buffer as ArrayBuffer }));
   return { type: "saves-listed", saves };
 }
@@ -1139,9 +1298,8 @@ async function listSaves(): Promise<CPUToMainMessage> {
  * validates it, and refuses while the running game has a file of the
  * save open), then into storage. */
 async function putSave(name: string, archive: ArrayBuffer): Promise<CPUToMainMessage> {
-  const bytes = new Uint8Array(archive);
-  const ok = isSaveName(name) && restoreSaveArchive(name, bytes) && (await storeSaveArchive(name, bytes));
-  if (ok) baselineCommittedSaves();
+  await flushSaves();
+  const ok = isSaveName(name) && (await replaceSave(name, new Uint8Array(archive)));
   log(ok ? "info" : "warn", ok ? `saves: ${name.slice(0, 24)}… updated` : "saves: could not update a save (in use by the running game?)");
   return { type: "save-put", name, ok };
 }
@@ -1149,11 +1307,12 @@ async function putSave(name: string, archive: ArrayBuffer): Promise<CPUToMainMes
 /** Deletes save `name`: the running session sees it empty, and it is no
  * longer stored, so it is gone after a reload. */
 async function deleteSave(name: string): Promise<CPUToMainMessage> {
-  const ok = isSaveName(name) && restoreSaveArchive(name, writeSaveArchive(new Map()));
+  await flushSaves();
+  const ok = isSaveName(name) && restoreSaveArchive(name, writeSaveArchive(new Map())) === CoreResult.Ok;
   if (ok) {
-    /* Baseline first: a mirror running during the await would otherwise
+    /* Marked first: a mirror running during the await would otherwise
      * see the emptied save as a new commit and store it back. */
-    baselineCommittedSaves();
+    markSaveStored(name, true);
     await removeSaveArchive(name);
   }
   return { type: "save-deleted", name, ok };
@@ -1235,6 +1394,7 @@ async function saveState(auto: boolean): Promise<CPUToMainMessage> {
     const key = await buildKey;
     const started = performance.now();
     await writebackGpuSurfaces(core, coreMemory);
+    if (loadedTitleId !== titleId) throw new Error("another game was started");
     const plan = corePlan(core._emulator_savestate_begin_save_ffi(), key);
     if (!plan) throw new Error(coreErrorMessage());
     let bytes = 0;
@@ -1377,6 +1537,11 @@ async function loadState(id: string): Promise<CPUToMainMessage> {
   let file: FileSystemSyncAccessHandle | null = null;
   try {
     file = await openStateFile(id);
+    /* What the game wrote is in storage before the core's copy goes back. */
+    const sdStored = await flushSd();
+    if (!(await flushSaves()) || !sdStored) {
+      return { type: "state-loaded", ok: false, error: "what the game saved last is not in the browser's storage yet (is it full?), and loading a state now would lose it" };
+    }
     const stored = readStoredPlan(file);
     if (!stored) return { type: "state-loaded", ok: false, error: "the state file is damaged" };
     const key = await buildKey;
@@ -1404,6 +1569,7 @@ async function loadState(id: string): Promise<CPUToMainMessage> {
       return { type: "state-loaded", ok: false, error: "the state file is truncated" };
     }
     const code = core._emulator_savestate_finish_restore_ffi(1);
+    sdRolledBack = savesRolledBack = true;
     core._emulator_pacing_resync_ffi();
     /* Rolled-back SD card and saves: the mirrors start from here. */
     baselineCommittedSaves();
@@ -1431,10 +1597,8 @@ async function clearSdCard(): Promise<CPUToMainMessage> {
     if (bytes && bytes.byteLength > 0) kept.push([path, bytes]);
   }
   if (core && core._emulator_sd_clear_ffi() !== CoreResult.Ok) log("warn", "SD card: a file is in use; reload to clear it");
-  await clearSdFiles();
-  for (const [path, bytes] of kept) {
-    if (writeSdFile(path, bytes)) await persistSdFile(path, bytes);
-  }
+  await clearSdFiles(SYSTEM_DATA_DIR.slice(1)); /* all of those stored: a save state may have rolled the core's back */
+  for (const [path, bytes] of kept) writeSdFile(path, bytes);
   baselineSdMirror();
   return { type: "sd-files-added", added: [], failed: [] };
 }
@@ -1452,6 +1616,13 @@ function controlData(target: SwitchCoreExports, memory: WebAssembly.Memory): { t
   return { title: title || null, icon };
 }
 
+/** Closes the loaded game, if any (its saves' files with it). */
+function unloadGame(): void {
+  running = false;
+  loadedTitleId = null;
+  core?._emulator_unload_program_ffi();
+}
+
 function loadGame(file: File): CPUToMainMessage {
   if (!core || !coreMemory) {
     return { type: "load-failed", failure: { reason: "internal", message: "the emulator core is not loaded" } };
@@ -1459,8 +1630,7 @@ function loadGame(file: File): CPUToMainMessage {
   log("info", `loading ${file.name} (${file.size} bytes)`);
 
   /* One program per Emulator (emulator.h): replace whatever was loaded. */
-  running = false;
-  core._emulator_unload_program_ffi();
+  unloadGame();
 
   activeGameFile = file;
   readCache.clear();
@@ -1546,10 +1716,14 @@ async function init(memory: WebAssembly.Memory): Promise<void> {
   try {
     await restoreSaves();
   } catch (e) {
-    log("warn", `saves: could not restore stored saves: ${e instanceof Error ? e.message : String(e)}`);
+    savesRolledBack = true; /* read before a game starts: it would begin a new save */
+    log("warn", `saves: could not restore stored saves: ${errorText(e)}`);
   }
   baselineSdMirror();
   baselineCommittedSaves();
+  void sweepUnfinishedStates().then((removed) => {
+    if (removed > 0) log("info", `save states: removed ${removed} that never finished saving`);
+  }).catch(() => undefined);
   setInterval(() => void mirrorSdChanges(), SD_MIRROR_MS);
   setInterval(() => void mirrorCommittedSaves(), SAVE_COMMIT_POLL_MS);
   setInterval(() => void saveAmiiboArea(), AMIIBO_AREA_POLL_MS);
@@ -1574,6 +1748,39 @@ async function init(memory: WebAssembly.Memory): Promise<void> {
   self.postMessage(ready);
 }
 
+/** Replaces the loaded game, if any, by `file`, with the saves as stored. */
+async function startGame(file: File, extras: readonly File[]): Promise<CPUToMainMessage> {
+  unloadGame();
+  await prepareMods(file, extras);
+  const missing = await refreshSaves();
+  const outcome = loadGame(file);
+  if (outcome.type !== "game-loaded") return outcome;
+  const reason = [...missing].find(([name]) => describeSaveName(name)?.programId === outcome.titleId)?.[1];
+  if (reason === undefined) return outcome;
+  unloadGame(); /* it would start a new save, and store that over the old one */
+  return { type: "load-failed", failure: { reason: "internal", message: reason } };
+}
+
+/* Starting a game, saving a state, loading one and editing saves or the SD
+ * card take the machine as a whole and wait in between (GPU readbacks,
+ * storage): one at a time, in the order asked for, which is also the order
+ * the page expects the answers in (src/savestates.ts). Two at once stored a
+ * new game's memory as the old one's state, and answered the player's save
+ * with an automatic one's. */
+let machineWork: Promise<void> = Promise.resolve();
+let machineWaiting = 0;
+let machineBusy = false;
+function queueMachineWork(work: () => Promise<void>): void {
+  machineWaiting++;
+  machineBusy = true;
+  machineWork = machineWork.then(work)
+    .catch((e: unknown) => log("error", `internal: ${errorText(e)}`))
+    .then(() => {
+      machineWaiting--;
+      machineBusy = machineWaiting > 0;
+    });
+}
+
 self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   const msg = event.data;
 
@@ -1590,9 +1797,9 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
 
   if (msg.type === "load-game") {
     const file = msg.file;
-    running = false;
-    void prepareMods(file, msg.extras).then(() => {
-      const outcome = loadGame(file);
+    queueMachineWork(async () => {
+      const outcome = await startGame(file, msg.extras).catch((e: unknown): CPUToMainMessage =>
+        ({ type: "load-failed", failure: { reason: "internal", message: errorText(e) } }));
       self.postMessage(outcome, outcome.type === "game-loaded" && outcome.icon ? [outcome.icon] : []);
       if (outcome.type === "game-loaded") {
         self.postMessage(cheatsMessage(outcome.titleId));
@@ -1609,11 +1816,11 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   }
 
   if (msg.type === "sd-add-files") {
-    void addToSdCard(msg.files).then((reply) => self.postMessage(reply));
+    queueMachineWork(async () => self.postMessage(await addToSdCard(msg.files)));
     return;
   }
   if (msg.type === "system-file-add") {
-    void addSystemFiles(msg.files, msg.id).then((reply) => self.postMessage(reply));
+    queueMachineWork(async () => self.postMessage(await addSystemFiles(msg.files, msg.id)));
     return;
   }
   if (msg.type === "system-files-list") {
@@ -1621,7 +1828,7 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
     return;
   }
   if (msg.type === "sd-clear") {
-    void clearSdCard().then((reply) => self.postMessage(reply));
+    queueMachineWork(async () => self.postMessage(await clearSdCard()));
     return;
   }
   if (msg.type === "export-saves") {
@@ -1629,7 +1836,7 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
     return;
   }
   if (msg.type === "import-saves") {
-    void importSaves(msg.tar).then((reply) => self.postMessage(reply));
+    queueMachineWork(async () => self.postMessage(await importSaves(msg.tar)));
     return;
   }
   if (msg.type === "compat-report") {
@@ -1642,11 +1849,15 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
     return;
   }
   if (msg.type === "save-state") {
-    void saveState(msg.auto).then((reply) => self.postMessage(reply));
+    /* An automatic state gives way; the player's own waits its turn. */
+    const late = msg.auto && machineBusy;
+    queueMachineWork(async () => self.postMessage(late
+      ? { type: "state-saved", info: null, error: "another save state is in progress" } satisfies CPUToMainMessage
+      : await saveState(msg.auto)));
     return;
   }
   if (msg.type === "load-state") {
-    void loadState(msg.id).then((reply) => self.postMessage(reply));
+    queueMachineWork(async () => self.postMessage(await loadState(msg.id)));
     return;
   }
   if (msg.type === "list-states") {
@@ -1664,11 +1875,11 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
     return;
   }
   if (msg.type === "put-save") {
-    void putSave(msg.name, msg.archive).then((reply) => self.postMessage(reply));
+    queueMachineWork(async () => self.postMessage(await putSave(msg.name, msg.archive)));
     return;
   }
   if (msg.type === "delete-save") {
-    void deleteSave(msg.name).then((reply) => self.postMessage(reply));
+    queueMachineWork(async () => self.postMessage(await deleteSave(msg.name)));
     return;
   }
 

@@ -409,6 +409,22 @@ export async function deleteState(id: string): Promise<void> {
   await dir.removeEntry(`${id}.json`).catch(() => undefined);
 }
 
+/** Removes state files whose save never finished (the tab closed under it):
+ * nothing lists them, and each holds hundreds of MB. One that another tab
+ * is still writing is locked by it, so removing it fails; it stays. */
+export async function sweepUnfinishedStates(): Promise<number> {
+  if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return 0;
+  const dir = await stateDirectory();
+  const names = new Set<string>();
+  for await (const [name] of dir.entries()) names.add(name);
+  let removed = 0;
+  for (const name of names) {
+    if (!name.endsWith(".vstate") || names.has(name.replace(/\.vstate$/, ".json"))) continue;
+    if (await dir.removeEntry(name).then(() => true, () => false)) removed++;
+  }
+  return removed;
+}
+
 /** A state id: the title and the moment, safe as an OPFS name. Pure. */
 export function newStateId(titleId: string, now: number): string {
   return `${titleId}-${now.toString(36)}`;

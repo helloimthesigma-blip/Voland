@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { classifyNcaHeader, noGameMessage, scanGameFolder } from "../../src/game-folder.ts";
+import { classifyNcaHeader, gameOfNca, noGameMessage, scanGameFolder } from "../../src/game-folder.ts";
 
 const HEADER_BYTES = 0x400;
 
@@ -49,4 +49,13 @@ test("a folder of encrypted NCAs says so", async () => {
   assert.equal(folder.program, null);
   assert.match(noGameMessage(folder), /1 encrypted/);
   assert.match(noGameMessage({ program: null, extras: [], encrypted: 0 }), /No Program NCA/);
+});
+
+test("an NCA's game: itself, or the one its update or DLC belongs to", async () => {
+  for (const id of [BASE, BASE + 0x800n, BASE + 0x1000n, BASE + 0x1001n, BASE + 0x17ffn]) {
+    assert.equal(await gameOfNca(nca("a.nca", ncaHeader(2, id))), "0100AAAA00000000");
+  }
+  assert.equal(await gameOfNca(nca("a.nca", ncaHeader(0, BASE + 0x2000n))), "0100AAAA00002000");
+  assert.equal(await gameOfNca(nca("a.nca", ncaHeader(0, BASE, "\x12\x34\x56\x78"))), null);
+  assert.equal(await gameOfNca(new Blob([new Uint8Array(8)])), null);
 });

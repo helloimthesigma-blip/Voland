@@ -126,7 +126,12 @@ test("a kept folder is read again at load, backs saves up and follows its mods",
     const root = await (await navigator.storage.getDirectory()).getDirectoryHandle("kept-voland");
     await (await root.getDirectoryHandle("mods")).removeEntry("Fixture", { recursive: true });
   });
+  /* The running game reads the mod's files: it goes once the game is closed. */
+  await page.getByTestId("library-game").getByRole("button").first().click();
+  await expect(page.getByTestId("load-success")).toBeVisible({ timeout: 20_000 });
   await page.getByTestId("voland-folder-rescan").click();
+  await expect(page.getByTestId("files-mods")).toContainText("left Fixture/Kept Mod as it was", { timeout: 20_000 });
+  await page.reload();
   await expect(page.getByTestId("files-mods")).toContainText("removed Fixture/Kept Mod", { timeout: 20_000 });
 });
 

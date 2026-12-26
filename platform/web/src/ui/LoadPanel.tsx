@@ -16,8 +16,7 @@ import GameLibrary from "./GameLibrary";
 import SaveStates from "./SaveStates";
 import CompatReport, { buildReportText } from "./CompatReport";
 import type { SavestateInfo } from "@bindings/protocol";
-import { latestState, listStates, loadState } from "../savestates";
-import { subscribeAutoStates } from "../autostate";
+import { latestState, listStates, loadState, subscribeStates } from "../savestates";
 import { memoryUseOf, memoryWarning } from "../memory-guard";
 import { takePicture } from "../captures";
 import { setCurrentGame } from "../game-settings";
@@ -113,8 +112,13 @@ function LoadPanel(props: LoadPanelProps) {
   };
   /* "Heavy game" before and while one loads (src/memory-guard.ts). */
   const [memoryNote, setMemoryNote] = createSignal<string | null>(null);
-  /* A "Continue" waiting for its game to load. */
+  /* A "Continue" waiting for its game to load: set by each start, so one
+   * whose file picker was cancelled is not carried into the next. */
   let pendingContinue: SavestateInfo | null = null;
+  const freshStart = (start: () => void) => (): void => {
+    pendingContinue = null;
+    start();
+  };
   /* The Voland folder's last scan (FilesPanel): its games launch from it. */
   let folderScan: FolderScan | null = null;
 
@@ -143,7 +147,7 @@ function LoadPanel(props: LoadPanelProps) {
   onMount(() => {
     const off = subscribeGuestConsole(setGuest);
     onCleanup(off);
-    onCleanup(subscribeAutoStates(() => { void refreshResumable(); }));
+    onCleanup(subscribeStates(() => { void refreshResumable(); }));
     void refreshLibrary();
     void refreshSystemFiles();
   });
@@ -248,8 +252,9 @@ function LoadPanel(props: LoadPanelProps) {
   }
 
   /** Starts `game`; true once it is loaded (false if it failed or a file
-   * picker had to be shown instead). */
-  async function launch(game: LibraryGame): Promise<boolean> {
+   * picker had to be shown instead). `resume`: the state to go to then. */
+  async function launch(game: LibraryGame, resume: SavestateInfo | null = null): Promise<boolean> {
+    pendingContinue = resume;
     /* A game from the Voland folder brings its update and DLC from there,
      * loose .nca files included. */
     const inFolder = folderScan?.games.find((g) => g.id === game.id);
@@ -275,8 +280,7 @@ function LoadPanel(props: LoadPanelProps) {
    * When the browser has to ask for the file first, the state waits for
    * that game's next load (load() applies it). */
   async function continueGame(game: LibraryGame, state: SavestateInfo): Promise<void> {
-    pendingContinue = state;
-    await launch(game);
+    await launch(game, state);
   }
 
   async function applyContinue(saved: SavestateInfo): Promise<void> {
@@ -527,7 +531,7 @@ function LoadPanel(props: LoadPanelProps) {
           class="voland-load-button"
           disabled={state().kind === "loading"}
           data-testid="load-game"
-          onClick={() => { void chooseGame(); }}
+          onClick={freshStart(() => { void chooseGame(); })}
         >
           Load NCA or homebrew NRO…
         </button>
@@ -536,7 +540,7 @@ function LoadPanel(props: LoadPanelProps) {
           class="voland-load-button voland-load-secondary"
           disabled={state().kind === "loading"}
           data-testid="load-folder"
-          onClick={() => { void chooseFolder(); }}
+          onClick={freshStart(() => { void chooseFolder(); })}
         >
           Load game folder…
         </button>
@@ -545,7 +549,7 @@ function LoadPanel(props: LoadPanelProps) {
           class="voland-load-button voland-load-secondary"
           data-testid="run-demo"
           disabled={state().kind === "loading"}
-          onClick={() => { void runDemo(); }}
+          onClick={freshStart(() => { void runDemo(); })}
         >
           Run the demo
         </button>

@@ -35,6 +35,16 @@ export function classifyNcaHeader(bytes: Uint8Array): NcaInfo {
   return { kind: (programId & UPDATE_ID_BIT) !== 0n ? "update" : "program", programId };
 }
 
+/** Update (base + 0x800) and DLC (base + 0x1000 + n) ids lie within this of their game's. */
+const GAME_ID_MASK = ~0x1fffn;
+
+/** The title id (16 hex digits) of the game an NCA belongs to, whichever
+ * of its program, update or DLC it is; null if its header is encrypted. */
+export async function gameOfNca(file: Blob): Promise<string | null> {
+  const info = classifyNcaHeader(new Uint8Array(await file.slice(0, NCA_HEADER_PROBE_BYTES).arrayBuffer()));
+  return info.kind === "encrypted" ? null : (info.programId & GAME_ID_MASK).toString(16).toUpperCase().padStart(16, "0");
+}
+
 export interface GameFolder {
   /** The base game's Program NCA (the largest, if there are several). */
   readonly program: File | null;

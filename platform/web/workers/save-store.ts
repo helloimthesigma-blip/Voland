@@ -27,6 +27,11 @@ async function savesDirectory(): Promise<FileSystemDirectoryHandle | null> {
   return root.getDirectoryHandle(SAVES_V2_DIRECTORY, { create: true });
 }
 
+/** Whether this browser gives the page storage for saves at all. */
+export async function canStoreSaves(): Promise<boolean> {
+  return await savesDirectory().catch(() => null) !== null;
+}
+
 /** Stores one save archive (atomic replace). False without OPFS. */
 export async function storeSaveArchive(name: string, bytes: Uint8Array): Promise<boolean> {
   if (!isSaveName(name)) return false;
@@ -46,19 +51,29 @@ export async function removeSaveArchive(name: string): Promise<void> {
   await dir?.removeEntry(name + SAVE_ARCHIVE_SUFFIX).catch(() => undefined);
 }
 
+export interface StoredSaves {
+  readonly archives: ReadonlyMap<string, Uint8Array>;
+  /** Saves that are there, but could not be read. */
+  readonly unreadable: ReadonlySet<string>;
+}
+
 /** Every stored save archive, by name. */
-export async function loadSaveArchives(): Promise<ReadonlyMap<string, Uint8Array>> {
+export async function loadSaveArchives(): Promise<StoredSaves> {
   const archives = new Map<string, Uint8Array>();
+  const unreadable = new Set<string>();
   const dir = await savesDirectory();
-  if (!dir) return archives;
+  if (!dir) return { archives, unreadable };
   for await (const [entry, handle] of dir.entries()) {
     if (handle.kind !== "file" || !entry.endsWith(SAVE_ARCHIVE_SUFFIX)) continue;
     const name = entry.slice(0, -SAVE_ARCHIVE_SUFFIX.length);
     if (!isSaveName(name)) continue; /* also skips the browser's own temporary swap files */
-    const file = await (handle as FileSystemFileHandle).getFile();
-    archives.set(name, new Uint8Array(await file.arrayBuffer()));
+    const read = async (): Promise<Uint8Array> => new Uint8Array(await (await (handle as FileSystemFileHandle).getFile()).arrayBuffer());
+    /* Once more if it was replaced while it was read (the running game saved). */
+    const bytes = await read().catch(read).catch(() => null);
+    if (bytes) archives.set(name, bytes);
+    else unreadable.add(name);
   }
-  return archives;
+  return { archives, unreadable };
 }
 
 /* ---- tar (ustar), for export/import -------------------------------- */

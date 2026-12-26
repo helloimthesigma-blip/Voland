@@ -146,10 +146,40 @@ bool save_archive_valid(const uint8_t *bytes, uint64_t size) {
   return at == size;
 }
 
-uint32_t save_archive_restore(Ramfs_Pool *pool, uint32_t root, const uint8_t *bytes, uint64_t size) {
-  if (!save_archive_valid(bytes, size)) return FS_RESULT_INVALID_PATH;
-  uint32_t rc = ramfs_delete_directory(pool, root, "/", true, true);
-  if (rc) return rc; /* a file is open: leave the save alone */
+/* What a tree takes of the pool. */
+typedef struct Room {
+  uint64_t blocks;
+  uint32_t nodes;
+} Room;
+
+static uint64_t blocks_of(uint64_t bytes) { return (bytes + RAMFS_BLOCK_BYTES - 1u) / RAMFS_BLOCK_BYTES; }
+
+static bool count_room(void *user, Ramfs_Pool *pool, uint32_t node, const char *path) {
+  (void)path;
+  Room *room = (Room *)user;
+  room->nodes++;
+  if (!pool->nodes[node].is_dir) room->blocks += blocks_of(pool->nodes[node].size);
+  return true;
+}
+
+/* Whether the archive's tree fits in place of the one under `root`, and its snapshot beside it. */
+static bool has_room(Ramfs_Pool *pool, uint32_t root, const uint8_t *bytes, uint64_t size) {
+  Room have = {pool->free_block_count, 0};
+  for (uint32_t i = 0; i < RAMFS_MAX_NODES; i++) have.nodes += !pool->nodes[i].used;
+  if (!walk(pool, root, count_room, &have)) return false;
+  const uint32_t entries = rd32(bytes + 8);
+  Room need = {blocks_of(size), entries + 1u};
+  uint64_t at = SAVE_ARCHIVE_HEADER_BYTES;
+  for (uint32_t i = 0; i < entries; i++) {
+    Entry e;
+    (void)next_entry(bytes, size, &at, &e);
+    need.blocks += blocks_of(e.size);
+  }
+  return need.blocks <= have.blocks && need.nodes <= have.nodes;
+}
+
+/* Makes the archive's tree under `root`; without `data`, its files empty. */
+static uint32_t make_tree(Ramfs_Pool *pool, uint32_t root, const uint8_t *bytes, uint64_t size, bool data) {
   const uint32_t entries = rd32(bytes + 8);
   uint64_t at = SAVE_ARCHIVE_HEADER_BYTES;
   char path[ARCHIVE_PATH_BYTES];
@@ -159,15 +189,35 @@ uint32_t save_archive_restore(Ramfs_Pool *pool, uint32_t root, const uint8_t *by
     memcpy(path, e.path, e.path_bytes);
     path[e.path_bytes] = '\0';
     if (e.kind == SAVE_ARCHIVE_KIND_DIRECTORY) {
-      rc = ramfs_create_directory(pool, root, path);
-      if (rc && rc != FS_RESULT_PATH_ALREADY_EXISTS) return rc;
+      const uint32_t made = ramfs_create_directory(pool, root, path);
+      if (made && made != FS_RESULT_PATH_ALREADY_EXISTS) return made;
       continue;
     }
     uint32_t node = 0;
-    rc = ramfs_create_file(pool, root, path, 0);
+    uint32_t rc = ramfs_create_file(pool, root, path, 0);
     if (!rc) rc = ramfs_lookup(pool, root, path, &node);
-    if (!rc && e.size) rc = ramfs_write(pool, node, 0, e.data, e.size);
+    if (!rc && data && e.size) rc = ramfs_write(pool, node, 0, e.data, e.size);
     if (rc) return rc;
   }
   return 0;
+}
+
+/* Whether ramfs takes every path of the archive (a name can be too long, a
+ * parent a file): tried in a tree of its own. */
+static uint32_t try_paths(Ramfs_Pool *pool, const uint8_t *bytes, uint64_t size) {
+  uint32_t scratch = 0;
+  uint32_t rc = ramfs_create_filesystem(pool, &scratch);
+  if (rc) return rc;
+  rc = make_tree(pool, scratch, bytes, size, false);
+  ramfs_destroy_filesystem(pool, scratch);
+  return rc;
+}
+
+uint32_t save_archive_restore(Ramfs_Pool *pool, uint32_t root, const uint8_t *bytes, uint64_t size) {
+  if (!save_archive_valid(bytes, size)) return FS_RESULT_INVALID_PATH;
+  if (!has_room(pool, root, bytes, size)) return FS_RESULT_USABLE_SPACE_NOT_ENOUGH;
+  uint32_t rc = try_paths(pool, bytes, size);
+  if (!rc) rc = ramfs_delete_directory(pool, root, "/", true, true); /* refused if a file is open */
+  if (!rc) rc = make_tree(pool, root, bytes, size, true);
+  return rc;
 }

@@ -11,7 +11,8 @@ import {
   type RepoManifest, type SavedRepo, addRepo, blockedReason, compareVersions, fetchManifest, installEntry, listRepos,
   removeRepo,
 } from "@workers/mod-repos";
-import type { ModInfo } from "@workers/mod-store";
+import { type ModInfo, safeModName } from "@workers/mod-store";
+import { MOD_IN_USE_NOTE, modInUse } from "../mods";
 
 interface ModReposProps {
   readonly titleId: string;
@@ -143,6 +144,10 @@ function ModRepos(props: ModReposProps) {
                     {(label) => (
                       <button type="button" class="voland-load-button voland-load-secondary" disabled={busy()}
                               onClick={() => {
+                                if (modInUse(offer.entry.titleId, safeModName(offer.entry.name))) {
+                                  setNote(`${offer.entry.name}: ${MOD_IN_USE_NOTE}`);
+                                  return;
+                                }
                                 setBusy(true);
                                 installEntry(offer.manifest, offer.entry, (t) => setNote(t))
                                   .then((n) => setNote(`Installed ${offer.entry.name} (${n} file(s)). It applies the next time you load the game.`))

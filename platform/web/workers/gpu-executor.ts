@@ -1675,6 +1675,11 @@ export class GpuExecutor {
 
   /* ---- persistent pipeline cache (shader-cache.ts) ---- */
 
+  /** Another game starts: what it compiles is not the last one's. */
+  detachPersistentCache(): void {
+    this.cacheStore = null;
+  }
+
   /** From now on, new shaders and pipelines are recorded in `store`; the
    * ones it already holds are built in the background, newest first, so
    * they are ready before the title draws with them. */
@@ -1732,6 +1737,7 @@ export class GpuExecutor {
       let windowStart = performance.now();
       let windowFirst = 0;
       for (let next = 0; next < wanted.length;) {
+        if (this.cacheStore !== store) return; /* another game started */
         const end = Math.min(next + PREWARM_BATCH, wanted.length);
         for (; next < end; next++) build(wanted[next]!);
         await this.device.queue.onSubmittedWorkDone();

@@ -28,6 +28,32 @@ test("a save state from the last session is listed and loads", async ({ page }) 
   await expect(page.getByTestId("state-status")).toContainText("Back at", { timeout: 30_000 });
 });
 
+test("a state just saved is on top of the list as soon as it can be loaded", async ({ page }) => {
+  const demo = readFileSync(new URL("../public/demo/hello.nro", import.meta.url));
+  await page.goto("/");
+  await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("load-input").setInputFiles({ name: "hello.nro", mimeType: "application/octet-stream", buffer: demo });
+  await page.getByTestId("state-save").click();
+  await expect(page.getByTestId("state-entry")).toHaveCount(1, { timeout: 30_000 });
+  /* The second save: how many states are listed at the very moment the
+   * buttons work again. */
+  const listed = page.evaluate(() => new Promise<number>((resolve) => {
+    const panel = document.querySelector("[data-testid=save-states]");
+    const save = panel?.querySelector<HTMLButtonElement>("[data-testid=state-save]");
+    if (!panel || !save) { resolve(-1); return; }
+    let saving = false;
+    const observer = new MutationObserver(() => {
+      if (save.disabled) { saving = true; return; }
+      if (!saving) return;
+      observer.disconnect();
+      resolve(panel.querySelectorAll("[data-testid=state-entry]").length);
+    });
+    observer.observe(panel, { subtree: true, childList: true, attributes: true });
+    save.click();
+  }));
+  expect(await listed).toBe(2);
+});
+
 test("another game's state is refused with the reason", async ({ page }) => {
   const demo = readFileSync(new URL("../public/demo/hello.nro", import.meta.url));
   await page.goto("/");
@@ -93,4 +119,20 @@ test("states of other versions are deleted together, this version's stay", async
   await expect(page.getByTestId("state-entry")).toHaveCount(1);
   await expect(page.getByTestId("state-stale")).toHaveCount(0);
   await expect(page.getByTestId("state-clear-stale")).toHaveCount(0);
+});
+
+test("a state whose save never finished is removed when the page opens", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
+  const files = (write: boolean): Promise<readonly string[]> => page.evaluate(async (make) => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("savestates", { create: true });
+    if (make) await dir.getFileHandle("auto-0100000000000000-torn.vstate", { create: true });
+    const names: string[] = [];
+    for await (const [name] of dir.entries()) names.push(name);
+    return names;
+  }, write);
+  expect(await files(true)).toHaveLength(1);
+  await page.reload();
+  await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
+  await expect.poll(() => files(false), { timeout: 20_000 }).toHaveLength(0);
 });

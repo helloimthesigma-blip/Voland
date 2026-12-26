@@ -114,6 +114,7 @@ EXPORT void emulator_text_respond_ffi(uint64_t text, int accepted);
 EXPORT int emulator_capture_button_ffi(int paused);
 EXPORT void emulator_capture_saved_ffi(void);
 EXPORT void emulator_capture_withdraw_ffi(void);
+EXPORT int emulator_sd_has_room_ffi(uint64_t path, double size);
 EXPORT double emulator_sd_manifest_ffi(uint64_t out, double max);
 EXPORT double emulator_sd_read_file_ffi(uint64_t path, uint64_t out, double max);
 EXPORT double emulator_save_commits_ffi(void);
@@ -929,6 +930,12 @@ EXPORT int emulator_sd_write_file_ffi(uint64_t path, uint64_t bytes, uint64_t si
                                                 (const void *)(uintptr_t)bytes, size);
   g_last_error_message = err.message;
   return (int)err.code;
+}
+
+EXPORT int emulator_sd_has_room_ffi(uint64_t path, double size)
+{
+  return g_initialised && path &&
+         emulator_sd_card_has_room(&g_emulator, (const char *)(uintptr_t)path, (uint64_t)size) ? 1 : 0;
 }
 
 /* SD change tracking for the host mirror (§15). Doubles: plain JS

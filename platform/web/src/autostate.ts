@@ -51,21 +51,13 @@ export function nextAutoStateAt(startedAt: number, lastAt: number | null, minute
 let startedAt = 0;
 let lastAt: number | null = null;
 let saving = false;
-const listeners = new Set<(at: number) => void>();
-
-/** Called with the time of each automatic state taken. */
-export function subscribeAutoStates(fn: (at: number) => void): () => void {
-  listeners.add(fn);
-  return () => listeners.delete(fn);
-}
 
 async function take(): Promise<void> {
   if (saving || getGuestConsole().runState !== "running") return;
   saving = true;
   try {
-    const result = await saveState(true);
+    await saveState(true);
     lastAt = Date.now();
-    if (result.ok) listeners.forEach((fn) => fn(lastAt ?? 0));
   } finally {
     saving = false;
   }

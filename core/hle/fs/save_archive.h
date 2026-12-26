@@ -40,8 +40,10 @@ uint64_t save_archive_write(const Ramfs_Pool *pool, uint32_t root, const Save_Ar
 bool save_archive_valid(const uint8_t *bytes, uint64_t size);
 
 /* Replaces the tree under `root` with the archive's contents. The archive
- * is validated first; an invalid one changes nothing (FS_RESULT_INVALID_PATH).
- * Returns 0 or a Horizon fs result. */
+ * is validated first; an invalid one changes nothing (FS_RESULT_INVALID_PATH),
+ * nor does one the pool has no room for, its snapshot (this archive stored
+ * in the pool, as a commit does) included (FS_RESULT_USABLE_SPACE_NOT_ENOUGH):
+ * a game must never find half of its save. Returns 0 or a Horizon fs result. */
 uint32_t save_archive_restore(Ramfs_Pool *pool, uint32_t root, const uint8_t *bytes, uint64_t size);
 
 #endif /* SWITCH_HLE_FS_SAVE_ARCHIVE_H */

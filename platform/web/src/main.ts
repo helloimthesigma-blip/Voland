@@ -23,7 +23,7 @@ import { startAutoStates } from "./autostate";
 import { handleCaptureMessage, registerCaptureWorkers, takePicture } from "./captures";
 import { recordMemoryUse } from "./memory-guard";
 import { memoryFailureMessage } from "./device-support";
-import { handleModsMessage, registerModsWorker } from "./mods";
+import { handleModsMessage, noteGameStarting, registerModsWorker } from "./mods";
 import { handleReportMessage, registerReportWorker } from "./compat-report";
 import { detectCapabilities, type PlatformCapabilities } from "./capabilities";
 import { startPageWorker } from "./page-workers";
@@ -274,6 +274,7 @@ async function boot(): Promise<BootResult | null> {
   /* At most one load in flight: the worker answers each load-game with
    * exactly one game-loaded or load-failed, in order. */
   let pendingLoad: ((outcome: GameLoadOutcome) => void) | null = null;
+  let heldPaused = false; /* paused by the player or for a lost graphics device, not by a hidden tab */
   let loadingFileName = "";
   /* SD imports queue in order; the worker answers each with one sd-files-added. */
   const pendingSd: ((outcome: SdImportOutcome) => void)[] = [];
@@ -632,6 +633,7 @@ async function boot(): Promise<BootResult | null> {
   /* rAF stops in hidden tabs, freezing input writes (§18); auto-pause
    * keeps the policy explicit instead of leaving it as a silent symptom. */
   document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && heldPaused) return; /* the player's pause, or a lost graphics device's, outlasts a look at another tab */
     const msg: MainToCPUMessage = { type: document.hidden ? "pause" : "resume" };
     cpuWorker.postMessage(msg);
   });
@@ -709,7 +711,9 @@ async function boot(): Promise<BootResult | null> {
     return new Promise<GameLoadOutcome>((resolve) => {
       pendingLoad = resolve;
       loadingFileName = file.name;
+      heldPaused = false;
       resetGuestConsole();
+      noteGameStarting();
       cpuWorker.postMessage({ type: "load-game", file, extras } satisfies MainToCPUMessage);
     });
   }
@@ -755,6 +759,7 @@ async function boot(): Promise<BootResult | null> {
   }
 
   function setPaused(paused: boolean): void {
+    heldPaused = paused;
     if (!paused) setGpuTrouble("");
     cpuWorker.postMessage((paused ? { type: "pause" } : { type: "resume" }) satisfies MainToCPUMessage);
   }
