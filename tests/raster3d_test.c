@@ -1376,6 +1376,9 @@ static Gpu_Rec_Compute g_seen_compute;
 #define SEEN_COMPUTE_WORDS (WGSL_DRAW_CONSTANT_WORDS + 0x4000u)
 static uint32_t g_seen_compute_data[SEEN_COMPUTE_WORDS];
 static uint32_t g_seen_compute_buffer;
+/* The last dispatch's last GPU_BIND_STORE: the texture, and its slices' targets. */
+#define SEEN_SLICES 8u
+static uint32_t g_seen_store_id, g_seen_store_count, g_seen_store[SEEN_SLICES], g_seen_stores;
 static Gpu_Rec_Buffer_Write g_seen_buffer_write;
 static FILE *g_record_file;
 
@@ -1514,7 +1517,15 @@ static void stream_drain(Seen_Draw *seen) {
                  binding.bytes < sizeof(g_seen_compute_data) ? binding.bytes : sizeof(g_seen_compute_data));
         }
         if (binding.kind == GPU_BIND_BUFFER) g_seen_compute_buffer = binding.texture_id;
-        b += sizeof(binding) + (binding.kind == GPU_BIND_DATA ? binding.bytes : 0u);
+        if (binding.kind == GPU_BIND_STORE) {
+          CHECK(binding.bytes <= sizeof(g_seen_store) && binding.binding == WGSL_CS_IMAGE_BINDING_BASE,
+                "a dispatch's image: %u bytes of targets at %u", binding.bytes, binding.binding);
+          g_seen_stores++;
+          g_seen_store_id = binding.texture_id;
+          g_seen_store_count = binding.bytes / 4u;
+          memcpy(g_seen_store, b + sizeof(binding), binding.bytes);
+        }
+        b += sizeof(binding) + (binding.kind == GPU_BIND_DATA || binding.kind == GPU_BIND_STORE ? binding.bytes : 0u);
         if (binding.kind == GPU_BIND_TEXTURE) seen->compute_texture_flags = binding.bytes;
         if (binding.kind == GPU_BIND_SAMPLER) seen->compute_samplers++;
       }
@@ -5512,6 +5523,200 @@ static void test_gpu_compute(Raster3d *r) {
   raster3d_set_gpu(r, NULL);
 }
 
+/* A program that stores to a volume (Kirby and the Forgotten Land lights its
+ * fog that way): on the GPU it stores into the texture a draw then samples,
+ * and each slice is a render target that takes its layer - read back, or
+ * given what the guest wrote there, as any other. */
+#define VOLUME_WIDTH 64u
+#define VOLUME_HEIGHT 32u
+#define VOLUME_DEPTH 4u /* two slabs, two slices to a block */
+#define VOLUME_DEEP 32u
+#define VOLUME_OTHER_CODE GPU_CS_OTHER_CODE /* used again after this test */
+#define VOLUME_BYTES (VOLUME_WIDTH * VOLUME_HEIGHT * VOLUME_DEPTH * 4u)
+#define VOLUME_HANDLE_WORD 0x1f0u /* c[0]: the image's handle */
+#define VOLUME_TIC 1u
+#define VOLUME_SURED_TOP 0xeb50ull
+#define SUST_BOUND (1ull << 51)
+#define SUST_3D (5ull << 33)
+static void volume_header(uint32_t width, uint32_t height, uint32_t depth) {
+  uint32_t tic[8];
+  memset(tic, 0, sizeof(tic));
+  tic[0] = 0x08u | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) | (2u << 19) | (3u << 22) | (4u << 25) | (5u << 28);
+  tic[1] = (uint32_t)RT_BL & ~0x1ffu;
+  tic[2] = (uint32_t)(RT_BL >> 32) | (3u << 21); /* header version: block linear */
+  tic[3] = (1u << 3) | (1u << 6);                 /* blocks of 2 GOBs by 2 */
+  tic[4] = (width - 1u) | (2u << 23);             /* 3D */
+  tic[5] = (height - 1u) | ((depth - 1u) << 16) | (1u << 31);
+  memcpy(g_gpu + (TIC_POOL - GPU_BASE) + VOLUME_TIC * sizeof(tic), tic, sizeof(tic));
+}
+
+/* The volume's texels that are not (0xff, 0, 0x80, 0xff), as guest memory has them. */
+static uint32_t volume_wrong(void) {
+  uint32_t wrong = 0;
+  const uint64_t slab = block_linear_size(VOLUME_WIDTH * 4u, VOLUME_HEIGHT, 1) << 1;
+  for (uint32_t z = 0; z < VOLUME_DEPTH; z++)
+    for (uint32_t y = 0; y < VOLUME_HEIGHT; y++)
+      for (uint32_t x = 0; x < VOLUME_WIDTH; x++) {
+        static const uint8_t want[4] = {0xff, 0, 0x80, 0xff};
+        const uint64_t at = (z >> 1) * slab + (z & 1u) * (BLOCK_LINEAR_GOB_BYTES << 1) +
+                            block_linear_offset_d(x * 4u, y, VOLUME_WIDTH * 4u, 1, 1);
+        wrong += memcmp(g_gpu + (RT_BL - GPU_BASE) + at, want, sizeof(want)) != 0;
+      }
+  return wrong;
+}
+
+static void test_gpu_compute_volume(Raster3d *r) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  uint8_t no_sph[SM_SPH_BYTES];
+  memset(no_sph, 0, sizeof(no_sph));
+  const uint64_t code[] = {S2R(4, SR_TID_X), S2R(5, SR_CTAID_X + 1u), S2R(6, SR_CTAID_X + 2u), MOV32I(0, 0x3f800000u), MOV32I(1, 0),
+                           MOV32I(2, 0x3f008081u) /* 128 / 255 */, MOV32I(3, 0x3f800000u),
+                           (SUST_TOP << 48) | GUARD | SUST_BOUND | SUST_3D | ((uint64_t)(VOLUME_HANDLE_WORD / 4u) << 36) |
+                               ((uint64_t)SURFACE_RGBA << 20) | (4ull << 8),
+                           EXIT()};
+  write_program(COMPUTE_CODE, no_sph, code, sizeof(code) / sizeof(code[0]));
+  static uint8_t kept[2][0x400]; /* the headers and constants of the tests after this one */
+  memcpy(kept[0], g_gpu + (TIC_POOL - GPU_BASE), sizeof(kept[0]));
+  memcpy(kept[1], g_gpu + (CBUF - GPU_BASE), sizeof(kept[1]));
+  const uint32_t handle = VOLUME_TIC;
+  memcpy(g_gpu + (CBUF - GPU_BASE) + VOLUME_HANDLE_WORD, &handle, sizeof(handle));
+  volume_header(VOLUME_WIDTH, VOLUME_HEIGHT, VOLUME_DEPTH);
+  Compute_Launch launch;
+  static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+  compute_launch(&launch, 1u, 0, cregs);
+  cregs[COMPUTE_METHOD_BINDLESS_TEXTURE] = 0; /* handles in c[0] */
+  launch.cbuf_valid = 1u;
+  launch.cbuf_address[0] = CBUF;
+  launch.cbuf_size[0] = 0x400u;
+  launch.grid[1] = VOLUME_HEIGHT;
+  launch.grid[2] = VOLUME_DEPTH;
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  uint64_t before = r->gpu_stats.gpu_dispatches;
+  g_seen_stores = 0;
+  uint32_t slices[VOLUME_DEPTH], id = 0;
+  for (uint32_t pass = 0; pass < 4u; pass++) {
+    /* (Or it would only rewrite what is there, and is left out: the memo.) */
+    if (pass < 3u) memset(g_gpu + (RT_BL - GPU_BASE), 0x11, VOLUME_BYTES);
+    memset(&seen, 0, sizeof(seen));
+    raster3d_begin_submission(r);
+    raster3d_compute(r, &launch, cregs, &k_mem);
+    gpu_stream_publish(&stream);
+    stream_drain(&seen);
+    if (pass < 2u) {
+      CHECK(seen.computes == 0u && volume_wrong() == 0u, "pass %u: on the CPU, into guest memory (%u wrong)", pass, volume_wrong());
+      continue;
+    }
+    CHECK(seen.computes == 1u && g_seen_stores == pass - 1u && g_seen_store_count == VOLUME_DEPTH && g_seen_store_id,
+          "pass %u: %u dispatches, %u images, %u slices", pass, seen.computes, g_seen_stores, g_seen_store_count);
+    if (pass == 2u) {
+      CHECK(seen.compute_shader && seen.copies == VOLUME_DEPTH && seen.copy_layers == (1u << VOLUME_DEPTH) - 1u,
+            "its slices, uploaded, gathered into it first (%u copies)", seen.copies);
+      memcpy(slices, g_seen_store, sizeof(slices));
+      id = g_seen_store_id;
+      for (uint32_t k = 0; k < VOLUME_DEPTH; k++)
+        CHECK(slices[k] && slices[k] != id && (!k || slices[k] != slices[k - 1u]), "slice %u is a target of its own (%u)", k, slices[k]);
+    } else {
+      CHECK(id == g_seen_store_id && !memcmp(slices, g_seen_store, sizeof(slices)) && !seen.copies && !seen.texture_writes,
+            "again: the same textures, nothing copied or uploaded (%u, %u)", seen.copies, seen.texture_writes);
+    }
+  }
+  CHECK(r->gpu_stats.gpu_dispatches - before == 2u, "two of four dispatches on the GPU");
+  /* The guest writes a row of slice 2: it is there before the next dispatch. */
+  const uint64_t slab = block_linear_size(VOLUME_WIDTH * 4u, VOLUME_HEIGHT, 1) << 1;
+  raster3d_sync_range(r, &k_mem, RT_BL + slab, 64u, true);
+  memset(&seen, 0, sizeof(seen));
+  raster3d_begin_submission(r);
+  raster3d_compute(r, &launch, cregs, &k_mem);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  CHECK(seen.computes == 1u && seen.texture_writes == 1u && seen.last_write.id == slices[2] && seen.copies == 1u && seen.last_copy.dst_layer == 2u,
+        "a slice the guest wrote is uploaded and gathered again, alone (%u writes, %u copies)", seen.texture_writes, seen.copies);
+  /* A draw samples the texture the dispatch stored into. */
+  g_gpu_textured = true;
+  g_tic_rt_bl_width = VOLUME_WIDTH;
+  g_tic_rt_bl_height = VOLUME_HEIGHT;
+  g_tic_rt_bl_depth = VOLUME_DEPTH;
+  seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.count == 1u && seen.sampled_id == id && seen.copies == 0u, "a draw samples what was stored (texture %u, stored into %u, %u copies)",
+        seen.sampled_id, id, seen.copies);
+  g_gpu_textured = false;
+  g_tic_rt_bl_width = 0;
+  g_tic_rt_bl_height = RT_SIZE;
+  g_tic_rt_bl_depth = 0;
+  /* A deep one, on the GPU: whoever reads its bytes gets every slice. */
+  raster3d_set_gpu(r, NULL);
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, readback_consumer, NULL);
+  const uint32_t features = GPU_CONSUMER_READBACK;
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, &stream);
+  volume_header(VOLUME_WIDTH, VOLUME_HEIGHT, VOLUME_DEEP);
+  before = r->gpu_stats.gpu_dispatches;
+  g_readbacks = 0;
+  raster3d_begin_submission(r);
+  raster3d_compute(r, &launch, cregs, &k_mem);
+  raster3d_gpu_read_back(r, &k_mem, RT_BL, VOLUME_BYTES / VOLUME_DEPTH * VOLUME_DEEP);
+  uint32_t read = 0;
+  for (uint32_t i = 0; i < r->gpu_surface_end; i++) {
+    const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
+    read += s->in_use && s->image_reduced && s->width == VOLUME_WIDTH && s->height == VOLUME_HEIGHT && s->read_back == s->written;
+  }
+  CHECK(r->gpu_stats.gpu_dispatches == before + 1u && read == VOLUME_DEEP && g_readbacks >= VOLUME_DEEP, "%u of %u slices read back", read,
+        VOLUME_DEEP);
+  /* On the CPU: a small image, one level of a chain (its smaller levels
+   * would stay behind), and one whose slices do not fit the staging buffer. */
+  raster3d_set_gpu(r, NULL);
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  before = r->gpu_stats.gpu_dispatches;
+  const uint64_t tic_word3 = TIC_POOL - GPU_BASE + VOLUME_TIC * 32u + 12u;
+  for (uint32_t n = 0; n < 3u; n++) {
+    volume_header(n == 0u ? 16u : n == 1u ? VOLUME_WIDTH : 1024u, n == 0u ? 16u : n == 1u ? VOLUME_HEIGHT : 1024u, n == 2u ? 32u : 2u);
+    uint32_t word;
+    memcpy(&word, g_gpu + tic_word3, sizeof(word));
+    if (n == 1u) word |= 1u << 28; /* two levels, of which the view (word 7: 0) has the first */
+    if (n == 2u) word = (4u << 3) | (5u << 6); /* blocks of 16 GOBs by 32 */
+    memcpy(g_gpu + tic_word3, &word, sizeof(word));
+    launch.grid[1] = launch.grid[2] = 1; /* (one row: the image reaches past the test's memory) */
+    raster3d_begin_submission(r);
+    raster3d_compute(r, &launch, cregs, &k_mem);
+    CHECK(r->gpu_stats.gpu_dispatches == before, "image %u is stored to on the CPU", n);
+  }
+  launch.grid[1] = VOLUME_HEIGHT;
+  launch.grid[2] = VOLUME_DEPTH;
+  /* Programs of two instructions on images: a second handle of the same
+   * memory, a store of red alone after a whole one, a reduction beside the
+   * store. None is the GPU's. */
+  volume_header(VOLUME_WIDTH, VOLUME_HEIGHT, VOLUME_DEPTH);
+  memcpy(g_gpu + (TIC_POOL - GPU_BASE) + (VOLUME_TIC + 1u) * 32u, g_gpu + (TIC_POOL - GPU_BASE) + VOLUME_TIC * 32u, 32u);
+  const uint32_t second = VOLUME_TIC + 1u;
+  memcpy(g_gpu + (CBUF - GPU_BASE) + VOLUME_HANDLE_WORD + 4u, &second, sizeof(second));
+  const uint64_t store = code[7];
+  const uint64_t beside[3] = {store + (1ull << 36), store & ~((uint64_t)(SURFACE_RGBA & ~1u) << 20),
+                              SURFACE(VOLUME_SURED_TOP, 0, 4, 9, 2u << 4)};
+  for (uint32_t n = 0; n < 3u; n++) {
+    uint64_t both[sizeof(code) / sizeof(code[0]) + 1u];
+    memcpy(both, code, sizeof(code));
+    both[8] = beside[n];
+    both[9] = code[8];
+    write_program(VOLUME_OTHER_CODE + 0x800u * n, no_sph, both, sizeof(both) / sizeof(both[0]));
+    launch.program_offset = VOLUME_OTHER_CODE + 0x800u * n + SM_SPH_BYTES;
+    before = r->gpu_stats.gpu_dispatches;
+    for (uint32_t pass = 0; pass < 4u; pass++) {
+      memset(g_gpu + (RT_BL - GPU_BASE), 0x11, VOLUME_BYTES);
+      raster3d_begin_submission(r);
+      raster3d_compute(r, &launch, cregs, &k_mem);
+    }
+    CHECK(r->gpu_stats.gpu_dispatches == before, "program %u with two image instructions runs on the CPU", n);
+  }
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  memcpy(g_gpu + (TIC_POOL - GPU_BASE), kept[0], sizeof(kept[0]));
+  memcpy(g_gpu + (CBUF - GPU_BASE), kept[1], sizeof(kept[1]));
+  raster3d_set_gpu(r, NULL);
+}
+
 /* What the first dispatches, on the CPU, tell of a program (each its own
  * code). Every program: storage buffer k is CS_BUFFER(k), a page each;
  * c[0][CS_COUNT] is what it has to do, and nothing (0) to begin with. */
@@ -8790,6 +8995,7 @@ int main(void) {
   test_image_passes(&r);
   test_compute_atomics_shared(&r);
   test_gpu_compute(&r);
+  test_gpu_compute_volume(&r);
   test_gpu_compute_uniforms(&r);
   test_gpu_compute_profile(&r);
   test_gpu_buffers_let_go(&r);

@@ -1,4 +1,4 @@
-# GPU command stream (version 33)
+# GPU command stream (version 34)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -142,6 +142,11 @@ Bindings follow the header:
   pixel program stores to (below). `texture_id` is an `r32uint` render
   texture of one layer and level; `bytes` its bytes per row in the buffer
   the program sees, a multiple of 256.
+- **STORE** (kind 6, binding 50 + k, version 34): image k a compute program
+  stores to, a colour texture of one level bound write-only as a storage
+  texture (`texture_storage_2d_array`). `bytes` of render target ids follow
+  inline, one u32 a layer: after the dispatch layer k is copied to the
+  target ids[k] (0: to none). Below, "Images".
 
 ### Mip levels (version 2)
 
@@ -822,9 +827,20 @@ write is read back as vertex streams (269 of 276 MB in a fight).
   Shared memory (LDS/STS) is `var<workgroup>`, of `atomic<u32>` when the
   program has shared atomics (ATOMS, ATOMS.CAS; the 64-bit ones stay on
   the CPU). Warp votes and shuffles need 32-lane subgroups, else the CPU
-  runs them. Surface instructions (SUST, SULD, SUATOM; SURED is
-  dropped), bindless textures
-  (TEX.B, ...) and TMML stay on the CPU path.
+  runs them. Loads from images (SULD, SUATOM), raw stores (SUST.D),
+  bindless textures (TEX.B, ...) and TMML stay on the CPU path (SURED is
+  dropped).
+- **Images (version 34).** A formatted store (SUST.P) to a block-linear 2D,
+  2D array or 3D image of one level goes to a storage texture. A volume's
+  slices are render targets as ever (a game may draw, copy or read back
+  each) and the texture is the one draws sample the volume through: the
+  dispatch stores into that one, then its layers are copied to the slices.
+  A program stores a texel's every component or runs on the CPU, as it does
+  for an image under 4096 texels (copies would cost more than the program),
+  over 256 layers, of a format WebGPU cannot store to, or one the program
+  also samples. The decision is each dispatch's. Kirby and the Forgotten
+  Land lights its fog in two such programs (80x45x32, RGBA16F): on the CPU
+  they took 80% of the drawing thread.
 - **Textures.** A program's texture instructions bind as a draw's do:
   their handles come from the texture constant buffer (the static probe),
   one TEXTURE binding per distinct handle at `WGSL_TEXTURE_BINDING_BASE + i`

@@ -289,7 +289,7 @@ typedef struct Raster3d_Gpu_Surface {
   uint32_t guest_epoch; /* 1 + the frame (texture_epoch) whose texels guest memory was last given; 0: never */
   uint64_t guest_hash;  /* a small target's guest bytes when last bound (small_targets_send) */
   uint32_t last_frame;  /* texture_epoch when last drawn or read (budget eviction: idle frames) */
-  bool image_reduced;   /* a SURED pass reduces into it on the GPU: plain image stores to it go there too */
+  bool image_reduced;   /* a SURED pass or a dispatch stores into it on the GPU: plain image stores to it go there too */
 } Raster3d_Gpu_Surface;
 
 /* A small colour target's texels on their way back to guest memory

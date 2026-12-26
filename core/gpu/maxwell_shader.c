@@ -1321,6 +1321,8 @@ static uint32_t texture_handle(const Sm_Env *env, uint32_t index) {
 #define SURFACE_TARGET(w) (BITS(w, 33, 3) * 2u)
 #define SURFACE_TARGET_1D_ARRAY 4u
 #define SURFACE_TARGET_2D 6u
+#define SURFACE_TARGET_2D_ARRAY 8u
+#define SURFACE_TARGET_3D 10u
 /* SURED: SUST's fields, the value in Rd.., and RED's size and operation. */
 #define SURED_SIZE_BIT 20u
 #define SURED_OP_BIT 24u
@@ -1383,6 +1385,20 @@ bool sm_image_store(const Sm_Insn *in, Sm_Image_Store *out) {
   }
   out->coords = REG_A(w);
   out->data = REG_D(w);
+  return true;
+}
+
+bool sm_surface_store(const Sm_Insn *in, Sm_Surface_Store *out) {
+  if (in->op != SM_OP_SUST) return false;
+  const Surface_Fields f = surface_fields(in->raw);
+  if (f.raw || !f.mask ||
+      (f.target != SURFACE_TARGET_2D && f.target != SURFACE_TARGET_2D_ARRAY && f.target != SURFACE_TARGET_3D))
+    return false;
+  out->coords = REG_A(in->raw);
+  out->data = REG_D(in->raw);
+  out->mask = f.mask;
+  out->layered = f.target != SURFACE_TARGET_2D;
+  out->volume = f.target == SURFACE_TARGET_3D;
   return true;
 }
 

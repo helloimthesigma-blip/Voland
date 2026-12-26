@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "gpu/gpu_records.h"
 #include "gpu/texture.h"
 
 #define BITS(w, at, n) ((uint32_t)(((w) >> (at)) & ((1ull << (n)) - 1ull)))
@@ -105,6 +106,7 @@ typedef struct Tr {
   bool uses_globals;
   bool windows;       /* draws: global memory in GPU mirrors W<k> (desc->global_windows) */
   bool uses_image;    /* an image pass stores to I0 (desc->image_store) */
+  uint32_t images_used; /* a compute program's storage textures (desc->image_count) */
   bool leader[SM_MAX_WORDS];
   bool reached[SM_MAX_WORDS];
   bool structured;    /* branches as if / loop (Sc, below), not the dispatch loop */
@@ -1758,6 +1760,71 @@ static void emit_image_store(Tr *t, const Sm_Insn *in) {
        reg(t, f.coords).s, reg(t, f.coords + 1u).s, at, at + 1u, op, at + 2u, reg(t, f.data).s);
 }
 
+const char *wgsl_storage_format(uint32_t gpu_format, bool tier1) {
+  switch (gpu_format) {
+  case GPU_FMT_RGBA8_UNORM: return "rgba8unorm";
+  case GPU_FMT_RGBA8_UINT: return "rgba8uint";
+  case GPU_FMT_RGBA16_FLOAT: return "rgba16float";
+  case GPU_FMT_RGBA16_UINT: return "rgba16uint";
+  case GPU_FMT_RGBA16_SINT: return "rgba16sint";
+  case GPU_FMT_RGBA32_FLOAT: return "rgba32float";
+  case GPU_FMT_RGBA32_UINT: return "rgba32uint";
+  case GPU_FMT_RGBA32_SINT: return "rgba32sint";
+  case GPU_FMT_RG32_FLOAT: return "rg32float";
+  case GPU_FMT_RG32_UINT: return "rg32uint";
+  case GPU_FMT_R32_FLOAT: return "r32float";
+  case GPU_FMT_R32_UINT: return "r32uint";
+  case GPU_FMT_R32_SINT: return "r32sint";
+  case GPU_FMT_RG11B10_UFLOAT: return tier1 ? "rg11b10ufloat" : NULL;
+  case GPU_FMT_RG16_FLOAT: return tier1 ? "rg16float" : NULL;
+  case GPU_FMT_R16_FLOAT: return tier1 ? "r16float" : NULL;
+  case GPU_FMT_RG8_UNORM: return tier1 ? "rg8unorm" : NULL;
+  case GPU_FMT_R8_UNORM: return tier1 ? "r8unorm" : NULL;
+  default: return NULL;
+  }
+}
+
+/* A compute program's SUST: a texel of storage texture image<k>, in the type
+ * its format takes. Outside the image nothing happens, as above. The
+ * instruction's components are packed from Rd; the caller only binds an
+ * image whose own components are all among them. */
+static void emit_compute_store(Tr *t, const Sm_Insn *in, uint32_t pc) {
+  uint32_t nth = 0;
+  for (uint32_t i = 0; i < pc; i++) nth += t->p->insns[i].op == SM_OP_SUST;
+  Sm_Surface_Store f;
+  const uint32_t image = nth < t->d->image_stores && nth < WGSL_CS_MAX_IMAGE_STORES ? t->d->image_of[nth] : WGSL_CS_MAX_IMAGES;
+  if (image >= t->d->image_count || !sm_surface_store(in, &f)) {
+    fail(t, "surface access (%s)", sm_op_name((Sm_Op)in->op));
+    return;
+  }
+  const char *format = wgsl_storage_format(t->d->image_format[image], true);
+  if (!format) {
+    fail(t, "a store to an image of GPU format %u", t->d->image_format[image]);
+    return;
+  }
+  const size_t length = strlen(format);
+  const bool is_uint = length > 4u && !strcmp(format + length - 4u, "uint");
+  const bool is_sint = length > 4u && !strcmp(format + length - 4u, "sint");
+  const uint32_t narrow = strstr(format, "a8") ? 8u : strstr(format, "a16") ? 16u : 32u; /* an integer component's bits */
+  t->images_used |= 1u << image;
+  Ex value[4];
+  uint32_t n = 0;
+  for (uint32_t c = 0; c < 4u; c++) {
+    const Ex v = (f.mask >> c) & 1u ? reg(t, f.data == SM_RZ ? SM_RZ : f.data + n++) : ex("0u");
+    /* Integers too large for the component store its largest value; WGSL leaves that to the device. */
+    if (is_uint) value[c] = narrow == 32u ? v : ex("min(%s, %uu)", v.s, (1u << narrow) - 1u);
+    else if (is_sint) value[c] = narrow == 32u ? ex("bitcast<i32>(%s)", v.s)
+                                               : ex("clamp(bitcast<i32>(%s), %d, %d)", v.s, -(1 << (narrow - 1u)), (1 << (narrow - 1u)) - 1);
+    else value[c] = ex("F(%s)", v.s);
+  }
+  const Ex x = reg(t, f.coords), y = reg(t, f.coords == SM_RZ ? SM_RZ : f.coords + 1u);
+  const Ex z = f.layered ? reg(t, f.coords == SM_RZ ? SM_RZ : f.coords + 2u) : ex("0u");
+  EMIT("{ let sd = textureDimensions(image%u); if (%s < sd.x && %s < sd.y && %s < textureNumLayers(image%u)) { "
+       "textureStore(image%u, vec2<u32>(%s, %s), %s, vec4<%s>(%s, %s, %s, %s)); } } ",
+       image, x.s, y.s, z.s, image, image, x.s, y.s, z.s, is_uint ? "u32" : is_sint ? "i32" : "f32", value[0].s, value[1].s,
+       value[2].s, value[3].s);
+}
+
 /* ATOMS / ATOMS.CAS on 32-bit words: Rd takes the old value, 0 out of
  * range (nothing is written then), as the interpreter. WGSL's own atomics
  * where it has the operation, else a compare-exchange loop (satomic). */
@@ -2587,7 +2654,12 @@ static void emit_insn(Tr *t, const Sm_Insn *in, uint32_t pc) {
   case SM_OP_SUATOM:
     /* The CPU path goes through texture headers. A pixel program still
      * draws, without its images: stores are dropped, as untraced global
-     * ones, and loads read 0. An image pass's stores go to its buffer. */
+     * ones, and loads read 0. An image pass's stores go to its buffer, a
+     * compute program's to storage textures. */
+    if (t->compute && in->op == SM_OP_SUST) {
+      emit_compute_store(t, in, pc);
+      return;
+    }
     if (t->compute || t->vertex) {
       fail(t, "surface access (%s)", sm_op_name((Sm_Op)in->op));
       return;
@@ -4868,6 +4940,10 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
   if (t->uses_globals && t->windows) emit_window_head(t, &head);
   if (t->uses_image)
     out_add(&head, "@group(0) @binding(%u) var<storage, read_write> I0: array<atomic<u32>>;\n", WGSL_PS_IMAGE_BINDING);
+  for (uint32_t k = 0; k < WGSL_CS_MAX_IMAGES; k++)
+    if ((t->images_used >> k) & 1u)
+      out_add(&head, "@group(0) @binding(%u) var image%u: texture_storage_2d_array<%s, write>;\n", WGSL_CS_IMAGE_BINDING_BASE + k, k,
+              wgsl_storage_format(desc->image_format[k], true));
   bool cubes = false;
   for (uint32_t i = 0; i < desc->texture_count && i < WGSL_MAX_TEXTURES; i++)
     cubes |= ((t->textures_used >> i) & 1u) && hw_cube(desc, i);
@@ -5278,6 +5354,12 @@ uint64_t wgsl_desc_hash(const Wgsl_Program_Desc *desc, const Sm_Program *program
   if (desc->stage == SM_STAGE_COMPUTE) { /* the bindings and workgroup the translation declares */
     MIX(&desc->window_count, sizeof(desc->window_count));
     if (desc->uniform_count) MIX(&desc->uniform_count, sizeof(desc->uniform_count));
+    if (desc->image_count) {
+      MIX(&desc->image_count, sizeof(desc->image_count));
+      MIX(&desc->image_stores, sizeof(desc->image_stores));
+      MIX(desc->image_format, sizeof(desc->image_format));
+      MIX(desc->image_of, sizeof(desc->image_of));
+    }
     MIX(desc->block, sizeof(desc->block));
     MIX(&desc->shared_bytes, sizeof(desc->shared_bytes));
     MIX(&desc->subgroups, sizeof(desc->subgroups));

@@ -164,6 +164,11 @@ _Static_assert(WGSL_CS_UNIFORMS + WGSL_CS_WINDOW_WORDS * WGSL_CS_MAX_UNIFORMS <=
 #define WGSL_IMAGE_WORDS 3u
 #define WGSL_PS_IMAGE_BINDING (WGSL_PS_WINDOW_BINDING_BASE + WGSL_MAX_GLOBALS)
 _Static_assert(WGSL_PS_IMAGE_BINDING == 49u, "PS_IMAGE_BINDING in platform/web/bindings/gpu-records.ts");
+/* The images a compute program stores to (desc->image_count): write-only
+ * storage textures image0.., image k bound here + k. */
+#define WGSL_CS_IMAGE_BINDING_BASE (WGSL_PS_IMAGE_BINDING + 1u)
+#define WGSL_CS_MAX_IMAGES 4u        /* WebGPU's default maxStorageTexturesPerShaderStage */
+#define WGSL_CS_MAX_IMAGE_STORES 64u /* SUSTs of a program */
 /* Stream output on the GPU (Wgsl_Program_Desc.stream_out): a pulled vertex
  * program as a compute program, one invocation a vertex, its outputs stored
  * into the buffer it also pulls its streams from (R, at
@@ -319,6 +324,11 @@ typedef struct Wgsl_Program_Desc {
   uint32_t shared_bytes;
   uint32_t window_count;
   uint32_t uniform_count; /* uniform buffers read as global memory (WGSL_CS_UNIFORMS) */
+  /* The images its SUSTs store to: each one's GPU_FMT_*, and the image of
+   * each SUST, in the program's order. */
+  uint32_t image_count, image_stores;
+  uint8_t image_format[WGSL_CS_MAX_IMAGES];
+  uint8_t image_of[WGSL_CS_MAX_IMAGE_STORES];
   /* Compute: the device runs 32-lane subgroups (WebGPU "subgroups"), so
    * warp shuffles and votes translate - in programs whose control flow
    * never diverges, where a subgroup is one warp at every instruction. */
@@ -389,6 +399,10 @@ typedef struct Wgsl_Globals {
   char why[80]; /* when false: which LDG did not follow the pattern, and how */
 } Wgsl_Globals;
 bool wgsl_find_globals(const Sm_Program *program, Wgsl_Globals *out);
+/* The WGSL texel format of a storage texture of `gpu_format` (GPU_FMT_*),
+ * NULL where there is none. `tier1`: the device has WebGPU's
+ * "texture-formats-tier1" (GPU_DEVICE_NORM16). */
+const char *wgsl_storage_format(uint32_t gpu_format, bool tier1);
 /* Where the handle of the bindless texture instruction at `pc` comes from:
  * a word of constant buffer `slot` at byte `offset`, when its register
  * holds that word on every path (loaded by MOV or LDC at a fixed place,

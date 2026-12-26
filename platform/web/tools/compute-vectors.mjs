@@ -46,7 +46,7 @@ try {
       if (!adapter) throw new Error("no WebGPU adapter");
       /* Captured textures arrive as RGBA32 layers; sampling them as "float" needs the feature. */
       const device = await adapter.requestDevice({
-        requiredFeatures: ["float32-filterable", "subgroups"].filter((f) => adapter.features.has(f)),
+        requiredFeatures: ["float32-filterable", "subgroups", "texture-formats-tier1"].filter((f) => adapter.features.has(f)),
       });
       device.pushErrorScope("validation");
       const module = device.createShaderModule({ code: v.code });
@@ -77,6 +77,14 @@ try {
           [t.width, t.height, t.layers]);
         if (v.code.includes(`var T${t.binding - 1}:`)) entries.push({ binding: t.binding, resource: texture.createView({ dimension: "2d-array" }) });
       }
+      const images = (v.images ?? []).map((i) => {
+        const texture = device.createTexture({ size: [i.width, i.height, i.layers], format: i.format,
+          usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
+        entries.push({ binding: i.binding, resource: texture.createView({ dimension: "2d-array" }) });
+        const row = Math.ceil(i.width * i.texel / 256) * 256;
+        const buffer = device.createBuffer({ size: row * i.height * i.layers, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+        return { ...i, texture, row, buffer };
+      });
       const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries });
       const encoder = device.createCommandEncoder();
       const pass = encoder.beginComputePass();
@@ -89,6 +97,10 @@ try {
         encoder.copyBufferToBuffer(b, 0, r, 0, b.size);
         return r;
       });
+      for (const i of images) {
+        encoder.copyTextureToBuffer({ texture: i.texture }, { buffer: i.buffer, bytesPerRow: i.row, rowsPerImage: i.height },
+          [i.width, i.height, i.layers]);
+      }
       device.queue.submit([encoder.finish()]);
       const scoped = await device.popErrorScope();
       if (scoped) return { error: scoped.message };
@@ -97,7 +109,15 @@ try {
         await r.mapAsync(GPUMapMode.READ);
         out.push(Array.from(new Uint32Array(r.getMappedRange().slice(0))));
       }
-      return { out };
+      const stored = [];
+      for (const i of images) {
+        await i.buffer.mapAsync(GPUMapMode.READ);
+        const bytes = new Uint8Array(i.buffer.getMappedRange());
+        const packed = [];
+        for (let y = 0; y < i.height * i.layers; y++) packed.push(...bytes.subarray(y * i.row, y * i.row + i.width * i.texel));
+        stored.push(packed);
+      }
+      return { out, stored };
     }, v);
     if (got.error) {
       failures++;
@@ -129,6 +149,23 @@ try {
         if (wrong < 6) console.log(`  ${v.name}: window ${k} word ${i}: expected ${e.toString(16)} got ${h.toString(16)}`);
         wrong++;
       });
+    });
+    /* Devices may round a component of 10 or 11 bits either way (Metal cuts it off). */
+    const small11 = (want, have, at) => {
+      const word = (b) => (b[at] | b[at + 1] << 8 | b[at + 2] << 16 | b[at + 3] << 24) >>> 0;
+      const [a, b] = [word(want), word(have)];
+      return [[0, 2047], [11, 2047], [22, 1023]].every(([shift, mask]) => Math.abs((a >>> shift & mask) - (b >>> shift & mask)) <= 1);
+    };
+    (v.images ?? []).forEach((image, k) => {
+      let off = 0, first = -1;
+      image.bytes.forEach((b, i) => {
+        if (got.stored[k][i] === b || (image.format === "rg11b10ufloat" && small11(image.bytes, got.stored[k], i & ~3))) return;
+        off++;
+        if (first < 0) first = i;
+      });
+      if (off) console.log(`  ${v.name}: image ${k} (${image.format}): ${off} of ${image.bytes.length} bytes differ, first byte ${first}: ` +
+        `expected ${image.bytes.slice(first & ~3, (first & ~3) + 8)} got ${got.stored[k].slice(first & ~3, (first & ~3) + 8)}`);
+      wrong += off;
     });
     const written = v.expected.reduce((n, w, k) => n + w.filter((x, i) => x !== v.windows[k][i]).length, 0);
     console.log(`${wrong ? "FAIL" : "ok  "} ${v.name}: ${written} words written by the interpreter, ${wrong} wrong, ${near} within ${v.ulps} ULPs`);

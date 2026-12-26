@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 33;
+export const GPU_STREAM_VERSION = 34;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -233,6 +233,11 @@ export const BIND_OTHER_GAMMA = 16;
 /* An image the pixel program stores to (version 27): texture_id its
  * r32uint texture, bytes its bytes per row. */
 export const BIND_IMAGE = 5;
+/* An image a compute program stores to (version 34): `texture_id` a colour
+ * texture bound write-only as a storage texture of its layers; `bytes` of
+ * texture ids follow, layer k's texture for each layer (none: the texture is
+ * the image itself), which take the layers' texels after the dispatch. */
+export const BIND_STORE = 6;
 /* core/gpu/wgsl.h WGSL_PS_IMAGE_BINDING. */
 export const PS_IMAGE_BINDING = 49;
 export const CUBE_FACES = 6;

@@ -358,6 +358,12 @@ _Static_assert(sizeof(Gpu_Rec_Draw) % 8u == 0u, "a draw's tail data starts align
  * the draw has a render pass of its own. */
 #define GPU_BIND_IMAGE 5u
 #define GPU_IMAGE_ROW_ALIGN 256u
+/* An image a compute program stores to (version 34): `texture_id` a colour
+ * texture of one level, bound write-only as a storage texture of all its
+ * layers. `bytes` of texture ids follow the binding, one u32 a layer: after
+ * the dispatch layer k is copied to texture ids[k], the render target that
+ * is that slice (0: to none). No ids: the texture itself is the image. */
+#define GPU_BIND_STORE 6u
 /* Sampler state: bit 0 magnification linear (else nearest), then 2 bits per
  * axis u, v, w: 0 repeat, 1 mirror-repeat, 2 clamp-to-edge; bit 7
  * minification linear, bit 8 linear between mip levels (version 2). */
@@ -369,8 +375,8 @@ _Static_assert(sizeof(Gpu_Rec_Draw) % 8u == 0u, "a draw's tail data starts align
 typedef struct Gpu_Rec_Binding {
   uint32_t kind;
   uint32_t binding;
-  uint32_t bytes;        /* DATA: data bytes that follow; TEXTURE: GPU_BIND_FILTERED, _STENCIL, _CUBE, _CUBE_ARRAY, _OTHER_GAMMA or 0; IMAGE: bytes per row */
-  uint32_t texture_id;   /* TEXTURE, IMAGE: the texture; SAMPLER: its state */
+  uint32_t bytes;        /* DATA, STORE: data bytes that follow; TEXTURE: GPU_BIND_FILTERED, _STENCIL, _CUBE, _CUBE_ARRAY, _OTHER_GAMMA or 0; IMAGE: bytes per row */
+  uint32_t texture_id;   /* TEXTURE, IMAGE, STORE: the texture; SAMPLER: its state */
 } Gpu_Rec_Binding;
 
 /* Vertex: x, y (WebGPU NDC), z, 1/w (f32), then varying_count x 4 u32.
@@ -400,7 +406,8 @@ typedef struct Gpu_Rec_Buffer_Copy {
  * bytes inline as a draw's), then BUFFER bindings for its global-memory
  * windows. Ordered with draws as the stream orders them. Version 30: a
  * program that declares the constant pool (P) is bound it, as a draw's is -
- * a vertex program that streams its outputs out (WGSL_SO_VERTICES). */
+ * a vertex program that streams its outputs out (WGSL_SO_VERTICES).
+ * Version 34: STORE bindings for the images it stores to. */
 typedef struct Gpu_Rec_Compute {
   uint32_t shader_id;
   uint32_t grid[3];

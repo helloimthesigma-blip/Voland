@@ -36,6 +36,7 @@ import {
   BIND_STENCIL,
   BIND_BUFFER,
   BIND_IMAGE,
+  BIND_STORE,
   BIND_WRITABLE,
   PS_IMAGE_BINDING,
   PS_WINDOW_BINDING_BASE,
@@ -647,8 +648,16 @@ export class GpuExecutor {
    * of the Kingdom's tiled lighting draws 240 quads a frame with one shader,
    * each writing its tile of a target it samples - a copy (and a pass) per
    * quad was ~1 GB of copies and 270 pass breaks a frame. The tiles read
-   * their own pixels, so the copy from before the first serves them all. */
+   * their own pixels, so the copy from before the first serves them all.
+   * Kirby and the Forgotten Land's plants (960 draws a frame) look at the
+   * depth buffer in their vertex program, to leave out those behind
+   * something, and write it: what the others wrote could only hide more,
+   * and the console draws them without waiting for one another too. */
   private readonly shadowSeries = new Map<string, number>();
+  /* Copies older than their attachment: the series wrote it since. They serve no other shader. */
+  private readonly shadowWritten = new Set<string>();
+  /* Pixel programs that write the depth: what the next draw reads there may be meant for it. */
+  private readonly writesFragDepth = new Set<number>();
   /* Diagnostics: why each shadow key's last hold ended, and new copies by that reason since the last report. */
   private readonly shadowReleased = new Map<string, string>();
   private readonly shadowCopiesBy = new Map<string, number>();
@@ -1171,11 +1180,12 @@ export class GpuExecutor {
   /* ---- resources ---- */
 
   private makeTex(format: GPUTextureFormat, width: number, height: number, layers: number, render: boolean,
-                  fallback: boolean, levels = 1, otherGamma = render): Tex {
+                  fallback: boolean, levels = 1, otherGamma = render, stored = false): Tex {
     /* Mip chains are rendered (buildMips) - except compressed ones, whose
      * levels arrive as they are. */
     const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC |
-      (render || (levels > 1 && !isCompressedFormat(format)) ? GPUTextureUsage.RENDER_ATTACHMENT : 0);
+      (render || (levels > 1 && !isCompressedFormat(format)) ? GPUTextureUsage.RENDER_ATTACHMENT : 0) |
+      (stored ? GPUTextureUsage.STORAGE_BINDING : 0);
     /* A binding may read a target, or a copy of one, that way (gammaOf). Not
      * asked for on other textures: some GPUs compress those less then. */
     const other = otherGamma ? siblingFormat(format) : null;
@@ -1282,6 +1292,8 @@ export class GpuExecutor {
   private empty: GPUBuffer | null = null;
   /** The read-write storage bindings each compute shader declares. */
   private readonly computeWindows = new Map<number, number[]>();
+  /** The storage textures each compute shader declares (version 34): binding and format. */
+  private readonly computeImages = new Map<number, ReadonlyMap<number, string>>();
   /** Compute shaders that read the constant pool (stream output, version 30). */
   private readonly computePools = new Set<number>();
   /** The open compute pass: dispatches that follow each other share it. */
@@ -1365,6 +1377,24 @@ export class GpuExecutor {
     this.bufferBytes += bytes;
   }
 
+  /** Texture `id` as a dispatch stores into it: made again with that usage
+   * the first time (asked for on every target, some GPUs would compress
+   * those less), its texels taken along. */
+  private storable(id: number): Tex | null {
+    const t = this.textures.get(id);
+    if (!t || !t.renderView || t.levels !== 1) return null;
+    this.materialize(id);
+    if ((t.texture.usage & GPUTextureUsage.STORAGE_BINDING) !== 0) return t;
+    const made = this.makeTex(t.format, t.width, t.height, t.layers, true, t.fallback, 1, true, true);
+    this.endPass("image");
+    this.ensureEncoder().copyTextureToTexture({ texture: t.texture }, { texture: made.texture }, [t.width, t.height, t.layers]);
+    this.touched.add(t.texture);
+    this.touched.add(made.texture);
+    this.pendingDestroy.push(t.texture);
+    this.textures.set(id, made);
+    return made;
+  }
+
   private compute(v: DataView, payload: Uint8Array): void {
     const c = parseCompute(v);
     const hash = this.shaderHashes.get(c.shaderId);
@@ -1379,6 +1409,7 @@ export class GpuExecutor {
     const filtered: Filter[] = [];
     const flags: number[] = []; /* BIND_* of each texture */
     const samplerStates = new Map<number, number>();
+    const images: { readonly binding: number; readonly id: number; readonly slices: readonly number[] }[] = [];
     for (let i = 0; i < c.bindingCount; i++) {
       const kind = v.getUint32(at, true);
       const binding = v.getUint32(at + 4, true);
@@ -1387,6 +1418,9 @@ export class GpuExecutor {
       at += BINDING_BYTES;
       if (kind === BIND_DATA) {
         data = payload.subarray(at, at + bytes);
+        at += bytes;
+      } else if (kind === BIND_STORE) {
+        images.push({ binding, id, slices: Array.from({ length: bytes / 4 }, (_, k) => v.getUint32(at + 4 * k, true)) });
         at += bytes;
       } else if (kind === BIND_BUFFER) {
         const buffer = this.buffers.get(id);
@@ -1419,6 +1453,25 @@ export class GpuExecutor {
       textures.push(bound);
     }
     const kinds = textures.map((t, i) => filtered[i] || t.sampleType);
+    /* The images it stores to, each in the format the shader names. */
+    const stored: { readonly binding: number; readonly tex: Tex }[] = [];
+    const declared = this.computeImages.get(c.shaderId);
+    for (const image of images) {
+      const format = declared?.get(image.binding);
+      if (format === undefined) continue; /* a store the program never reaches */
+      const tex = this.storable(image.id);
+      if (!tex || tex.format !== format) {
+        this.warnOnce(`image ${c.shaderId}:${image.binding}`,
+          `dispatch of shader ${c.shaderId} stores ${format} into texture ${image.id} (${tex?.format ?? "none"})`);
+        return;
+      }
+      this.releaseShadowHolds(image.id, "image");
+      stored.push({ binding: image.binding, tex });
+    }
+    if (stored.length !== (declared?.size ?? 0)) {
+      this.warnOnce(`images ${c.shaderId}`, `dispatch of shader ${c.shaderId} binds ${stored.length} of its ${declared?.size ?? 0} images`);
+      return;
+    }
     /* A window the shader declares but the dispatch does not bind would
      * fail the pipeline - and with it every command buffer using it (a
      * whole frame, black). Bind an empty stand-in and say so once. */
@@ -1434,7 +1487,7 @@ export class GpuExecutor {
     }
     windows.sort((a, b) => a.binding - b.binding);
     const pooled = this.computePools.has(c.shaderId);
-    const key = `cs:${c.shaderId}:${windows.map((w) => w.binding).join(",")}:${kinds.join(",")}`;
+    const key = `cs:${c.shaderId}:${windows.map((w) => w.binding).join(",")}:${kinds.join(",")}`; /* (its text names its images) */
     let cached = this.computePipelines.get(key);
     if (!cached) {
       const entries: GPUBindGroupLayoutEntry[] = [
@@ -1446,6 +1499,10 @@ export class GpuExecutor {
         entries.push({ binding: 1 + i, visibility: GPUShaderStage.COMPUTE, texture: textureLayout(kind) });
         if (hwFiltered(kind)) entries.push({ binding: 1 + MAX_TEXTURES + i, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } });
       });
+      for (const s of stored) {
+        entries.push({ binding: s.binding, visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: "write-only", format: s.tex.format, viewDimension: "2d-array" } });
+      }
       const layout = this.device.createBindGroupLayout({ entries });
       const pipeline = this.watched(`compute program ${hash.slice(0, 8)}`, () => this.device.createComputePipeline({
         layout: this.device.createPipelineLayout({ bindGroupLayouts: [layout] }),
@@ -1463,12 +1520,14 @@ export class GpuExecutor {
         if (t) this.touched.add(t.texture);
       }
     }
+    for (const s of stored) this.touched.add(s.tex.texture);
     const dataOffset = this.stageData(data ?? new Uint8Array(16), DATA_WINDOW_BYTES);
     if (this.pass) this.endPass("compute");
     /* Stream output is hundreds of dispatches a frame of a few programs, one
      * after another, on the same buffers: they share a pass and a bind group. */
     const buffers = [this.dataBuffer, ...windows.map((w) => w.buffer)];
-    const held = textures.length ? undefined : this.computeGroups.get(c.shaderId);
+    const shared = !textures.length && !stored.length; /* the buffers alone tell its bind group */
+    const held = shared ? this.computeGroups.get(c.shaderId) : undefined;
     let group = held && held.layout === cached.layout && held.buffers.length === buffers.length &&
       held.buffers.every((b, i) => b === buffers[i]) ? held.group : null;
     if (!group) {
@@ -1480,10 +1539,11 @@ export class GpuExecutor {
           ...(pooled ? [{ binding: POOL_BINDING, resource: { buffer: this.pool } }] : []),
           ...textures.map((t, i) => ({ binding: 1 + i, resource: t.sampleView })),
           ...[...samplerStates].map(([binding, state]) => ({ binding, resource: this.sampler(state) })),
+          ...stored.map((s) => ({ binding: s.binding, resource: s.tex.sampleView })),
         ],
       });
       this.bindGroupsMade++;
-      if (!textures.length) this.computeGroups.set(c.shaderId, { buffers, layout: cached.layout, group });
+      if (shared) this.computeGroups.set(c.shaderId, { buffers, layout: cached.layout, group });
     }
     const timestampWrites = this.passTimer?.writes(`cs ${c.shaderId} ${c.grid.join("x")}`);
     if (timestampWrites) this.endComputePass(); /* timed one by one */
@@ -1501,6 +1561,27 @@ export class GpuExecutor {
     if (timestampWrites) this.endComputePass();
     for (const w of windows) this.touchedBuffers.add(w.buffer);
     this.stats.dispatches++;
+    for (const image of images) this.giveSlices(image.id, image.slices);
+  }
+
+  /** After a dispatch: each layer of image `id` to the render target that
+   * is that slice of it. */
+  private giveSlices(id: number, slices: readonly number[]): void {
+    const from = this.textures.get(id);
+    if (!from || !slices.length) return;
+    this.endPass("image");
+    for (const [layer, slice] of slices.entries()) {
+      const to = this.textures.get(slice);
+      if (!to || to.format !== from.format || to.width !== from.width || to.height !== from.height || layer >= from.layers) {
+        this.warnOnce(`slice ${from.format}->${to?.format}`, `slice ${layer} of image ${id} has no ${from.format} ${from.width}x${from.height} target`);
+        continue;
+      }
+      this.pendingColor.delete(slice); /* a clear it never saw: every texel comes from the image */
+      this.releaseShadowHolds(slice, "image");
+      this.touched.add(to.texture);
+      this.ensureEncoder().copyTextureToTexture({ texture: from.texture, origin: { x: 0, y: 0, z: layer } }, { texture: to.texture },
+        [from.width, from.height, 1]);
+    }
   }
 
   private textureDestroy(id: number): void {
@@ -1678,8 +1759,14 @@ export class GpuExecutor {
     this.shaderHashes.set(id, hash);
     this.shaderSerials.set(id, ++this.shaderSerial);
     const windows = [...code.matchAll(/@binding\((\d+)\) var<storage, read_write>/g)].map((m) => Number(m[1]));
+    if (code.includes("@builtin(frag_depth)")) this.writesFragDepth.add(id);
+    else this.writesFragDepth.delete(id);
     if (windows.length) this.computeWindows.set(id, windows);
     else this.computeWindows.delete(id);
+    const images = new Map([...code.matchAll(/@binding\((\d+)\) var image\d+: texture_storage_2d_array<(\w+), write>/g)]
+      .map((m) => [Number(m[1]), m[2] ?? ""] as const));
+    if (images.size) this.computeImages.set(id, images);
+    else this.computeImages.delete(id);
     if (code.includes("@compute") && code.includes(`@binding(${POOL_BINDING}) var<storage, read> P`)) this.computePools.add(id);
     else this.computePools.delete(id);
     this.cacheStore?.recordShader(hash, code);
@@ -1851,7 +1938,8 @@ export class GpuExecutor {
     if (!format) return t;
     let g = this.gammaViews.get(t);
     if (!g) {
-      g = { ...t, format, sampleView: t.texture.createView({ dimension: "2d-array", format }) };
+      g = { ...t, format, sampleView: t.texture.createView({ dimension: "2d-array", format,
+        usage: GPUTextureUsage.TEXTURE_BINDING }) }; /* (an sRGB view of a storage texture may not be for storing) */
       this.gammaViews.set(t, g);
     }
     return g;
@@ -2772,7 +2860,7 @@ export class GpuExecutor {
   private shadowOf(id: number, t: Tex, shader: number): Tex {
     const key = `${t.format}:${t.width}x${t.height}x${t.layers}`;
     let s = this.shadows.get(key);
-    if (s && this.shadowHolds.get(key) === id) { /* still what the attachment holds: no copy, the pass goes on */
+    if (s && this.shadowHolds.get(key) === id && (this.shadowSeries.get(key) === shader || !this.shadowWritten.has(key))) { /* still what the attachment holds: no copy, the pass goes on */
       if (this.shadowSeries.get(key) !== shader) this.shadowSeries.delete(key); /* another shader: a series ends */
       this.stats.shadowsReused++;
       return s;
@@ -2788,6 +2876,7 @@ export class GpuExecutor {
     }
     this.shadowHolds.set(key, id);
     this.shadowSeries.set(key, shader);
+    this.shadowWritten.delete(key);
     this.endPass("shadow");
     this.stats.shadows++;
     this.ensureEncoder().copyTextureToTexture({ texture: t.texture }, { texture: s.texture }, [t.width, t.height, t.layers]);
@@ -2797,7 +2886,10 @@ export class GpuExecutor {
   private releaseShadowHolds(id: number, why: string, shader?: number): void {
     for (const [key, held] of this.shadowHolds) {
       if (held !== id) continue;
-      if (shader !== undefined && this.shadowSeries.get(key) === shader) continue; /* the series' own write */
+      if (shader !== undefined && this.shadowSeries.get(key) === shader) { /* the series' own write */
+        this.shadowWritten.add(key);
+        continue;
+      }
       this.shadowHolds.delete(key);
       this.shadowSeries.delete(key);
       this.shadowReleased.set(key, why);
@@ -3010,7 +3102,10 @@ export class GpuExecutor {
         const target = d.targets[i] as Target;
         if (target.writeMask !== 0 && colorIds[i]) this.releaseShadowHolds(target.id, "colour write", d.shaderId);
       }
-      if (depthId && (d.depthWrite || stencilWrites(d))) this.releaseShadowHolds(depthId, d.depthWrite ? "depth write" : "stencil write");
+      if (depthId && (d.depthWrite || stencilWrites(d))) {
+        const own = textureIds.includes(depthId) && !this.writesFragDepth.has(d.shaderId); /* it looks at the depth itself */
+        this.releaseShadowHolds(depthId, d.depthWrite ? "depth write" : "stencil write", own ? d.shaderId : undefined);
+      }
     }
     const made = this.drawPipeline(d, textures, filtered, colorFormats, depthId ? depthTex : undefined, windows);
     if (!made) return; /* execute() says what to wait for; nothing of this draw is recorded yet */

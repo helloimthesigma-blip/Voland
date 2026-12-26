@@ -433,6 +433,15 @@ typedef struct Sm_Image_Store {
   uint32_t op, coords, data;
 } Sm_Image_Store;
 bool sm_image_store(const Sm_Insn *in, Sm_Image_Store *out);
+/* A formatted store (SUST.P) to a 2D image, or one with a third coordinate
+ * (`layered`: a 3D image's slice, a 2D array's layer; `volume`: the
+ * former). coords, data: the first registers (SM_RZ: zeros); mask: the
+ * components stored, packed from data. False: another form. */
+typedef struct Sm_Surface_Store {
+  uint32_t coords, data, mask;
+  bool layered, volume;
+} Sm_Surface_Store;
+bool sm_surface_store(const Sm_Insn *in, Sm_Surface_Store *out);
 
 /* Bytes of a program worth reading: stops after the self-branch the
  * compiler appends past the last EXIT, or at `size`. Returns SPH + code. */

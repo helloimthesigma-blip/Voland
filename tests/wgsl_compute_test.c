@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "gpu/gpu_records.h"
 #include "gpu/maxwell_shader.h"
 #include "gpu/texture.h"
 #include "gpu/wgsl.h"
@@ -245,6 +246,35 @@ static void capture_texture(void *user, const Sm_Tex_Request *req, uint32_t out[
   }
 }
 
+/* The images a vector's SUSTs store to: texels in rows, the slices one
+ * after another, as copyTextureToBuffer gives them. */
+#define MAX_IMAGE_BYTES (64u * 1024u)
+typedef struct Store_Image {
+  uint32_t handle, format, gpu_format, texel_bytes;
+  uint8_t type; /* TEX_DATA_* of every component */
+  uint32_t width, height, layers;
+  uint8_t texels[MAX_IMAGE_BYTES];
+} Store_Image;
+static Store_Image g_images[WGSL_CS_MAX_IMAGES];
+static uint32_t g_image_count;
+static uint8_t g_image_of[WGSL_CS_MAX_IMAGE_STORES];
+static uint32_t g_image_stores;
+
+static void image_store(void *user, uint32_t handle, uint32_t target, const uint32_t coords[3], const uint32_t data[4],
+                        uint32_t mask, uint32_t raw_bytes) {
+  (void)user;
+  (void)target;
+  CHECK(!raw_bytes);
+  for (uint32_t k = 0; k < g_image_count; k++) {
+    Store_Image *i = &g_images[k];
+    if (i->handle != handle || coords[0] >= i->width || coords[1] >= i->height || coords[2] >= i->layers) continue;
+    const uint8_t types[4] = {i->type, i->type, i->type, i->type};
+    uint8_t texel[16], keep[16];
+    CHECK(tex_encode_texel(i->format, types, data, mask, texel, keep));
+    memcpy(i->texels + ((coords[2] * i->height + coords[1]) * i->width + coords[0]) * i->texel_bytes, texel, i->texel_bytes);
+  }
+}
+
 static Sm_Thread g_groups[MAX_GROUPS];
 static Sm_Group_State g_states[MAX_GROUPS];
 
@@ -260,6 +290,7 @@ static void reference(const uint32_t block[3], const uint32_t grid[3], uint32_t 
   env.global_read = g_read;
   env.global_write = g_write;
   env.texture = capture_texture;
+  env.surface_store = image_store;
   env.texture_cbuf_slot = g_tex_slot;
   env.shared = g_shared;
   env.shared_bytes = shared_bytes;
@@ -356,6 +387,10 @@ static void finish(const char *name, const uint32_t block[3], const uint32_t gri
   desc.shared_bytes = shared_bytes;
   desc.window_count = g_windows;
   desc.uniform_count = g_uniforms;
+  desc.image_count = g_image_count;
+  desc.image_stores = g_image_stores;
+  for (uint32_t k = 0; k < g_image_count; k++) desc.image_format[k] = (uint8_t)g_images[k].gpu_format;
+  memcpy(desc.image_of, g_image_of, sizeof(desc.image_of));
   /* Textures: one binding per captured handle, as compute_on_gpu binds
    * them (no hardware samplers: RGBA32 layers); without one, unbound on
    * both sides, (0, 0, 0, 1). */
@@ -441,6 +476,14 @@ static void finish(const char *name, const uint32_t block[3], const uint32_t gri
         }
     fprintf(f, "]}");
   }
+  fprintf(f, "],\"images\":[");
+  for (uint32_t k = 0; k < g_image_count; k++) {
+    const Store_Image *i = &g_images[k];
+    fprintf(f, "%s{\"binding\":%u,\"format\":\"%s\",\"texel\":%u,\"width\":%u,\"height\":%u,\"layers\":%u,\"bytes\":[", k ? "," : "",
+            WGSL_CS_IMAGE_BINDING_BASE + k, wgsl_storage_format(i->gpu_format, true), i->texel_bytes, i->width, i->height, i->layers);
+    for (uint32_t b = 0; b < i->width * i->height * i->layers * i->texel_bytes; b++) fprintf(f, "%s%u", b ? "," : "", i->texels[b]);
+    fprintf(f, "]}");
+  }
   fprintf(f, "],\"expected\":[");
   for (uint32_t k = 0; k < g_windows; k++) {
     if (k) fprintf(f, ",");
@@ -457,6 +500,7 @@ static void finish(const char *name, const uint32_t block[3], const uint32_t gri
 
 static void reset_inputs(uint32_t seed) {
   g_uniforms = 0;
+  g_image_count = g_image_stores = 0;
   g_tex_count = 0;
   g_tex_slot = SM_CBUF_SLOTS;
   memset(g_cbuf, 0, sizeof(g_cbuf));
@@ -1493,6 +1537,108 @@ static void capture_vector(const char *path, uint32_t index) {
   finish(name, block, grid, head[6], 4u);
 }
 
+/* SUST.P Rd.. to the image whose handle is in Rh, at Ra... */
+#define SUST_P_2D 3ull
+#define SUST_P_3D 5ull
+static uint64_t SUST_P(uint32_t d, uint32_t a, uint32_t h, uint64_t target, uint32_t mask) {
+  return (0xeb20ull << 48) | GUARD | ((uint64_t)h << 39) | (target << 33) | ((uint64_t)mask << 20) | ((uint64_t)a << 8) | d;
+}
+
+/* Every thread of a 16x16x8 grid stores window 0's word 4 (x + 16 y + 256 z)
+ * and those after it into a 13x11x7 volume, and the ones at z = 0 into a
+ * 13x11 image: what lies outside is dropped. One vector a format. */
+static void vector_images(void) {
+  static const struct {
+    const char *name;
+    uint32_t format, gpu_format, texel_bytes;
+    uint8_t type;
+  } k_formats[] = {
+      {"cs_image_rgba16f", 0x03, GPU_FMT_RGBA16_FLOAT, 8, TEX_DATA_FLOAT},   {"cs_image_rgba32f", 0x01, GPU_FMT_RGBA32_FLOAT, 16, TEX_DATA_FLOAT},
+      {"cs_image_rgba8", 0x08, GPU_FMT_RGBA8_UNORM, 4, TEX_DATA_UNORM},      {"cs_image_rgba8ui", 0x08, GPU_FMT_RGBA8_UINT, 4, TEX_DATA_UINT},
+      {"cs_image_rgba16ui", 0x03, GPU_FMT_RGBA16_UINT, 8, TEX_DATA_UINT},    {"cs_image_rgba16i", 0x03, GPU_FMT_RGBA16_SINT, 8, TEX_DATA_SINT},
+      {"cs_image_r32ui", 0x0f, GPU_FMT_R32_UINT, 4, TEX_DATA_UINT},          {"cs_image_rg32f", 0x04, GPU_FMT_RG32_FLOAT, 8, TEX_DATA_FLOAT},
+      {"cs_image_r11g11b10f", 0x21, GPU_FMT_RG11B10_UFLOAT, 4, TEX_DATA_FLOAT}, {"cs_image_rg16f", 0x0c, GPU_FMT_RG16_FLOAT, 4, TEX_DATA_FLOAT},
+      {"cs_image_r8", 0x1d, GPU_FMT_R8_UNORM, 1, TEX_DATA_UNORM},
+  };
+  const uint32_t block[3] = {8, 8, 4}, grid[3] = {2, 2, 2};
+  const uint32_t volume = 0x123u, flat = 0x456u;
+  const uint64_t code[] = {
+      S2R(0, SR_TID_X), S2R(4, SR_CTAID_X), SHL_I(4, 4, 3), IADD_R(0, 0, 4),                /* x */
+      S2R(1, SR_TID_X + 1u), S2R(4, SR_CTAID_X + 1u), SHL_I(4, 4, 3), IADD_R(1, 1, 4),      /* y */
+      S2R(2, SR_TID_X + 2u), S2R(4, SR_CTAID_X + 2u), SHL_I(4, 4, 2), IADD_R(2, 2, 4),      /* z */
+      SHL_I(4, 1, 4), IADD_R(5, 0, 4), SHL_I(4, 2, 8), IADD_R(4, 5, 4), SHL_I(4, 4, 4), SHL_I(5, 5, 4),
+      IADD_C_CC(6, 4, 0, SSBO_DESC), IADD_C_X(7, 0, SSBO_DESC + 4u), LDG_E(LDST_128, 8, 6, 0),
+      IADD_C_CC(6, 5, 0, SSBO_DESC), IADD_C_X(7, 0, SSBO_DESC + 4u), LDG_E(LDST_128, 12, 6, 0), DEPBAR(),
+      MOV32I(16, volume), MOV32I(17, flat), SUST_P(8, 0, 16, SUST_P_3D, 0xfu), SUST_P(12, 0, 17, SUST_P_2D, 0xfu), EXIT()};
+  for (uint32_t i = 0; i < sizeof(k_formats) / sizeof(k_formats[0]); i++) {
+    reset_inputs(90u + i);
+    if (k_formats[i].type == TEX_DATA_UINT || k_formats[i].type == TEX_DATA_SINT) /* some in range, some not */
+      for (uint32_t w = 0; w < WINDOW_BYTES / 4u; w++) {
+        const uint32_t v = w % 3u ? w % 5u ? w * 7u % 300u : 0u - w % 200u : w * 0x9e3779b9u;
+        memcpy(g_window[0] + 4u * w, &v, 4);
+      }
+    build(code, sizeof(code) / sizeof(code[0]));
+    g_image_count = 2;
+    g_image_stores = 2;
+    g_image_of[0] = 0;
+    g_image_of[1] = 1;
+    for (uint32_t k = 0; k < g_image_count; k++) {
+      Store_Image *image = &g_images[k];
+      memset(image, 0, sizeof(*image));
+      image->handle = k ? flat : volume;
+      image->format = k_formats[i].format;
+      image->gpu_format = k_formats[i].gpu_format;
+      image->texel_bytes = k_formats[i].texel_bytes;
+      image->type = k_formats[i].type;
+      image->width = 13;
+      image->height = 11;
+      image->layers = k ? 1u : 7u;
+    }
+    finish(k_formats[i].name, block, grid, 0, 0);
+    CHECK(strstr(g_text, "var image0: texture_storage_2d_array<") && strstr(g_text, "var image1: texture_storage_2d_array<"));
+  }
+  /* Beside a texture with a sampler of its own (as Kirby's fog has): one
+   * more vector, sampled at each texel and stored. */
+  reset_inputs(120);
+  g_tex_slot = 1u;
+  g_cbuf_used |= 2u;
+  const uint64_t sampled[] = {S2R(0, SR_TID_X), S2R(1, SR_TID_X + 1u), S2R(2, SR_TID_X + 2u), MOV32I(16, volume), MOV32I(8, 0), MOV32I(9, 0),
+                              (0xd800ull << 48) | GUARD | (1ull << 53) | (4ull << 50) | (1ull << 28) | (RZ << 20) | (8ull << 8) | 10u,
+                              SUST_P(10, 0, 16, SUST_P_3D, 0xfu), EXIT()};
+  build(sampled, sizeof(sampled) / sizeof(sampled[0]));
+  Wgsl_Program_Desc both;
+  wgsl_default_desc(&g_prog, &both, WGSL_BASE_VARYINGS);
+  both.stage = SM_STAGE_COMPUTE;
+  both.block[0] = both.block[1] = both.block[2] = 1;
+  both.window_count = 1;
+  both.hw_sample_mask = 1u;
+  both.image_count = both.image_stores = 1;
+  both.image_format[0] = GPU_FMT_RGBA16_FLOAT;
+  CHECK(wgsl_translate(&g_prog, &both, g_text, sizeof(g_text)).ok);
+  const char *sampler = strstr(g_text, "var S0: sampler"), *stored = strstr(g_text, "var image0: texture_storage_2d_array<rgba16float, write>");
+  CHECK(sampler && stored && !strstr(sampler + 1, "var S0") && !strstr(stored + 1, "var image0"));
+  g_tex_slot = SM_CBUF_SLOTS;
+  build(code, sizeof(code) / sizeof(code[0]));
+  /* A store of no known image, or into a format the device cannot store, does not translate. */
+  g_image_stores = 1;
+  Wgsl_Program_Desc desc;
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  desc.stage = SM_STAGE_COMPUTE;
+  desc.block[0] = desc.block[1] = desc.block[2] = 1;
+  desc.window_count = 1;
+  desc.image_count = desc.image_stores = 1;
+  desc.image_format[0] = GPU_FMT_RGBA16_FLOAT;
+  CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  desc.image_stores = 2;
+  CHECK(wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  const uint64_t hash = wgsl_desc_hash(&desc, &g_prog);
+  desc.image_format[0] = GPU_FMT_RGBA8_UNORM;
+  CHECK(wgsl_desc_hash(&desc, &g_prog) != hash);
+  desc.image_format[0] = GPU_FMT_RGBA8_SRGB;
+  CHECK(!wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text)).ok);
+  g_image_count = g_image_stores = 0;
+}
+
 int main(int argc, char **argv) {
   g_dir = argc > 1 ? argv[1] : NULL;
   structural();
@@ -1513,6 +1659,7 @@ int main(int argc, char **argv) {
   vector_shared_atomic();
   vector_cas();
   vector_ldc_segment();
+  vector_images();
   surfaces_untranslated();
   image_stores();
   for (int i = 2; i + 1 < argc && !strcmp(argv[i], "capture"); i += 2) capture_vector(argv[i + 1], (uint32_t)(i - 2) / 2u);
