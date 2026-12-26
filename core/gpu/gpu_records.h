@@ -145,6 +145,10 @@ enum {
   GPU_FMT_ASTC_LAST = GPU_FMT_ASTC_FIRST + 27,
   GPU_FMT_RGBA16_UNORM, /* version 21; only with GPU_DEVICE_NORM16 */
   GPU_FMT_R16_UNORM,    /* version 22; likewise */
+  GPU_FMT_RG16_UNORM,   /* version 33; likewise, and the three after it */
+  GPU_FMT_R16_SNORM,
+  GPU_FMT_RG16_SNORM,
+  GPU_FMT_RGBA16_SNORM,
   GPU_FMT_COUNT,
 };
 #define GPU_ASTC_FOOTPRINTS 14u
@@ -165,8 +169,9 @@ enum {
  * WGSL_MAX_VARYINGS varyings (else WGSL_BASE_VARYINGS). */
 #define GPU_DEVICE_WIDE_VARYINGS 32u
 #define GPU_WIDE_VARYINGS_LIMIT 28u
-/* WebGPU "texture-formats-tier1": rgba16unorm and r16unorm render targets,
- * exact where a half float keeps 11 of the 16 bits. */
+/* WebGPU "texture-formats-tier1": 16-bit normalized render targets (r16,
+ * rg16 and rgba16, unorm and snorm), exact where a half float keeps 11 of
+ * the 16 bits. */
 #define GPU_DEVICE_NORM16 64u
 /* WebGPU "clip-distances": a vertex stage's user clip planes clip in the
  * rasteriser (else its pixel program discards behind them). */

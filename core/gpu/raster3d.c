@@ -5009,7 +5009,7 @@ static void assemble_end(Raster_State *rs, Vertex_Cache *cache, Assembler *as) {
 #define GPU_POOL_WORDS (GPU_POOL_BYTES / 4u)
 #define GPU_VERTEX_HEADER_BYTES (GPU_VERTEX_HEADER_WORDS * 4u)
 
-/* RGBA16_UNORM and R16_UNORM targets are kept exact (GPU_DEVICE_NORM16). */
+/* 16-bit normalized targets are kept exact (GPU_DEVICE_NORM16). */
 static bool g_norm16_targets;
 
 void raster3d_set_gpu_compression(Raster3d *r, uint32_t mask) {
@@ -5179,6 +5179,21 @@ static uint32_t gpu_color_format(uint32_t format, bool *direct) {
    * its slopes (striped grass), 40 cm ones in its mountains. */
   case 0xEE:
     if (g_norm16_targets) return GPU_FMT_R16_UNORM;
+    break;
+  /* Super Smash Bros. Ultimate's shadow map: a depth and its square, whose
+   * difference it trusts to 0.0001. Half floats step by 0.0005 there, and
+   * lit pixels all over the fighters and the stage came out black. */
+  case 0xDA:
+    if (g_norm16_targets) return GPU_FMT_RG16_UNORM;
+    break;
+  case 0xC7:
+    if (g_norm16_targets) return GPU_FMT_RGBA16_SNORM;
+    break;
+  case 0xDB:
+    if (g_norm16_targets) return GPU_FMT_RG16_SNORM;
+    break;
+  case 0xEF:
+    if (g_norm16_targets) return GPU_FMT_R16_SNORM;
     break;
   case 0xC8: return GPU_FMT_RGBA16_SINT;
   case 0xC9: return GPU_FMT_RGBA16_UINT;

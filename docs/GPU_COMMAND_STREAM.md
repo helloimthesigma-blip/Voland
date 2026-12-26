@@ -1,4 +1,4 @@
-# GPU command stream (version 32)
+# GPU command stream (version 33)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -740,9 +740,13 @@ anything. Three things make it work:
   so a filtered sample of one takes the shader's filter. R16_UNORM targets
   are `r16unorm` in the same way since version 22 (`GPU_FMT_R16_UNORM`):
   Breath of the Wild keeps its terrain heights in one, and half floats
-  made 10 cm steps of its slopes. The other 16-bit normalized formats stay
-  half floats; their guest bytes are converted when a target is filled
-  from guest memory, and back for a save state.
+  made 10 cm steps of its slopes. Since version 33 so are the rest:
+  RG16_UNORM and the three SNORM ones. Super Smash Bros. Ultimate's shadow
+  map holds a depth and its square in an RG16_UNORM and adds 0.0001 to
+  their variance; a half float is off by up to 0.0005 near 1, the variance
+  came out 0 and lit pixels black, specks all over a fight. Without the
+  feature all of them are half floats; their guest bytes are converted
+  when a target is filled from guest memory, and back for a save state.
 
 #### Larger targets in plain rows
 

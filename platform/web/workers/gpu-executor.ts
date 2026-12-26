@@ -63,6 +63,7 @@ import {
   BINDING_BYTES,
   BLEND_FACTORS,
   BLEND_OPS,
+  NORM16_FORMATS,
   CLEAR_COLOR,
   CLEAR_DEPTH,
   CLEAR_STENCIL,
@@ -265,7 +266,7 @@ function texelBytes(format: GPUTextureFormat): number {
 }
 const DEBUG_TEXEL_BYTES: Readonly<Record<string, number>> = {
   "rgba8unorm": 4, "rgba8unorm-srgb": 4, "bgra8unorm": 4, "rgb10a2unorm": 4, "rgba16float": 8, "rg11b10ufloat": 4, "r16float": 2,
-  "rgba32float": 16, "rgba16unorm": 8, "r16unorm": 2,
+  "rgba32float": 16, "rgba16unorm": 8, "rg16unorm": 4, "r16unorm": 2, "rgba16snorm": 8, "rg16snorm": 4, "r16snorm": 2,
 };
 function debugHalf(h: number): number {
   const e = (h >> 10) & 31, m = h & 1023, sign = h & 0x8000 ? -1 : 1;
@@ -529,7 +530,7 @@ function sampleTypeOf(f: GPUTextureFormat): GPUTextureSampleType {
 }
 function filterable(f: GPUTextureFormat): boolean {
   return !isDepthFormat(f) && !f.endsWith("int") && !f.startsWith("r32float") && !f.startsWith("rg32float") &&
-    !f.startsWith("rgba32float") && f !== "rgba16unorm" && f !== "r16unorm";
+    !f.startsWith("rgba32float") && !NORM16_FORMATS.has(f);
 }
 function shaderType(f: GPUTextureFormat): "f32" | "u32" | "i32" {
   if (f.endsWith("uint")) return "u32";
@@ -924,7 +925,7 @@ export class GpuExecutor {
   }
 
   /** One mip level of a texture's first `layers` layers, stacked top to bottom. */
-  private async debugRead(id: number, texture: GPUTexture, format: string, mipLevel: number, width: number, layerHeight: number, layers: number): Promise<DebugTarget> {
+  private async debugRead(id: number, texture: GPUTexture, format: GPUTextureFormat, mipLevel: number, width: number, layerHeight: number, layers: number): Promise<DebugTarget> {
     const texel = DEBUG_TEXEL_BYTES[format] ?? 4;
     const height = layerHeight * layers;
     const bytesPerRow = Math.ceil((width * texel) / COPY_ROW_ALIGN) * COPY_ROW_ALIGN;
@@ -935,7 +936,8 @@ export class GpuExecutor {
     await buffer.mapAsync(GPUMapMode.READ);
     const dv = new DataView(buffer.getMappedRange());
     const rgba = new Uint8Array(width * height * 4);
-    const bytes4 = texel === 4 && format !== "rg11b10ufloat";
+    const norm16 = NORM16_FORMATS.has(format), snorm = format.endsWith("snorm");
+    const bytes4 = texel === 4 && format !== "rg11b10ufloat" && !norm16;
     const floats = bytes4 ? undefined : new Float32Array(width * height * 4);
     for (let y = 0; y < height; y++)
       for (let x = 0; x < width; x++) {
@@ -946,8 +948,10 @@ export class GpuExecutor {
         }
         let c: number[];
         if (format === "rgba16float") c = [0, 2, 4, 6].map((k) => debugHalf(dv.getUint16(at + k, true)));
-        else if (format === "rgba16unorm") c = [0, 2, 4, 6].map((k) => dv.getUint16(at + k, true) / 65535);
-        else if (format === "r16unorm") { const v = dv.getUint16(at, true) / 65535; c = [v, v, v, 1]; }
+        else if (norm16) {
+          const read = (k: number): number => snorm ? Math.max(dv.getInt16(at + k, true) / 32767, -1) : dv.getUint16(at + k, true) / 65535;
+          c = texel === 8 ? [read(0), read(2), read(4), read(6)] : texel === 4 ? [read(0), read(2), 0, 1] : [read(0), read(0), read(0), 1];
+        }
         else if (format === "rgba32float") c = [0, 4, 8, 12].map((k) => dv.getFloat32(at + k, true));
         else if (format === "r16float") { const v = debugHalf(dv.getUint16(at, true)); c = [v, v, v, 1]; }
         else { const w = dv.getUint32(at, true); c = [debugSmall(w & 2047, 6), debugSmall((w >> 11) & 2047, 6), debugSmall(w >>> 22, 5), 1]; }
@@ -1215,7 +1219,7 @@ export class GpuExecutor {
   /** The format a texture asked for as `format` gets on this device. */
   private deviceFormat(format: GPUTextureFormat, usage: number): GPUTextureFormat {
     if (format === "rg11b10ufloat" && (usage & USAGE_RENDER) && !this.device.features.has("rg11b10ufloat-renderable")) return "rgba16float";
-    if (format === "rgba16unorm" && !this.device.features.has("texture-formats-tier1")) return "rgba16float";
+    if (NORM16_FORMATS.has(format) && !this.device.features.has("texture-formats-tier1")) return "rgba16float";
     if (format === "depth32float-stencil8" && !this.device.features.has("depth32float-stencil8")) return "depth24plus-stencil8";
     return format;
   }

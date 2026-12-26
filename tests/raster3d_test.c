@@ -1924,6 +1924,8 @@ static void test_gpu_upload_keeps_bytes(Raster3d *r) {
 #define UPLOAD_R16_OFFSET 0xa0000u    /* likewise */
 #define EXACT_R16_OFFSET 0xb0000u     /* likewise */
 #define R16_UNORM_FORMAT 0xEEu
+#define NORM16_RT_OFFSET 0x80000u /* RT_BL + this, a target every NORM16_RT_STEP */
+#define NORM16_RT_STEP 0x8000u
 #define HALF_TEXEL_BYTES_TEST 8u
 #define HALF_ONE 0x3c00u
 #define HALF_HALF 0x3800u
@@ -1999,6 +2001,25 @@ static void test_gpu_writeback_r16(Raster3d *r) {
   static const uint16_t k_exact[2] = {UNORM16_HALF, UNORM16_ONE};
   CHECK(exact.last_texture_format == GPU_FMT_R16_UNORM && memcmp(exact.first_write_bytes, k_exact, sizeof(k_exact)) == 0,
         "an R16_UNORM target is kept exact (GPU format %u)", exact.last_texture_format);
+  /* So are the others: Super Smash Bros. Ultimate's shadow map is an
+   * R16G16_UNORM, and half floats left black specks all over a fight. */
+  static const struct { uint32_t guest, gpu; } k_norm16[] = {
+      {0xDAu, GPU_FMT_RG16_UNORM}, {0xEFu, GPU_FMT_R16_SNORM}, {0xDBu, GPU_FMT_RG16_SNORM}, {0xC7u, GPU_FMT_RGBA16_SNORM}};
+  for (uint32_t i = 0; i < sizeof(k_norm16) / sizeof(k_norm16[0]); i++) {
+    for (uint32_t have = 0; have < 2u; have++) {
+      raster3d_set_gpu_compression(r, have ? GPU_DEVICE_NORM16 : 0u);
+      g_rt_format = k_norm16[i].guest;
+      g_gpu_rt_bl = true;
+      g_gpu_rt_offset = NORM16_RT_OFFSET + (2u * i + have) * NORM16_RT_STEP;
+      const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+      CHECK(seen.last_texture_format == (have ? k_norm16[i].gpu : (uint32_t)GPU_FMT_RGBA16_FLOAT),
+            "target format 0x%X, exact formats %s: GPU format %u", k_norm16[i].guest, have ? "offered" : "missing", seen.last_texture_format);
+    }
+  }
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+  g_rt_format = 0xD5;
+  raster3d_set_gpu_compression(r, saved_mask);
 }
 
 /* GPU mode, save states: a drawn target is listed for writeback, and its

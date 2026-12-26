@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 32;
+export const GPU_STREAM_VERSION = 33;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -37,7 +37,7 @@ export const LARGE_BUFFER_BYTES = 384 * 1024 * 1024;
 /* gpu_records.h GPU_DEVICE_WIDE_VARYINGS: WIDE_VARYINGS_LIMIT inter-stage vectors
  * and vertex attributes, so draws pass up to 27 varyings instead of 14. */
 export const DEVICE_WIDE_VARYINGS = 32;
-/* gpu_records.h GPU_DEVICE_NORM16: "texture-formats-tier1" (rgba16unorm, r16unorm targets). */
+/* gpu_records.h GPU_DEVICE_NORM16: "texture-formats-tier1" (NORM16_FORMATS targets). */
 export const DEVICE_NORM16 = 64;
 /* gpu_records.h GPU_DEVICE_CLIP_DISTANCES: "clip-distances" (a vertex stage's user clip planes). */
 export const DEVICE_CLIP_DISTANCES = 128;
@@ -168,7 +168,16 @@ export const FORMATS: readonly (GPUTextureFormat | null)[] = [
   "astc-12x12-unorm-srgb",
   "rgba16unorm", /* version 21; only with DEVICE_NORM16 */
   "r16unorm", /* version 22; likewise */
+  "rg16unorm", /* version 33; likewise, and the three after it */
+  "r16snorm",
+  "rg16snorm",
+  "rgba16snorm",
 ];
+
+/** The 16-bit normalized formats: they need "texture-formats-tier1" and never filter in the sampler. */
+export const NORM16_FORMATS: ReadonlySet<GPUTextureFormat> = new Set<GPUTextureFormat>([
+  "r16unorm", "rg16unorm", "rgba16unorm", "r16snorm", "rg16snorm", "rgba16snorm",
+]);
 
 /** Block-compressed formats (uploaded by level, never rendered to). */
 export function isCompressedFormat(f: GPUTextureFormat): boolean {
