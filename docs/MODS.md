@@ -78,6 +78,7 @@ win). If `DIR` itself contains `romfs/`, `exefs/`, `cheats/` or
   it was made for. A patch that matches no loaded executable is named in
   the log ("is for another version of the game"), and each executable's
   build id is logged at load ("process: main ... build id ...").
+- A save state loads only with the same RomFS mods, update and DLC, in the same order, as when it was made. Switching cheats or ExeFS patches does not matter.
 
 ## Mod repositories
 

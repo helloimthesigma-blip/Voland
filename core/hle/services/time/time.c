@@ -22,15 +22,26 @@
 #define TIME_SHMEM_COPY_OFFSET 0x8u        /* the two copies after the u32 counter, 8-aligned */
 #define TIME_SHMEM_BOOL_COPY_OFFSET 0x4u   /* a bool's copies right after the counter */
 #define TIME_ADJUSTMENT_BYTES 0x38u
+#define TIME_ADJUSTMENT_ADDEND 0x18u       /* d and e in time.h */
+#define TIME_ADJUSTMENT_LIMIT 0x20u
 #define TIME_ADJUSTMENT_SOURCE_ID 0x28u
 #define TIME_INITIAL_YEAR 2026u
+/* In a SystemClockContext (the user clock's opens a ClockSnapshot). */
+#define TIME_CONTEXT_SOURCE_ID 0x10u
+/* In a ClockSnapshot. */
+#define TIME_SNAPSHOT_NETWORK_TIME 0x48u
+#define TIME_SNAPSHOT_STEADY_POINT 0x90u
+#define TIME_SNAPSHOT_STEADY_SOURCE_ID 0x98u
 
 /* Kinds of ISystemClock (object state). */
 enum { CLOCK_USER = 0, CLOCK_NETWORK = 1, CLOCK_LOCAL = 2, CLOCK_EPHEMERAL = 3 };
 
-/* The steady clock's source id; libnx checks the contexts carry it. */
+/* The steady clock's source id; libnx checks the contexts carry it. The
+ * last byte counts up when the clock's meaning changes (1 started at 0
+ * with every process), so that time points a title saved earlier are not
+ * compared with today's. */
 static const uint8_t k_source_id[TIME_UUID_BYTES] = {0x56, 0x6F, 0x6C, 0x61, 0x6E, 0x64, 0x2D, 0x73,
-                                                     0x74, 0x65, 0x61, 0x64, 0x79, 0x00, 0x00, 0x01};
+                                                     0x74, 0x65, 0x61, 0x64, 0x79, 0x00, 0x00, 0x02};
 
 static Time_State *state_of(Service_Object *self) { return (Time_State *)self->interface->service_state; }
 
@@ -113,8 +124,10 @@ static void encode_calendar(uint8_t out[TIME_CALENDAR_BYTES + TIME_ADDITIONAL_IN
 /* ------------------------------------------------------------------ */
 
 static uint64_t now_ticks(const HLE_Context *c) { return c->scheduler ? c->scheduler->ticks : 0; }
-static int64_t steady_seconds(const HLE_Context *c) { return (int64_t)(now_ticks(c) / TIME_TICKS_PER_SECOND); }
-static int64_t current_time(const Time_State *s, const HLE_Context *c) { return s->rtc_at_boot + steady_seconds(c); }
+static int64_t steady_seconds(const Time_State *s, const HLE_Context *c) {
+  return s->steady_base + (int64_t)(now_ticks(c) / TIME_TICKS_PER_SECOND);
+}
+static int64_t current_time(const Time_State *s, const HLE_Context *c) { return s->clock_offset + steady_seconds(s, c); }
 
 int64_t time_local_now(const Time_State *s, const HLE_Context *c) { return current_time(s, c) + s->utc_offset; }
 
@@ -125,7 +138,7 @@ static void encode_steady_point(uint8_t out[TIME_STEADY_POINT_BYTES], int64_t se
 
 /* SystemClockContext: offset such that offset + steady seconds = now. */
 static void encode_context(uint8_t out[TIME_CONTEXT_BYTES], const Time_State *s) {
-  wr64(out, (uint64_t)s->rtc_at_boot);
+  wr64(out, (uint64_t)s->clock_offset);
   encode_steady_point(out + 8, 0);
 }
 
@@ -144,15 +157,19 @@ static void write_shmem_object(HLE_Context *c, const Time_State *s, uint32_t off
 
 static void refresh_shared_memory(HLE_Context *c, const Time_State *s) {
   if (!s->shared_memory) return;
+  const uint64_t base_ns = (uint64_t)s->steady_base * TIME_NS_PER_SECOND; /* the guest adds its tick counter */
   uint8_t steady[TIME_STEADY_POINT_BYTES];
-  wr64(steady, 0); /* base_time ns: the steady clock starts with the process */
+  wr64(steady, base_ns);
   memcpy(steady + 8, k_source_id, TIME_UUID_BYTES);
   uint8_t context[TIME_CONTEXT_BYTES];
   encode_context(context, s);
   const uint8_t automatic = 0;
-  /* The steady clock unadjusted, from the one clock source. */
+  /* Newer SDKs read only this record, never the steady one above: the
+   * same base, its rate unadjusted, from the one clock source. */
   uint8_t adjustment[TIME_ADJUSTMENT_BYTES];
   memset(adjustment, 0, sizeof(adjustment));
+  wr64(adjustment + TIME_ADJUSTMENT_ADDEND, base_ns);
+  wr64(adjustment + TIME_ADJUSTMENT_LIMIT, base_ns);
   memcpy(adjustment + TIME_ADJUSTMENT_SOURCE_ID, k_source_id, TIME_UUID_BYTES);
   for (int copy = 0; copy < 2; copy++) { /* write both copies */
     write_shmem_object(c, s, TIME_SHMEM_STEADY, steady, sizeof(steady));
@@ -161,6 +178,14 @@ static void refresh_shared_memory(HLE_Context *c, const Time_State *s) {
     write_shmem_object(c, s, TIME_SHMEM_AUTOMATIC_CORRECTION, &automatic, sizeof(automatic));
     write_shmem_object(c, s, TIME_SHMEM_CONTINUOUS_ADJUSTMENT, adjustment, sizeof(adjustment));
   }
+}
+
+void time_catch_up(Time_State *s, HLE_Context *c, int64_t unix_seconds, int32_t utc_offset) {
+  s->utc_offset = utc_offset;
+  const int64_t behind = unix_seconds - steady_seconds(s, c);
+  if (behind <= 0) return;
+  s->steady_base += behind;
+  refresh_shared_memory(c, s);
 }
 
 /* ------------------------------------------------------------------ */
@@ -229,10 +254,9 @@ static HLE_ServiceResult cmd_get_initial_year(HLE_Context *c, Service_Object *se
 
 static HLE_ServiceResult cmd_steady_point_now(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                               IPC_Response *res) {
-  (void)self;
   (void)req;
   uint8_t point[TIME_STEADY_POINT_BYTES];
-  encode_steady_point(point, steady_seconds(c));
+  encode_steady_point(point, steady_seconds(state_of(self), c));
   (void)ipc_response_push_bytes(res, point, sizeof(point));
   return HLE_RESULT_SUCCESS;
 }
@@ -242,8 +266,9 @@ static HLE_ServiceResult cmd_calculate_base_time_point(HLE_Context *c, Service_O
   (void)c;
   uint8_t context[TIME_CONTEXT_BYTES];
   if (!error_is_ok(ipc_request_read_bytes(req, 0, context, sizeof(context)))) return IPC_RESULT_SF_INVALID_IN_HEADER;
-  (void)self;
-  (void)ipc_response_push_u64(res, (uint64_t)rd64s(context)); /* offset: the time at steady zero */
+  if (memcmp(context + TIME_CONTEXT_SOURCE_ID, k_source_id, TIME_UUID_BYTES) != 0) return TIME_RESULT_TIME_MISMATCH;
+  /* That clock's time when the tick counter read 0. */
+  (void)ipc_response_push_u64(res, (uint64_t)rd64s(context) + (uint64_t)state_of(self)->steady_base);
   return HLE_RESULT_SUCCESS;
 }
 
@@ -253,14 +278,14 @@ static void build_snapshot(uint8_t out[TIME_SNAPSHOT_BYTES], const Time_State *s
   encode_context(out + 0x20, s);
   const int64_t now = current_time(s, c);
   wr64(out + 0x40, (uint64_t)now);
-  wr64(out + 0x48, (uint64_t)now);
+  wr64(out + TIME_SNAPSHOT_NETWORK_TIME, (uint64_t)now);
   uint8_t cal[TIME_CALENDAR_BYTES + TIME_ADDITIONAL_INFO_BYTES];
   encode_calendar(cal, now, s->utc_offset);
   memcpy(out + 0x50, cal, TIME_CALENDAR_BYTES);
   memcpy(out + 0x58, cal, TIME_CALENDAR_BYTES);
   memcpy(out + 0x60, cal + TIME_CALENDAR_BYTES, TIME_ADDITIONAL_INFO_BYTES);
   memcpy(out + 0x78, cal + TIME_CALENDAR_BYTES, TIME_ADDITIONAL_INFO_BYTES);
-  encode_steady_point(out + 0x90, steady_seconds(c));
+  encode_steady_point(out + TIME_SNAPSHOT_STEADY_POINT, steady_seconds(s, c));
   memcpy(out + 0xA8, "UTC", sizeof("UTC"));
   out[0xCD] = type;
 }
@@ -276,16 +301,45 @@ static HLE_ServiceResult cmd_get_clock_snapshot(HLE_Context *c, Service_Object *
   return HLE_RESULT_SUCCESS;
 }
 
-/* Two snapshots in A buffers -> the difference of their user times. */
-static HLE_ServiceResult cmd_snapshot_difference(HLE_Context *c, Service_Object *self, const IPC_Request *req,
-                                                 IPC_Response *res) {
+/* The two snapshots (A buffers) commands 500 and 501 compare. */
+static void read_snapshots(HLE_Context *c, const IPC_Request *req, uint8_t a[TIME_SNAPSHOT_BYTES],
+                           uint8_t b[TIME_SNAPSHOT_BYTES]) {
+  memset(a, 0, TIME_SNAPSHOT_BYTES);
+  memset(b, 0, TIME_SNAPSHOT_BYTES);
+  (void)service_read_in(c, req, 0, a, TIME_SNAPSHOT_BYTES);
+  (void)service_read_in(c, req, 1, b, TIME_SNAPSHOT_BYTES);
+}
+
+/* b - a of the s64 seconds at `offset`, as a TimeSpanType (nanoseconds). */
+static uint64_t snapshot_span(const uint8_t *a, const uint8_t *b, uint32_t offset) {
+  return ((uint64_t)rd64s(b + offset) - (uint64_t)rd64s(a + offset)) * TIME_NS_PER_SECOND;
+}
+
+/* How far the user clock was set between two snapshots: the difference of
+ * its contexts' offsets; 0 when they are of two clock sources. */
+static HLE_ServiceResult cmd_difference_by_user(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                IPC_Response *res) {
   (void)self;
   uint8_t a[TIME_SNAPSHOT_BYTES], b[TIME_SNAPSHOT_BYTES];
-  memset(a, 0, sizeof(a));
-  memset(b, 0, sizeof(b));
-  (void)service_read_in(c, req, 0, a, sizeof(a));
-  (void)service_read_in(c, req, 1, b, sizeof(b));
-  (void)ipc_response_push_u64(res, (uint64_t)(rd64s(b + 0x40) - rd64s(a + 0x40)));
+  read_snapshots(c, req, a, b);
+  const bool comparable = memcmp(a + TIME_CONTEXT_SOURCE_ID, b + TIME_CONTEXT_SOURCE_ID, TIME_UUID_BYTES) == 0;
+  (void)ipc_response_push_u64(res, comparable ? snapshot_span(a, b, 0) : 0u);
+  return HLE_RESULT_SUCCESS;
+}
+
+/* The time between two snapshots by the steady clock, or by the network
+ * clock when they are of two clock sources. */
+static HLE_ServiceResult cmd_span_between(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                          IPC_Response *res) {
+  (void)self;
+  uint8_t a[TIME_SNAPSHOT_BYTES], b[TIME_SNAPSHOT_BYTES];
+  read_snapshots(c, req, a, b);
+  uint32_t offset = TIME_SNAPSHOT_STEADY_POINT;
+  if (memcmp(a + TIME_SNAPSHOT_STEADY_SOURCE_ID, b + TIME_SNAPSHOT_STEADY_SOURCE_ID, TIME_UUID_BYTES) != 0) {
+    offset = TIME_SNAPSHOT_NETWORK_TIME;
+    if (rd64s(a + offset) == 0 || rd64s(b + offset) == 0) return TIME_RESULT_TIME_NOT_FOUND;
+  }
+  (void)ipc_response_push_u64(res, snapshot_span(a, b, offset));
   return HLE_RESULT_SUCCESS;
 }
 
@@ -306,7 +360,7 @@ static HLE_ServiceResult cmd_clock_set_current_time(HLE_Context *c, Service_Obje
   Time_State *s = state_of(self);
   uint64_t value = 0;
   if (!error_is_ok(ipc_request_read_u64(req, 0, &value))) return IPC_RESULT_SF_INVALID_IN_HEADER;
-  s->rtc_at_boot = (int64_t)value - steady_seconds(c);
+  s->clock_offset = (int64_t)value - steady_seconds(s, c);
   refresh_shared_memory(c, s);
   return HLE_RESULT_SUCCESS;
 }
@@ -327,7 +381,7 @@ static HLE_ServiceResult cmd_clock_set_context(HLE_Context *c, Service_Object *s
   Time_State *s = state_of(self);
   uint8_t context[TIME_CONTEXT_BYTES];
   if (!error_is_ok(ipc_request_read_bytes(req, 0, context, sizeof(context)))) return IPC_RESULT_SF_INVALID_IN_HEADER;
-  s->rtc_at_boot = rd64s(context) + rd64s(context + 8); /* offset + the context's steady point */
+  s->clock_offset = rd64s(context);
   refresh_shared_memory(c, s);
   return HLE_RESULT_SUCCESS;
 }
@@ -452,8 +506,8 @@ static const Service_Command k_time_commands[] = {
     {300, cmd_calculate_base_time_point, "CalculateMonotonicSystemClockBaseTimePoint"},
     {400, cmd_get_clock_snapshot, "GetClockSnapshot"},
     {401, cmd_get_clock_snapshot, "GetClockSnapshotFromSystemClockContext"},
-    {500, cmd_snapshot_difference, "CalculateStandardUserSystemClockDifferenceByUser"},
-    {501, cmd_snapshot_difference, "CalculateSpanBetween"},
+    {500, cmd_difference_by_user, "CalculateStandardUserSystemClockDifferenceByUser"},
+    {501, cmd_span_between, "CalculateSpanBetween"},
 };
 
 static const Service_Command k_system_clock_commands[] = {
@@ -490,7 +544,7 @@ static const Service_Command k_time_zone_commands[] = {
 void time_init(Time_State *state, Shared_Memory_Pool *pool, int64_t rtc_at_boot, int32_t utc_offset) {
   memset(state, 0, sizeof(*state));
   state->pool = pool;
-  state->rtc_at_boot = rtc_at_boot;
+  state->steady_base = rtc_at_boot;
   state->utc_offset = utc_offset;
   state->interface = SERVICE_INTERFACE("time:u", k_time_commands, 0x1000, state);
   state->system_clock = SERVICE_INTERFACE("ISystemClock", k_system_clock_commands, 0, state);

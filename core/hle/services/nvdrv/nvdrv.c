@@ -699,18 +699,24 @@ static bool gpu_hash(void *user, uint64_t gpu_va, uint64_t size, Page_Hash *hash
 static _Thread_local uint32_t t_submit_syncpoint, t_submit_fence;
 static _Thread_local bool t_submit_promised;
 
+/* Waiters on a syncpoint wake at the next device update: ask for one now.
+ * Only once the value has moved - a core takes the request (devices_poked)
+ * and looks at once. */
+static void poke_devices(Nvdrv_State *s) {
+  if (s->hle && s->hle->scheduler) __atomic_store_n(&s->hle->scheduler->device_poke, 1u, __ATOMIC_RELEASE);
+}
+
 static void gpu_syncpoint_increment(void *user, uint32_t id) {
   Nvdrv_State *s = (Nvdrv_State *)user;
   if (id == 0 || id >= SYNCPOINT_COUNT) return;
-  /* Waiters on it wake at the next device update: ask for one now. */
   timeline_note(TIMELINE_SYNCPOINT, id, 1);
-  if (s->hle && s->hle->scheduler) __atomic_store_n(&s->hle->scheduler->device_poke, 1u, __ATOMIC_RELEASE);
   if (t_submit_promised && id == t_submit_syncpoint &&
       (int32_t)(t_submit_fence - syncpoint_min(&s->syncpoints, id)) > 0) {
     (void)syncpoint_increment_min(&s->syncpoints, id, t_submit_fence);
-    return;
+  } else {
+    syncpoint_complete(&s->syncpoints, id, syncpoint_increment_max(&s->syncpoints, id));
   }
-  syncpoint_complete(&s->syncpoints, id, syncpoint_increment_max(&s->syncpoints, id));
+  poke_devices(s);
 }
 
 Gpu_Memory nvdrv_gpu_memory(Nvdrv_State *s) {
@@ -776,10 +782,14 @@ static void gpfifo_run(void *user, const void *payload, uint32_t bytes) {
                            !call.last);
   t_submit_promised = false;
   if (call.last && s->renderer) raster3d_fence(s->renderer, &memory);
-  /* Whatever the commands did, the promise is kept. */
+  /* Whatever the commands did, the promise is kept. Their own increments
+   * reached it already, unless the driver appends one (FENCE_GET). */
   if (call.promised && call.last) {
     timeline_note(TIMELINE_SYNCPOINT, call.syncpoint, 2);
-    syncpoint_complete(&s->syncpoints, call.syncpoint, call.fence);
+    if (!syncpoint_reached(&s->syncpoints, call.syncpoint, call.fence)) {
+      syncpoint_complete(&s->syncpoints, call.syncpoint, call.fence);
+      poke_devices(s);
+    }
   }
 }
 

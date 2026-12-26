@@ -444,6 +444,11 @@ let docked = false;
 let consoleLanguage = 1; /* American English until the page says */
 /** Seconds the console clock runs from the host's (set-clock-offset, ?date=). */
 let clockOffsetSeconds = 0;
+
+/** The console's clock now: Unix seconds. */
+const consoleSeconds = (): bigint => BigInt(Math.floor(Date.now() / 1000) + clockOffsetSeconds);
+/** The host's time zone, in seconds east of UTC. */
+const utcOffsetSeconds = (): number => -new Date().getTimezoneOffset() * SECONDS_PER_MINUTE;
 /** The renderer the main thread chose (set-gpu-mode); applied to every core load. */
 let gpuMode = false;
 /** Block-compressed formats the GPU samples (set-gpu-compression). */
@@ -1571,6 +1576,7 @@ async function loadState(id: string): Promise<CPUToMainMessage> {
     const code = core._emulator_savestate_finish_restore_ffi(1);
     sdRolledBack = savesRolledBack = true;
     core._emulator_pacing_resync_ffi();
+    core._emulator_catch_up_clock_ffi(consoleSeconds(), utcOffsetSeconds()); /* the state's is from when it was made */
     /* Rolled-back SD card and saves: the mirrors start from here. */
     baselineCommittedSaves();
     baselineSdMirror();
@@ -1636,8 +1642,8 @@ function loadGame(file: File): CPUToMainMessage {
   readCache.clear();
   chunksSeen.clear();
   const loadingCore = core;
-  loadingCore._emulator_set_rtc_ffi(BigInt(Math.floor(Date.now() / 1000) + clockOffsetSeconds));
-  loadingCore._emulator_set_utc_offset_ffi(-new Date().getTimezoneOffset() * SECONDS_PER_MINUTE);
+  loadingCore._emulator_set_rtc_ffi(consoleSeconds());
+  loadingCore._emulator_set_utc_offset_ffi(utcOffsetSeconds());
   loadingCore._emulator_set_console_id_ffi(CONSOLE_ID);
   loadingCore._emulator_set_frame_skip_ffi(frameSkip);
   loadingCore._emulator_set_docked_ffi(docked ? 1 : 0);
@@ -2072,7 +2078,8 @@ self.addEventListener("message", (event: MessageEvent<MainToCPUMessage>) => {
   if (msg.type === "resume") {
     if (paused && running) {
       paused = false;
-      core?._emulator_pacing_resync_ffi(); /* paused time does not count */
+      core?._emulator_pacing_resync_ffi(); /* paused time does not count... */
+      core?._emulator_catch_up_clock_ffi(consoleSeconds(), utcOffsetSeconds()); /* ...but on the game's clock and calendar */
       postRunState("running", "");
       scheduleBurst();
     }

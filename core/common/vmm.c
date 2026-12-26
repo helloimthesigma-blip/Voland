@@ -774,6 +774,34 @@ Error vmm_fill_physical(VMM_Context *ctx, uint64_t guest_pa, uint8_t value, uint
   return OK;
 }
 
+#define VMM_CLEAR_PIECE_BYTES (16u * VMM_PAGE_SIZE)
+
+/* No branch within a page: the compiler looks at whole vectors (about
+ * 30 ms per GB). */
+static bool pages_are_zero(const uint64_t *words, uint64_t size) {
+  const uint64_t page_words = VMM_PAGE_SIZE / sizeof(uint64_t);
+  for (const uint64_t *end = words + size / sizeof(uint64_t); words < end; words += page_words) {
+    uint64_t any = 0;
+    for (uint64_t w = 0; w < page_words; w++) any |= words[w];
+    if (any) return false;
+  }
+  return true;
+}
+
+Error vmm_clear_physical(VMM_Context *ctx, uint64_t guest_pa, uint64_t size) {
+  if (!ctx) return ERR(RESULT_INVALID_ARGUMENT, "vmm_clear_physical: ctx is NULL");
+  if (size == 0) return OK;
+  if (((guest_pa | size) & VMM_PAGE_OFFSET_MASK) != 0 || !physical_range_valid(ctx, guest_pa, size)) {
+    return ERR(RESULT_INVALID_ARGUMENT, "vmm_clear_physical: not whole pages of guest RAM");
+  }
+  for (uint64_t at = 0; at < size; at += VMM_CLEAR_PIECE_BYTES) {
+    const uint64_t n = size - at < VMM_CLEAR_PIECE_BYTES ? size - at : VMM_CLEAR_PIECE_BYTES;
+    void *piece = (void *)(uintptr_t)(ctx->guest_ram_base + guest_pa + at);
+    if (!pages_are_zero((const uint64_t *)piece, n)) memset(piece, 0, (size_t)n);
+  }
+  return OK;
+}
+
 Error vmm_guest_to_host(VMM_Context *ctx, uint64_t gva, uint64_t size, uint32_t required_perms,
                         void **host_ptr) {
   if (!ctx) return ERR(RESULT_INVALID_ARGUMENT, "vmm_guest_to_host: ctx is NULL");

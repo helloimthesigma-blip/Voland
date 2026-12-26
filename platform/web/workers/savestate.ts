@@ -49,6 +49,9 @@ const RANGE_KIND = 24;
 const RANGE_RESERVED = 28;
 /* The first range's reserved word (0 from the core): the build key. */
 const PLAN_BUILD_KEY = PLAN_RANGES + RANGE_RESERVED;
+/* The second range's (core/emulator.h SAVESTATE_CONTENT_KEY_RANGE): the
+ * mod, update and DLC files the game reads. */
+const PLAN_CONTENT_KEY = PLAN_RANGES + RANGE_BYTES + RANGE_RESERVED;
 export const PLAN_MAX_RANGES = 12;
 /* core/emulator.h Savestate_Kind: the ranges at static addresses, which
  * only the build decides (emulator_savestate_identity holds just these). */
@@ -74,6 +77,8 @@ export interface Plan {
   /** The coreBuildKey of the build whose plan it is; 0: not known (states
    * from before 2026-12-23). */
   readonly buildKey: number;
+  /** Differs when other mods, another update or other DLC are in use. */
+  readonly contentKey: number;
   /** The plan's bytes as the core wrote them, with buildKey (stored verbatim). */
   readonly raw: Uint8Array;
 }
@@ -99,6 +104,7 @@ export function parsePlan(bytes: Uint8Array): Plan {
     virtualTicks: Number(v.getBigUint64(PLAN_VIRTUAL_TICKS, true)),
     ranges,
     buildKey: v.getUint32(PLAN_BUILD_KEY, true),
+    contentKey: v.getUint32(PLAN_CONTENT_KEY, true),
     raw: bytes.slice(),
   };
 }
@@ -163,6 +169,9 @@ export function planMismatch(stored: Plan, now: Plan): string | null {
   const build = buildMismatch(stored, now);
   if (build) return build;
   if (stored.programId !== now.programId) return "it belongs to a different game";
+  if (stored.contentKey !== now.contentKey) {
+    return "the game's mods, update or DLC have changed since it was made (put them back as they were, start the game again, then load the state)";
+  }
   if (stored.ranges.length !== now.ranges.length) return "the emulator's memory is laid out differently now";
   for (let i = 0; i < stored.ranges.length; i++) {
     const a = stored.ranges[i] as PlanRange, b = now.ranges[i] as PlanRange;

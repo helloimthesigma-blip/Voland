@@ -548,6 +548,12 @@ uint32_t nfp_area_record(const Nfp_State *s, uint8_t out[NFP_AREA_RECORD_BYTES])
   return __atomic_load_n(&s->record_seq, __ATOMIC_ACQUIRE) == before ? before : 0;
 }
 
+void nfp_keep_record(Nfp_State *s, const Nfp_State *session) {
+  memcpy(s->record, session->record, sizeof(s->record));
+  s->record_seq = session->record_seq;
+  s->exported_writes = s->area_writes;
+}
+
 /* A stored area the tap brought: the figure's, unless this session holds a
  * newer one (a higher write counter) or the record is not for this figure. */
 static void import_record(Nfp_State *s, const uint8_t *r) {

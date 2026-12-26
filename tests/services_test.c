@@ -17,6 +17,7 @@
 #include "hle/kernel/svc_thread.h"
 #include "hwopus_vectors.h"
 #include "ipc_fixtures.h"
+#include "hle/fs/system_data.h"
 
 #include <math.h>
 #include <string.h>
@@ -633,6 +634,77 @@ static void test_vi(void) {
 /* fsp-srv.                                                            */
 /* ------------------------------------------------------------------ */
 
+/* IStorage: its size, and `size` bytes at `offset`. */
+static uint64_t storage_size(uint32_t storage) { return test_le64(call(storage, 4, NULL, 0, NULL).data); }
+
+static void storage_read(uint32_t storage, uint64_t offset, uint64_t size, char *out) {
+  const struct { uint64_t offset, size; } in = {offset, size};
+  Test_Ipc_Message m;
+  memset(&m, 0, sizeof(m));
+  m.receives[0] = (Test_Ipc_Buffer){SCRATCH(0x6100), size, 0};
+  m.receive_count = 1;
+  CHECK(call(storage, 0, &in, sizeof(in), &m).result == 0);
+  CHECK_OK(vmm_read_block(g_emu.vmm, SCRATCH(0x6100), out, size));
+}
+
+static uint32_t open_data(uint32_t fsp, uint64_t id) {
+  const struct { uint8_t space, pad[7]; uint64_t id; } in = {1, {0}, id};
+  return object(fsp, 202, &in, sizeof(in));
+}
+
+/* A title mounts several data archives at once (DLC packs, MiiModel): each
+ * IStorage goes on serving its own. */
+static void test_fs_storages_open_together(uint32_t fsp) {
+  static const uint8_t pack_a[] = "pack A", pack_b[] = "the second pack";
+  const Byte_Source romfs[2] = {byte_source_from_memory(pack_a, sizeof(pack_a)),
+                                byte_source_from_memory(pack_b, sizeof(pack_b))};
+  const uint64_t ids[2] = {0x0100abcd00021001ull, 0x0100abcd00021002ull};
+  static const char own[] = "the user's own archive";
+  const uint64_t own_id = 0x0100000000000803ull;
+  const char *const own_path = "/systemdata/0100000000000803.romfs";
+  CHECK_OK(emulator_sd_card_write_file(&g_emu, own_path, own, sizeof(own)));
+  fs_set_addons(&g_emu.fs, ids, romfs, 2);
+
+  const uint32_t a = open_data(fsp, ids[0]), mii = open_data(fsp, SYSTEM_DATA_MII_MODEL);
+  const uint64_t mii_bytes = storage_size(mii);
+  char mii_head[8], back[sizeof(own)];
+  storage_read(mii, 0, sizeof(mii_head), mii_head);
+  const uint32_t user = open_data(fsp, own_id), b = open_data(fsp, ids[1]);
+  CHECK(storage_size(a) == sizeof(pack_a) && storage_size(b) == sizeof(pack_b));
+  CHECK(storage_size(mii) == mii_bytes && mii_bytes > sizeof(own) && storage_size(user) == sizeof(own));
+  storage_read(a, 0, sizeof(pack_a), back);
+  CHECK(memcmp(back, pack_a, sizeof(pack_a)) == 0);
+  storage_read(b, 0, sizeof(pack_b), back);
+  CHECK(memcmp(back, pack_b, sizeof(pack_b)) == 0);
+  storage_read(mii, 0, sizeof(mii_head), back);
+  CHECK(memcmp(back, mii_head, sizeof(mii_head)) == 0);
+
+  /* Opened again and again, an archive keeps its one slot. */
+  for (uint32_t i = 0; i < 2u * FS_MAX_SYSTEM_DATA; i++) CHECK(storage_size(open_data(fsp, own_id)) == sizeof(own));
+
+  /* A save state of another session: the sources are found again. */
+  for (uint32_t i = 0; i < FS_MAX_SYSTEM_DATA; i++)
+    memset(&g_emu.fs.system_data[i].source, 0, sizeof(g_emu.fs.system_data[i].source));
+  fs_reopen_system_data(&g_emu.fs);
+  storage_read(user, 0, sizeof(own), back);
+  CHECK(memcmp(back, own, sizeof(own)) == 0 && storage_size(mii) == mii_bytes);
+  fs_set_addons(&g_emu.fs, NULL, NULL, 0);
+}
+
+/* Every game's stored saves are loaded at once, whichever game is played. */
+#define LIBRARY_SAVES 200u
+static void test_fs_large_library(void) {
+  uint8_t key[FS_SAVE_ATTRIBUTE_BYTES];
+  memset(key, 0, sizeof(key));
+  key[0x20] = 1; /* SaveDataType Account */
+  for (uint32_t i = 0; i < LIBRARY_SAVES; i++) {
+    key[4] = (uint8_t)i;
+    key[7] = 0x01;
+    uint32_t root = 0;
+    CHECK(fs_save_root(&g_emu.fs, 1, key, true, &root) == 0);
+  }
+}
+
 static void test_fs(void) {
   const uint32_t fsp = service("fsp-srv");
   const uint64_t pid = 0;
@@ -779,6 +851,8 @@ static void test_fs(void) {
     (void)call_ex(fsp, 202, &other, sizeof(other), NULL, FS_RESULT_TARGET_NOT_FOUND);
     fs_set_addons(&g_emu.fs, NULL, NULL, 0);
   }
+  test_fs_storages_open_together(fsp);
+  test_fs_large_library();
   /* IDeviceOperator: SD card in, no game card. */
   const uint32_t device = object(fsp, 400, NULL, 0);
   CHECK(call(device, 0, NULL, 0, NULL).data[0] == 1);
@@ -789,6 +863,40 @@ static void test_fs(void) {
 /* ------------------------------------------------------------------ */
 /* time, set:sys, apm, am.                                             */
 /* ------------------------------------------------------------------ */
+
+static const uint64_t k_ns_per_second = 1000000000ull;
+
+/* GetClockSnapshot into guest memory. */
+static void clock_snapshot(uint32_t time, uint64_t gva) {
+  const uint32_t type = 0;
+  Test_Ipc_Message m;
+  memset(&m, 0, sizeof(m));
+  m.receive_list[0] = (Test_Ipc_Buffer){gva, 0xD0, 0};
+  m.receive_list_count = 1;
+  (void)call(time, 400, &type, sizeof(type), &m);
+}
+
+/* Commands 500 and 501 over two snapshots. */
+static uint64_t snapshot_command(uint32_t time, uint32_t command, uint64_t a, uint64_t b) {
+  Test_Ipc_Message m;
+  memset(&m, 0, sizeof(m));
+  m.sends[0] = (Test_Ipc_Buffer){a, 0xD0, 0};
+  m.sends[1] = (Test_Ipc_Buffer){b, 0xD0, 0};
+  m.send_count = 2;
+  return test_le64(call(time, command, NULL, 0, &m).data);
+}
+
+/* The steady clock in seconds as a newer SDK reads it: only from the
+ * continuous adjustment record (time.h), at `ticks` of the tick counter. */
+static int64_t adjusted_steady_seconds(uint64_t view, uint64_t ticks) {
+  const uint64_t record = view + TIME_SHMEM_CONTINUOUS_ADJUSTMENT;
+  const uint64_t copy = record + 8 + (rd32(record) & 1u) * 0x38u;
+  const int64_t now_ns = (int64_t)(ticks * 625u / 12u);
+  const int64_t a = (int64_t)rd64(copy), b = (int64_t)rd64(copy + 0x8), c = (int64_t)rd64(copy + 0x10);
+  const int64_t d = (int64_t)rd64(copy + 0x18), e = (int64_t)rd64(copy + 0x20);
+  const int64_t adjusted = ((now_ns - a) * b >> c) + d;
+  return (now_ns + (adjusted > e ? adjusted : e)) / (int64_t)k_ns_per_second;
+}
 
 static void test_time(void) {
   const Time_Calendar cal = time_to_calendar(TIME_DEFAULT_RTC);
@@ -824,7 +932,8 @@ static void test_time(void) {
   CHECK(test_le32(r.data) == 1 && rd64(SCRATCH(0x9000)) == stamp);
   g_emu.time.utc_offset = 0;
 
-  /* The clock shared memory, mapped read-only: the context offset is the RTC. */
+  /* The clock shared memory, mapped read-only: the context is the steady
+   * clock's time, unshifted. */
   r = call(time, 20, NULL, 0, NULL);
   CHECK(r.copy_count == 1);
   const Address_Space *as = &g_emu.process.address_space;
@@ -838,17 +947,70 @@ static void test_time(void) {
   CHECK(regs->x[0] == 0);
   const uint32_t counter = rd32(view + TIME_SHMEM_LOCAL_CONTEXT);
   const uint64_t copy = view + TIME_SHMEM_LOCAL_CONTEXT + 8 + (counter & 1u) * 0x20u;
-  CHECK((int64_t)rd64(copy) == TIME_DEFAULT_RTC);
-  /* The continuous adjustment (0x38 bytes per copy): no adjustment (five
-   * zero words), then the steady clock's source id - the one every
+  CHECK(rd64(copy) == 0);
+  /* The continuous adjustment (0x38 bytes per copy) gives the steady
+   * clock's own time point, and carries its source id - the one every
    * context's time point carries (the steady context's and the local's). */
+  const uint32_t steady_clock = object(time, 2, NULL, 0);
+  CHECK(adjusted_steady_seconds(view, g_emu.scheduler.ticks) == (int64_t)test_le64(call(steady_clock, 0, NULL, 0, NULL).data));
   const uint32_t adj_counter = rd32(view + TIME_SHMEM_CONTINUOUS_ADJUSTMENT);
   const uint64_t adj = view + TIME_SHMEM_CONTINUOUS_ADJUSTMENT + 8 + (adj_counter & 1u) * 0x38u;
-  for (uint32_t w = 0; w < 5u; w++) CHECK(rd64(adj + 8u * w) == 0);
   const uint32_t steady_counter = rd32(view + TIME_SHMEM_STEADY);
   const uint64_t steady = view + TIME_SHMEM_STEADY + 8 + (steady_counter & 1u) * 0x18u;
   CHECK(rd64(adj + 0x28) == rd64(steady + 8) && rd64(adj + 0x30) == rd64(steady + 16));
   CHECK(rd64(adj + 0x28) == rd64(copy + 0x10) && rd64(adj + 0x30) == rd64(copy + 0x18));
+  CHECK(rd64(steady) == (uint64_t)TIME_DEFAULT_RTC * k_ns_per_second); /* base: the RTC at tick 0 */
+
+  /* A night's pause, then the host's clock again (emulator_catch_up_clock):
+   * the clocks have moved on, in the shared memory too, the zone is
+   * today's - and nobody set the clock (the context's offset). */
+  const uint64_t snap_a = SCRATCH(0xA000), snap_b = SCRATCH(0xB000);
+  clock_snapshot(time, snap_a);
+  const int64_t ran = (int64_t)(g_emu.scheduler.ticks / 19200000u);
+  const int64_t k_night = 9 * 3600, morning = TIME_DEFAULT_RTC + ran + k_night;
+  emulator_catch_up_clock(&g_emu, morning, k_west);
+  CHECK((int64_t)test_le64(call(user_clock, 0, NULL, 0, NULL).data) == morning);
+  CHECK(time_local_now(&g_emu.time, &g_emu.hle) == morning + k_west);
+  const uint32_t steady_now = rd32(view + TIME_SHMEM_STEADY);
+  CHECK(rd64(view + TIME_SHMEM_STEADY + 8 + (steady_now & 1u) * 0x18u) == (uint64_t)(TIME_DEFAULT_RTC + k_night) * k_ns_per_second);
+  CHECK(adjusted_steady_seconds(view, g_emu.scheduler.ticks) == morning);
+  CHECK((int64_t)test_le64(call(steady_clock, 0, NULL, 0, NULL).data) == morning);
+  CHECK(rd64(view + TIME_SHMEM_LOCAL_CONTEXT + 8) == 0 && rd64(view + TIME_SHMEM_LOCAL_CONTEXT + 8 + 0x20) == 0);
+  /* Never back: a host clock set back leaves the title's. */
+  emulator_catch_up_clock(&g_emu, morning - k_night, 0);
+  CHECK((int64_t)test_le64(call(user_clock, 0, NULL, 0, NULL).data) == morning);
+  CHECK(g_emu.time.utc_offset == 0);
+
+  /* Two snapshots, the pause between them: 501 is the night in
+   * nanoseconds, 500 nothing, as nobody set the clock. */
+  clock_snapshot(time, snap_b);
+  CHECK(snapshot_command(time, 501, snap_a, snap_b) == (uint64_t)k_night * k_ns_per_second);
+  CHECK(snapshot_command(time, 501, snap_b, snap_a) == 0u - (uint64_t)k_night * k_ns_per_second);
+  CHECK(snapshot_command(time, 500, snap_a, snap_b) == 0);
+  /* The user clock set an hour on: 500 is that hour, 501 none of it. */
+  const uint64_t an_hour_on = (uint64_t)morning + 3600u;
+  (void)call(user_clock, 1, &an_hour_on, sizeof(an_hour_on), NULL);
+  CHECK(test_le64(call(user_clock, 0, NULL, 0, NULL).data) == an_hour_on);
+  clock_snapshot(time, snap_a);
+  CHECK(snapshot_command(time, 500, snap_b, snap_a) == 3600u * k_ns_per_second);
+  CHECK(snapshot_command(time, 501, snap_b, snap_a) == 0);
+  /* A context handed back (GetSystemClockContext) changes nothing; its
+   * base time point is its clock's time at tick 0. */
+  r = call(user_clock, 2, NULL, 0, NULL);
+  uint8_t context[0x20];
+  memcpy(context, r.data, sizeof(context));
+  (void)call(user_clock, 3, context, sizeof(context), NULL);
+  CHECK(test_le64(call(user_clock, 0, NULL, 0, NULL).data) == an_hour_on);
+  CHECK((int64_t)test_le64(call(time, 300, context, sizeof(context), NULL).data) == TIME_DEFAULT_RTC + k_night + 3600);
+  /* A snapshot of another clock source (an older Voland's, from a save):
+   * no change by the user, and the network times' difference. */
+  CHECK_OK(vmm_write8(g_emu.vmm, snap_b + 0x1F, 0x01));
+  CHECK_OK(vmm_write8(g_emu.vmm, snap_b + 0xA7, 0x01));
+  CHECK_OK(vmm_write64(g_emu.vmm, snap_b + 0x48, an_hour_on - 60u));
+  CHECK(snapshot_command(time, 500, snap_b, snap_a) == 0);
+  CHECK(snapshot_command(time, 501, snap_b, snap_a) == 60u * k_ns_per_second);
+
+  g_emu.time.clock_offset = 0;
 }
 
 static void test_set_apm_am(void) {

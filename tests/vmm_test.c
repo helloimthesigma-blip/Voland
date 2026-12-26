@@ -18,6 +18,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #define CHECK(cond)                                                       \
   do                                                                      \
@@ -400,6 +404,34 @@ static void test_block_copies(VMM_Context *vmm)
   CHECK_OK(vmm_unmap(vmm, GVA_A, 3 * VMM_PAGE_SIZE));
 }
 
+/* vmm_clear_physical zeroes what holds something - in the first and the
+ * last byte of a piece, and in a short last piece - and nothing else. */
+static void test_clear_physical(VMM_Context *vmm)
+{
+  enum { PAGES = 100 }; /* six 64 KiB pieces and four pages */
+  const uint64_t size = PAGES * VMM_PAGE_SIZE;
+  uint8_t *ram = physical(PA_A);
+  const uint64_t dirty[] = {0, 0xFFFF, 0x20000, 0x4FFFF, size - 1};
+  for (size_t i = 0; i < sizeof(dirty) / sizeof(dirty[0]); i++) ram[dirty[i]] = 0x5A;
+  ram[size] = 0xA5; /* past the end */
+  CHECK_OK(vmm_clear_physical(vmm, PA_A, size));
+  for (uint64_t i = 0; i < size; i++) CHECK(ram[i] == 0);
+  CHECK(ram[size] == 0xA5);
+  ram[size] = 0;
+#ifndef _WIN32
+  /* Clean memory is only read: write-protected, it can be cleared too. */
+  const uint64_t host_page = (uint64_t)sysconf(_SC_PAGESIZE);
+  uint8_t *clean = (uint8_t *)(((uintptr_t)ram + host_page - 1u) & ~(uintptr_t)(host_page - 1u));
+  CHECK(mprotect(clean, (size_t)(size / 2u), PROT_READ) == 0);
+  CHECK_OK(vmm_clear_physical(vmm, PA_A, size));
+  CHECK(mprotect(clean, (size_t)(size / 2u), PROT_READ | PROT_WRITE) == 0);
+#endif
+  CHECK_OK(vmm_clear_physical(vmm, PA_A, 0));
+  CHECK_CODE(vmm_clear_physical(vmm, PA_A + 1, VMM_PAGE_SIZE), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_clear_physical(vmm, PA_A, 100), RESULT_INVALID_ARGUMENT);
+  CHECK_CODE(vmm_clear_physical(vmm, layout_get()->guest_ram_size, VMM_PAGE_SIZE), RESULT_INVALID_ARGUMENT);
+}
+
 static void test_guest_to_host(VMM_Context *vmm)
 {
   void *host = NULL;
@@ -681,6 +713,7 @@ int main(void)
   test_unmap(vmm);
   test_cross_page_access(vmm);
   test_block_copies(vmm);
+  test_clear_physical(vmm);
   test_guest_to_host(vmm);
   test_query(vmm);
   test_l2_exhaustion_and_recycling(vmm);

@@ -12,6 +12,8 @@
  *      with the state, and a file that breaks off does no harm.
  *   4. The input region's rumble is the session's: a state saved while the
  *      controllers were still stops one that rumbles when it is loaded.
+ *   5. What a state must not take back: the time of day, and the amiibo
+ *      data the host stored since.
  */
 #define CHECK_NAME "savestate_test"
 #include "check.h"
@@ -211,10 +213,54 @@ static void test_rumble_stops_with_a_load(void) {
   printf("[savestate_test] a rumble stops when a quiet state is loaded\n");
 }
 
+/* 5. A state of yesterday, loaded today. */
+#define DAY_SECONDS 86400
+static void write_figure(uint8_t byte) { /* as CreateApplicationArea does */
+  Nfp_State *nfp = &g_run.emu.nfp;
+  nfp->areas[0].used = true;
+  nfp->areas[0].write_counter++;
+  nfp->areas[0].data[0] = byte;
+  nfp->written_area = 0;
+  nfp->area_writes++;
+  nfp_update(nfp, &g_run.emu.hle);
+}
+
+static void test_state_of_yesterday(void) {
+  guest_boot(&g_run, &CPU_BACKEND_INTERPRETER, k_guest_threads, sizeof(k_guest_threads));
+  Emulator *const emu = &g_run.emu;
+  uint8_t record[NFP_AREA_RECORD_BYTES], stored[NFP_AREA_RECORD_BYTES];
+  write_figure(1);
+  CHECK(emulator_amiibo_area(emu, record) != 0);
+  save_state();
+  write_figure(2);
+  const uint32_t stored_seq = emulator_amiibo_area(emu, stored);
+  CHECK(stored_seq != 0 && stored[NFP_AREA_RECORD_DATA] == 2);
+
+  load_state();
+  const int64_t today = TIME_DEFAULT_RTC + DAY_SECONDS;
+  CHECK(time_local_now(&emu->time, &emu->hle) < today);
+  emulator_catch_up_clock(emu, today, 0);
+  CHECK(time_local_now(&emu->time, &emu->hle) == today);
+  CHECK(emu->nfp.year == 2026 && emu->nfp.month == 1 && emu->nfp.day == 2);
+
+  /* Nothing for the host to store until the title writes again... */
+  nfp_update(&emu->nfp, &emu->hle);
+  CHECK(emu->nfp.areas[0].data[0] == 1); /* the figure's data is the state's */
+  CHECK(emulator_amiibo_area(emu, record) == stored_seq && memcmp(record, stored, sizeof(record)) == 0);
+  /* ...and then that. */
+  write_figure(3);
+  const uint32_t next_seq = emulator_amiibo_area(emu, record);
+  CHECK(next_seq != 0 && next_seq != stored_seq && record[NFP_AREA_RECORD_DATA] == 3);
+  guest_shutdown(&g_run);
+  drop_state();
+  printf("[savestate_test] a state of yesterday runs on today, and keeps the newer amiibo data\n");
+}
+
 int main(void) {
   test_latency_ring_from_another_session();
   test_identity_matches_a_plan();
   test_rumble_stops_with_a_load();
+  test_state_of_yesterday();
   for (uint32_t cores = 0; cores <= MAX_CORES; cores += MAX_CORES) {
     for (uint32_t free_running = 0; free_running <= (cores ? 1u : 0u); free_running++) {
       test_saves_and_loads("atomics", k_guest_atomics, sizeof(k_guest_atomics), "counters 150000 ok", cores, free_running != 0u);

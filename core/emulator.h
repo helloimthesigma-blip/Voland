@@ -361,6 +361,12 @@ CPU_ExitReason emulator_run(Emulator *emulator, uint64_t cycle_budget);
  * boot; its clocks then advance with virtual time. Default
  * TIME_DEFAULT_RTC, so headless runs are deterministic. */
 void emulator_set_rtc(Emulator *emulator, int64_t unix_seconds);
+/* The console's clock is the host's again: the loaded program's clocks,
+ * which stood still while it was paused or lay in a save state, move on
+ * to `unix_seconds` as through a console's sleep (never back), in a time
+ * zone `seconds_east` of UTC. The host calls it after resuming and after
+ * emulator_savestate_finish_restore, between runs. */
+void emulator_catch_up_clock(Emulator *emulator, int64_t unix_seconds, int32_t seconds_east);
 /* amiibo (hle/services/nfp/nfp.h): a figure's tag dump goes on the
  * virtual reader (false: too short to be one), or comes off it. Any
  * thread; the title hears of it at the next device update. `nickname`
@@ -506,7 +512,7 @@ void emulator_set_debug_output(Emulator *emulator, HLE_Debug_Output_Fn fn, void 
 /* Save states: the whole machine, frozen and resumed (DESIGN.md §15).  */
 /*                                                                      */
 /* The core names the linear-memory ranges that hold the machine (the   */
-/* Emulator, page tables, the used guest RAM, service/ramfs/content     */
+/* Emulator, page tables, the used guest RAM, the service and ramfs     */
 /* arenas, every thread's registers) and the host copies them out or    */
 /* in. They hold absolute linear-memory addresses (PTEs, arena          */
 /* pointers), so a state restores only into the same layout: the same  */
@@ -514,6 +520,9 @@ void emulator_set_debug_output(Emulator *emulator, HLE_Debug_Output_Fn fn, void 
 /* compares a stored plan's addresses and capacities with the current   */
 /* one and refuses a mismatch. Caches (JIT, predecode, decoded          */
 /* textures, GPU render targets) are not saved; they are revalidated.   */
+/* Nor are the tables the game's files are read through (RomFS, update, */
+/* DLC, mods): they are the session's, and the plan's content key says  */
+/* whether the state was made with the same files.                      */
 /* ------------------------------------------------------------------ */
 
 /* 2: the 3D registers hold their power-on SET_RASTER_ENABLE (gpu_channel_init);
@@ -529,16 +538,21 @@ typedef enum Savestate_Kind {
   SAVESTATE_RANGE_GUEST_RAM = 5,
   SAVESTATE_RANGE_SERVICE_ARENA = 6,
   SAVESTATE_RANGE_RAMFS_ARENA = 7,
-  SAVESTATE_RANGE_CONTENT_ARENA = 8,
+  /* 8: the content arena, in states from before 2026-12-25 */
   SAVESTATE_RANGE_REGISTERS = 9,
 } Savestate_Kind;
+
+/* The range whose `reserved` word holds the content key: a hash of the
+ * mod, update and DLC files the guest reads through its RomFS and add-ons
+ * (paths, sizes, order). A host refuses a state whose key differs. */
+#define SAVESTATE_CONTENT_KEY_RANGE 1u
 
 typedef struct Savestate_Range {
   uint64_t address;  /* linear-memory offset */
   uint64_t bytes;    /* what holds state now (<= capacity) */
   uint64_t capacity; /* what may be written there on restore */
   uint32_t kind;     /* Savestate_Kind */
-  uint32_t reserved;
+  uint32_t reserved; /* 0 but for SAVESTATE_CONTENT_KEY_RANGE */
 } Savestate_Range;
 
 typedef struct Savestate_Plan {
@@ -574,7 +588,8 @@ uint32_t emulator_gpu_writeback_list(Emulator *emulator, Raster3d_Writeback *out
 Error emulator_gpu_writeback(Emulator *emulator, uint32_t id, const uint8_t *pixels, uint64_t bytes);
 
 /* Quiesces the machine and keeps what a restore must not replace (the
- * host side: renderer caches, GPU/video streams, host cores, pacing); fills
+ * host side: renderer caches, GPU/video streams, host cores, pacing, the
+ * tables over the game's files); fills
  * `plan` with the current ranges to compare with the stored one. The host
  * then writes the stored ranges (zero-filling what the state does not
  * hold) and calls emulator_savestate_finish_restore(emulator, true); or,

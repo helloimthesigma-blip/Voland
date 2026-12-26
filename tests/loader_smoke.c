@@ -27,6 +27,7 @@
 #include "hle/loader/romfs.h"
 #include "loader_fixtures.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #define ARENA_BYTES (1024 * 1024)
@@ -99,6 +100,135 @@ static void build_update(const Fixture_Buffer *exefs_image, const Fixture_Buffer
   fixture_put_le32(pi + 20, 1); /* version */
   fixture_put_le32(pi + 24, 2); /* entries */
   fixture_buffer_free(&payload);
+}
+
+/* svcSetHeapSize as the title calls it; returns the heap's base. */
+#define SVC_SET_HEAP_SIZE 0x1u
+static uint64_t set_heap_size(Emulator *emu, uint64_t size) {
+  CPU_Register_File *regs = emu->cpu_backend->get_register_file(emu->cpu_state);
+  regs->x[1] = size;
+  hle_on_svc(emu->cpu_state, SVC_SET_HEAP_SIZE, &emu->hle);
+  CHECK(regs->x[0] == 0);
+  return regs->x[1];
+}
+
+/* Whether the first `size` bytes of guest RAM are all zero. */
+static bool guest_ram_clear(Emulator *emu, uint64_t size) {
+  for (uint64_t pa = 0; pa < size; pa += sizeof(uint64_t)) {
+    uint64_t word = 0;
+    CHECK_OK(vmm_read_physical(emu->vmm, pa, &word, sizeof(word)));
+    if (word) return false;
+  }
+  return true;
+}
+
+/* A save state as a host keeps it: every range of the plan copied out. */
+static uint8_t *g_state[SAVESTATE_MAX_RANGES];
+static Savestate_Plan g_state_plan, g_plan;
+
+static void save_state(Emulator *emu) {
+  CHECK_OK(emulator_savestate_begin_save(emu, &g_state_plan));
+  for (uint32_t i = 0; i < g_state_plan.range_count; i++) {
+    const Savestate_Range *r = &g_state_plan.ranges[i];
+    g_state[i] = (uint8_t *)malloc((size_t)r->bytes + 1u);
+    CHECK(g_state[i] != NULL);
+    memcpy(g_state[i], (const void *)(uintptr_t)r->address, (size_t)r->bytes);
+  }
+  emulator_savestate_end_save(emu);
+}
+
+static void load_state(Emulator *emu) {
+  CHECK_OK(emulator_savestate_begin_restore(emu, &g_plan));
+  CHECK(g_plan.range_count == g_state_plan.range_count);
+  for (uint32_t i = 0; i < g_plan.range_count; i++) {
+    const Savestate_Range *to = &g_plan.ranges[i], *from = &g_state_plan.ranges[i];
+    CHECK(to->kind == from->kind && to->address == from->address && to->capacity == from->capacity);
+    memcpy((void *)(uintptr_t)to->address, g_state[i], (size_t)from->bytes);
+    free(g_state[i]);
+    g_state[i] = NULL;
+  }
+  CHECK_OK(emulator_savestate_finish_restore(emu, true));
+}
+
+/* The content key of a plan made now. */
+static uint32_t content_key(Emulator *emu) {
+  CHECK_OK(emulator_savestate_begin_save(emu, &g_plan));
+  emulator_savestate_end_save(emu);
+  return g_plan.ranges[SAVESTATE_CONTENT_KEY_RANGE].reserved;
+}
+
+static void check_game_file(const Byte_Source *romfs, Arena *arena, const char *path, const char *text) {
+  char back[32] = {0};
+  RomFS fs;
+  RomFS_File_Entry entry;
+  arena_reset(arena);
+  CHECK(romfs != NULL);
+  CHECK_OK(romfs_open(romfs, arena, &fs));
+  CHECK_OK(romfs_find_file(&fs, path, &entry));
+  CHECK(entry.data_size == strlen(text) && entry.data_size < sizeof(back));
+  CHECK_OK(romfs_read_file(&fs, &entry, 0, back, entry.data_size));
+  CHECK(strcmp(back, text) == 0);
+}
+
+/* A state of a game with an update and a RomFS mod, loaded by another
+ * session with the same files: it reads them through its own tables. The
+ * plan tells when the files are others. */
+static void test_state_with_mods(Emulator *emu, const Byte_Source *game, const Fixture_Buffer *update, const char *sky,
+                                 Arena *arena) {
+  static const char k_moon[] = "mod-moon";
+  Fixture_Buffer moon;
+  fixture_buffer_init(&moon);
+  fixture_append(&moon, k_moon, sizeof(k_moon) - 1);
+  const Fixture_Buffer *const files[] = {update, &moon, &moon};
+  emulator_mods_bind(emu, read_files, (void *)(uintptr_t)files);
+  emulator_mods_clear(emu);
+  CHECK_OK(emulator_mods_add(emu, "nca/Update/update.nca", update->size, 0));
+  CHECK_OK(emulator_mods_add(emu, "romfs/textures/moon.tex", moon.size, 1));
+  CHECK_OK(emulator_load_program(emu, game, 0));
+  save_state(emu);
+  const uint32_t key = g_state_plan.ranges[SAVESTATE_CONTENT_KEY_RANGE].reserved;
+  /* The saving session's memory is gone: its pointers mean nothing here. */
+  Emulator *const saved = (Emulator *)(void *)g_state[0];
+  CHECK(g_state_plan.ranges[0].kind == SAVESTATE_RANGE_EMULATOR);
+  saved->mods.files = NULL;
+  saved->update = NULL;
+  memset(&saved->update_nca, 0, sizeof(saved->update_nca));
+  memset(&saved->romfs_indirect, 0, sizeof(saved->romfs_indirect));
+  memset(&saved->layered_romfs, 0, sizeof(saved->layered_romfs));
+  memset(&saved->mods_arena, 0, sizeof(saved->mods_arena));
+  memset(&saved->content_arena, 0, sizeof(saved->content_arena));
+
+  /* The next session, a cheat file more: not a file the game reads. */
+  emulator_unload_program(emu);
+  emulator_mods_clear(emu);
+  CHECK_OK(emulator_mods_add(emu, "cheats/Mod/0123456789abcdef.txt", moon.size, 2));
+  CHECK_OK(emulator_mods_add(emu, "nca/Update/update.nca", update->size, 0));
+  CHECK_OK(emulator_mods_add(emu, "romfs/textures/moon.tex", moon.size, 1));
+  CHECK_OK(emulator_load_program(emu, game, 0));
+  CHECK(content_key(emu) == key);
+  const uint8_t *const own_arena = emu->mods_arena.base;
+  load_state(emu);
+  CHECK(emu->mods_arena.base == own_arena && emu->update != NULL);
+  check_game_file(emu->fs.romfs, arena, "/textures/moon.tex", k_moon);
+  check_game_file(emu->fs.romfs, arena, "/textures/sky.tex", sky); /* the update's, through the indirect table */
+
+  /* One mod file more, one less, or another size: another key. */
+  emulator_unload_program(emu);
+  CHECK_OK(emulator_mods_add(emu, "romfs/textures/sun.tex", moon.size, 1));
+  CHECK_OK(emulator_load_program(emu, game, 0));
+  CHECK(content_key(emu) != key);
+  emulator_unload_program(emu);
+  emulator_mods_clear(emu);
+  CHECK_OK(emulator_mods_add(emu, "nca/Update/update.nca", update->size, 0));
+  CHECK_OK(emulator_load_program(emu, game, 0));
+  const uint32_t update_only = content_key(emu);
+  CHECK(update_only != key);
+  emulator_unload_program(emu);
+  emulator_mods_clear(emu);
+  CHECK_OK(emulator_load_program(emu, game, 0));
+  CHECK(content_key(emu) != key && content_key(emu) != update_only);
+  emulator_unload_program(emu);
+  fixture_buffer_free(&moon);
 }
 
 int main(void) {
@@ -255,6 +385,12 @@ int main(void) {
   CHECK(emulator_run(&emu, 100) == CPU_EXIT_CYCLES_ELAPSED);
   /* One program at a time; unload then reload works. */
   CHECK_CODE(emulator_load_program(&emu, &file, 0), RESULT_INVALID_ARGUMENT);
+  /* The program fills its heap, then the next one starts in the same
+   * memory with a larger heap: new memory, so all of it reads zero. */
+  uint64_t heap = set_heap_size(&emu, PROCESS_HEAP_SIZE_GRANULE);
+  for (uint64_t at = 0; at < PROCESS_HEAP_SIZE_GRANULE; at += sizeof(uint64_t))
+    CHECK_OK(vmm_write64(emu.vmm, heap + at, UINT64_MAX));
+  const uint64_t first_used = emu.pages.used_bytes;
   emu.renderer.surfaces[0].in_use = true; /* a render target of the program's memory */
   emulator_unload_program(&emu);
   CHECK(!emu.program_loaded);
@@ -262,8 +398,27 @@ int main(void) {
   CHECK_OK(vmm_query(emu.vmm, ADDRESS_SPACE_39_START, &info));
   CHECK(!info.is_mapped);
   CHECK(emu.pages.used_bytes == 0);
+  CHECK(guest_ram_clear(&emu, first_used));
   CHECK_OK(emulator_load_program(&emu, &file, 0));
   CHECK(emu.program_loaded);
+  heap = set_heap_size(&emu, 2u * PROCESS_HEAP_SIZE_GRANULE);
+  for (uint64_t at = 0; at < 2u * PROCESS_HEAP_SIZE_GRANULE; at += sizeof(uint64_t)) {
+    uint64_t word = 0;
+    CHECK_OK(vmm_read64(emu.vmm, heap + at, &word));
+    CHECK(word == 0);
+  }
+
+  /* --- A load that fails half way (`main` damaged, `rtld` already in
+   * guest RAM) leaves nothing of itself either. --- */
+  emulator_unload_program(&emu);
+  uint8_t *const damaged = nca_image.bytes + nca.header.sections[0].data_offset +
+                           exefs_find(&exefs, EXEFS_FILE_MAIN)->offset + main_nso.segments[NSO_SEGMENT_TEXT].file_offset;
+  *damaged ^= 0xFFu;
+  CHECK(!error_is_ok(emulator_load_program(&emu, &file, 0)));
+  *damaged ^= 0xFFu;
+  CHECK(!emu.program_loaded && emu.pages.used_bytes == 0);
+  CHECK(guest_ram_clear(&emu, first_used));
+  CHECK_OK(emulator_load_program(&emu, &file, 0));
 
   /* --- The §1.6 user-facing path survives the composition. --- */
   memset(nca_image.bytes + FIXTURE_NCA_OFFSET_MAGIC, 0x5A, 4);
@@ -304,6 +459,7 @@ int main(void) {
   CHECK_OK(romfs_read_file(&patched, &newer, 0, newer_back, newer.data_size));
   CHECK(memcmp(newer_back, k_newer, sizeof(k_newer) - 1) == 0);
   emulator_unload_program(&emu);
+  test_state_with_mods(&emu, &file, &update_image, k_newer, &arena);
   /* The update NCA alone is refused, saying how to use it. */
   Byte_Source update_file = byte_source_from_memory(update_image.bytes, update_image.size);
   err = emulator_load_program(&emu, &update_file, 0);
@@ -323,14 +479,17 @@ int main(void) {
         {"/control.nacp", false, (const char *)nacp, sizeof(nacp)},
         {"/icon_Japanese.dat", false, k_icon, sizeof(k_icon) - 1}, /* no AmericanEnglish: any icon */
     };
-    Fixture_Buffer control_romfs, control_image, other_image;
+    Fixture_Buffer control_romfs, control_image, other_image, addon_image;
     fixture_build_romfs(control_entries, 2, 0, &control_romfs);
     Fixture_NCA_Section control_sections[4];
     memset(control_sections, 0, sizeof(control_sections));
     control_sections[0] = (Fixture_NCA_Section){true, FIXTURE_NCA_FS_TYPE_ROMFS, FIXTURE_NCA_HASH_SHA256, 3, &control_romfs, 0x200};
     fixture_build_nca(NCA_MAGIC_NCA3, NCA_CONTENT_CONTROL, PROGRAM_ID + 1, control_sections, &other_image);
     fixture_build_nca(NCA_MAGIC_NCA3, NCA_CONTENT_CONTROL, PROGRAM_ID, control_sections, &control_image);
-    const Fixture_Buffer *control_files[] = {&other_image, &control_image};
+    fixture_build_nca(NCA_MAGIC_NCA3, NCA_CONTENT_DATA,
+                      (PROGRAM_ID & ~EMULATOR_ADDON_ID_MASK) + EMULATOR_ADDON_BASE_OFFSET + 1, control_sections,
+                      &addon_image);
+    const Fixture_Buffer *control_files[] = {&other_image, &control_image, &addon_image};
     emulator_mods_bind(&emu, read_files, control_files);
     emulator_mods_clear(&emu);
     CHECK_OK(emulator_mods_add(&emu, "nca/(game folder)/other.nca", other_image.size, 0));
@@ -342,12 +501,20 @@ int main(void) {
     CHECK(memcmp(emu.control_icon, k_icon, sizeof(k_icon) - 1) == 0);
     CHECK(emu.ns.has_title && emu.ns.title_id == PROGRAM_ID && emu.ns.icon_size == sizeof(k_icon) - 1);
     CHECK(memcmp(emu.ns.nacp + 2 * EMULATOR_NACP_TITLE_BYTES, k_name, sizeof(k_name)) == 0);
+    const uint32_t key_with_control = content_key(&emu);
     emulator_unload_program(&emu);
     /* Without it, ns lists nothing. */
     emulator_mods_clear(&emu);
     CHECK_OK(emulator_load_program(&emu, &file, 0));
     CHECK(!emu.has_control && emu.title_name[0] == '\0' && !emu.ns.has_title);
+    /* A save state loads with or without them: the game reads neither. DLC it does. */
+    CHECK(content_key(&emu) == key_with_control);
     emulator_unload_program(&emu);
+    CHECK_OK(emulator_mods_add(&emu, "nca/(game folder)/dlc.nca", addon_image.size, 2));
+    CHECK_OK(emulator_load_program(&emu, &file, 0));
+    CHECK(emu.addon_count == 1 && content_key(&emu) != key_with_control);
+    emulator_unload_program(&emu);
+    fixture_buffer_free(&addon_image);
     fixture_buffer_free(&control_image);
     fixture_buffer_free(&other_image);
     fixture_buffer_free(&control_romfs);

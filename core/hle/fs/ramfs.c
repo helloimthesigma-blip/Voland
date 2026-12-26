@@ -41,6 +41,9 @@ static uint32_t node_alloc(Ramfs_Pool *pool, bool is_dir, const char *name, size
     memset(n, 0, sizeof(*n));
     n->used = true;
     n->is_dir = is_dir;
+    /* Above the version of any earlier file: the host stores a file again when
+     * its version or size changed, so one written anew must not repeat them. */
+    n->version = (uint32_t)pool->generation;
     n->parent = RAMFS_NO_NODE;
     n->first_child = RAMFS_NO_NODE;
     n->next_sibling = RAMFS_NO_NODE;

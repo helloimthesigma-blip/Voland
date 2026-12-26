@@ -80,6 +80,7 @@ EXPORT void emulator_set_program_path_ffi(uint64_t path);
 EXPORT void emulator_setenv_ffi(uint64_t name, uint64_t value);
 EXPORT void emulator_set_rtc_ffi(int64_t unix_seconds);
 EXPORT void emulator_set_utc_offset_ffi(int32_t seconds_east);
+EXPORT void emulator_catch_up_clock_ffi(int64_t unix_seconds, int32_t seconds_east);
 EXPORT void emulator_set_console_id_ffi(uint64_t console_id);
 EXPORT void emulator_set_frame_skip_ffi(uint32_t frames);
 EXPORT void emulator_set_docked_ffi(int docked);
@@ -667,6 +668,12 @@ EXPORT void emulator_set_console_id_ffi(uint64_t console_id)
 EXPORT void emulator_set_utc_offset_ffi(int32_t seconds_east)
 {
   if (g_initialised) emulator_set_utc_offset(&g_emulator, seconds_east);
+}
+
+/* After a pause or a loaded save state (emulator_catch_up_clock). */
+EXPORT void emulator_catch_up_clock_ffi(int64_t unix_seconds, int32_t seconds_east)
+{
+  if (g_initialised) emulator_catch_up_clock(&g_emulator, unix_seconds, seconds_east);
 }
 
 /* The console's language (a user setting; emulator_set_language). */

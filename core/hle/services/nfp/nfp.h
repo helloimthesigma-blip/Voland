@@ -159,6 +159,11 @@ bool nfp_tap(Nfp_State *state, const uint8_t *dump, uint64_t size, const char *n
  * Returns its sequence number (even, > 0; it changes with every write), or
  * 0 when nothing was written yet or nfp_update was mid-copy (ask again). */
 uint32_t nfp_area_record(const Nfp_State *state, uint8_t out[NFP_AREA_RECORD_BYTES]);
+/* `state` was just replaced by a save state's: the record and its sequence
+ * number stay the running session's (`session`), so that the host does not
+ * store the state's older area over a newer one. The title's next write is
+ * exported as ever. */
+void nfp_keep_record(Nfp_State *state, const Nfp_State *session);
 void nfp_remove(Nfp_State *state);
 /* The Mii every figure is registered to (the console user's). */
 void nfp_set_owner(Nfp_State *state, const uint8_t mii[NFP_MII_BYTES]);

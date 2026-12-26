@@ -702,6 +702,19 @@ static const CPU_Backend* a32_backend_for(const CPU_Backend* base) {
 static uint64_t watch_word_address(const Emulator* emulator, const char* spec, size_t length);
 
 
+/* The guest RAM the program had, zero again: the next one's heap is new
+ * memory, which the kernel gives zero-filled, and SetHeapSize does not
+ * clear it (that would touch gigabytes the game may never use). */
+static void clear_guest_ram(Emulator* emulator) {
+  (void)vmm_clear_physical(emulator->vmm, emulator->pages.base_pa, emulator->pages.used_bytes);
+}
+
+/* The pages of a load that failed (it had no heap yet). */
+static void drop_guest_pages(Emulator* emulator) {
+  clear_guest_ram(emulator);
+  page_allocator_reset(&emulator->pages);
+}
+
 /* Shared tail of every load: arm the main thread (Horizon entry ABI) and
  * adopt it into the scheduler. On failure the process is torn down. */
 static Error finish_load(Emulator* emulator, const Byte_Source* source, bool is_nro) {
@@ -709,7 +722,7 @@ static Error finish_load(Emulator* emulator, const Byte_Source* source, bool is_
   err = process_enter_main_thread(&emulator->process, emulator->cpu_backend, emulator->cpu_state);
   if (!error_is_ok(err)) {
     process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
-    page_allocator_reset(&emulator->pages);
+    drop_guest_pages(emulator);
     return err;
   }
   /* The main thread joins the scheduler: it wraps the Emulator's own
@@ -738,7 +751,7 @@ static Error finish_load(Emulator* emulator, const Byte_Source* source, bool is_
     err = setup_homebrew_env(emulator);
     if (!error_is_ok(err)) {
       process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
-      page_allocator_reset(&emulator->pages);
+      drop_guest_pages(emulator);
       return err;
     }
     copy_program_to_sd(emulator);
@@ -1029,7 +1042,7 @@ Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
     if (!error_is_ok(err)) {
       /* The bootstrap unmapped its own; the pages it consumed come back
        * with the allocator (nothing else has allocated yet). */
-      page_allocator_reset(&emulator->pages);
+      drop_guest_pages(emulator);
     }
   }
   arena_destroy(&scratch);
@@ -1039,7 +1052,7 @@ Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
   err = use_backend(emulator, npdm.is_64bit_instruction ? emulator->base_backend : a32_backend_for(emulator->base_backend));
   if (!error_is_ok(err)) {
     process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
-    page_allocator_reset(&emulator->pages);
+    drop_guest_pages(emulator);
     return err;
   }
   return finish_load(emulator, nca_source, false);
@@ -1081,7 +1094,7 @@ Error emulator_load_nro(Emulator* emulator, const Byte_Source* nro_source, uint6
   err = process_bootstrap(&params, &emulator->process);
   arena_destroy(&scratch);
   if (!error_is_ok(err)) {
-    page_allocator_reset(&emulator->pages);
+    drop_guest_pages(emulator);
     return err;
   }
   return finish_load(emulator, nro_source, true);
@@ -1114,6 +1127,8 @@ void emulator_unload_program(Emulator* emulator) {
     const Kernel_Transfer_Memory* tmem = &emulator->transfer_memory.objects[i];
     if (tmem->references) (void)vmm_reprotect(emulator->vmm, tmem->address, tmem->size, VMM_PERM_RW);
   }
+  /* Before the teardown, which takes the heap's pages off used_bytes. */
+  clear_guest_ram(emulator);
   process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
   page_allocator_reset(&emulator->pages);
   reset_process_services(emulator); /* shared-memory pages went with the reset */
@@ -2356,7 +2371,16 @@ void emulator_set_frame_skip(Emulator* emulator, uint32_t n) {
 void emulator_set_rtc(Emulator* emulator, int64_t unix_seconds) {
   if (!emulator) return;
   emulator->rtc = unix_seconds;
-  if (!emulator->program_loaded) emulator->time.rtc_at_boot = unix_seconds;
+  if (!emulator->program_loaded) emulator->time.steady_base = unix_seconds;
+}
+
+void emulator_catch_up_clock(Emulator* emulator, int64_t unix_seconds, int32_t seconds_east) {
+  if (!emulator) return;
+  emulator_set_rtc(emulator, unix_seconds);
+  emulator_set_utc_offset(emulator, seconds_east);
+  if (!emulator->program_loaded) return;
+  time_catch_up(&emulator->time, &emulator->hle, unix_seconds, seconds_east);
+  nfp_set_date(&emulator->nfp, unix_seconds);
 }
 
 bool emulator_amiibo_tap(Emulator* emulator, const uint8_t* dump, uint64_t size, const char* nickname,
@@ -2484,6 +2508,42 @@ static void savestate_arena(Savestate_Plan *plan, Savestate_Kind kind, const Are
   savestate_add(plan, kind, (uint64_t)(uintptr_t)arena->base, arena->used_bytes, arena->capacity_bytes);
 }
 
+#define FNV32_OFFSET 0x811c9dc5u
+#define FNV32_PRIME 0x01000193u
+
+static uint32_t fnv32(uint32_t hash, const void *bytes, size_t size) {
+  const uint8_t *b = (const uint8_t *)bytes;
+  for (size_t i = 0; i < size; i++) hash = (hash ^ b[i]) * FNV32_PRIME;
+  return hash;
+}
+
+/* Whether the guest reads `f` through its RomFS or an add-on. Of the "nca/"
+ * files only the update and the DLC in use: a game folder's control or manual
+ * NCA is listed too, or not, with how the game was opened. */
+static bool savestate_file_counts(const Emulator *emu, const Mod_File *f) {
+  if (strncmp(f->path, "romfs/", strlen("romfs/")) == 0 || strcmp(f->path, MODS_ROMFS_IMAGE) == 0) return true;
+  if (strncmp(f->path, MODS_NCA_PREFIX, strlen(MODS_NCA_PREFIX)) != 0) return false;
+  if (emu->update == &f->source) return true;
+  for (uint32_t k = 0; k < emu->addon_count; k++)
+    if (emu->addon_nca[k].source == &f->source) return true;
+  return false;
+}
+
+/* SAVESTATE_CONTENT_KEY_RANGE. The guest holds RomFS offsets and add-on
+ * ids, which these files and their order decide. Cheats and ExeFS patches
+ * are left out: what they did is in the state's own memory. */
+static uint32_t savestate_content_key(const Emulator *emu) {
+  const Mod_Set *mods = &emu->mods;
+  uint32_t key = FNV32_OFFSET;
+  for (uint32_t i = 0; mods->live && i < mods->count; i++) {
+    const Mod_File *f = &mods->files[i];
+    if (!savestate_file_counts(emu, f)) continue;
+    key = fnv32(key, f->path, (size_t)f->path_length + 1u); /* with its NUL: paths do not run together */
+    key = fnv32(key, &f->size, sizeof(f->size));
+  }
+  return key;
+}
+
 static void savestate_plan(Emulator *emu, Savestate_Plan *plan) {
   memset(plan, 0, sizeof(*plan));
   plan->version = SAVESTATE_VERSION;
@@ -2502,9 +2562,9 @@ static void savestate_plan(Emulator *emu, Savestate_Plan *plan) {
                 layout->guest_ram_size);
   savestate_arena(plan, SAVESTATE_RANGE_SERVICE_ARENA, &emu->service_arena);
   savestate_arena(plan, SAVESTATE_RANGE_RAMFS_ARENA, &emu->ramfs.arena);
-  if (emu->content_arena_live) savestate_arena(plan, SAVESTATE_RANGE_CONTENT_ARENA, &emu->content_arena);
   savestate_add(plan, SAVESTATE_RANGE_REGISTERS, (uint64_t)(uintptr_t)g_savestate_cpu, sizeof(g_savestate_cpu),
                 sizeof(g_savestate_cpu));
+  plan->ranges[SAVESTATE_CONTENT_KEY_RANGE].reserved = savestate_content_key(emu);
 }
 
 void emulator_savestate_identity(const Emulator *emulator, Savestate_Plan *plan) {
@@ -2601,6 +2661,39 @@ static void savestate_revalidate_renderer(Raster3d *r, const Nvdrv_State *nvdrv)
     memset(r->gpu_gathers[i].sources, 0, sizeof(r->gpu_gathers[i].sources));
 }
 
+/* The game's files as this session opened them: the state's file list and
+ * arenas are another session's memory. */
+static void savestate_keep_content(Emulator *emulator, const Emulator *before) {
+  emulator->mods = before->mods;
+  emulator->mods_arena = before->mods_arena;
+  emulator->mods_arena_live = before->mods_arena_live;
+  emulator->layered_romfs = before->layered_romfs;
+  emulator->content_arena = before->content_arena;
+  emulator->content_arena_live = before->content_arena_live;
+  emulator->romfs_compressed = before->romfs_compressed;
+  if (emulator->is_homebrew) {
+    locate_romfs(emulator, true); /* the state's NRO can be another one, chain-loaded from its SD card */
+  } else {
+    emulator->content = before->content;
+    emulator->content_nca = before->content_nca;
+    emulator->romfs = before->romfs;
+    emulator->romfs_slice = before->romfs_slice;
+    emulator->romfs_raw = before->romfs_raw;
+    emulator->romfs_indirect = before->romfs_indirect;
+    emulator->update = before->update;
+    emulator->update_nca = before->update_nca;
+    emulator->update_base_raw = before->update_base_raw;
+    emulator->update_patch_raw = before->update_patch_raw;
+    memcpy(emulator->addon_nca, before->addon_nca, sizeof(emulator->addon_nca));
+    memcpy(emulator->addon_ids, before->addon_ids, sizeof(emulator->addon_ids));
+    memcpy(emulator->addon_indices, before->addon_indices, sizeof(emulator->addon_indices));
+    memcpy(emulator->addon_romfs, before->addon_romfs, sizeof(emulator->addon_romfs));
+    emulator->addon_count = before->addon_count;
+  }
+  emulator->fs.romfs = emulator->romfs;
+  fs_reopen_system_data(&emulator->fs);
+}
+
 static bool savestate_was_live(const CPU_State *state) {
   for (uint32_t i = 0; i < SCHEDULER_MAX_THREADS; i++)
     if (g_savestate_states[i] == state) return true;
@@ -2632,6 +2725,8 @@ Error emulator_savestate_finish_restore(Emulator* emulator, bool applied) {
   emulator->frame_skip = before->frame_skip;
   emulator->console_id = before->console_id;
   if (before->console_id) network_set_console_id(&emulator->network, before->console_id);
+  /* The host stored what the title wrote to a figure since: it stays. */
+  nfp_keep_record(&emulator->nfp, &before->nfp);
   /* The user's operation mode wins over the state's: a different one
    * waits for the next process (the state's title has its mode). */
   emulator->dock_request = before->dock_request;
@@ -2645,6 +2740,7 @@ Error emulator_savestate_finish_restore(Emulator* emulator, bool applied) {
   emulator->nvdrv.submit_head = emulator->nvdrv.submit_tail;
   emulator->shared_font = before->shared_font;
   emulator->shared_font_size = before->shared_font_size;
+  savestate_keep_content(emulator, before);
   memcpy(&emulator->renderer, &before->renderer, sizeof(Raster3d));
   memcpy(&emulator->renderer_arena, &before->renderer_arena, sizeof(Arena));
   memcpy(&emulator->gpu_stream, &before->gpu_stream, sizeof(Gpu_Stream));

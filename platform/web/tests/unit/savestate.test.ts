@@ -182,6 +182,19 @@ test("a state of a build with other constants is refused, one without a key is c
   assert.equal(planMismatch(plan(7), plan(0)), null);
 });
 
+test("a state made with other mods, another update or DLC is refused, and says so", () => {
+  const CONTENT_KEY_AT = 32 + 32 + 28; /* the second range's reserved word */
+  const plan = (key: number): ReturnType<typeof parsePlan> => {
+    const bytes = planBytes(1n, RANGES);
+    new DataView(bytes.buffer).setUint32(CONTENT_KEY_AT, key, true);
+    return parsePlan(bytes);
+  };
+  assert.equal(plan(0xfffffffe).contentKey, 0xfffffffe);
+  assert.equal(planMismatch(plan(7), plan(7)), null);
+  assert.match(planMismatch(plan(7), plan(8)) ?? "", /mods, update or DLC have changed/);
+  assert.equal(buildMismatch(plan(7), plan(8)), null); /* the list still offers it: the mods can be put back */
+});
+
 test("a state file's head holds its plan", () => {
   const plan = parsePlan(planBytes(7n, [[0, CHUNK_BYTES, CHUNK_BYTES, 1]]));
   const memory = new ArrayBuffer(CHUNK_BYTES);

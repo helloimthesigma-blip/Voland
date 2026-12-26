@@ -41,7 +41,8 @@
 #define FS_MAX_PATH_BYTES 0x301u
 #define FS_MAX_OPEN_FILES 256u
 #define FS_MAX_OPEN_DIRECTORIES 64u
-#define FS_MAX_SAVES 32u
+#define FS_MAX_SAVES 256u /* every stored save of the whole library is loaded at once */
+#define FS_MAX_SYSTEM_DATA 5u /* the user's own archives and the stand-in (hle/fs/system_data.c) */
 #define FS_BOUNCE_BYTES 0x10000u
 #define FS_DIRECTORY_ENTRY_BYTES 0x310u
 #define FS_OPEN_MODE_READ 1u
@@ -49,8 +50,10 @@
 #define FS_OPEN_MODE_APPEND 4u
 #define FS_DIR_MODE_DIRS 1u
 #define FS_DIR_MODE_FILES 2u
-#define FS_STORAGE_CONTENT_ROMFS 0u /* IStorage object state */
-#define FS_STORAGE_SYSTEM_DATA 1u   /* a synthesized system data archive (hle/fs/system_data.h) */
+/* IStorage object state: what the object reads. A title keeps several open. */
+#define FS_STORAGE_CONTENT_ROMFS 0u /* the program's RomFS */
+#define FS_STORAGE_SYSTEM_DATA 1u   /* + the archive's index in Fs_State.system_data */
+#define FS_STORAGE_ADDON (FS_STORAGE_SYSTEM_DATA + FS_MAX_SYSTEM_DATA) /* + the add-on's index */
 
 typedef struct Fs_Open_File {
   bool used;
@@ -73,6 +76,12 @@ typedef struct Fs_Save {
   uint8_t key[FS_SAVE_ATTRIBUTE_BYTES]; /* SaveDataAttribute as sent */
   uint32_t root;
 } Fs_Save;
+
+/* A system data archive the process opened (hle/fs/system_data.h). */
+typedef struct Fs_System_Data {
+  uint64_t data_id; /* 0 = unused slot */
+  Byte_Source source;
+} Fs_System_Data;
 
 #define FS_MAX_BIS_PARTITIONS 8u
 
@@ -104,7 +113,7 @@ typedef struct Fs_State {
   const uint64_t *addon_ids;
   const Byte_Source *addon_romfs;
   uint32_t addon_count;
-  Byte_Source system_data;       /* the last system data archive opened (FS_STORAGE_SYSTEM_DATA) */
+  Fs_System_Data system_data[FS_MAX_SYSTEM_DATA];
   uint64_t program_id;           /* the running program's; fills attribute program id 0 */
   Fs_Open_File files[FS_MAX_OPEN_FILES];
   Fs_Open_Directory directories[FS_MAX_OPEN_DIRECTORIES];
@@ -128,6 +137,9 @@ void fs_reset_process(Fs_State *state, const Byte_Source *romfs, uint64_t progra
 /* The add-on content OpenDataStorageByDataId serves (`count` ids and
  * RomFS sources, owned by the caller until replaced). */
 void fs_set_addons(Fs_State *state, const uint64_t *ids, const Byte_Source *romfs, uint32_t count);
+/* After a save state: the open system data archives' sources point at this
+ * session's tables again, not at those of the one that saved. */
+void fs_reopen_system_data(Fs_State *state);
 Error fs_register(Fs_State *state, SM_Registry *registry);
 /* The ramfs root of the save (space, SaveDataAttribute); created when
  * `create` and absent. 0 or an fs result (TargetNotFound, table full). */

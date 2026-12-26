@@ -15,6 +15,7 @@
 #include "hle/services/nvdrv/nvdrv.h"
 #include "ipc_fixtures.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -91,6 +92,45 @@ static void get_nvdrv(void) {
   test_ipc_parse_reply(g_reply, TEST_IPC_CMIF, false, 0, &reply);
   CHECK(reply.result == 0 && reply.move_count == 1);
   g_nvdrv = reply.move_handles[0];
+}
+
+/* The GPU thread's increments against a core that takes the poke and looks
+ * at the syncpoint at once, as the free-running loop does: whoever takes
+ * the last poke sees the last value. */
+#define POKE_ROUNDS 300000u
+#define POKE_SYNCPOINT (SYNCPOINT_COUNT - 1u) /* no channel has it */
+static uint32_t g_poke_round; /* the increment asked for */
+static uint32_t g_poke_done;  /* the last one finished */
+
+static void *increment_for_each_round(void *user) {
+  const Gpu_Memory memory = nvdrv_gpu_memory(&g_emu.nvdrv);
+  (void)user;
+  for (uint32_t round = 1; round <= POKE_ROUNDS; round++) {
+    while (__atomic_load_n(&g_poke_round, __ATOMIC_ACQUIRE) != round) {}
+    memory.syncpoint_increment(memory.user, POKE_SYNCPOINT);
+    __atomic_store_n(&g_poke_done, round, __ATOMIC_RELEASE);
+  }
+  return NULL;
+}
+
+static void test_poke_follows_the_value(void) {
+  uint32_t *const poke = &g_emu.scheduler.device_poke;
+  Syncpoints *const sp = &g_emu.nvdrv.syncpoints;
+  const uint32_t before = syncpoint_min(sp, POKE_SYNCPOINT);
+  pthread_t gpu;
+  uint32_t lost = 0;
+  CHECK(pthread_create(&gpu, NULL, increment_for_each_round, NULL) == 0);
+  for (uint32_t round = 1; round <= POKE_ROUNDS; round++) {
+    __atomic_store_n(poke, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_poke_round, round, __ATOMIC_RELEASE);
+    while (!__atomic_exchange_n(poke, 0u, __ATOMIC_ACQ_REL)) {}
+    if (syncpoint_min(sp, POKE_SYNCPOINT) != before + round) lost++;
+    while (__atomic_load_n(&g_poke_done, __ATOMIC_ACQUIRE) != round) {}
+  }
+  CHECK(pthread_join(gpu, NULL) == 0);
+  if (lost) printf("[nvdrv_test] %u of %u wake-ups came before their value\n", lost, POKE_ROUNDS);
+  CHECK(lost == 0);
+  sp->min[POKE_SYNCPOINT] = sp->max[POKE_SYNCPOINT] = before; /* as the other tests expect it */
 }
 
 int main(void) {
@@ -305,8 +345,11 @@ int main(void) {
   CHECK(syncpoint != 0);
   memset(d, 0, sizeof(d));
   wr32(d + 8, 1); wr32(d + 12, 1u << 1); wr64(d + 24, 0x2000000000000000ull);
+  g_emu.scheduler.device_poke = 0;
   CHECK(ioctl(gpu, IOWR(0x48u, 0x08u, 32), d) == 0);
   CHECK(rd32(d + 16) == syncpoint && rd32(d + 20) == 1);
+  CHECK(g_emu.scheduler.device_poke == 1u); /* its waiters are looked at now, not at the next device time */
+  test_poke_follows_the_value();
 
   /* nvhost-ctrl sees it: read 1, wait(1) ok, wait(5) times out. */
   memset(d, 0, sizeof(d));

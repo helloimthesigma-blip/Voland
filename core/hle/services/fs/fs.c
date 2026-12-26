@@ -140,10 +140,9 @@ uint32_t fs_commit_save(Fs_State *s, uint32_t root) {
   const Save_Archive_Sink archive = {&sink, commit_sink_write};
   if (!rc && !save_archive_write(s->pool, root, &archive)) rc = FS_RESULT_USABLE_SPACE_NOT_ENOUGH;
   if (!rc) {
-    /* The new snapshot's version goes past the one it replaces: a fresh file
-     * counts its writes from zero, so a save whose files keep their sizes
-     * (most games') would come out with the old version and size - the
-     * host's manifest key - and never be stored again. */
+    /* The new snapshot's version goes past the one it replaces: version and
+     * size are the host's manifest key, and most games' files keep their
+     * sizes, so with the old version it would never be stored again. */
     uint32_t old = 0, version = 0;
     if (ramfs_lookup(s->pool, s->committed_root, path, &old) == 0) version = s->pool->nodes[old].version;
     (void)ramfs_delete_file(s->pool, s->committed_root, path);
@@ -262,6 +261,33 @@ static HLE_ServiceResult cmd_open_data_storage_self(HLE_Context *c, Service_Obje
   return HLE_RESULT_SUCCESS;
 }
 
+/* The user's own copy of system data `data_id`, else Voland's stand-in. */
+static bool find_system_data(const Fs_State *s, uint64_t data_id, Byte_Source *out, bool *stand_in) {
+  *stand_in = false;
+  if (system_data_open_user(s->pool, s->sd_root, data_id, out)) return true;
+  *stand_in = system_data_open(data_id, out);
+  return *stand_in;
+}
+
+/* Its slot: the one it has from an earlier open, else a free one. */
+static Fs_System_Data *system_data_slot(Fs_State *s, uint64_t data_id) {
+  Fs_System_Data *free_slot = NULL;
+  for (uint32_t i = 0; i < FS_MAX_SYSTEM_DATA; i++) {
+    if (s->system_data[i].data_id == data_id) return &s->system_data[i];
+    if (!free_slot && s->system_data[i].data_id == 0) free_slot = &s->system_data[i];
+  }
+  return free_slot;
+}
+
+void fs_reopen_system_data(Fs_State *s) {
+  for (uint32_t i = 0; i < FS_MAX_SYSTEM_DATA; i++) {
+    Fs_System_Data *slot = &s->system_data[i];
+    bool stand_in = false;
+    memset(&slot->source, 0, sizeof(slot->source));
+    if (slot->data_id) (void)find_system_data(s, slot->data_id, &slot->source, &stand_in);
+  }
+}
+
 static HLE_ServiceResult cmd_open_data_storage_by_id(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                                      IPC_Response *res) {
   (void)c;
@@ -270,20 +296,19 @@ static HLE_ServiceResult cmd_open_data_storage_by_id(HLE_Context *c, Service_Obj
   (void)ipc_request_read_u64(req, 8, &data_id);
   for (uint32_t i = 0; i < s->addon_count; i++) {
     if (s->addon_ids[i] != data_id) continue;
-    s->system_data = s->addon_romfs[i];
     log_info("[fs] OpenDataStorageByDataId(%016llx): add-on content", (unsigned long long)data_id);
-    (void)ipc_response_push_object(res, &s->storage, FS_STORAGE_SYSTEM_DATA);
+    (void)ipc_response_push_object(res, &s->storage, FS_STORAGE_ADDON + i);
     return HLE_RESULT_SUCCESS;
   }
-  if (system_data_open_user(s->pool, s->sd_root, data_id, &s->system_data)) {
-    (void)ipc_response_push_object(res, &s->storage, FS_STORAGE_SYSTEM_DATA);
-    return HLE_RESULT_SUCCESS;
-  }
-  if (system_data_open(data_id, &s->system_data)) {
-    log_warn("[fs] OpenDataStorageByDataId(%016llx): Voland's stand-in (no model data). A title that draws Miis "
-             "needs your console's copy: add it under \"System files\" (a pre-decrypted %016llx .nca or a RomFS dump)",
-             (unsigned long long)data_id, (unsigned long long)data_id);
-    (void)ipc_response_push_object(res, &s->storage, FS_STORAGE_SYSTEM_DATA);
+  Fs_System_Data *slot = data_id ? system_data_slot(s, data_id) : NULL;
+  bool stand_in = false;
+  if (slot && find_system_data(s, data_id, &slot->source, &stand_in)) {
+    slot->data_id = data_id;
+    if (stand_in)
+      log_warn("[fs] OpenDataStorageByDataId(%016llx): Voland's stand-in (no model data). A title that draws Miis "
+               "needs your console's copy: add it under \"System files\" (a pre-decrypted %016llx .nca or a RomFS dump)",
+               (unsigned long long)data_id, (unsigned long long)data_id);
+    (void)ipc_response_push_object(res, &s->storage, FS_STORAGE_SYSTEM_DATA + (uint32_t)(slot - s->system_data));
     return HLE_RESULT_SUCCESS;
   }
   log_warn("[fs] OpenDataStorageByDataId(%016llx): system archives are not shipped (§1.6); add your console's "
@@ -639,10 +664,16 @@ static HLE_ServiceResult cmd_directory_count(HLE_Context *c, Service_Object *sel
 /* IStorage (the program's RomFS).                                     */
 /* ------------------------------------------------------------------ */
 
-/* The bytes an IStorage object serves: the program's RomFS, or a system data stand-in. */
+/* The bytes an IStorage object serves (FS_STORAGE_*), or NULL. */
 static const Byte_Source *storage_source(Service_Object *self) {
-  Fs_State *s = state_of(self);
-  return self->state == FS_STORAGE_SYSTEM_DATA ? (s->system_data.read ? &s->system_data : NULL) : s->romfs;
+  const Fs_State *s = state_of(self);
+  if (self->state == FS_STORAGE_CONTENT_ROMFS) return s->romfs;
+  if (self->state >= FS_STORAGE_ADDON) {
+    const uint64_t addon = self->state - FS_STORAGE_ADDON;
+    return addon < s->addon_count ? &s->addon_romfs[addon] : NULL;
+  }
+  const Byte_Source *source = &s->system_data[self->state - FS_STORAGE_SYSTEM_DATA].source;
+  return source->read ? source : NULL;
 }
 
 static HLE_ServiceResult cmd_storage_read(HLE_Context *c, Service_Object *self, const IPC_Request *req,
@@ -661,8 +692,8 @@ static HLE_ServiceResult cmd_storage_read(HLE_Context *c, Service_Object *self, 
   if (self->state == FS_STORAGE_CONTENT_ROMFS)
     log_debug("[fs] romfs read 0x%llx+0x%llx to 0x%llx", (unsigned long long)offset, (unsigned long long)size,
               (unsigned long long)buf->gva);
-  if (self->state == FS_STORAGE_SYSTEM_DATA)
-    log_debug("[fs] system data read 0x%llx+0x%llx of 0x%llx", (unsigned long long)offset, (unsigned long long)size,
+  else
+    log_debug("[fs] add-on or system data read 0x%llx+0x%llx of 0x%llx", (unsigned long long)offset, (unsigned long long)size,
               (unsigned long long)source->size);
   if (offset > source->size || size > source->size - offset) return FS_RESULT_OUT_OF_RANGE;
   /* Diagnostics: VOLAND_FS_HASH=1 logs each read's FNV-1a hash. */
@@ -845,6 +876,7 @@ void fs_reset_process(Fs_State *s, const Byte_Source *romfs, uint64_t program_id
   }
   memset(s->files, 0, sizeof(s->files));
   memset(s->directories, 0, sizeof(s->directories));
+  memset(s->system_data, 0, sizeof(s->system_data));
   s->romfs = romfs;
   s->program_id = program_id;
   s->commits = 0;

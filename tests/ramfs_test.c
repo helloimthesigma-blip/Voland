@@ -12,6 +12,16 @@
 static Ramfs_Pool g_pool;
 static uint8_t g_buf[3 * RAMFS_BLOCK_BYTES];
 
+/* A file as a program or the host writes it anew: create, then one write.
+ * Returns its version. */
+static uint32_t write_anew(uint32_t root, const char *path, const char *text, uint64_t size) {
+  uint32_t node = 0;
+  CHECK(ramfs_create_file(&g_pool, root, path, 0) == 0);
+  CHECK(ramfs_lookup(&g_pool, root, path, &node) == 0);
+  CHECK(ramfs_write(&g_pool, node, 0, text, size) == 0);
+  return g_pool.nodes[node].version;
+}
+
 int main(void) {
   CHECK(ramfs_pool_init(&g_pool, 16u * RAMFS_BLOCK_BYTES));
   uint32_t root = 0, other = 0, node = 0;
@@ -47,6 +57,18 @@ int main(void) {
   CHECK(ramfs_free_bytes(&g_pool) == 15u * RAMFS_BLOCK_BYTES);
   CHECK(ramfs_create_file(&g_pool, root, "/big", 16u * RAMFS_BLOCK_BYTES) == FS_RESULT_USABLE_SPACE_NOT_ENOUGH);
   CHECK(ramfs_lookup(&g_pool, root, "/big", &node) == FS_RESULT_PATH_NOT_FOUND); /* no half-made file */
+
+  /* A file replaced by one of the same size gets another version, deleted
+   * and made again or renamed over: the host stores it by version and size. */
+  const uint32_t first = write_anew(root, "/settings", "aaaa", 4);
+  CHECK(ramfs_delete_file(&g_pool, root, "/settings") == 0);
+  const uint32_t second = write_anew(root, "/settings", "bbbb", 4);
+  CHECK(second != first);
+  const uint32_t third = write_anew(root, "/settings.new", "cccc", 4);
+  CHECK(ramfs_delete_file(&g_pool, root, "/settings") == 0);
+  CHECK(ramfs_rename(&g_pool, root, "/settings.new", "/settings", false) == 0);
+  CHECK(ramfs_lookup(&g_pool, root, "/settings", &node) == 0 && g_pool.nodes[node].version == third && third != second);
+  CHECK(ramfs_delete_file(&g_pool, root, "/settings") == 0);
 
   /* Rename, then directory deletion rules. */
   CHECK(ramfs_rename(&g_pool, root, "/switch/app.nro", "/app2.nro", false) == 0);

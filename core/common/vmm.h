@@ -277,6 +277,10 @@ Error vmm_hash_block(VMM_Context *ctx, uint64_t gva, uint64_t size, Page_Hash *h
 Error vmm_read_physical(VMM_Context *ctx, uint64_t guest_pa, void *out, uint64_t size);
 Error vmm_write_physical(VMM_Context *ctx, uint64_t guest_pa, const void *src, uint64_t size);
 Error vmm_fill_physical(VMM_Context *ctx, uint64_t guest_pa, uint8_t value, uint64_t size);
+/* Makes [guest_pa, guest_pa + size) zero again, writing only the pieces
+ * that hold something: most of a big heap was often never written. Whole
+ * pages only (RESULT_INVALID_ARGUMENT). */
+Error vmm_clear_physical(VMM_Context *ctx, uint64_t guest_pa, uint64_t size);
 
 /* Translation for HLE code that needs a host pointer to a guest buffer.
  * Succeeds only if every page of [gva, gva + size) is mapped with

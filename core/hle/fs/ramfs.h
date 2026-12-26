@@ -58,7 +58,7 @@ typedef struct Ramfs_Node {
   uint32_t first_block;   /* files */
   uint64_t size;
   uint32_t open_count;    /* open IFile objects (deletion is refused while open) */
-  uint32_t version;       /* bumped on every content or size change (files) */
+  uint32_t version;       /* bumped on every content or size change (files); starts at the pool's generation */
   char name[RAMFS_NAME_BYTES];
 } Ramfs_Node;
 
