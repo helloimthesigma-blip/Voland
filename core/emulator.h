@@ -548,11 +548,11 @@ typedef struct Savestate_Plan {
  * so a host can say so before offering a load. */
 void emulator_savestate_identity(const Emulator *emulator, Savestate_Plan *plan);
 
-/* Quiesces the machine (guest threads back on the serial scheduler),
- * captures every thread's registers and fills `plan`; the host then
- * copies the ranges out and calls emulator_savestate_end_save, which
- * resumes the previous host-core setting. RESULT_INVALID_ARGUMENT
- * without a loaded program. */
+/* Quiesces the machine (the core threads parked, the GPU thread's queue
+ * empty: call it between slices or bursts), captures every thread's
+ * registers and fills `plan`; the host then copies the ranges out and
+ * calls emulator_savestate_end_save before it runs the machine again.
+ * RESULT_INVALID_ARGUMENT without a loaded program. */
 Error emulator_savestate_begin_save(Emulator *emulator, Savestate_Plan *plan);
 void emulator_savestate_end_save(Emulator *emulator);
 
@@ -568,7 +568,9 @@ Error emulator_gpu_writeback(Emulator *emulator, uint32_t id, const uint8_t *pix
  * `plan` with the current ranges to compare with the stored one. The host
  * then writes the stored ranges (zero-filling what the state does not
  * hold) and calls emulator_savestate_finish_restore(emulator, true); or,
- * having written nothing, (emulator, false) to just resume. */
+ * (emulator, false) to give up. Having written nothing it may just resume;
+ * with ranges already written the machine must not run on, but another
+ * state can be loaded. */
 Error emulator_savestate_begin_restore(Emulator *emulator, Savestate_Plan *plan);
 Error emulator_savestate_finish_restore(Emulator *emulator, bool applied);
 

@@ -200,8 +200,8 @@ GetSystemTick and every timeout).
   went backwards against its own earlier read. With several cores, a
   read is now `max(own time, latest time any core read)`
   (`cpu_clock_monotonic`, one relaxed atomic). The run's clock carries on
-  from there. The latest read resets when multicore mode turns on (boot,
-  save-state load). Serial mode is unchanged, and `interpreter_test`
+  from there. The latest read resets when multicore mode turns on and
+  when a save state is loaded (`cpu_clock_reset`). Serial mode is unchanged, and `interpreter_test`
   checks both modes.
 
 Consequence for pacing: per virtual second, the game now gets one virtual
@@ -406,6 +406,21 @@ a save state 7.92 M ticks/s, 24.7 fps sliced vs 9.49 M, 29.6 fps free
 54.4 -> 53.7 (noise); an MK8 race 23.4 both, its multicore tiles no
 worse. 60 s of Silksong at the default pacing: steady 40-45 fps, no gaps.
 Save states load across sessions in either mode.
+
+**Save states.** The core threads stay while a state is saved or loaded.
+Between slices and bursts every core waits for the next one at the one
+place where it lets go of the kernel lock (`parallel_settle` takes and
+drops that lock), so the driver may copy the machine out or replace it. A
+restore re-attaches the cores to the restored scheduler and drops what
+they remember of the old one (`parallel_scheduler_replaced`): a core
+nudges the others once per run counter value, and the saved counter may
+be the very one it remembers. The latest clock read resets too, or the
+game's clock would stand still until time caught up with the moment of
+the load. Their compiled code re-checks itself
+against memory (docs/JIT.md). Measured 2026-12-25 (Pokemon Scarlet, a
+wild battle): frames per second in each second after a load were 0, 0, 0,
+3, 6, 6, 6, ... with threads ended and started again, and 10, 9, 16, 10,
+17, ... now.
 
 Tried and dropped (2026-11-28): idle cores spinning up to 50 us on a
 wake counter, without the kernel lock, before sleeping on `core_cv`, so

@@ -47,6 +47,8 @@ void gpu_thread_unlock(Gpu_Thread *t) { (void)t; }
 uint64_t gpu_thread_lock_wait_ns(const Gpu_Thread *t) { (void)t; return 0; }
 uint64_t gpu_thread_lock_count(const Gpu_Thread *t) { (void)t; return 0; }
 uint64_t gpu_thread_run_ns(const Gpu_Thread *t) { (void)t; return 0; }
+uint8_t *gpu_thread_payload_buffer(void) { return NULL; }
+uint32_t gpu_thread_payload_buffers(void) { return 0; }
 
 #else
 
@@ -211,6 +213,35 @@ void gpu_thread_call(Gpu_Thread *t, Gpu_Thread_Fn fn, void *user, const void *pa
   pthread_cond_signal(&p->work);
   pthread_mutex_unlock(&p->mutex);
 }
+
+static pthread_key_t g_payload_key;
+static bool g_payload_key_made;
+static pthread_once_t g_payload_key_once = PTHREAD_ONCE_INIT;
+static uint32_t g_payload_buffers;
+
+static void free_payload_buffer(void *buffer) {
+  free(buffer);
+  __atomic_fetch_sub(&g_payload_buffers, 1u, __ATOMIC_RELAXED);
+}
+
+static void make_payload_key(void) { g_payload_key_made = pthread_key_create(&g_payload_key, free_payload_buffer) == 0; }
+
+uint8_t *gpu_thread_payload_buffer(void) {
+  (void)pthread_once(&g_payload_key_once, make_payload_key);
+  if (!g_payload_key_made) return NULL;
+  uint8_t *buffer = (uint8_t *)pthread_getspecific(g_payload_key);
+  if (buffer) return buffer;
+  buffer = (uint8_t *)malloc(GPU_THREAD_MAX_PAYLOAD); /* once per submitting thread */
+  if (!buffer) return NULL;
+  if (pthread_setspecific(g_payload_key, buffer) != 0) {
+    free(buffer);
+    return NULL;
+  }
+  __atomic_fetch_add(&g_payload_buffers, 1u, __ATOMIC_RELAXED);
+  return buffer;
+}
+
+uint32_t gpu_thread_payload_buffers(void) { return __atomic_load_n(&g_payload_buffers, __ATOMIC_RELAXED); }
 
 void gpu_thread_drain(Gpu_Thread *t) {
   Gpu_Thread_Impl *p = t ? t->impl : NULL;

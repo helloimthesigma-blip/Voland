@@ -667,8 +667,8 @@ static _Thread_local Jit_Thread *t_jit;
 static bool g_main_claimed;
 
 /* Every live thread's state, for jit_stats() (under g_compiler), and
- * the counts of threads that have exited (a state load restarts the core
- * threads; the totals must not go backwards). */
+ * the counts of threads that have exited (core threads end when their
+ * number changes; the totals must not go backwards). */
 #define JIT_MAX_THREADS 16u
 #define JIT_STATS_WORDS (sizeof(Jit_Stats) / sizeof(uint64_t))
 static Jit_Thread *g_threads[JIT_MAX_THREADS];

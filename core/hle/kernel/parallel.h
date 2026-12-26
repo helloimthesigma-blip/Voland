@@ -76,6 +76,14 @@ void parallel_set_pace_hook(Parallel *p, void (*pace)(void *ctx));
  * of the thread that ran. NULL = off. */
 void parallel_set_run_hook(Parallel *p, void (*ran)(void *ctx, uint32_t thread));
 
+/* Save states, between runs: returns once no core is still on its way to
+ * its parking place, so the caller may read or replace the machine. */
+void parallel_settle(Parallel *p);
+/* The scheduler (and all it schedules) was replaced by a saved one while
+ * the cores were parked: re-attaches them and drops what they remember of
+ * the old one. The core threads - and the code each has compiled - stay. */
+void parallel_scheduler_replaced(Parallel *p);
+
 /* scheduler_kernel_enter/exit in parallel mode. */
 /* Diagnostics: the host's monotonic clock in ns, or 0 unless
  * VOLAND_READY_STATS=1 (read once; each read is a call out to JS in the

@@ -825,8 +825,7 @@ static void queue_gpfifo(Nvdrv_State *s, Gpfifo_Call call, const uint64_t *chunk
     /* The command words go with the call: the guest reuses command memory
      * once it believes the GPU has fetched it, often before the GPU
      * thread gets there (MK8DX lost whole frames and semaphore releases). */
-    static _Thread_local uint8_t *capture; /* GPU_THREAD_MAX_PAYLOAD, once per submitting thread */
-    if (!capture) capture = (uint8_t *)malloc(GPU_THREAD_MAX_PAYLOAD);
+    uint8_t *capture = gpu_thread_payload_buffer();
     if (capture && bytes <= GPU_THREAD_MAX_PAYLOAD) {
       const uint32_t room = (GPU_THREAD_MAX_PAYLOAD - bytes) / 4u;
       memcpy(capture, payload, bytes);

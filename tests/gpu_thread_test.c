@@ -6,19 +6,22 @@
  * lock keeps the thread between calls; payloads over the limit run in
  * order on the caller; a NULL or stopped thread runs calls at once; stop
  * drains first; queued/wait_until count and wait for calls by number;
- * wait_while waits for what a call does, and not on an idle thread.
+ * wait_while waits for what a call does, and not on an idle thread; a
+ * thread's payload buffer is its own and goes with it.
  */
 #define CHECK_NAME "gpu_thread_test"
 #include "check.h"
 
 #include "gpu/gpu_thread.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
 #define CALLS 20000u
 #define BIG_PAYLOAD (48u * 1024u)
 #define BIG_EVERY 97u
+#define SHORT_THREADS 64u
 
 typedef struct Seen {
   uint32_t next;     /* the sequence number the next call must carry */
@@ -26,6 +29,7 @@ typedef struct Seen {
   uint32_t in_call;  /* set while a call runs (lock check) */
 } Seen;
 
+static uint8_t *g_main_buffer;
 static uint8_t g_payload[GPU_THREAD_MAX_PAYLOAD + 4096u];
 
 static void fill(uint8_t *p, uint32_t bytes, uint32_t seq) {
@@ -52,6 +56,15 @@ static void land(void *user, const void *payload, uint32_t bytes) {
   for (volatile uint32_t spin = 0; spin < 2000000u; spin++) {
   }
   __atomic_store_n((uint32_t *)user, 1u, __ATOMIC_RELEASE);
+}
+
+/* Every byte of the thread's buffer is its own; asked again, it is the same one. */
+static void *use_buffer(void *arg) {
+  uint8_t *buffer = gpu_thread_payload_buffer();
+  if (!buffer) return NULL;
+  memset(buffer, 0xA5, GPU_THREAD_MAX_PAYLOAD);
+  *(bool *)arg = buffer != g_main_buffer && gpu_thread_payload_buffer() == buffer && gpu_thread_payload_buffers() == 2u;
+  return NULL;
 }
 
 static bool not_landed(const void *user) { return !__atomic_load_n((const uint32_t *)user, __ATOMIC_ACQUIRE); }
@@ -140,6 +153,19 @@ int main(void) {
   CHECK(!gpu_thread_async(&t));
   run_calls(&t, &seen, 316u + CALLS, 3);
   CHECK(seen.next == 319u + CALLS && seen.bad == 0u);
+
+  /* Threads that come and go leave no buffer behind. */
+  g_main_buffer = gpu_thread_payload_buffer();
+  CHECK(g_main_buffer != NULL && gpu_thread_payload_buffers() == 1u);
+  memset(g_main_buffer, 0x5A, GPU_THREAD_MAX_PAYLOAD);
+  for (uint32_t i = 0; i < SHORT_THREADS; i++) {
+    pthread_t thread;
+    bool own = false;
+    CHECK(pthread_create(&thread, NULL, use_buffer, &own) == 0);
+    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(own && gpu_thread_payload_buffers() == 1u);
+  }
+  CHECK(g_main_buffer[0] == 0x5A && g_main_buffer[GPU_THREAD_MAX_PAYLOAD - 1u] == 0x5A);
   printf("[gpu_thread_test] passed (%u calls)\n", seen.next);
   return 0;
 }

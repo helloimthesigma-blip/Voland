@@ -6,14 +6,21 @@
  *      calls of the saving session; restored into a session whose GPU
  *      thread has made fewer, the next device update must not wait for
  *      them (it would never return).
+ *   3. Saving and loading again and again under guest threads that run on
+ *      several cores: the program still counts right, the cores (with the code
+ *      they compiled) stay the same ones, the guest's clock goes back
+ *      with the state, and a file that breaks off does no harm.
  */
 #define CHECK_NAME "savestate_test"
 #include "check.h"
 
 #include "guest_fixture.h"
+#include "guest/atomics.inc"
+#include "guest/mutexes.inc"
 #include "guest/threads.inc"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static Guest_Run g_run; /* Emulator is large; keep it off the stack */
@@ -71,9 +78,129 @@ static void test_identity_matches_a_plan(void) {
   printf("[savestate_test] the build's identity matches a save plan's static ranges\n");
 }
 
+/* What a host does with a plan: every range copied out, and back with the
+ * bytes used since the save cleared. */
+#define LATER_THAN_ANY_STATE (1ull << 60) /* ticks */
+static uint8_t *g_saved[SAVESTATE_MAX_RANGES];
+static Savestate_Plan g_saved_plan;
+
+static void drop_state(void) {
+  for (uint32_t i = 0; i < SAVESTATE_MAX_RANGES; i++) {
+    free(g_saved[i]);
+    g_saved[i] = NULL;
+  }
+}
+
+static void save_state(void) {
+  drop_state();
+  CHECK(error_is_ok(emulator_savestate_begin_save(&g_run.emu, &g_plan)));
+  g_saved_plan = g_plan;
+  for (uint32_t i = 0; i < g_plan.range_count; i++) {
+    const Savestate_Range *r = &g_plan.ranges[i];
+    g_saved[i] = (uint8_t *)malloc(r->bytes ? (size_t)r->bytes : 1u);
+    CHECK(g_saved[i] != NULL);
+    memcpy(g_saved[i], (const void *)(uintptr_t)r->address, (size_t)r->bytes);
+  }
+  emulator_savestate_end_save(&g_run.emu);
+}
+
+/* The host's copy; `ranges` fewer than all is a file that breaks off. */
+static void write_ranges(uint32_t ranges) {
+  for (uint32_t i = 0; i < ranges; i++) {
+    const Savestate_Range *to = &g_plan.ranges[i], *from = &g_saved_plan.ranges[i];
+    CHECK(to->kind == from->kind && to->address == from->address);
+    uint8_t *at = (uint8_t *)(uintptr_t)to->address;
+    memcpy(at, g_saved[i], (size_t)from->bytes);
+    if (to->bytes > from->bytes) memset(at + from->bytes, 0, (size_t)(to->bytes - from->bytes));
+  }
+}
+
+static void load_state(void) {
+  CHECK(error_is_ok(emulator_savestate_begin_restore(&g_run.emu, &g_plan)));
+  CHECK(g_plan.range_count == g_saved_plan.range_count);
+  write_ranges(g_plan.range_count);
+  /* A clock read far ahead of the state does not hold its time up. */
+  (void)cpu_clock_monotonic(LATER_THAN_ANY_STATE);
+  CHECK(error_is_ok(emulator_savestate_finish_restore(&g_run.emu, true)));
+  CHECK(cpu_clock_monotonic(0) == 0);
+}
+
+#ifdef SWITCH_CPU_BACKEND_JIT
+#define TEST_BACKEND (&CPU_BACKEND_JIT)
+#else
+#define TEST_BACKEND (&CPU_BACKEND_INTERPRETER)
+#endif
+#define STATE_SAVES 6u       /* states saved on the way through the program */
+#define LOADS_PER_STATE 5u   /* each loaded this often */
+#define SLICES_BETWEEN 40u
+#define BURSTS_BETWEEN 2u
+#define FREE_RUN_MS 1u
+#define MAX_CORES 3u
+
+/* A file of another session that breaks off after its first range (the
+ * Emulator, that session's pointers in it): this session's come back, and a
+ * good state loads after it. */
+static void load_broken_state(void) {
+  Emulator *const saved = (Emulator *)(void *)g_saved[0];
+  Parallel *const own = g_run.emu.parallel, *const stored = saved->parallel;
+  Raster3d_Texture *const textures = g_run.emu.renderer.textures;
+  CHECK(g_saved_plan.ranges[0].kind == SAVESTATE_RANGE_EMULATOR);
+  saved->parallel = saved->scheduler.parallel = (Parallel *)(void *)g_saved[0];
+  CHECK(error_is_ok(emulator_savestate_begin_restore(&g_run.emu, &g_plan)));
+  write_ranges(1);
+  CHECK(error_is_ok(emulator_savestate_finish_restore(&g_run.emu, false)));
+  saved->parallel = saved->scheduler.parallel = stored;
+  CHECK(g_run.emu.parallel == own && g_run.emu.scheduler.parallel == own && g_run.emu.renderer.textures == textures);
+}
+
+/* `steps` slices, or bursts of the free-running mode. */
+static Emulator_Status run_on(uint64_t steps, bool free_running) {
+  Emulator_Status status = EMULATOR_RUNNING;
+  for (uint64_t i = 0; i < steps && (status == EMULATOR_RUNNING || status == EMULATOR_IDLE); i++)
+    status = free_running ? emulator_run_for(&g_run.emu, FREE_RUN_MS, BUDGET) : emulator_run_slice(&g_run.emu, BUDGET);
+  return status;
+}
+
+static void test_saves_and_loads(const char *name, const uint8_t *code, size_t size, const char *expected, uint32_t cores,
+                                 bool free_running) {
+  guest_boot(&g_run, TEST_BACKEND, code, size);
+  if (cores) CHECK(emulator_set_host_cores(&g_run.emu, cores) == cores);
+  emulator_set_free_running(&g_run.emu, free_running);
+  const Parallel *const parallel = g_run.emu.parallel;
+  const uint64_t steps = free_running ? BURSTS_BETWEEN : SLICES_BETWEEN;
+  uint32_t loads = 0;
+  for (uint32_t s = 0; s < STATE_SAVES; s++) {
+    const Emulator_Status status = run_on(s ? steps : 0u, free_running); /* the first before anything has run */
+    if (status != EMULATOR_RUNNING && status != EMULATOR_IDLE) break;
+    save_state();
+    const uint64_t saved_ticks = g_run.emu.scheduler.ticks;
+    for (uint32_t l = 0; l < LOADS_PER_STATE; l++, loads++) {
+      (void)run_on(steps + l, free_running); /* may end the program: the state brings it back */
+      if (l == 0) load_broken_state();
+      load_state();
+      CHECK(g_run.emu.scheduler.ticks == saved_ticks);
+      CHECK(g_run.emu.parallel == parallel && g_run.emu.scheduler.parallel == parallel);
+      CHECK(g_run.emu.scheduler.host_cores == cores);
+    }
+  }
+  CHECK(loads > 0u);
+  CHECK(run_on(MAX_SLICES, free_running) == EMULATOR_EXITED);
+  CHECK(strstr(g_run.output, expected) != NULL);
+  guest_shutdown(&g_run);
+  drop_state();
+  printf("[savestate_test] %s on %u core(s)%s: %u loads, counted right\n", name, cores, free_running ? ", free-running" : "", loads);
+}
+
 int main(void) {
   test_latency_ring_from_another_session();
   test_identity_matches_a_plan();
+  for (uint32_t cores = 0; cores <= MAX_CORES; cores += MAX_CORES) {
+    for (uint32_t free_running = 0; free_running <= (cores ? 1u : 0u); free_running++) {
+      test_saves_and_loads("atomics", k_guest_atomics, sizeof(k_guest_atomics), "counters 150000 ok", cores, free_running != 0u);
+      test_saves_and_loads("mutexes", k_guest_mutexes, sizeof(k_guest_mutexes), "counter 60000 ok", cores, free_running != 0u);
+      test_saves_and_loads("threads", k_guest_threads, sizeof(k_guest_threads), "counter 2000", cores, free_running != 0u);
+    }
+  }
   printf("[savestate_test] passed\n");
   return 0;
 }

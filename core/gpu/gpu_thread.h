@@ -49,6 +49,13 @@ bool gpu_thread_async(const Gpu_Thread *t);
 /* fn(user, copy of payload, bytes): queued (asynchronous) or now. */
 void gpu_thread_call(Gpu_Thread *t, Gpu_Thread_Fn fn, void *user, const void *payload, uint32_t bytes);
 
+/* The calling host thread's own buffer of GPU_THREAD_MAX_PAYLOAD bytes, to
+ * build a payload in: made on first use, freed when the thread exits (the
+ * guest's core threads do when their number changes or a game ends). NULL: no memory, or no threads (nothing is queued then). */
+uint8_t *gpu_thread_payload_buffer(void);
+/* How many threads hold one now. */
+uint32_t gpu_thread_payload_buffers(void);
+
 /* Returns once every call made before it has finished. */
 void gpu_thread_drain(Gpu_Thread *t);
 /* Calls queued or running. */

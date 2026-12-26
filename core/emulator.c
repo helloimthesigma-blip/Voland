@@ -2427,10 +2427,9 @@ typedef struct Savestate_Cpu {
 
 /* Saved with the state (a SAVESTATE_RANGE_REGISTERS range). */
 static Savestate_Cpu g_savestate_cpu[SCHEDULER_MAX_THREADS];
-/* Restore bookkeeping: the Emulator as it was (for what a restore keeps),
- * the host-core setting to resume, and the states that existed. */
+/* Restore bookkeeping: the Emulator as it was (for what a restore keeps)
+ * and the states that existed. */
 static Emulator g_savestate_before;
-static uint32_t g_savestate_cores;
 static CPU_State *g_savestate_states[SCHEDULER_MAX_THREADS];
 
 static bool savestate_slot_has_state(const Sched_Thread *th) {
@@ -2505,17 +2504,13 @@ void emulator_savestate_identity(const Emulator *emulator, Savestate_Plan *plan)
                 sizeof(g_savestate_cpu));
 }
 
-/* Back to the serial scheduler: no guest code runs on another host
- * thread while ranges are copied (docs/PARALLEL.md). */
+/* Nothing runs while ranges are copied: the GPU thread is idle and the
+ * cores are parked (docs/PARALLEL.md "Save states"). The core threads stay:
+ * ending them threw away the code each had compiled, and a game crawled
+ * for ~10 s after every save or load. */
 static void savestate_quiesce(Emulator *emu) {
+  if (emu->parallel) parallel_settle(emu->parallel);
   gpu_thread_drain(&emu->gpu_thread);
-  g_savestate_cores = emu->parallel ? parallel_core_count(emu->parallel) : 0;
-  (void)emulator_set_host_cores(emu, 0);
-}
-
-static void savestate_resume(Emulator *emu) {
-  if (g_savestate_cores) (void)emulator_set_host_cores(emu, g_savestate_cores);
-  g_savestate_cores = 0;
 }
 
 Error emulator_savestate_begin_save(Emulator* emulator, Savestate_Plan* plan) {
@@ -2546,7 +2541,7 @@ Error emulator_gpu_writeback(Emulator *emulator, uint32_t id, const uint8_t *pix
 }
 
 void emulator_savestate_end_save(Emulator* emulator) {
-  if (emulator) savestate_resume(emulator);
+  (void)emulator; /* nothing was stopped */
 }
 
 Error emulator_savestate_begin_restore(Emulator* emulator, Savestate_Plan* plan) {
@@ -2602,15 +2597,18 @@ static bool savestate_was_live(const CPU_State *state) {
 Error emulator_savestate_finish_restore(Emulator* emulator, bool applied) {
   if (!emulator) return ERR(RESULT_INVALID_ARGUMENT, "save state: no emulator");
   if (!applied) {
-    savestate_resume(emulator);
+    /* Ranges may have been written before the host gave up (a damaged
+     * file): this session's own pointers must not be another's. */
+    memcpy(emulator, &g_savestate_before, sizeof(Emulator));
     return OK;
   }
   const Emulator *before = &g_savestate_before;
   /* What belongs to this session, not to the state. */
   emulator->cpu_backend = before->cpu_backend;
   emulator->cpu_state = before->cpu_state;
-  emulator->parallel = NULL;
-  emulator->scheduler.parallel = NULL;
+  emulator->parallel = before->parallel;
+  emulator->scheduler.parallel = NULL; /* a serial session's; the cores re-attach below */
+  emulator->scheduler.host_cores = 0;
   emulator->free_running = before->free_running;
   emulator->no_poll_coalescing = before->no_poll_coalescing;
   emulator->scheduler.poll_coalescing = !before->no_poll_coalescing;
@@ -2693,7 +2691,8 @@ Error emulator_savestate_finish_restore(Emulator* emulator, bool applied) {
   vmm_bump_generation();
   vmm_bump_map_generation();
   emulator->scheduler.current = -1;
-  savestate_resume(emulator);
+  cpu_clock_reset(); /* virtual time went back to the state's */
+  if (emulator->parallel) parallel_scheduler_replaced(emulator->parallel);
   log_info("[emulator] save state restored (virtual time %.1f s)",
            (double)emulator->scheduler.ticks / (double)SCHEDULER_TIMER_HZ);
   return result;

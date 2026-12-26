@@ -196,9 +196,13 @@ bool cpu_multicore(void);
  * not - and a value one thread read and stored could be later than what
  * another thread reads next: time ran backwards between them. In
  * multicore mode a read returns max(t, the latest time any core read)
- * and records it (atomic). Reset when multicore mode turns on (boot,
- * save-state load). */
+ * and records it (atomic). */
 uint64_t cpu_clock_monotonic(uint64_t t);
+/* Forgets the latest read: virtual time starts over or goes back (when
+ * multicore mode turns on, and when a save state is loaded - the clock
+ * would stand still until time caught up with the moment of the load).
+ * Only while no guest code runs. */
+void cpu_clock_reset(void);
 
 /* Exclusive-access watch (diagnostics, docs/PARALLEL.md "Memory model"):
  * with a word set (cpu_watch_set, VOLAND_WATCH_EXCLUSIVE in the

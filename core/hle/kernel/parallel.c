@@ -78,6 +78,8 @@ void parallel_gpu_end(Parallel *p, const Kernel_Suspend *saved) {
   (void)p;
   (void)saved;
 }
+void parallel_settle(Parallel *p) { (void)p; }
+void parallel_scheduler_replaced(Parallel *p) { (void)p; }
 void parallel_on_driver(void (*fn)(void *ctx), void *ctx) { fn(ctx); }
 void parallel_set_report_hook(Parallel *p, void (*hook)(void)) {
   (void)p;
@@ -106,6 +108,8 @@ bool parallel_on_core_thread(void) { return false; }
 void parallel_log_cores(const Parallel *p) { (void)p; }
 
 #else
+
+#include "common/assert.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -951,6 +955,29 @@ Scheduler_Status parallel_run_for(Parallel *p, uint64_t host_ns, uint64_t budget
   else if (sched->process_exited) status = SCHEDULER_EXITED;
   pthread_mutex_unlock(&p->kernel);
   return status;
+}
+
+void parallel_settle(Parallel *p) {
+  pthread_mutex_lock(&p->kernel); /* a core lets go of it only where it parks */
+  SWITCH_ASSERT_ALWAYS(p->busy == 0 && !p->free_running, "parallel_settle: cores are running");
+  pthread_mutex_unlock(&p->kernel);
+}
+
+void parallel_scheduler_replaced(Parallel *p) {
+  Scheduler *sched = p->sched;
+  pthread_mutex_lock(&p->kernel);
+  sched->parallel = p;
+  sched->host_cores = p->core_count;
+  p->pacer = NULL;
+  /* The saved run counter may equal the one a core last nudged the others
+   * at: it would skip the nudge they need. */
+  for (uint32_t i = 0; i < p->core_count; i++) {
+    p->cores[i].nudged = 0;
+    p->cores[i].timeline_last = -1;
+  }
+  p->reported_preemptions = sched->preemptions;
+  p->reported_preemptions_deferred = sched->preemptions_deferred;
+  pthread_mutex_unlock(&p->kernel);
 }
 
 void parallel_kernel_enter(Parallel *p, const CPU_State *state) {
