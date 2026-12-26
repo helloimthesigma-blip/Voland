@@ -719,7 +719,7 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
   const char *conv = sample_type == WGSL_SAMPLE_UINT ? "v" : "bitcast<vec4<u32>>(v)";
   const bool filterable = sample_type == WGSL_SAMPLE_FLOAT;
   const uint32_t pw = WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * i;
-  out_add(o, "@group(0) @binding(%u) var T%u: texture_2d_array<%s>;\n", WGSL_TEXTURE_BINDING_BASE + i, i, type);
+  out_add(o, "@group(0) @binding(%u) var T%u: texture_2d_array<%s>;\n", WGSL_TEXTURE_BINDING(i), i, type);
   if (hw) out_add(o, "@group(0) @binding(%u) var S%u: sampler;\n", WGSL_SAMPLER_BINDING_BASE + i, i);
   /* A folded buffer's texel x is at (x % row, x / row). */
   char fold[3][64] = {"vec2<i32>(wx, wy)", "vec2<i32>(x, y)", "p"};
@@ -947,7 +947,7 @@ static bool hw_cube(const Wgsl_Program_Desc *d, uint32_t i) {
  * line of the smallest level there. Its faces' order and axes are WebGPU's. */
 static void emit_cube_helpers(Out *o, uint32_t i, bool array, const Tex_Extra *extra) {
   const uint32_t pw = WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * i;
-  out_add(o, "@group(0) @binding(%u) var T%u: texture_cube%s<f32>;\n", WGSL_TEXTURE_BINDING_BASE + i, i, array ? "_array" : "");
+  out_add(o, "@group(0) @binding(%u) var T%u: texture_cube%s<f32>;\n", WGSL_TEXTURE_BINDING(i), i, array ? "_array" : "");
   out_add(o, "@group(0) @binding(%u) var S%u: sampler;\n", WGSL_SAMPLER_BINDING_BASE + i, i);
   out_add(o, "fn t%u_size(lv: u32) -> vec2<i32> { return vec2<i32>(textureDimensions(T%u, lv)); }\n", i, i);
   out_add(o,
@@ -5313,7 +5313,9 @@ uint64_t wgsl_desc_hash(const Wgsl_Program_Desc *desc, const Sm_Program *program
     MIX(desc->binding_of, program->word_count < SM_MAX_WORDS ? program->word_count : SM_MAX_WORDS);
   }
   MIX(&desc->texture_count, sizeof(desc->texture_count));
-  MIX(desc->sample_type, sizeof(desc->sample_type));
+  MIX(desc->sample_type, WGSL_BASE_TEXTURES * sizeof(desc->sample_type[0]));
+  if (desc->texture_count > WGSL_BASE_TEXTURES) /* only where used: other descriptors keep their hash */
+    MIX(desc->sample_type + WGSL_BASE_TEXTURES, (WGSL_MAX_TEXTURES - WGSL_BASE_TEXTURES) * sizeof(desc->sample_type[0]));
   MIX(desc->varying_location, sizeof(desc->varying_location));
   MIX(&desc->varying_count, sizeof(desc->varying_count));
   MIX(&desc->flat_mask, sizeof(desc->flat_mask));

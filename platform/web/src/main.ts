@@ -33,7 +33,8 @@ import { startPageWorker } from "./page-workers";
 import { publishBootMilestone } from "./e2e-hooks";
 import { PUBLISH_INDEX } from "@bindings/framebuffer";
 import {
-  COMPRESSION_ASTC, COMPRESSION_BC, DEVICE_CLIP_DISTANCES, DEVICE_DUAL_SOURCE, DEVICE_FLOAT32_FILTERABLE, DEVICE_NORM16, DEVICE_SUBGROUPS,
+  COMPRESSION_ASTC, COMPRESSION_BC, DEVICE_CLIP_DISTANCES, DEVICE_DUAL_SOURCE, DEVICE_FLOAT32_FILTERABLE, DEVICE_MORE_TEXTURES,
+  DEVICE_NORM16, DEVICE_SUBGROUPS,
   GPU_STREAM_HEADER_BYTES, OFF_PRESENTS,
 } from "@bindings/gpu-records";
 import { appendGuestOutput, getGuestConsole, resetGuestConsole, setGpuTrouble, setGuestFps, setGuestRunState } from "./guest-console";
@@ -493,9 +494,9 @@ async function boot(): Promise<BootResult | null> {
           const only = new URLSearchParams(location.search).get("compressed");
           const compressed = only !== "0";
           const dropped = only === "bc" ? COMPRESSION_ASTC : only === "astc" ? COMPRESSION_BC : 0;
-          /* (The device bits - subgroups, float32-filterable, norm16, clip distances, dual source - stay either way.) */
+          /* (The device bits - subgroups, float32-filterable, norm16, clip distances, dual source, more textures - stay either way.) */
           const deviceBits = msg.textureCompression & (DEVICE_SUBGROUPS | DEVICE_FLOAT32_FILTERABLE | DEVICE_NORM16 |
-            DEVICE_CLIP_DISTANCES | DEVICE_DUAL_SOURCE);
+            DEVICE_CLIP_DISTANCES | DEVICE_DUAL_SOURCE | DEVICE_MORE_TEXTURES);
           cpuWorker.postMessage({ type: "set-gpu-compression", mask: compressed ? msg.textureCompression & ~dropped : deviceBits } satisfies
             MainToCPUMessage);
           if (compressed && msg.textureCompression) {

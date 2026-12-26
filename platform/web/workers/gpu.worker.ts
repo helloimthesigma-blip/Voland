@@ -25,10 +25,12 @@ import {
   DEVICE_LARGE_BUFFERS,
   DEVICE_CLIP_DISTANCES,
   DEVICE_DUAL_SOURCE,
+  DEVICE_MORE_TEXTURES,
   DEVICE_NORM16,
   DEVICE_WIDE_VARYINGS,
   GPU_STREAM_MAGIC,
   LARGE_BUFFER_BYTES,
+  MORE_TEXTURES_LIMIT,
   WIDE_VARYINGS_LIMIT,
   OFF_CAPACITY,
   OFF_CONSUMER,
@@ -899,6 +901,9 @@ async function init(canvas: OffscreenCanvas, memory: WebAssembly.Memory, layout:
      * Tears of the Kingdom's smoke reads more than 14 vectors. */
     maxInterStageShaderVariables: adapter.limits.maxInterStageShaderVariables,
     maxVertexAttributes: adapter.limits.maxVertexAttributes,
+    /* Above the default 16, draws sample more textures (DEVICE_MORE_TEXTURES):
+     * Kirby and the Forgotten Land's terrain blends its layers from 17. */
+    maxSampledTexturesPerShaderStage: adapter.limits.maxSampledTexturesPerShaderStage,
   };
   const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
   /* One report per burst: an exhausted device fails every allocation. A
@@ -954,7 +959,8 @@ async function init(canvas: OffscreenCanvas, memory: WebAssembly.Memory, layout:
       (device.limits.maxStorageBufferBindingSize >= LARGE_BUFFER_BYTES && device.limits.maxBufferSize >= LARGE_BUFFER_BYTES
         ? DEVICE_LARGE_BUFFERS : 0) |
       (device.limits.maxInterStageShaderVariables >= WIDE_VARYINGS_LIMIT &&
-        device.limits.maxVertexAttributes >= WIDE_VARYINGS_LIMIT ? DEVICE_WIDE_VARYINGS : 0),
+        device.limits.maxVertexAttributes >= WIDE_VARYINGS_LIMIT ? DEVICE_WIDE_VARYINGS : 0) |
+      (device.limits.maxSampledTexturesPerShaderStage >= MORE_TEXTURES_LIMIT ? DEVICE_MORE_TEXTURES : 0),
   };
   self.postMessage(ready);
   captureDevice = device;

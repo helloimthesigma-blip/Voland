@@ -28,6 +28,8 @@
  * DEPTH_CMP=id:cmp,... gives those shaders that depth compare (COMPARES index);
  * TRACE_PIXEL=x,y adds that texel of TRACE_TARGET to each draw's line (a depth
  * target's: its depth, and the target's min and max);
+ * TRACE_CLEAR=1 clears TRACE_TARGET before the traced present's first draw (a
+ * colour target a game never clears: a still scene redraws the same values);
  * TRACE_WRITES=id,... lists every draw into those targets; CB_DUMP=shader,slot,words
  * prints a constant buffer (from the pool) for that shader's draws (with
  * TRACE_SHAPES; dispatches are listed too); TRACE_VERTEX_WORDS=1 prints the first six CPU-transformed
@@ -139,6 +141,7 @@ if (process.env.DUMP_TEX) await page.evaluate((t) => { globalThis.DUMP_TEX = t; 
 if (process.env.TEX_INFO) await page.evaluate((t) => { globalThis.TEX_INFO = t; }, process.env.TEX_INFO.split(",").map(Number));
 /* NAN_SCAN=P1,P2,...: after those presents, each float render target holding NaN or infinite texels (count, first texel). */
 if (process.env.NAN_SCAN) await page.evaluate((t) => { globalThis.NAN_SCAN = t; }, process.env.NAN_SCAN.split(",").map(Number));
+if (process.env.TRACE_CLEAR) await page.evaluate(() => { globalThis.TRACE_CLEAR = true; });
 if (process.env.TRACE_TARGET) await page.evaluate((n) => { globalThis.TRACE_TARGET = n; }, Number(process.env.TRACE_TARGET));
 if (process.env.TEX_NAN_GRID) await page.evaluate(() => { globalThis.TEX_NAN_GRID = true; });
 if (process.env.SYNC_DRAWS) await page.evaluate(() => { globalThis.SYNC_DRAWS = true; });
@@ -189,6 +192,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
       maxBufferSize: a.limits.maxBufferSize,
       maxInterStageShaderVariables: a.limits.maxInterStageShaderVariables, /* streams with up to 27 varyings */
       maxVertexAttributes: a.limits.maxVertexAttributes,
+      maxSampledTexturesPerShaderStage: a.limits.maxSampledTexturesPerShaderStage, /* draws with up to 32 */
     },
   });
   if (globalThis.NO_SHADOW_COMPARE) { /* experiment: every depth compare passes */
@@ -459,6 +463,16 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
               buffer.destroy();
               console.log(`texnan ${id} layer ${layer} level ${level} ${w}x${h}: NaN ${nan.join(",")} Inf ${inf.join(",")} max ${max.map((v) => v.toPrecision(4)).join(",")}`);
             }
+        }
+      }
+      if (globalThis.TRACE_CLEAR && type === 6 && presents + 1 === globalThis.DRAW_TRACE) {
+        const t = ex.textures.get(globalThis.TRACE_TARGET);
+        if (t?.renderView) {
+          globalThis.TRACE_CLEAR = false; /* once */
+          ex.flush();
+          const enc = device.createCommandEncoder();
+          enc.beginRenderPass({ colorAttachments: [{ view: t.renderView, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] }] }).end();
+          device.queue.submit([enc.finish()]);
         }
       }
       const r0 = performance.now();

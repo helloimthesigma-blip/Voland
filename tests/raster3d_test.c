@@ -1355,6 +1355,7 @@ typedef struct Seen_Draw {
   uint32_t image_id, image_slot, image_row_bytes; /* the last draw's IMAGE binding (stream version 27), 0: none */
   uint32_t sampled_id; /* ... its last TEXTURE binding's texture */
   uint32_t samplers; /* the last draw's hardware samplers (GPU_BIND_SAMPLER) */
+  uint32_t textures, texture_slot, sampler_slot; /* ... its TEXTURE bindings; the last ones' binding numbers */
   uint32_t compute_samplers, compute_texture_flags; /* the dispatches', the last one's */
   uint32_t sampler_state, texture_flags; /* ... the last one's state, its last texture binding's GPU_BIND_* flags */
   /* Stream version 12: copies into layers and levels (gathered cube maps). */
@@ -1561,6 +1562,7 @@ static void stream_drain(Seen_Draw *seen) {
       seen->resident_binding = 0;
       seen->writable_buffers = 0;
       seen->samplers = seen->sampler_state = seen->texture_flags = 0;
+      seen->textures = seen->texture_slot = seen->sampler_slot = 0;
       seen->image_id = seen->image_slot = seen->image_row_bytes = seen->sampled_id = 0;
       const uint8_t *b = rec.payload + sizeof(Gpu_Rec_Draw) + sizeof(data) + data.bytes;
       for (uint32_t i = 1; i < seen->last.binding_count; i++, b += sizeof(Gpu_Rec_Binding)) {
@@ -1574,6 +1576,8 @@ static void stream_drain(Seen_Draw *seen) {
         }
         if (other.kind == GPU_BIND_TEXTURE) {
           seen->texture_flags = other.bytes;
+          seen->textures++;
+          seen->texture_slot = other.binding;
           seen->sampled_id = other.texture_id;
         }
         if (other.kind == GPU_BIND_IMAGE) {
@@ -1583,6 +1587,7 @@ static void stream_drain(Seen_Draw *seen) {
         }
         if (other.kind == GPU_BIND_SAMPLER) {
           seen->samplers++;
+          seen->sampler_slot = other.binding;
           seen->sampler_state = other.texture_id;
         }
       }
@@ -6682,7 +6687,7 @@ static void draw_instance(Raster3d *r, uint32_t instance) {
  * share, keeps them apart. */
 #define PS_BINDLESS_OFFSET 0x264000u /* colour = TEX.B(generic0.xy) of the handle c[0][0] */
 #define PS_MANY_OFFSET 0x265000u     /* ... after 15, and 16, bound textures */
-#define PS_MANY_STRIDE 0x800u
+#define PS_MANY_STRIDE 0x400u
 #define MANY_HANDLES_WORD 64u /* their handles in c[0] */
 #define VS_INSTANCE_OFFSET 0x263000u /* generic 0 = the instance id */
 #define REG_BEGIN_TEST 0x586u
@@ -6811,9 +6816,14 @@ static void test_instances_merged(Raster3d *r) {
         "a bindless texture: %u records of %u instances, %llu probes, %u bindings", seen.count, record_instances(&seen),
         (unsigned long long)(r->gpu_stats.probe_runs - probes), seen.last.binding_count);
   /* With more textures than a draw binds, a shaded pixel says which come
-   * first: the bindless one, last in the list, would be left out. */
-  for (uint32_t full = 0; full < 2u; full++) {
-    const uint32_t bound = WGSL_MAX_TEXTURES - 1u + full;
+   * first: the bindless one, last in the list, would be left out. A device
+   * with more textures a stage binds twice as many (the ground of Kirby and
+   * the Forgotten Land takes 17, and the 17th read as black); those past the
+   * first 16 have no sampler and bind after everything else. */
+  for (uint32_t c = 0; c < 4u; c++) {
+    const uint32_t full = c & 1u, limit = c >= 2u ? WGSL_MAX_TEXTURES : WGSL_BASE_TEXTURES;
+    raster3d_set_gpu_compression(r, c >= 2u ? GPU_DEVICE_MORE_TEXTURES : 0u);
+    const uint32_t bound = limit - 1u + full;
     uint64_t many[WGSL_MAX_TEXTURES + 5u];
     uint32_t n = 0;
     many[n++] = IPA(0, 0x80, 3);
@@ -6826,14 +6836,19 @@ static void test_instances_merged(Raster3d *r) {
     many[n++] = MOV_C0(4, 0);
     many[n++] = TEX_B_RGBA(0, 0, 4);
     many[n++] = EXIT();
-    write_program(PS_MANY_OFFSET + full * PS_MANY_STRIDE, ps_sph, many, n);
-    g_regs[0x801 + 16u * 5u] = PS_MANY_OFFSET + full * PS_MANY_STRIDE;
+    write_program(PS_MANY_OFFSET + c * PS_MANY_STRIDE, ps_sph, many, n);
+    g_regs[0x801 + 16u * 5u] = PS_MANY_OFFSET + c * PS_MANY_STRIDE;
     const uint64_t runs = r->gpu_stats.probe_runs;
     draw_methods(0, 3);
     seen = submit_methods(r, &stream);
     CHECK(seen.count == 1u && (r->gpu_stats.probe_runs != runs) == (full != 0u), "%u textures and a bindless one: %u records, %llu probes",
           bound, seen.count, (unsigned long long)(r->gpu_stats.probe_runs - runs));
+    CHECK(seen.textures == limit && seen.texture_slot == WGSL_TEXTURE_BINDING(limit - 1u) && seen.samplers == WGSL_BASE_TEXTURES &&
+              seen.sampler_slot == WGSL_SAMPLER_BINDING_BASE + WGSL_BASE_TEXTURES - 1u,
+          "%u textures bound (the last at %u), %u samplers (the last at %u)", seen.textures, seen.texture_slot, seen.samplers,
+          seen.sampler_slot);
   }
+  raster3d_set_gpu_compression(r, 0);
   g_regs[0x801 + 16u * 5u] = PS_OFFSET;
   /* The base instance is not part of the id: a program that wants it adds
    * it from the driver's constants. One instance is as before. */

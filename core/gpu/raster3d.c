@@ -5027,6 +5027,7 @@ void raster3d_set_gpu_compression(Raster3d *r, uint32_t mask) {
     if (mask & GPU_DEVICE_WIDE_VARYINGS) log_info("[gpu] up to %u varyings a draw", WGSL_MAX_VARYINGS);
     if (mask & GPU_DEVICE_CLIP_DISTANCES) log_info("[gpu] user clip planes clip in the rasteriser");
     if (mask & GPU_DEVICE_DUAL_SOURCE) log_info("[gpu] dual-source blending");
+    if (mask & GPU_DEVICE_MORE_TEXTURES) log_info("[gpu] up to %u textures a draw", WGSL_MAX_TEXTURES);
   }
   r->gpu_compression = mask;
   g_norm16_targets = (mask & GPU_DEVICE_NORM16) != 0;
@@ -7592,6 +7593,11 @@ static uint32_t cbuf_words_read(const Sm_Program *program, const Sm_Env *env, ui
 _Static_assert(RASTER_PROGRAM_GLOBALS == WGSL_MAX_GLOBALS, "the program cache holds every global buffer");
 
 _Static_assert(WGSL_MAX_VARYINGS + 1u <= GPU_WIDE_VARYINGS_LIMIT, "the varyings and 1/w fit a wide device");
+/* How many textures the device's draws and dispatches bind (GPU_DEVICE_MORE_TEXTURES). */
+static uint32_t gpu_texture_limit(const Raster3d *r) {
+  return (r->gpu_compression & GPU_DEVICE_MORE_TEXTURES) ? WGSL_MAX_TEXTURES : WGSL_BASE_TEXTURES;
+}
+
 /* How many varyings the device's pipelines may pass (GPU_DEVICE_WIDE_VARYINGS). */
 static uint32_t gpu_max_varyings(const Raster3d *r) {
   return (r->gpu_compression & GPU_DEVICE_WIDE_VARYINGS) ? WGSL_MAX_VARYINGS : WGSL_BASE_VARYINGS;
@@ -8469,7 +8475,7 @@ static bool gpu_prepare(Raster_State *rs, const Screen_Vertex *at, const Vertex 
    * (all but the bindless forms'), or they would read (0, 0, 0, 1) on the GPU (32 of
    * the 40 in Tears of the Kingdom's tiled-light programs). The shaded
    * ones come first, so they keep their bindings if more than
-   * WGSL_MAX_TEXTURES are wanted. */
+   * gpu_texture_limit are wanted. */
   if (g_static_probe_extra < 0) {
     const char *v = getenv("VOLAND_STATIC_PROBE_EXTRA");
     g_static_probe_extra = v && v[0] == '0' ? 0 : 1;
@@ -8585,13 +8591,13 @@ static bool gpu_static_probe_append(const Sm_Program *program, const Sm_Env *env
 }
 
 /* Whether the probe names more textures than a draw can bind. */
-static bool probe_overflows(const Gpu_Probe *probe) {
+static bool probe_overflows(const Gpu_Probe *probe, uint32_t limit) {
   uint32_t handles[WGSL_MAX_TEXTURES], count = 0;
   for (uint32_t i = 0; i < probe->count; i++) {
     uint32_t b = 0;
     while (b < count && handles[b] != probe->handle[i]) b++;
     if (b < count) continue;
-    if (count == WGSL_MAX_TEXTURES) return true;
+    if (count == limit) return true;
     handles[count++] = probe->handle[i];
   }
   return false;
@@ -8603,7 +8609,7 @@ static bool probe_overflows(const Gpu_Probe *probe) {
 static bool gpu_static_probe(const Draw_Context *ctx, Gpu_Probe *probe) {
   probe->count = 0;
   if (!gpu_static_probe_append(ctx->ps, &ctx->env[1], false, false, probe)) return false;
-  if (!ctx->ps->uses_bindless_textures || !probe_overflows(probe)) return true;
+  if (!ctx->ps->uses_bindless_textures || !probe_overflows(probe, gpu_texture_limit(ctx->r))) return true;
   probe->count = 0;
   return false;
 }
@@ -8778,7 +8784,8 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
    * instructions. Without seams, or where the device cannot, the shader's
    * taps clamp. */
   if (cube_map && s.cube_interface != TEX_CUBE_USE_WRAP) s.wrap[0] = s.wrap[1] = s.wrap[2] = TEX_WRAP_CLAMP_TO_EDGE;
-  const bool hw_cube = cube_map && s.cube_interface >= TEX_CUBE_SPAN_SEAM && sample_type == WGSL_SAMPLE_FLOAT && !padded &&
+  const bool sampler = b < WGSL_BASE_TEXTURES; /* the rest have none (WGSL_MAX_TEXTURES) */
+  const bool hw_cube = cube_map && sampler && s.cube_interface >= TEX_CUBE_SPAN_SEAM && sample_type == WGSL_SAMPLE_FLOAT && !padded &&
                        gpu_format_filterable(r, gpu_format) && h.width == h.height && layers >= CUBE_FACES &&
                        layers % CUBE_FACES == 0u && hw_cubes_wanted();
   Raster3d_Gpu_Stats *ts = &r->gpu_stats;
@@ -8798,8 +8805,9 @@ static bool gpu_bind_texture(Raster3d *r, const Gpu_Memory *mem, const uint32_t 
                h.data_type[3], h.width, h.height, s.mag_filter, s.min_filter, s.mip_filter);
     }
   } else if (s.wrap[0] > 2u || s.wrap[1] > 2u) ts->tex_sw_wrap++;
+  else if (!sampler) ts->tex_sw_more++;
   else ts->tex_hw++;
-  if (sample_type == WGSL_SAMPLE_FLOAT && (!cube_map || hw_cube) && !padded && gpu_format_filterable(r, gpu_format) &&
+  if (sampler && sample_type == WGSL_SAMPLE_FLOAT && (!cube_map || hw_cube) && !padded && gpu_format_filterable(r, gpu_format) &&
       s.wrap[0] <= 2u && s.wrap[1] <= 2u) {
     desc->hw_sample_mask |= 1u << b;
     if (hw_cube) desc->hw_cube_mask |= 1u << b;
@@ -8920,13 +8928,14 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
   desc->planar_mask = 0;
   desc->folded_mask = 0;
   uint32_t *data = r->gpu_data;
-  memset(data, 0, WGSL_DRAW_CONSTANT_WORDS * 4u);
+  /* (The parameter words of the textures that may be bound; those past them are not sent.) */
+  memset(data, 0, WGSL_DRAW_CONSTANTS_FOR(probe->count < WGSL_MAX_TEXTURES ? probe->count : WGSL_MAX_TEXTURES) * 4u);
   uint32_t handles[WGSL_MAX_TEXTURES];
   for (uint32_t i = 0; i < probe->count; i++) {
     uint32_t b = 0;
     while (b < desc->texture_count && handles[b] != probe->handle[i]) b++;
     if (b == desc->texture_count) {
-      if (b >= WGSL_MAX_TEXTURES) continue;
+      if (b >= gpu_texture_limit(r)) continue;
       const uint32_t handle = probe->handle[i];
       if (!gpu_bind_texture(r, ctx->mem, ctx->regs, handle, b, desc, data, g->texture_id, g->sampler_state)) continue;
       handles[b] = handle;
@@ -9355,7 +9364,7 @@ static void gpu_emit_record(Raster_State *rs) {
   }
   for (uint32_t i = 0; i < g->texture_count; i++) {
     const bool hw = (g->desc.hw_sample_mask >> i) & 1u;
-    const Gpu_Rec_Binding tb = {GPU_BIND_TEXTURE, WGSL_TEXTURE_BINDING_BASE + i, gpu_texture_flags(&g->desc, i), g->texture_id[i]};
+    const Gpu_Rec_Binding tb = {GPU_BIND_TEXTURE, WGSL_TEXTURE_BINDING(i), gpu_texture_flags(&g->desc, i), g->texture_id[i]};
     memcpy(p, &tb, sizeof(tb));
     p += sizeof(tb);
     if (!hw) continue;
@@ -12438,7 +12447,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
     uint32_t b = 0;
     while (b < desc.texture_count && handles[b] != probe.handle[i]) b++;
     if (b == desc.texture_count) {
-      if (b >= WGSL_MAX_TEXTURES) continue;
+      if (b >= gpu_texture_limit(r)) continue;
       sampler_state[b] = 0;
       if (!gpu_bind_texture(r, mem, regs, probe.handle[i], b, &desc, data, texture_id, sampler_state)) {
         /* No texture there (Pokemon Scarlet's particle programs leave slots
@@ -12539,7 +12548,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
   }
   for (uint32_t i = 0; i < textures; i++) {
     const bool hw = (desc.hw_sample_mask >> i) & 1u;
-    const Gpu_Rec_Binding tb = {GPU_BIND_TEXTURE, WGSL_TEXTURE_BINDING_BASE + i, gpu_texture_flags(&desc, i), texture_id[i]};
+    const Gpu_Rec_Binding tb = {GPU_BIND_TEXTURE, WGSL_TEXTURE_BINDING(i), gpu_texture_flags(&desc, i), texture_id[i]};
     memcpy(p, &tb, sizeof(tb));
     p += sizeof(tb);
     if (!hw) continue;

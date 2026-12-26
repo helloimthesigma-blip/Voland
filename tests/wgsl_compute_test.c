@@ -466,7 +466,7 @@ static void finish(const char *name, const uint32_t block[3], const uint32_t gri
     const Tex_Image *img = &g_tex[bound[b]].image;
     static const char *const kinds[] = {"float", "uint", "sint"};
     fprintf(f, "%s{\"binding\":%u,\"kind\":\"%s\",\"width\":%u,\"height\":%u,\"layers\":%u,\"texels\":[", b ? "," : "",
-            WGSL_TEXTURE_BINDING_BASE + b, kinds[desc.sample_type[b]], img->width, img->height, img->layers);
+            WGSL_TEXTURE_BINDING(b), kinds[desc.sample_type[b]], img->width, img->height, img->layers);
     for (uint32_t l = 0; l < img->layers; l++)
       for (uint32_t y = 0; y < img->height; y++)
         for (uint32_t x = 0; x < img->width; x++) {

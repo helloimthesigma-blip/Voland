@@ -178,6 +178,10 @@ enum {
 #define GPU_DEVICE_CLIP_DISTANCES 128u
 /* WebGPU "dual-source-blending": the GPU_BF_SRC1 factors. */
 #define GPU_DEVICE_DUAL_SOURCE 256u
+/* GPU_MORE_TEXTURES_LIMIT sampled textures a shader stage: draws and
+ * dispatches bind up to WGSL_MAX_TEXTURES (else WGSL_BASE_TEXTURES). */
+#define GPU_DEVICE_MORE_TEXTURES 512u
+#define GPU_MORE_TEXTURES_LIMIT 32u
 #define GPU_LARGE_BUFFER_BYTES (384u << 20)
 
 #define GPU_USAGE_SAMPLED 1u

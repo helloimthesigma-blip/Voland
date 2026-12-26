@@ -75,7 +75,8 @@ test("the stream version and draw flags match the C headers", async () => {
   const readbacks = { CONSUMER_READBACK: "GPU_CONSUMER_READBACK", CONSUMER_READBACK_LATER: "GPU_CONSUMER_READBACK_LATER",
     READBACK_PIXELS: "GPU_READBACK_PIXELS", READBACK_LATER: "GPU_READBACK_LATER", READBACK_SEQUENCE: "GPU_READBACK_SEQUENCE",
     DEVICE_NORM16: "GPU_DEVICE_NORM16", DEVICE_CLIP_DISTANCES: "GPU_DEVICE_CLIP_DISTANCES",
-    DEVICE_DUAL_SOURCE: "GPU_DEVICE_DUAL_SOURCE" } as const;
+    DEVICE_DUAL_SOURCE: "GPU_DEVICE_DUAL_SOURCE", DEVICE_MORE_TEXTURES: "GPU_DEVICE_MORE_TEXTURES",
+    MORE_TEXTURES_LIMIT: "GPU_MORE_TEXTURES_LIMIT" } as const;
   const bindings = { BIND_FILTERED: "GPU_BIND_FILTERED", BIND_STENCIL: "GPU_BIND_STENCIL", BIND_CUBE: "GPU_BIND_CUBE",
     BIND_CUBE_ARRAY: "GPU_BIND_CUBE_ARRAY", BIND_OTHER_GAMMA: "GPU_BIND_OTHER_GAMMA", CUBE_FACES: "GPU_CUBE_FACES", BIND_IMAGE: "GPU_BIND_IMAGE",
     BIND_STORE: "GPU_BIND_STORE" } as const;
@@ -102,4 +103,18 @@ test("the stream version and draw flags match the C headers", async () => {
   assert.deepEqual([...records.NORM16_FORMATS].sort(), [...records.FORMATS.slice(-last.length)].sort());
   for (const [i, name] of ["src1", "one-minus-src1", "src1-alpha", "one-minus-src1-alpha"].entries())
     assert.equal(records.BLEND_FACTORS[factors.indexOf("GPU_BF_SRC1") + i], name);
+});
+
+/* The first 16 textures bind where they always did, clear of the samplers
+ * after them; the rest after every other binding (wgsl.h). */
+test("textures bind where the generated programs declare them", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { BASE_TEXTURES, MORE_TEXTURES_BINDING_BASE, PS_IMAGE_BINDING, textureBinding } = await import("../../bindings/gpu-records.ts");
+  const header = await readFile(new URL("../../../../core/gpu/wgsl.h", import.meta.url), "utf8");
+  assert.equal(BASE_TEXTURES, Number(/#define WGSL_BASE_TEXTURES (\d+)u/.exec(header)?.[1]));
+  assert.equal(MORE_TEXTURES_BINDING_BASE, Number(/WGSL_MORE_TEXTURES_BINDING_BASE == (\d+)u/.exec(header)?.[1]));
+  const all = Array.from({ length: 32 }, (_, i) => textureBinding(i));
+  assert.deepEqual(all.slice(0, 16), Array.from({ length: 16 }, (_, i) => 1 + i));
+  assert.deepEqual(all.slice(16), Array.from({ length: 16 }, (_, i) => MORE_TEXTURES_BINDING_BASE + i));
+  assert.ok(MORE_TEXTURES_BINDING_BASE > PS_IMAGE_BINDING);
 });

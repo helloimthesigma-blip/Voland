@@ -1,4 +1,4 @@
-# GPU command stream (version 34)
+# GPU command stream (version 35)
 
 The CPU worker's records for the GPU worker's WebGPU renderer (DESIGN.md
 §13). Producer: `core/gpu/raster3d.c` in GPU mode (`raster3d_set_gpu`,
@@ -111,7 +111,8 @@ Bindings follow the header:
   version 18 only for the textures bound). Before version 9
   the constant buffers the program reads followed them; they are in the
   pool now (below).
-- **TEXTURE** (kind 2, binding 1 + i): texture id. The pixel program reads
+- **TEXTURE** (kind 2, binding 1 + i for the first 16; version 35: 54 + i - 16
+  for those after them, below): texture id. The pixel program reads
   it with `textureLoad` and does wrap, border, filtering, depth compare
   and swizzle itself, from the draw constants. A compare against
   fixed-point depth (Z16, Z24; flag `WGSL_TEXP_DREF_CLAMP`) clamps its
@@ -133,7 +134,7 @@ Bindings follow the header:
   target and pastes the bytes as they are into the page; decoded, it was
   much too dark. The producer sets it for render targets only (it creates
   other textures in the header's own format).
-- **SAMPLER** (kind 3, binding 17 + i): a hardware sampler for texture i
+- **SAMPLER** (kind 3, binding 17 + i, i < 16): a hardware sampler for texture i
   where that gives the reference's result; its state word is bit 0
   magnification linear, 2 bits per axis u, v, w (0 repeat, 1 mirror, 2
   clamp to edge) from bit 1, bit 7 minification linear and bit 8 linear
@@ -147,6 +148,18 @@ Bindings follow the header:
   texture (`texture_storage_2d_array`). `bytes` of render target ids follow
   inline, one u32 a layer: after the dispatch layer k is copied to the
   target ids[k] (0: to none). Below, "Images".
+
+### More than 16 textures (version 35)
+
+A guest stage may bind 32 textures; WebGPU promises 16. A consumer whose
+device samples 32 a stage (`maxSampledTexturesPerShaderStage`; Apple GPUs in
+Chrome: 48) reports `GPU_DEVICE_MORE_TEXTURES`, and draws and dispatches then
+bind up to 32 (`WGSL_MAX_TEXTURES`), else 16 (`WGSL_BASE_TEXTURES`). Samplers
+stay at 16 a stage on every device, so textures 16 and up never have one: the
+program filters them itself. They bind from 54 on
+(`WGSL_MORE_TEXTURES_BINDING_BASE`), after every other binding, so the
+programs, and the players' shader caches, of all other draws are what they
+were. A texture past the limit reads (0, 0, 0, 1).
 
 ### Mip levels (version 2)
 

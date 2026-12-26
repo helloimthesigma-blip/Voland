@@ -1784,6 +1784,16 @@ static void structural(void) {
   CHECK(g_prog.texture_pc_count == WGSL_MAX_TEXTURES + 4u && desc.texture_count == WGSL_MAX_TEXTURES);
   CHECK(desc.binding_of[g_prog.texture_pcs[WGSL_MAX_TEXTURES]] == WGSL_NO_BINDING);
   check_desc_from(&desc);
+  /* The first WGSL_BASE_TEXTURES bind as they always did; the rest after
+   * every other binding, clear of the samplers. Their kinds are part of the
+   * program's hash. */
+  r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+  CHECK(r.ok && strstr(g_text, "@binding(16) var T15: ") && strstr(g_text, "@binding(54) var T16: ") &&
+        strstr(g_text, "@binding(69) var T31: ") && !strstr(g_text, "var T32: "));
+  const uint64_t floats = wgsl_desc_hash(&desc, &g_prog);
+  desc.sample_type[WGSL_MAX_TEXTURES - 1u] = WGSL_SAMPLE_UINT;
+  CHECK(wgsl_desc_hash(&desc, &g_prog) != floats);
+  desc.sample_type[WGSL_MAX_TEXTURES - 1u] = WGSL_SAMPLE_FLOAT;
   /* Unsupported in a pixel program: reported, nothing emitted. */
   begin(&b);
   emit(&b, ALD(0, 0x80, 1));

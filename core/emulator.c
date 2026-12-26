@@ -1345,7 +1345,7 @@ static void report_stream(Emulator* emulator) {
            "periodic %llu forced %llu stripes %llu), surfaces %.1f; draw data %.1f pulled %.1f vertices %.1f indices %.1f (pooled %.1f); "
            "pool %.1f written %.1f reused; surfaces created %llu, draws %llu, vertices on the CPU: topology %llu bindless %llu globals %llu "
            "small %llu window %llu; textures sampler %llu, shader-filtered: integer %llu cube %llu padded %llu "
-           "format %llu wrap %llu; vertex pages %llu (changed %llu, new %llu); vertex pool %llu streams, %.1f MiB "
+           "format %llu wrap %llu past 16 %llu; vertex pages %llu (changed %llu, new %llu); vertex pool %llu streams, %.1f MiB "
            "uploaded, %llu chunks loaded, %llu read from runs of slots; inline streams: crossing %llu (%.1f MiB) mirror %llu other %llu; fast index draws %llu; cbufs read %.1f MiB (texture slot %.1f, already held %.1f); storage buffers held %.1f MiB; readbacks %llu (%.1f MiB, %llu failed); targets in rows %llu (waited for %llu, dropped %llu); for CPU compute %llu (waited for %llu, dropped %llu); small targets asked for %llu, written back %llu, dropped %llu, waited for %llu",
            (unsigned long long)(now->texture_uploads - was->texture_uploads),
            (double)(now->upload_bytes - was->upload_bytes - (now->surface_upload_bytes - was->surface_upload_bytes)) / mib,
@@ -1370,7 +1370,7 @@ static void report_stream(Emulator* emulator) {
            (unsigned long long)(now->tex_sw_int - was->tex_sw_int), (unsigned long long)(now->tex_sw_cube - was->tex_sw_cube),
            (unsigned long long)(now->tex_sw_padded - was->tex_sw_padded),
            (unsigned long long)(now->tex_sw_format - was->tex_sw_format),
-           (unsigned long long)(now->tex_sw_wrap - was->tex_sw_wrap),
+           (unsigned long long)(now->tex_sw_wrap - was->tex_sw_wrap), (unsigned long long)(now->tex_sw_more - was->tex_sw_more),
            (unsigned long long)(now->vertex_pages - was->vertex_pages),
            (unsigned long long)(now->vertex_pages_changed - was->vertex_pages_changed),
            (unsigned long long)(now->vertex_pages_new - was->vertex_pages_new),

@@ -35,7 +35,7 @@
  * u32: the draw constants below, then the constant buffers the program
  * reads, wherever the constant-buffer table says - one binding however many
  * slots are used, under WebGPU's 8-storage-buffer default);
- * WGSL_TEXTURE_BINDING_BASE + i = texture i.
+ * WGSL_TEXTURE_BINDING(i) = texture i.
  *
  * Draw constants (u32 words):
  *   0 surface height (f32)   1 flags (WGSL_DRAW_LOWER_LEFT)
@@ -58,10 +58,17 @@
 
 #include "gpu/maxwell_shader.h"
 
-#define WGSL_MAX_TEXTURES 16u
+/* Textures of a draw or dispatch: WGSL_BASE_TEXTURES (WebGPU's default per
+ * stage), or on a GPU_DEVICE_MORE_TEXTURES device as many as the guest's own
+ * 32 per stage: Kirby and the Forgotten Land's terrain blends four ground
+ * layers with 17. No device has more than 16 samplers a stage, so those past
+ * the base are always filtered in the shader (never in hw_sample_mask), and
+ * bind after everything else (WGSL_TEXTURE_BINDING). */
+#define WGSL_BASE_TEXTURES 16u
+#define WGSL_MAX_TEXTURES 32u
 #define WGSL_DATA_BINDING 0u
 #define WGSL_TEXTURE_BINDING_BASE 1u
-#define WGSL_SAMPLER_BINDING_BASE (WGSL_TEXTURE_BINDING_BASE + WGSL_MAX_TEXTURES) /* + i: texture i's sampler */
+#define WGSL_SAMPLER_BINDING_BASE (WGSL_TEXTURE_BINDING_BASE + WGSL_BASE_TEXTURES) /* + i: texture i's sampler */
 #define WGSL_NO_BINDING 0xffu
 #define WGSL_POINT_COORD_CENTRE 0xffu
 #define WGSL_CLIP_VECTORS(planes) (((uint32_t)__builtin_popcount(planes) + 3u) / 4u) /* inter-stage vectors clip distances take */
@@ -146,7 +153,7 @@
 #define WGSL_CS_MAX_UNIFORMS 10u
 _Static_assert(WGSL_CS_UNIFORMS + WGSL_CS_WINDOW_WORDS * WGSL_CS_MAX_UNIFORMS <= WGSL_DRAW_VS_INSTANCE,
                "the windows and uniform buffers fit the vertex inputs' table");
-#define WGSL_CS_WINDOW_BINDING_BASE (WGSL_SAMPLER_BINDING_BASE + WGSL_MAX_TEXTURES)
+#define WGSL_CS_WINDOW_BINDING_BASE (WGSL_SAMPLER_BINDING_BASE + WGSL_BASE_TEXTURES)
 /* A pulled vertex program's second source: a GPU mirror holding vertex
  * streams a compute dispatch wrote (WGSL_VSI_RESIDENT inputs read it). */
 #define WGSL_VS_RESIDENT_BINDING (WGSL_CS_WINDOW_BINDING_BASE + WGSL_CS_MAX_WINDOWS)
@@ -168,6 +175,10 @@ _Static_assert(WGSL_PS_IMAGE_BINDING == 49u, "PS_IMAGE_BINDING in platform/web/b
  * storage textures image0.., image k bound here + k. */
 #define WGSL_CS_IMAGE_BINDING_BASE (WGSL_PS_IMAGE_BINDING + 1u)
 #define WGSL_CS_MAX_IMAGES 4u        /* WebGPU's default maxStorageTexturesPerShaderStage */
+#define WGSL_MORE_TEXTURES_BINDING_BASE (WGSL_CS_IMAGE_BINDING_BASE + WGSL_CS_MAX_IMAGES) /* texture WGSL_BASE_TEXTURES (version 35) */
+_Static_assert(WGSL_MORE_TEXTURES_BINDING_BASE == 54u, "MORE_TEXTURES_BINDING_BASE in platform/web/bindings/gpu-records.ts");
+#define WGSL_TEXTURE_BINDING(i) \
+  ((i) < WGSL_BASE_TEXTURES ? WGSL_TEXTURE_BINDING_BASE + (i) : WGSL_MORE_TEXTURES_BINDING_BASE + (i) - WGSL_BASE_TEXTURES)
 #define WGSL_CS_MAX_IMAGE_STORES 64u /* SUSTs of a program */
 /* Stream output on the GPU (Wgsl_Program_Desc.stream_out): a pulled vertex
  * program as a compute program, one invocation a vertex, its outputs stored

@@ -5,7 +5,7 @@
  */
 
 export const GPU_STREAM_MAGIC = 0x55504756;
-export const GPU_STREAM_VERSION = 34;
+export const GPU_STREAM_VERSION = 35;
 export const GPU_STREAM_HEADER_BYTES = 64;
 export const GPU_STREAM_RECORD_HEADER_BYTES = 8;
 export const OFF_MAGIC = 0;
@@ -43,6 +43,9 @@ export const DEVICE_NORM16 = 64;
 export const DEVICE_CLIP_DISTANCES = 128;
 /* gpu_records.h GPU_DEVICE_DUAL_SOURCE: "dual-source-blending" (the src1 blend factors). */
 export const DEVICE_DUAL_SOURCE = 256;
+/* gpu_records.h GPU_DEVICE_MORE_TEXTURES: MORE_TEXTURES_LIMIT sampled textures a shader stage. */
+export const DEVICE_MORE_TEXTURES = 512;
+export const MORE_TEXTURES_LIMIT = 32;
 export const WIDE_VARYINGS_LIMIT = 28;
 
 export const REC_PAD = 0;
@@ -240,6 +243,14 @@ export const BIND_IMAGE = 5;
 export const BIND_STORE = 6;
 /* core/gpu/wgsl.h WGSL_PS_IMAGE_BINDING. */
 export const PS_IMAGE_BINDING = 49;
+/* core/gpu/wgsl.h WGSL_BASE_TEXTURES: textures that may have a sampler, bound at 1 + BASE_TEXTURES + i. */
+export const BASE_TEXTURES = 16;
+/* core/gpu/wgsl.h WGSL_MORE_TEXTURES_BINDING_BASE: texture BASE_TEXTURES and those after it. */
+export const MORE_TEXTURES_BINDING_BASE = 54;
+/** core/gpu/wgsl.h WGSL_TEXTURE_BINDING: where texture `i` of a draw or dispatch binds. */
+export function textureBinding(i: number): number {
+  return i < BASE_TEXTURES ? 1 + i : MORE_TEXTURES_BINDING_BASE + i - BASE_TEXTURES;
+}
 export const CUBE_FACES = 6;
 /* A BUFFER binding's bytes word: the shader writes it (read-write storage). */
 export const BIND_WRITABLE = 1;

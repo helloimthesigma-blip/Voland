@@ -120,6 +120,8 @@ import {
   parseTextureCreate,
   parseTextureWrite,
   parseTextureWriteLevel,
+  BASE_TEXTURES,
+  textureBinding,
 } from "@bindings/gpu-records";
 
 const VERTEX_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -190,7 +192,6 @@ const AHEAD_SHADER_PRESENTS = 3;
 const AHEAD_SHADER_DRAWS = 64;
 /** What the scan remembers (textures made ahead) is dropped past this. */
 const AHEAD_STATE_LIMIT = 4096;
-const MAX_TEXTURES = 16; /* core/gpu/wgsl.h WGSL_MAX_TEXTURES: samplers bind at 1 + MAX_TEXTURES + i */
 
 export interface PresentTarget {
   readonly view: GPUTextureView;
@@ -1437,7 +1438,7 @@ export class GpuExecutor {
         samplerStates.set(binding, id);
       }
     }
-    /* Textures it samples, as a draw's (bindings 1 + i, samplers after). */
+    /* Textures it samples, as a draw's (textureBinding, samplers after the base ones). */
     const textures: Tex[] = [];
     for (const id of textureIds) {
       const t = this.textures.get(id);
@@ -1496,8 +1497,8 @@ export class GpuExecutor {
       ];
       if (pooled) entries.push({ binding: POOL_BINDING, visibility: GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } });
       kinds.forEach((kind, i) => {
-        entries.push({ binding: 1 + i, visibility: GPUShaderStage.COMPUTE, texture: textureLayout(kind) });
-        if (hwFiltered(kind)) entries.push({ binding: 1 + MAX_TEXTURES + i, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } });
+        entries.push({ binding: textureBinding(i), visibility: GPUShaderStage.COMPUTE, texture: textureLayout(kind) });
+        if (hwFiltered(kind)) entries.push({ binding: 1 + BASE_TEXTURES + i, visibility: GPUShaderStage.COMPUTE, sampler: { type: "filtering" } });
       });
       for (const s of stored) {
         entries.push({ binding: s.binding, visibility: GPUShaderStage.COMPUTE,
@@ -1537,7 +1538,7 @@ export class GpuExecutor {
           { binding: 0, resource: { buffer: this.dataBuffer, offset: 0, size: DATA_WINDOW_BYTES } },
           ...windows.map((w) => ({ binding: w.binding, resource: { buffer: w.buffer } })),
           ...(pooled ? [{ binding: POOL_BINDING, resource: { buffer: this.pool } }] : []),
-          ...textures.map((t, i) => ({ binding: 1 + i, resource: t.sampleView })),
+          ...textures.map((t, i) => ({ binding: textureBinding(i), resource: t.sampleView })),
           ...[...samplerStates].map(([binding, state]) => ({ binding, resource: this.sampler(state) })),
           ...stored.map((s) => ({ binding: s.binding, resource: s.tex.sampleView })),
         ],
@@ -2745,8 +2746,8 @@ export class GpuExecutor {
     ];
     spec.textures.forEach((kind, i) => {
       /* A GPU vertex stage may sample them too. */
-      entries.push({ binding: 1 + i, visibility: dataVisibility, texture: textureLayout(kind) });
-      if (hwFiltered(kind)) entries.push({ binding: 1 + MAX_TEXTURES + i, visibility: dataVisibility, sampler: { type: "filtering" } });
+      entries.push({ binding: textureBinding(i), visibility: dataVisibility, texture: textureLayout(kind) });
+      if (hwFiltered(kind)) entries.push({ binding: 1 + BASE_TEXTURES + i, visibility: dataVisibility, sampler: { type: "filtering" } });
     });
     /* A pulled vertex stage's second source (stream version 6). */
     if (spec.vs?.pull) entries.push({ binding: VS_RESIDENT_BINDING, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } });
@@ -3205,7 +3206,7 @@ export class GpuExecutor {
         { binding: 0, resource: { buffer: this.dataBuffer, offset: 0, size: DATA_WINDOW_BYTES } },
         { binding: POOL_BINDING, resource: { buffer: this.pool } },
       ];
-      for (let i = 0; i < textures.length; i++) entries.push({ binding: 1 + i, resource: (textures[i] as Tex).sampleView });
+      for (let i = 0; i < textures.length; i++) entries.push({ binding: textureBinding(i), resource: (textures[i] as Tex).sampleView });
       for (let k = 0; k < samplerStates.length; k += 2) {
         entries.push({ binding: samplerStates[k] as number, resource: this.sampler(samplerStates[k + 1] as number) });
       }
