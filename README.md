@@ -242,6 +242,10 @@ threads), [GPU_COMMAND_STREAM.md](docs/GPU_COMMAND_STREAM.md).
 # Native (no CPU emulation; runs the test suite)
 cmake --preset native-noop && cmake --build --preset native-noop
 ctest --preset native-noop
+# The same with checks for undefined behaviour (run it before pushing from an
+# ARM machine: a division by zero traps only on x86, where CI runs)
+cmake --preset native-ubsan && cmake --build --preset native-ubsan
+ctest --preset native-ubsan
 
 # Native command-line runner (interpreter)
 cmake --preset native-release && cmake --build --preset native-release

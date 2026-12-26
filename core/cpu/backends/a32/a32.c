@@ -665,11 +665,11 @@ static Interp_Status media(A32_State *a, uint32_t insn) {
     }
     if (op1 == 0x15u) { /* SMMLA, SMMLS, SMMUL (R: bit 5 rounds) */
       const int64_t product = (int64_t)(int32_t)n * (int32_t)m0;
-      int64_t r;
-      if ((op2 >> 1) == 3u) r = (((int64_t)(int32_t)a32_reg(a, ra) << 32) - product); /* SMMLS */
-      else r = (ra == A32_PC ? 0 : ((int64_t)(int32_t)a32_reg(a, ra) << 32)) + product;
-      if (b1(insn, 5)) r += 0x80000000ll;
-      a32_set_reg(a, rd2, (uint32_t)((uint64_t)r >> 32));
+      uint64_t r; /* wraps, as the instruction does */
+      if ((op2 >> 1) == 3u) r = ((uint64_t)a32_reg(a, ra) << 32) - (uint64_t)product; /* SMMLS */
+      else r = (ra == A32_PC ? 0u : (uint64_t)a32_reg(a, ra) << 32) + (uint64_t)product;
+      if (b1(insn, 5)) r += 0x80000000ull;
+      a32_set_reg(a, rd2, (uint32_t)(r >> 32));
       return INTERP_CONTINUE;
     }
     return INTERP_UNDEFINED;

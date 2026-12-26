@@ -940,7 +940,7 @@ static uint32_t mme_bfe_lsl(uint32_t value, uint32_t src_bit, uint32_t dst_bit, 
   return ((value >> src_bit) & mme_mask(size)) << dst_bit;
 }
 
-static int32_t mme_immediate(uint32_t insn) { return (int32_t)(insn >> 14) << 14 >> 14; } /* 18-bit signed */
+static int32_t mme_immediate(uint32_t insn) { return (int32_t)(insn >> 14 << 14) >> 14; } /* 18-bit signed */
 
 /* The non-branch operations' result. */
 static uint32_t mme_evaluate(Gpu_Channel *ch, Mme_Run *m, uint32_t insn) {

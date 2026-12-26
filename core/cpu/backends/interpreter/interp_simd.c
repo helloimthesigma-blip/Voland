@@ -438,7 +438,7 @@ static bool int_misc_lane(Interp_State *s, bool u, unsigned opcode, unsigned esi
   case 0x0A: *out = ones_or_zero(sa < 0, esize); return true;   /* CMLT #0 */
   case 0x28: *out = ones_or_zero(sa >= 0, esize); return true;  /* CMGE #0 */
   case 0x29: *out = ones_or_zero(sa <= 0, esize); return true;  /* CMLE #0 */
-  case 0x0B: *out = (uint64_t)(sa < 0 ? -sa : sa) & m; return true; /* ABS */
+  case 0x0B: *out = (sa < 0 ? 0u - a : a) & m; return true;         /* ABS */
   case 0x2B: *out = (0u - a) & m; return true;                      /* NEG */
   default: return false;
   }

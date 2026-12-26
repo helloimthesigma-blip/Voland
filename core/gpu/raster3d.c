@@ -10527,7 +10527,7 @@ static bool stream_out_on_gpu(Raster3d *r, Draw_Context *ctx, const Raster3d_Dra
   d->stream_out = true;
   for (uint32_t b = 0; b < STREAM_OUT_BUFFERS; b++) {
     d->so_comps[b] = (uint8_t)to->comps[b];
-    memcpy(d->so_word + to->first[b], to->layout[b], to->comps[b]);
+    if (to->comps[b]) memcpy(d->so_word + to->first[b], to->layout[b], to->comps[b]);
   }
   for (uint32_t v = 0; v < SM_ATTR_GENERIC_COUNT; v++)
     if (d->input_location[v] < d->input_count) g->input_vector[d->input_location[v]] = (uint8_t)v;

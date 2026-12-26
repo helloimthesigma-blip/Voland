@@ -18,6 +18,19 @@
       }
     },
     {
+      "name": "native-ubsan",
+      "displayName": "Native (noop backend) with undefined-behaviour checks",
+      "description": "native-noop with UBSan: ctest fails on a division by zero, an index out of bounds or a signed overflow. An ARM host divides by zero silently, so run it there before pushing. GCC and Clang only.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/native-ubsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CPU_BACKEND": "noop",
+        "CMAKE_C_FLAGS": "-fsanitize=undefined,integer-divide-by-zero -fno-sanitize=alignment -fno-sanitize-recover=undefined,integer-divide-by-zero -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=undefined"
+      }
+    },
+    {
       "name": "native-interpreter",
       "displayName": "Native (interpreter backend)",
       "description": "Runs guest ARM64 code on the interpreter (\u00a78, \u00a725 Phase 2) - what the web build ships.",
@@ -93,6 +106,10 @@
       "configurePreset": "native-noop"
     },
     {
+      "name": "native-ubsan",
+      "configurePreset": "native-ubsan"
+    },
+    {
       "name": "native-interpreter",
       "configurePreset": "native-interpreter"
     },
@@ -127,6 +144,16 @@
       "execution": {
         "noTestsAction": "error",
         "stopOnFailure": true
+      }
+    },
+    {
+      "name": "native-ubsan",
+      "configurePreset": "native-ubsan",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error"
       }
     },
     {

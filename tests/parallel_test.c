@@ -438,6 +438,7 @@ static void test_turn_after_call(void) {
   backend.get_cycles_consumed = turn_cycles;
   sched.backend = &backend;
   sched.host_cores = 3;
+  sched.cpu_percent = 100; /* the console's clock: ticks are divided by it */
   Sched_Thread *caller = &sched.threads[0], *partner = &sched.threads[1];
   caller->state = partner->state = THREAD_STATE_RUNNABLE;
   caller->thread.priority = partner->thread.priority = TURN_PRIORITY;
