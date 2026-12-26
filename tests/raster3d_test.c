@@ -5938,6 +5938,44 @@ static void test_gpu_buffers_let_go(Raster3d *r) {
   memcpy(g_gpu, saved, sizeof(saved));
 }
 
+/* A dispatch whose image's handle is a constant past every other one it
+ * reads: skipped when nothing changed, but not when that word did. */
+static void test_compute_memo_bound_handle(Raster3d *r) {
+  static uint8_t saved[GPU_BYTES];
+  memcpy(saved, g_gpu, sizeof(saved));
+  uint8_t no_sph[SM_SPH_BYTES];
+  memset(no_sph, 0, sizeof(no_sph));
+  const uint64_t image = SURFACE(SUST_TOP | SURFACE_RAW, 2, 4, 0, SURFACE_B32) | SUST_BOUND;
+  const uint64_t store = (image & ~(0x1fffull << 36)) | ((uint64_t)(VOLUME_HANDLE_WORD / 4u) << 36);
+  for (uint32_t reads = 0; reads < 2u; reads++) { /* the second program reads c[0][0] as well */
+    const uint64_t code[] = {S2R(4, SR_TID_X), S2R(5, SR_CTAID_X), MOV32I(2, STORED_WORD),
+                             reads ? LDC(3, (uint32_t)RZ, 0, 0) : MOV32I(3, 0), store, EXIT()};
+    write_program(COMPUTE_CODE, no_sph, code, sizeof(code) / sizeof(code[0]));
+    Compute_Launch launch;
+    static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+    compute_launch(&launch, IMAGE_HEIGHT, 0, cregs);
+    cregs[COMPUTE_METHOD_BINDLESS_TEXTURE] = 0;
+    launch.cbuf_valid = 1u;
+    launch.cbuf_address[0] = CBUF;
+    launch.cbuf_size[0] = 0x400u;
+    image_header(1, IMAGE_A);
+    image_header(2, IMAGE_B);
+    put32(IMAGE_A, 0u);
+    put32(IMAGE_B, 0u);
+    const uint64_t hits = r->stats.compute_memo_hits;
+    for (uint32_t i = 0; i < 3u; i++) { /* the first image, again, the second */
+      put32(CBUF + VOLUME_HANDLE_WORD, i < 2u ? 1u : 2u);
+      raster3d_begin_submission(r);
+      raster3d_compute(r, &launch, cregs, &k_mem);
+      if (i == 1u) CHECK(r->stats.compute_memo_hits == hits + 1u, "program %u: the same dispatch again is skipped", reads);
+    }
+    CHECK(image_word(IMAGE_A, 0, 0) == STORED_WORD, "program %u: the first image is filled (%x)", reads, image_word(IMAGE_A, 0, 0));
+    CHECK(r->stats.compute_memo_hits == hits + 1u && image_word(IMAGE_B, 0, 0) == STORED_WORD,
+          "program %u: the image another handle names is filled (%x)", reads, image_word(IMAGE_B, 0, 0));
+  }
+  memcpy(g_gpu, saved, sizeof(saved));
+}
+
 /* The memo of a dispatch that stores to an image: skipped when nothing
  * changed, but not when its handle names another image; and in GPU mode what
  * the GPU drew, or a dispatch wrote, over its output since is replaced. */
@@ -8914,6 +8952,80 @@ static void test_viewport_index(Raster3d *r) {
   CHECK(rgba_is(pixel(RT, false, 10, 40), 255, 0, 0, 255), "viewport 0: no scissor");
 }
 
+/* Copies of a program at many addresses, as a game that keeps one a
+ * material has them: decoded once. A copy whose bytes change is the other
+ * program from the next submission on; the rest stay. */
+#define PS_COPIES_OFFSET 0x26b000u
+#define PS_COPIES_STRIDE 0x100u
+#define PS_COPIES 48u
+static uint32_t g_decodes;
+static void count_decode(void *user, const Sm_Program *program) {
+  (void)user;
+  (void)program;
+  g_decodes++;
+}
+/* The colour, one component of three, that copy `i` draws. */
+static bool copy_draws(Raster3d *r, uint32_t i, uint32_t component) {
+  base_state(RT, false, PS_COPIES_OFFSET + i * PS_COPIES_STRIDE);
+  clear_to(r, 0.0f, 0.0f, 0.0f, 1.0f);
+  vertex(0, -1.0f, -1.0f, 1, 1, 1, 1);
+  vertex(1, 3.0f, -1.0f, 1, 1, 1, 1);
+  vertex(2, -1.0f, 3.0f, 1, 1, 1, 1);
+  draw_arrays(r, 4, 3);
+  raster3d_flush(r, &k_mem);
+  return rgba_is(pixel(RT, false, 32, 32), component == 0u ? 255 : 0, component == 1u ? 255 : 0, component == 2u ? 255 : 0, 255);
+}
+static void write_copy(uint32_t i, uint32_t component) {
+  uint8_t sph[SM_SPH_BYTES];
+  memcpy(sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + PS_OFFSET, sizeof(sph));
+  const uint64_t code[] = {MOV32I(7, 0x5ca1ab1eu) /* (no other test's program) */, MOV32I(0, component == 0u ? 0x3f800000u : 0u),
+                           MOV32I(1, component == 1u ? 0x3f800000u : 0u), MOV32I(2, component == 2u ? 0x3f800000u : 0u),
+                           MOV32I(3, 0x3f800000u), EXIT()};
+  memset(g_gpu + (PROGRAM_REGION - GPU_BASE) + PS_COPIES_OFFSET + i * PS_COPIES_STRIDE, 0, PS_COPIES_STRIDE);
+  write_program(PS_COPIES_OFFSET + i * PS_COPIES_STRIDE, sph, code, sizeof(code) / sizeof(code[0]));
+}
+
+static void test_program_copies(Raster3d *r) {
+  for (uint32_t i = 0; i < PS_COPIES; i++) write_copy(i, i & 1u);
+  raster3d_begin_submission(r);
+  CHECK(copy_draws(r, 0, 0u) && copy_draws(r, 1, 1u), "the two programs"); /* (and the vertex program is known) */
+  r->on_program_decoded = count_decode;
+  g_decodes = 0;
+  uint32_t wrong = 0;
+  for (uint32_t pass = 0; pass < 2u; pass++) {
+    raster3d_begin_submission(r);
+    for (uint32_t i = 0; i < PS_COPIES; i++) wrong += !copy_draws(r, i, i & 1u);
+  }
+  CHECK(!wrong && !g_decodes, "%u copies draw as the two programs they are (%u wrong), none decoded again (%u)", PS_COPIES, wrong, g_decodes);
+  write_copy(4, 1u); /* the other known program */
+  write_copy(6, 2u); /* a new one */
+  raster3d_begin_submission(r);
+  CHECK(copy_draws(r, 4, 1u) && g_decodes == 0u, "a copy that became the other program (%u decoded)", g_decodes);
+  CHECK(copy_draws(r, 6, 2u) && g_decodes == 1u, "a copy that became a new program (%u decoded)", g_decodes);
+  CHECK(copy_draws(r, 2, 0u) && copy_draws(r, 8, 0u) && copy_draws(r, 0, 0u) && g_decodes == 1u, "the others are what they were");
+  write_copy(6, 0u);
+  raster3d_begin_submission(r);
+  CHECK(copy_draws(r, 6, 0u) && g_decodes == 1u, "... and back (%u decoded)", g_decodes);
+  /* A compute program is known by its address too: its profile goes by it. */
+  static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+  Compute_Launch launch;
+  uint8_t no_sph[SM_SPH_BYTES];
+  memset(no_sph, 0, sizeof(no_sph));
+  const uint64_t code[] = {MOV32I(7, 0x5ca1ab1eu), EXIT()};
+  g_decodes = 0;
+  for (uint32_t i = 0; i < 4u; i++) {
+    const uint32_t at = PS_COPIES_OFFSET + (i & 1u) * PS_COPIES_STRIDE;
+    memset(g_gpu + (PROGRAM_REGION - GPU_BASE) + at, 0, PS_COPIES_STRIDE);
+    write_program(at, no_sph, code, sizeof(code) / sizeof(code[0]));
+    compute_launch(&launch, 1u, 0, cregs);
+    launch.program_offset = at + SM_SPH_BYTES;
+    raster3d_begin_submission(r);
+    raster3d_compute(r, &launch, cregs, &k_mem);
+  }
+  CHECK(g_decodes == 2u, "two copies of a compute program are two (%u decoded)", g_decodes);
+  r->on_program_decoded = NULL;
+}
+
 int main(void) {
   const size_t bytes = raster3d_storage_bytes();
   uint8_t *storage = (uint8_t *)malloc(bytes + 64u);
@@ -8996,9 +9108,11 @@ int main(void) {
   test_compute_atomics_shared(&r);
   test_gpu_compute(&r);
   test_gpu_compute_volume(&r);
+  test_program_copies(&r);
   test_gpu_compute_uniforms(&r);
   test_gpu_compute_profile(&r);
   test_gpu_buffers_let_go(&r);
+  test_compute_memo_bound_handle(&r);
   test_compute_memo_shows(&r);
   test_gpu_compute_cube(&r);
   test_gpu_compute_reads_back(&r);

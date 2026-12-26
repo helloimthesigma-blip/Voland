@@ -207,6 +207,75 @@ static void note_cbuf(Sm_Program *p, uint32_t slot, uint32_t end) {
   if (end > p->cbuf_extent[slot]) p->cbuf_extent[slot] = end;
 }
 
+static uint32_t access_bytes(uint32_t size) {
+  switch (size) {
+  case 0: case 1: return 1;
+  case 2: case 3: return 2;
+  case 5: return 8;
+  case 6: /* .128 */
+  case 7: return 16; /* .U.128 (TOTK's lighting loads its exposure pair so) */
+  default: return 4;
+  }
+}
+
+#define SURFACE_BOUND_BIT 51u  /* SUST, SULD, SURED: the handle is a word of the texture constant buffer, else in a register */
+#define SUATOM_REG_HANDLE_BIT 54u /* SUATOM: the other way round */
+
+static bool surface_bound(const Sm_Insn *in) {
+  return in->op == SM_OP_SUATOM ? !BIT(in->raw, SUATOM_REG_HANDLE_BIT) : BIT(in->raw, SURFACE_BOUND_BIT) != 0;
+}
+
+#define INDEX_DEF_SEARCH 8u /* words between a table's load, its shift and its clamp */
+#define IMNMX_EXTENDED_MASK 3u /* bits 44:43: a part of a 64-bit minimum */
+
+/* The word that last wrote register r before `pc`: -1 unless it ran
+ * whenever `pc` does, in the same straight run of code. (A BRX's arms are
+ * not known here; a compiler clamps an index where it uses it, so none
+ * begins in between.) */
+static int32_t index_def(const Sm_Program *p, uint32_t pc, uint32_t r) {
+  int32_t def = -1;
+  for (uint32_t back = 1; back <= INDEX_DEF_SEARCH && back <= pc && def < 0; back++) {
+    const Sm_Insn *in = &p->insns[pc - back];
+    if (in->op == SM_OP_SCHED || in->op == SM_OP_NOP) continue;
+    /* What else a word may write lies in the four registers from its D on, or
+     * (TEXS and its like) from bits 35:28 on: only a plain one is followed. */
+    if (in->op != SM_OP_SHL && in->op != SM_OP_IMNMX) return -1;
+    if (REG_D(in->raw) != r) continue;
+    if (in->pred != SM_PT) return -1;
+    def = (int32_t)(pc - back);
+  }
+  for (uint32_t at = 0; at < p->word_count && def >= 0; at++) {
+    const int32_t target = p->insns[at].target;
+    if (target > def && target <= (int32_t)pc) return -1; /* another path joins */
+  }
+  return def;
+}
+
+/* One past the last byte an LDC of `bytes` at register + `first` can read:
+ * a table's index is clamped first, SHL(IMNMX.U32(x, last), shift). The
+ * whole buffer when it is not. Kirby and the Forgotten Land's vertex
+ * programs keep tables of a few words in a buffer bound 64 KiB long. */
+static uint32_t indexed_extent(const Sm_Program *p, uint32_t pc, uint32_t bytes) {
+  const uint64_t w = p->insns[pc].raw;
+  const int32_t first = (int32_t)(BITS(w, 20, 16) << 16) >> 16;
+  if (first < 0) return SM_CBUF_BYTES;
+  uint64_t index = 0;
+  if (REG_A(w) != SM_RZ) {
+    const int32_t shl = index_def(p, pc, REG_A(w));
+    const Sm_Insn *sh = shl >= 0 ? &p->insns[shl] : NULL;
+    if (!sh || sh->op != SM_OP_SHL || sh->form != SM_FORM_IMM || sh->imm >= 16u) return SM_CBUF_BYTES;
+    const int32_t min = index_def(p, (uint32_t)shl, REG_A(sh->raw));
+    const Sm_Insn *m = min >= 0 ? &p->insns[min] : NULL;
+    /* Unsigned, and the minimum (predicate PT, not negated). */
+    if (!m || m->op != SM_OP_IMNMX || m->form != SM_FORM_IMM || BIT(m->raw, 48) || BITS(m->raw, 39, 3) != SM_PT ||
+        BIT(m->raw, 42) || (BITS(m->raw, 43, 2) & IMNMX_EXTENDED_MASK))
+      return SM_CBUF_BYTES;
+    index = (uint64_t)m->imm << sh->imm;
+  }
+  const uint64_t end = (uint64_t)(uint32_t)first + index + bytes;
+  return end < SM_CBUF_BYTES ? (uint32_t)end : SM_CBUF_BYTES;
+}
+
 static Sm_Insn decode_word(uint64_t w, uint32_t index) {
   Sm_Insn insn;
   memset(&insn, 0, sizeof(insn));
@@ -602,6 +671,7 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
   out->clip_distances = 0;
   out->reads_point_coord = out->point_coord_multiplied = false;
   out->texture_pc_count = 0;
+  out->handle_extent = 0;
   memset(out->cbuf_extent, 0, sizeof(out->cbuf_extent));
   uint32_t sph[SM_SPH_WORDS];
   memset(sph, 0, sizeof(sph));
@@ -609,6 +679,7 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
   sm_header_parse(sph, &out->header);
   const uint32_t words = size > SM_SPH_BYTES ? (size - SM_SPH_BYTES) / 8u : 0u;
   out->word_count = words < SM_MAX_WORDS ? words : SM_MAX_WORDS;
+  bool indexed = false;
   for (uint32_t i = 0; i < out->word_count; i++) {
     const uint64_t w = rd64(bytes + SM_SPH_BYTES + i * 8u);
     if (i % 4u == 0) {
@@ -623,8 +694,16 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
     if (in->op == SM_OP_INVALID) out->unknown_ops++;
     if (in->form == SM_FORM_CBUF || in->form == SM_FORM_REG_CBUF) note_cbuf(out, in->cbuf, in->imm + 4u);
     if (in->op == SM_OP_LDC) { /* .IS: any slot from the instruction's on */
-      const uint32_t slot = BITS(w, 36, 5), last = sm_ldc_segmented(w) ? SM_CBUF_SLOTS - 1u : slot;
-      for (uint32_t s = slot; s <= last; s++) note_cbuf(out, s, 0x10000u);
+      const uint32_t slot = BITS(w, 36, 5);
+      if (sm_ldc_segmented(w)) {
+        for (uint32_t s = slot; s < SM_CBUF_SLOTS; s++) note_cbuf(out, s, SM_CBUF_BYTES);
+      } else {
+        indexed = true;
+      }
+    }
+    if ((sm_is_texture_op(in->op) && !sm_is_bindless_texture_op(in->op)) || (sm_is_surface_op(in->op) && surface_bound(in))) {
+      const uint32_t end = (BITS(w, 36, 13) + 1u) * (uint32_t)sizeof(uint32_t);
+      if (end > out->handle_extent) out->handle_extent = end;
     }
     if (in->op == SM_OP_FSWZADD || in->op == SM_OP_SHFL) out->uses_quads = true;
     if (sm_is_bindless_texture_op(in->op)) out->uses_bindless_textures = true;
@@ -657,6 +736,11 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
         if (BITS(w, IPA_MODE_SHIFT, 2) == IPA_MODE_MULTIPLY) out->point_coord_multiplied = true;
       }
     }
+  }
+  for (uint32_t i = 0; i < out->word_count && indexed; i++) { /* every branch is known now */
+    const Sm_Insn *in = &out->insns[i];
+    if (in->op != SM_OP_LDC || sm_ldc_segmented(in->raw)) continue;
+    note_cbuf(out, BITS(in->raw, 36, 5), indexed_extent(out, i, access_bytes(BITS(in->raw, 48, 3))));
   }
   /* Fall-through successors skip what does nothing here: scheduling
    * words, NOP, DEPBAR and MEMBAR - not BAR, where compute blocks meet. */
@@ -1238,17 +1322,6 @@ static uint32_t lop3(uint32_t lut, uint32_t a, uint32_t b, uint32_t c) {
 
 /* Memory access sizes (LDG/LDL/LDC "size" fields): 0 u8, 1 s8, 2 u16,
  * 3 s16, 4 32, 5 64, 6 128, 7 unaligned 128. Returns bytes. */
-static uint32_t access_bytes(uint32_t size) {
-  switch (size) {
-  case 0: case 1: return 1;
-  case 2: case 3: return 2;
-  case 5: return 8;
-  case 6: /* .128 */
-  case 7: return 16; /* .U.128 (TOTK's lighting loads its exposure pair so) */
-  default: return 4;
-  }
-}
-
 static void load_to_regs(Sm_Thread *t, uint32_t d, uint32_t size, const uint8_t *src, uint32_t l) {
   const uint32_t n = access_bytes(size);
   if (n < 4u) {
@@ -1314,9 +1387,7 @@ static uint32_t texture_handle(const Sm_Env *env, uint32_t index) {
 
 #define SURFACE_RAW_BIT 52u    /* SUST / SULD: .D (raw), else .P (formatted) */
 #define SURFACE_BYTE_X_BIT 23u /* ... .D.BA: x is a byte offset */
-#define SURFACE_BOUND_BIT 51u  /* ... the handle is a word of the texture constant buffer, else in a register */
 #define SUATOM_BYTE_X_BIT 28u
-#define SUATOM_REG_HANDLE_BIT 54u
 #define SUATOM_CAS_BIT 55u
 #define SURFACE_TARGET(w) (BITS(w, 33, 3) * 2u)
 #define SURFACE_TARGET_1D_ARRAY 4u
@@ -1356,10 +1427,6 @@ static void surface_coords(const Sm_Thread *t, uint64_t w, uint32_t l, uint32_t 
 
 static uint32_t surface_handle(const Sm_Env *env, const Sm_Thread *t, uint64_t w, bool bound, uint32_t l) {
   return bound ? texture_handle(env, BITS(w, 36, 13)) : t->r[BITS(w, 39, 8)][l];
-}
-
-static bool surface_bound(const Sm_Insn *in) {
-  return in->op == SM_OP_SUATOM ? !BIT(in->raw, SUATOM_REG_HANDLE_BIT) : BIT(in->raw, SURFACE_BOUND_BIT) != 0;
 }
 
 bool sm_surface_bound_handle(const Sm_Env *env, const Sm_Insn *in, uint32_t *handle) {

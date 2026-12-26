@@ -48,8 +48,8 @@ struct Gpu_Stream;
  * used). Super Mario Odyssey's levels use ~600: at 160 the cache thrashed,
  * decoding a program in about one draw in five. */
 #define RASTER_PROGRAMS 1024u
-#define RASTER_PROGRAM_INDEX 8192u /* program_find's buckets: slot + 1 by address; 0 empty; may be stale */
-#define RASTER_PROGRAM_INDEX_WAYS 4u /* buckets an address may use: its own and the next three */
+#define RASTER_PROGRAM_PLACES 8192u /* the addresses programs were read from (program_place) */
+#define RASTER_PROGRAM_PLACE_WAYS 4u /* places an address may use: its own and the next three */
 /* Cached texture descriptors. GPU mode keeps only the GPU copy of an
  * uploaded texture, so this count - not the pool - bounds the working
  * set: MK8DX's races sample well over 256 a frame (at 256 every texture
@@ -194,7 +194,6 @@ typedef struct Raster3d_Surface {
 
 typedef struct Raster3d_Program {
   bool valid;
-  uint32_t validated;  /* submission counter when last checked */
   uint32_t last_used;
   /* Its storage buffers (wgsl_find_globals / _pixel_globals), worked out
    * once per decode: RASTER_GLOBALS_* state, then descriptor slots and
@@ -219,9 +218,7 @@ typedef struct Raster3d_Program {
   bool image_other_access; /* ... a SUST, SULD or SUATOM */
   bool image_other_stores; /* ... a store other than SURED: SUST, SUATOM, STG, ST, a global atomic */
   bool stores_traced; /* a pixel program's every STG address traced to a buffer (window mode can store) */
-  /* Its bytes' fast content hash (program_get): a later submission
-   * re-reads program.byte_size bytes once and compares this instead of
-   * growing the read, finding the end again and hashing with sm_hash. */
+  /* Its bytes' content hash: programs are looked up by it (program_holds). */
   uint64_t content_hash;
   /* Its wgsl_default_desc past the binding table, worked out at its first
    * draw after a decode (program_desc): every draw starts from it. */
@@ -231,6 +228,18 @@ typedef struct Raster3d_Program {
   Wgsl_Brx_Tables brx;
   Sm_Program program;
 } Raster3d_Program;
+
+/* An address a program was read from, and what it held then: a later
+ * submission reads byte_size bytes once and compares their hash, instead of
+ * growing the read and finding the end again. */
+typedef struct Raster3d_Program_Place {
+  uint64_t key;          /* the address * 2, + 1 for a compute program */
+  uint64_t content_hash;
+  uint32_t byte_size;    /* 0: nothing noted */
+  uint32_t validated;    /* submission counter when last compared */
+  uint32_t last_used;
+  uint32_t slot;         /* of Raster3d.programs, if that still holds it */
+} Raster3d_Program_Place;
 
 typedef struct Raster3d_Texture {
   bool valid;
@@ -437,7 +446,8 @@ typedef struct Raster3d {
   Raster3d_Small_Readback compute[RASTER_COMPUTE_READBACKS];
   uint32_t compute_head, compute_tail; /* the asked ones, as small_head and small_tail */
   Raster3d_Program *programs; /* RASTER_PROGRAMS */
-  uint16_t program_index[RASTER_PROGRAM_INDEX];
+  uint64_t program_contents[RASTER_PROGRAMS]; /* each slot's content_hash, for a quick search */
+  Raster3d_Program_Place program_places[RASTER_PROGRAM_PLACES];
   uint8_t *program_bytes;   /* RASTER_PROGRAM_READ_BYTES */
   Raster3d_Texture textures[RASTER_TEXTURES];
   /* Each texture slot's guest bytes [lo, hi) when it last became valid:

@@ -461,6 +461,78 @@ static void test_extent(void) {
 }
 
 
+/* How much of a constant buffer an indexed load can reach: the table it
+ * clamps its index to, else the whole buffer. */
+#define TABLE_SLOT 2u
+#define TABLE_FIRST 0x10u
+#define TABLE_LAST 3u /* the last index */
+#define P0_GUARD_CLEAR (~(7ull << 16))
+static uint64_t IMNMX_I(uint32_t d, uint32_t a, uint32_t imm) { /* unsigned, the minimum */
+  return op_top(0x3820) | GUARD | (PT << 39) | ((uint64_t)imm << 20) | ra(a) | rd(d);
+}
+
+static void test_table_extent(void) {
+  const uint64_t clamp = IMNMX_I(2, 1, TABLE_LAST), shift = SHL_I(3, 2, 2), load_word = LDC(4, 3, TABLE_SLOT, TABLE_FIRST);
+  const uint64_t nop = 0x50b0000000070f00ull;
+  const uint32_t table = TABLE_FIRST + 4u * (TABLE_LAST + 1u);
+  const struct {
+    const char *name;
+    uint64_t code[5];
+    uint32_t extent;
+  } k_cases[] = {
+      {"clamped", {clamp, shift, load_word}, table},
+      {"clamped, a NOP between", {clamp, nop, shift, nop, load_word}, table},
+      {"clamped, 128 bits", {clamp, shift, load_word | (2ull << 48)}, table + 12u},
+      {"clamped, one byte", {clamp, shift, load_word & ~(4ull << 48)}, table - 3u},
+      {"no index", {LDC(4, (uint32_t)RZ, TABLE_SLOT, TABLE_FIRST)}, TABLE_FIRST + 4u},
+      {"no clamp", {shift, load_word}, SM_CBUF_BYTES},
+      {"not shifted", {clamp, LDC(4, 2, TABLE_SLOT, TABLE_FIRST)}, SM_CBUF_BYTES},
+      {"a signed minimum", {clamp | (1ull << 48), shift, load_word}, SM_CBUF_BYTES},
+      {"the maximum", {clamp | (1ull << 42), shift, load_word}, SM_CBUF_BYTES},
+      {"chosen by P0", {clamp & ~(PT << 39), shift, load_word}, SM_CBUF_BYTES},
+      {"part of a 64-bit minimum", {clamp | (1ull << 43), shift, load_word}, SM_CBUF_BYTES},
+      {"a predicated clamp", {clamp & P0_GUARD_CLEAR, shift, load_word}, SM_CBUF_BYTES},
+      {"a predicated shift", {clamp, shift & P0_GUARD_CLEAR, load_word}, SM_CBUF_BYTES},
+      {"another register clamped", {IMNMX_I(5, 1, TABLE_LAST), shift, load_word}, SM_CBUF_BYTES},
+      {"the index written since", {clamp, MOV32I(2, 9), shift, load_word}, SM_CBUF_BYTES},
+      {"a wide load over it", {clamp, LDC(1, (uint32_t)RZ, 0, 0) | (2ull << 48), shift, load_word}, SM_CBUF_BYTES},
+      {"a branch to its shift", {clamp, shift, load_word, BRA(-32, 0, false)}, SM_CBUF_BYTES},
+      {"a branch to its load", {clamp, shift, load_word, BRA(-24, 0, false)}, SM_CBUF_BYTES},
+      {"a branch to its clamp", {clamp, shift, load_word, BRA(-40, 0, false)}, table},
+      {"a negative place", {clamp, shift, LDC(4, 3, TABLE_SLOT, 0xfff8u)}, SM_CBUF_BYTES},
+      {"a clamp past the buffer", {IMNMX_I(2, 1, 0x7ffffu), shift, load_word}, SM_CBUF_BYTES},
+      {"beside an unbounded one", {clamp, shift, load_word, LDC(4, 7, TABLE_SLOT, 0)}, SM_CBUF_BYTES},
+  };
+  for (uint32_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    Builder b;
+    begin(&b, SM_STAGE_VERTEX);
+    for (uint32_t k = 0; k < 5u && k_cases[i].code[k]; k++) emit(&b, k_cases[i].code[k]);
+    emit(&b, EXIT());
+    load(&b);
+    CHECK(g_prog.unknown_ops == 0 && ((g_prog.cbuf_used >> TABLE_SLOT) & 1u), "%s: decodes", k_cases[i].name);
+    CHECK(g_prog.cbuf_extent[TABLE_SLOT] == k_cases[i].extent, "%s: 0x%x bytes, not 0x%x", k_cases[i].name,
+          g_prog.cbuf_extent[TABLE_SLOT], k_cases[i].extent);
+  }
+  /* Whatever the index, no load goes past it. */
+  for (uint32_t k = 0; k <= TABLE_LAST; k++) put_cb(1, TABLE_FIRST + 4u * k, 100u + k);
+  static const uint32_t k_index[] = {0, TABLE_LAST, TABLE_LAST + 1u, 0x40000000u, 0x7fffffffu, 0x80000000u, UINT32_MAX};
+  for (uint32_t i = 0; i < sizeof(k_index) / sizeof(k_index[0]); i++) {
+    Builder b;
+    begin(&b, SM_STAGE_VERTEX);
+    emit(&b, MOV32I(1, k_index[i]));
+    emit(&b, clamp);
+    emit(&b, shift);
+    emit(&b, load_word);
+    emit(&b, EXIT());
+    load(&b);
+    Sm_Env env = make_env();
+    env.cbuf_size[TABLE_SLOT] = g_prog.cbuf_extent[TABLE_SLOT];
+    sm_thread_reset(&g_thread, 1);
+    const uint32_t want = 100u + (k_index[i] < TABLE_LAST ? k_index[i] : TABLE_LAST);
+    CHECK(sm_run(&g_prog, &env, &g_thread) && g_thread.r[4][0] == want, "index 0x%x: %u, not %u", k_index[i], g_thread.r[4][0], want);
+  }
+}
+
 /* SIMT: 16 lanes run one program whose branches and loop trip counts
  * depend on per-lane inputs; every lane must end with its scalar result:
  * r0 = n (loop count = lane's input), r1 = 1 if n is odd else 2. */
@@ -1883,6 +1955,7 @@ int main(void) {
   test_kill_and_header();
   test_kill_helpers();
   test_extent();
+  test_table_extent();
   test_divergence();
   test_lanes_meet_again();
   test_indirect_branch();

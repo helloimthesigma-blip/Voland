@@ -307,7 +307,6 @@ void raster3d_init(Raster3d *r, uint8_t *storage, size_t bytes) {
   for (uint32_t i = 0; i < RASTER_SURFACES; i++) r->surfaces[i].pixels = s + SURFACE_OFFSET(i);
   r->programs = (Raster3d_Program *)(void *)(s + PROGRAMS_OFFSET);
   for (uint32_t i = 0; i < RASTER_PROGRAMS; i++) r->programs[i].valid = false;
-  memset(r->program_index, 0, sizeof(r->program_index));
   r->program_bytes = s + PROGRAM_BYTES_OFFSET;
   r->texture_pool = s + TEXTURE_POOL_OFFSET;
   r->texture_raw = s + TEXTURE_RAW_OFFSET;
@@ -1161,87 +1160,95 @@ static void warn_program_gaps(const char *kind, const Sm_Program *p) {
   log_warn("[gpu] %s @%llx: %u undecoded instruction(s):%s", kind, (unsigned long long)p->address, p->unknown_ops, list);
 }
 
-static uint32_t program_bucket(uint64_t address, bool compute) {
+static uint64_t bytes_content_hash(const uint8_t *p, uint64_t n);
+
+/* What is known of the program at `address` (compute: of the compute one),
+ * in one of the address's RASTER_PROGRAM_PLACE_WAYS places. A new address
+ * takes the place used longest ago: whoever loses his is read and hashed
+ * again, not decoded. */
+static Raster3d_Program_Place *program_place(Raster3d *r, uint64_t address, bool compute) {
   const uint64_t key = address * 2u + (compute ? 1u : 0u);
-  return (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 32) & (RASTER_PROGRAM_INDEX - 1u);
-}
-
-static bool program_matches(const Raster3d_Program *p, uint64_t address, bool compute) {
-  return p->valid && p->program.address == address && (!compute || p->program.header.stage == SM_STAGE_COMPUTE);
-}
-
-/* An address has RASTER_PROGRAM_INDEX_WAYS buckets, its own and the next
- * ones: programs on one bucket all stay indexed (with one way, two of
- * them evicted each other and every other lookup scanned all the slots -
- * Tears of the Kingdom: ~350 scans a second). */
-static uint16_t *program_bucket_for(Raster3d *r, uint64_t address, bool compute, uint32_t way) {
-  return &r->program_index[(program_bucket(address, compute) + way) & (RASTER_PROGRAM_INDEX - 1u)];
-}
-
-/* The cached program at `address` (compute: a compute one), or NULL. The
- * index answers nearly every lookup; slots are 100 KB apart, so a scan
- * touches a cache line per slot. */
-static void program_index_set(Raster3d *r, uint64_t address, bool compute, uint32_t slot_plus_one);
-static Raster3d_Program *program_find(Raster3d *r, uint64_t address, bool compute) {
-  for (uint32_t way = 0; way < RASTER_PROGRAM_INDEX_WAYS; way++) {
-    const uint16_t bucket = *program_bucket_for(r, address, compute, way);
-    if (bucket && program_matches(&r->programs[bucket - 1u], address, compute)) return &r->programs[bucket - 1u];
+  const uint32_t own = (uint32_t)((key * 0x9E3779B97F4A7C15ull) >> 32);
+  Raster3d_Program_Place *oldest = NULL;
+  for (uint32_t way = 0; way < RASTER_PROGRAM_PLACE_WAYS; way++) {
+    Raster3d_Program_Place *place = &r->program_places[(own + way) & (RASTER_PROGRAM_PLACES - 1u)];
+    if (place->byte_size && place->key == key) return place;
+    if (!oldest || (oldest->byte_size && (!place->byte_size || place->last_used < oldest->last_used))) oldest = place;
   }
-  for (uint32_t i = 0; i < RASTER_PROGRAMS; i++) {
-    if (program_matches(&r->programs[i], address, compute)) {
-      program_index_set(r, address, compute, i + 1u);
-      return &r->programs[i];
+  memset(oldest, 0, sizeof(*oldest));
+  oldest->key = key;
+  return oldest;
+}
+
+/* Whether slot `p` holds the decoded form of these bytes. A game may keep a
+ * copy of a graphics program for every material that uses it (Kirby and the
+ * Forgotten Land's first street: ~250 programs at well over 1024 addresses,
+ * 1000 decoded again each frame): they share a slot, whose program.address
+ * is the first one's. A compute program's profile goes by its address, so
+ * those keep a slot each. */
+static bool program_holds(const Raster3d_Program *p, uint64_t content_hash, uint32_t bytes, uint64_t address, bool compute) {
+  return p->valid && p->content_hash == content_hash && p->program.byte_size == bytes &&
+         (p->program.header.stage == SM_STAGE_COMPUTE) == compute && (!compute || p->program.address == address);
+}
+
+/* The program at `address` if it was decoded before and its bytes have not
+ * changed since, else NULL and, in `*place`, where to note it. */
+static Raster3d_Program *program_known(Raster3d *r, uint64_t address, bool compute, const Gpu_Memory *mem,
+                                       Raster3d_Program_Place **place_out) {
+  Raster3d_Program_Place *place = program_place(r, address, compute);
+  *place_out = place;
+  if (!place->byte_size) return NULL;
+  Raster3d_Program *slot = &r->programs[place->slot];
+  if (!program_holds(slot, place->content_hash, place->byte_size, address, compute)) return NULL; /* the slot went to another since */
+  if (place->validated != r->submission) {
+    /* Most submissions: the same bytes up to its end, so the end marker is
+     * where it was. One read and a fast hash. (A compute program's bytes
+     * follow a zeroed header.) */
+    const uint32_t head = compute ? SM_SPH_BYTES : 0u;
+    memset(r->program_bytes, 0, head);
+    if (place->byte_size <= head || !mem->read(mem->user, address, r->program_bytes + head, place->byte_size - head) ||
+        bytes_content_hash(r->program_bytes, place->byte_size) != place->content_hash)
+      return NULL;
+    place->validated = r->submission;
+  }
+  place->last_used = slot->last_used = r->tick;
+  return slot;
+}
+
+/* The slot for the `bytes` bytes at r->program_bytes, read from `address`:
+ * the one that holds them decoded, else a free one or the one used longest
+ * ago, they to be decoded into it (`*decoded` false). Noted in `place`. */
+static Raster3d_Program *program_slot(Raster3d *r, uint64_t address, uint32_t bytes, bool compute,
+                                      Raster3d_Program_Place *place, bool *decoded) {
+  const uint64_t content_hash = bytes_content_hash(r->program_bytes, bytes);
+  Raster3d_Program *slot = NULL;
+  *decoded = false;
+  for (uint32_t i = 0; i < RASTER_PROGRAMS && !*decoded; i++) /* (the slots are 100 KB apart) */
+    if (r->program_contents[i] == content_hash && program_holds(&r->programs[i], content_hash, bytes, address, compute)) {
+      slot = &r->programs[i];
+      *decoded = true;
     }
-  }
-  return NULL;
-}
-
-/* Whether bucket `b` is one of the buckets of the program it names (a
- * slot reused since names a program that hashes elsewhere: stale). */
-static bool program_bucket_live(const Raster3d *r, const uint16_t *b) {
-  const Raster3d_Program *p = &r->programs[*b - 1u];
-  if (!p->valid) return false;
-  const uint32_t own = program_bucket(p->program.address, p->program.header.stage == SM_STAGE_COMPUTE);
-  const uint32_t at = (uint32_t)(b - r->program_index);
-  return ((at - own) & (RASTER_PROGRAM_INDEX - 1u)) < RASTER_PROGRAM_INDEX_WAYS;
-}
-
-/* Into a free way (empty, already this slot, or stale), else the first. */
-static void program_index_set(Raster3d *r, uint64_t address, bool compute, uint32_t slot_plus_one) {
-  uint16_t *target = program_bucket_for(r, address, compute, 0);
-  for (uint32_t way = 0; way < RASTER_PROGRAM_INDEX_WAYS; way++) {
-    uint16_t *b = program_bucket_for(r, address, compute, way);
-    if (!*b || *b == slot_plus_one || !program_bucket_live(r, b)) {
-      target = b;
+  for (uint32_t i = 0; i < RASTER_PROGRAMS && !*decoded; i++) {
+    Raster3d_Program *p = &r->programs[i];
+    if (!p->valid) {
+      slot = p;
       break;
     }
+    if (!slot || p->last_used < slot->last_used) slot = p;
   }
-  *target = (uint16_t)slot_plus_one;
+  const uint32_t index = (uint32_t)(slot - r->programs);
+  slot->content_hash = r->program_contents[index] = content_hash;
+  slot->last_used = r->tick;
+  *place = (Raster3d_Program_Place){.key = place->key, .content_hash = content_hash, .byte_size = bytes,
+                                    .validated = r->submission, .last_used = r->tick, .slot = index};
+  return slot;
 }
-
-static void program_index_note(Raster3d *r, const Raster3d_Program *slot, bool compute) {
-  program_index_set(r, slot->program.address, compute, (uint32_t)(slot - r->programs + 1));
-}
-
-static uint64_t bytes_content_hash(const uint8_t *p, uint64_t n);
 
 static const Sm_Program *program_get(Raster3d *r, uint64_t address, const Gpu_Memory *mem) {
   r->tick++;
-  Raster3d_Program *slot = program_find(r, address, false);
-  if (slot && slot->validated == r->submission) {
-    slot->last_used = r->tick;
-    return &slot->program;
-  }
-  /* Unchanged since it was decoded (most submissions): the same bytes up
-   * to its end, so the end marker is where it was. One read and a fast
-   * hash; sm_hash (the program's identity) only runs for new code. */
-  const uint32_t known = slot && slot->valid ? slot->program.byte_size : 0u;
-  if (known && known <= RASTER_PROGRAM_READ_BYTES && mem->read(mem->user, address, r->program_bytes, known) &&
-      bytes_content_hash(r->program_bytes, known) == slot->content_hash) {
-    slot->validated = r->submission;
-    slot->last_used = r->tick;
-    return &slot->program;
-  }
+  Raster3d_Program_Place *place;
+  Raster3d_Program *slot = program_known(r, address, false, mem, &place);
+  if (slot) return &slot->program;
   /* (Re)read: grow the read until the end marker or the limit. */
   uint32_t got = 0;
   uint32_t extent = 0;
@@ -1253,34 +1260,16 @@ static const Sm_Program *program_get(Raster3d *r, uint64_t address, const Gpu_Me
   }
   if (!got) return NULL;
   if (!extent) extent = got;
-  const uint32_t hash = sm_hash(r->program_bytes, extent);
-  if (slot && slot->program.hash == hash && slot->program.byte_size == extent) {
-    slot->content_hash = bytes_content_hash(r->program_bytes, extent);
-    slot->validated = r->submission;
-    slot->last_used = r->tick;
-    return &slot->program;
-  }
-  if (!slot) {
-    for (uint32_t i = 0; i < RASTER_PROGRAMS; i++) {
-      Raster3d_Program *p = &r->programs[i];
-      if (!p->valid) {
-        slot = p;
-        break;
-      }
-      if (!slot || p->last_used < slot->last_used) slot = p;
-    }
-  }
+  bool decoded;
+  slot = program_slot(r, address, extent, false, place, &decoded);
+  if (decoded) return &slot->program;
   sm_program_decode(r->program_bytes, extent, address, &slot->program);
-  slot->content_hash = bytes_content_hash(r->program_bytes, extent);
-  program_index_note(r, slot, false);
   slot->globals_state = RASTER_GLOBALS_UNKNOWN;
   slot->handles_state = RASTER_HANDLES_UNKNOWN;
   slot->image_state = RASTER_IMAGE_UNKNOWN;
   slot->desc_ready = false;
   if (r->on_program_decoded) r->on_program_decoded(r->on_program_user, &slot->program);
   slot->valid = true;
-  slot->validated = r->submission;
-  slot->last_used = r->tick;
   r->stats.unknown_ops += slot->program.unknown_ops;
   warn_program_gaps("shader", &slot->program);
   if (r->gpu && slot->program.uses_surfaces && slot->program.header.stage == SM_STAGE_PIXEL) {
@@ -8438,8 +8427,8 @@ static uint32_t gpu_shader_for(Raster3d *r, const Sm_Program *program, const Wgs
 }
 
 /* The words of constant buffer `slot` a program can read: none if it
- * never touches the slot, up to its highest direct offset, or the whole
- * bound buffer when it indexes it (cbuf_extent). An unread tail reads 0
+ * never touches the slot, up to the last byte it can reach, or the whole
+ * bound buffer when it indexes it without a clamp (cbuf_extent). An unread tail reads 0
  * in WGSL - the same as the program never reading it. */
 
 static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *probe);
@@ -11295,11 +11284,9 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
  * programs by its stage. */
 static const Sm_Program *compute_program_get(Raster3d *r, uint64_t address, const Gpu_Memory *mem) {
   r->tick++;
-  Raster3d_Program *slot = program_find(r, address, true);
-  if (slot && slot->validated == r->submission) {
-    slot->last_used = r->tick;
-    return &slot->program;
-  }
+  Raster3d_Program_Place *place;
+  Raster3d_Program *slot = program_known(r, address, true, mem, &place);
+  if (slot) return &slot->program;
   uint8_t *bytes = r->program_bytes;
   memset(bytes, 0, SM_SPH_BYTES);
   uint32_t got = SM_SPH_BYTES, extent = 0;
@@ -11311,29 +11298,13 @@ static const Sm_Program *compute_program_get(Raster3d *r, uint64_t address, cons
   }
   if (got <= SM_SPH_BYTES) return NULL;
   if (!extent) extent = got;
-  const uint32_t hash = sm_hash(bytes, extent);
-  if (slot && slot->program.hash == hash && slot->program.byte_size == extent) {
-    slot->validated = r->submission;
-    slot->last_used = r->tick;
-    return &slot->program;
-  }
-  if (!slot) {
-    for (uint32_t i = 0; i < RASTER_PROGRAMS; i++) {
-      Raster3d_Program *p = &r->programs[i];
-      if (!p->valid) {
-        slot = p;
-        break;
-      }
-      if (!slot || p->last_used < slot->last_used) slot = p;
-    }
-  }
+  bool decoded;
+  slot = program_slot(r, address, extent, true, place, &decoded);
+  if (decoded) return &slot->program;
   sm_program_decode(bytes, extent, address, &slot->program);
   slot->program.header.stage = SM_STAGE_COMPUTE;
-  program_index_note(r, slot, true);
   if (r->on_program_decoded) r->on_program_decoded(r->on_program_user, &slot->program);
   slot->valid = true;
-  slot->validated = r->submission;
-  slot->last_used = r->tick;
   r->stats.unknown_ops += slot->program.unknown_ops;
   warn_program_gaps("compute program", &slot->program);
   return &slot->program;
@@ -12711,16 +12682,19 @@ static bool compute_memo_key(Draw_Context *ctx, const Sm_Program *p, const Compu
   Content_Hash h;
   content_hash_begin(&h, p->byte_size);
   content_hash_update(&h, (const uint8_t *)&p->hash, sizeof(p->hash));
-  const uint32_t shape[8] = {launch->grid[0], launch->grid[1], launch->grid[2], launch->block[0],
-                             launch->block[1], launch->block[2], launch->shared_bytes, launch->local_bytes};
+  const uint32_t shape[9] = {launch->grid[0], launch->grid[1], launch->grid[2], launch->block[0], launch->block[1],
+                             launch->block[2], launch->shared_bytes, launch->local_bytes, env->texture_cbuf_slot};
   content_hash_update(&h, (const uint8_t *)shape, sizeof(shape));
-  /* The constant bytes the program can read (cbuf_extent). Engines sample
+  /* The constant bytes the program can read (cbuf_extent), its bound
+   * textures' and images' handles too (handle_extent). Engines sample
    * a fresh copy of the same texture each frame (another handle, another
    * address), so handle words count by position and textures by content. */
   static uint32_t words[COMPUTE_MEMO_CBUF_BYTES / 4u];
   for (uint32_t slot = 0; slot < SM_CBUF_SLOTS; slot++) {
-    if (!(p->cbuf_used & (1u << slot)) || !env->cbuf[slot]) continue;
-    uint32_t bytes = p->cbuf_extent[slot] < env->cbuf_size[slot] ? p->cbuf_extent[slot] : env->cbuf_size[slot];
+    uint32_t bytes = p->cbuf_extent[slot];
+    if (slot == env->texture_cbuf_slot && bytes < p->handle_extent) bytes = p->handle_extent;
+    if (!bytes || !env->cbuf[slot]) continue;
+    if (bytes > env->cbuf_size[slot]) bytes = env->cbuf_size[slot];
     if (bytes > sizeof(words)) bytes = sizeof(words);
     memcpy(words, env->cbuf[slot], bytes);
     if (record) {

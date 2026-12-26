@@ -38,6 +38,7 @@
 #define SM_PT 7u
 #define SM_ATTRIBUTE_WORDS 0x100u /* attribute space 0x000-0x3FC, by word */
 #define SM_CBUF_SLOTS 18u
+#define SM_CBUF_BYTES 0x10000u /* a constant buffer at most */
 /* IADD3 fields: negations, extended (carry in), CC write; the register
  * form's A+B shift mode and per-operand 16-bit halves. */
 #define IADD3_NEG_A_BIT 51u
@@ -222,7 +223,8 @@ typedef struct Sm_Program {
   uint32_t word_count;
   Sm_Header header;
   uint32_t cbuf_used;             /* bit per slot */
-  uint32_t cbuf_extent[SM_CBUF_SLOTS]; /* highest byte touched + 4 (direct); 0x10000 if indirect */
+  uint32_t cbuf_extent[SM_CBUF_SLOTS]; /* one past the last byte it can read; SM_CBUF_BYTES when an index is not known to be clamped */
+  uint32_t handle_extent;         /* one past the last bound texture's or image's handle, in the texture constant buffer (0: none) */
   uint32_t unknown_ops;           /* words that decoded as SM_OP_INVALID (diagnostics) */
   /* Pixel programs: which fragment inputs vary per pixel beyond the
    * generic varyings (lets the rasterizer shade flat triangles once). */
