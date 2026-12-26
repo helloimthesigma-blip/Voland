@@ -3886,11 +3886,14 @@ bool wgsl_reads_globals(const Sm_Program *program) {
   return false;
 }
 
-static bool find_globals(const Sm_Program *program, bool allow_stg, Wgsl_Globals *out);
+typedef enum Globals_Of { GLOBALS_OF_LOADS, GLOBALS_OF_BOTH, GLOBALS_OF_STORES } Globals_Of;
+static bool find_globals(const Sm_Program *program, Globals_Of of, Wgsl_Globals *out);
 
-bool wgsl_find_globals(const Sm_Program *program, Wgsl_Globals *out) { return find_globals(program, false, out); }
+bool wgsl_find_globals(const Sm_Program *program, Wgsl_Globals *out) { return find_globals(program, GLOBALS_OF_LOADS, out); }
 
-bool wgsl_find_pixel_globals(const Sm_Program *program, Wgsl_Globals *out) { return find_globals(program, true, out); }
+bool wgsl_find_pixel_globals(const Sm_Program *program, Wgsl_Globals *out) { return find_globals(program, GLOBALS_OF_BOTH, out); }
+
+void wgsl_find_store_globals(const Sm_Program *program, Wgsl_Globals *out) { (void)find_globals(program, GLOBALS_OF_STORES, out); }
 
 /* The buffer k for descriptor c[slot][offset], added if new; -1 when full. */
 static int32_t globals_buffer(Wgsl_Globals *out, uint32_t slot, uint32_t offset) {
@@ -4020,7 +4023,8 @@ bool wgsl_trace_handle(const Sm_Program *program, uint32_t pc, uint32_t *slot, u
  * vertex programs). Each is followed back to the write of Rx / Ry. */
 #define GLOBALS_MOV_HOPS 4u
 
-static bool find_globals(const Sm_Program *program, bool allow_stg, Wgsl_Globals *out) {
+static bool find_globals(const Sm_Program *program, Globals_Of of, Wgsl_Globals *out) {
+  const bool allow_stg = of != GLOBALS_OF_LOADS;
   memset(out, 0, sizeof(*out));
   memset(out->buffer_of, 0xff, sizeof(out->buffer_of));
   static _Thread_local bool targeted[SM_MAX_WORDS + 1u];
@@ -4041,6 +4045,7 @@ static bool find_globals(const Sm_Program *program, bool allow_stg, Wgsl_Globals
   for (uint32_t pc = 0; pc < program->word_count; pc++) {
     const Sm_Insn *in = &program->insns[pc];
     store = false;
+    if (of == GLOBALS_OF_STORES && in->op != SM_OP_STG && !sm_is_global_atomic(in->op)) continue;
     if ((in->op == SM_OP_STG && !allow_stg) || in->op == SM_OP_LD || in->op == SM_OP_ST)
       GLOBALS_FAIL("%s at %u", sm_op_name((Sm_Op)in->op), pc);
     /* A pixel program's ATOM / RED are stores too (window mode). */
@@ -4477,10 +4482,14 @@ static void emit_outputs(Tr *t, Out *o) {
   const uint32_t outputs = t->d->dual_source ? 2u : t->d->target_count; /* dual source: target 1's colour is the second */
   for (uint32_t tg = 0; tg < outputs && tg < WGSL_MAX_TARGETS; tg++) {
     const uint32_t src = t->d->mrt || t->d->dual_source ? tg : 0u;
+    const uint32_t target = t->d->dual_source ? 0u : tg;
+    const bool unorm = (t->d->target_unorm_mask >> target) & 1u, snorm = (t->d->target_snorm_mask >> target) & 1u;
     Ex comp[4];
     for (uint32_t c = 0; c < 4; c++) {
       const uint8_t cr = color_reg[src][c];
       comp[c] = cr == 0xffu ? ex(c == 3u ? "0x3f800000u" : "0u") : reg(t, cr);
+      if (cr != 0xffu && unorm) comp[c] = ex("U(sat(F(%s)))", comp[c].s);
+      if (cr != 0xffu && snorm) comp[c] = ex("U(select(clamp(F(%s), -1.0, 1.0), 0.0, isnan_(F(%s))))", comp[c].s, comp[c].s);
     }
     out_add(o, "  fo.c%u = bitcast<%s>(vec4<u32>(%s, %s, %s, %s));\n", tg, target_type(t->d, tg), comp[0].s, comp[1].s,
             comp[2].s, comp[3].s);
@@ -5236,6 +5245,10 @@ uint64_t wgsl_desc_hash(const Wgsl_Program_Desc *desc, const Sm_Program *program
   MIX(&desc->target_int_mask, sizeof(desc->target_int_mask));
   MIX(&desc->target_sint_mask, sizeof(desc->target_sint_mask));
   MIX(&desc->mrt, sizeof(desc->mrt));
+  if (desc->target_unorm_mask | desc->target_snorm_mask) { /* only where set: other descriptors keep their hash */
+    MIX(&desc->target_unorm_mask, sizeof(desc->target_unorm_mask));
+    MIX(&desc->target_snorm_mask, sizeof(desc->target_snorm_mask));
+  }
   if (desc->drop_depth) MIX(&desc->drop_depth, sizeof(desc->drop_depth));
   /* Mixed only where one is set: other descriptors keep their hash. */
   if (desc->dual_source || desc->point_coord || desc->clip_planes) {

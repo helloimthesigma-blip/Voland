@@ -78,6 +78,7 @@ static void set_offsets(uint64_t in, uint64_t out) {
 
 static void test_headers_and_host(void) {
   gpu_channel_init(&g_channel);
+  CHECK(g_channel.engine3d[0xdf] == 1 && g_channel.shadow3d[0xdf] == 1); /* SET_RASTER_ENABLE: on at power-on */
   one(1, 0, 0xB0B5);                 /* bind DMA on subchannel 1 */
   one(2, 0, 0xB197);                 /* 3D on 2 */
   imm(1, R(0x41C), 0x1FFF);          /* immediate form: 13-bit data */
@@ -241,6 +242,9 @@ static void test_pitch_to_block_linear(void) {
   CHECK(g_channel.dma_copies == 2 && g_channel.faults == 0);
 }
 
+#define CLEAR_WORDS 0x5001u    /* past the 64 KiB staging line */
+#define LONG_ELEMENTS 0x4400u /* of 4 bytes: 68 KiB a line */
+#define LONG_PITCH 0x11400u
 static void test_linear_and_remap(void) {
   /* 1D: 100 KB, larger than one staging line. */
   for (uint32_t i = 0; i < 0x19000; i++) g_mem[0x1000 + i] = (uint8_t)(i ^ (i >> 8));
@@ -264,12 +268,112 @@ static void test_linear_and_remap(void) {
   memcpy(out, g_mem + 0x2000, sizeof(out));
   CHECK(out[0] == 0x22 && out[1] == 0x11 && out[2] == 0x77 && out[3] == 0x44 && out[4] == 0x33 && out[5] == 0x77);
 
+  /* A buffer clear: constants alone, one line past the staging one, and no
+   * source - OFFSET_IN names nothing. */
+  const uint32_t before = 0x5A5A5A5Au, clear = 0xC1EA0000u;
+  for (uint32_t i = 0; i <= CLEAR_WORDS; i++) memcpy(g_mem + 0x40000 + i * 4u, &before, 4);
+  set_offsets(0, MEM_BASE + 0x40000);
+  one(1, R(0x700), clear);
+  one(1, R(0x708), 4u /* CONST_A */ | (3u << 16) /* 4 bytes, 1 -> 1 */);
+  one(1, R(0x418), CLEAR_WORDS);
+  one(1, LAUNCH, 2u | (1u << 7) | (1u << 8) | (1u << 10));
+  submit();
+  uint32_t cleared = 0, past = 0;
+  for (uint32_t i = 0; i < CLEAR_WORDS; i++) cleared += !memcmp(g_mem + 0x40000 + i * 4u, &clear, 4);
+  memcpy(&past, g_mem + 0x40000 + CLEAR_WORDS * 4u, 4);
+  CHECK(cleared == CLEAR_WORDS && past == before && g_channel.faults == 0);
+
+  /* Two lines longer than the staging one, remapped (swapped halves). */
+  for (uint32_t i = 0; i < 2u * LONG_PITCH; i++) g_mem[0x1000 + i] = (uint8_t)(i * 7u ^ (i >> 8));
+  set_offsets(MEM_BASE + 0x1000, MEM_BASE + 0x40000);
+  const uint32_t lines[4] = {LONG_PITCH, LONG_PITCH, LONG_ELEMENTS, 2};
+  inc(1, R(0x410), lines, 4);
+  one(1, R(0x708), 1u | (0u << 4) | (1u << 16) | (1u << 20) | (1u << 24)); /* 2 bytes, (B, A) */
+  one(1, LAUNCH, 2u | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10));
+  submit();
+  uint32_t swapped = 0;
+  for (uint32_t y = 0; y < 2u; y++)
+    for (uint32_t e = 0; e < LONG_ELEMENTS; e++) {
+      const uint8_t *in = g_mem + 0x1000 + y * LONG_PITCH + e * 4u, *out4 = g_mem + 0x40000 + y * LONG_PITCH + e * 4u;
+      swapped += !memcmp(out4, in + 2, 2) && !memcmp(out4 + 2, in, 2);
+    }
+  CHECK(swapped == 2u * LONG_ELEMENTS && g_channel.faults == 0);
+
   /* An unmapped source is a fault, not a crash. */
   set_offsets(0x10, MEM_BASE);
   one(1, R(0x418), 16);
   one(1, LAUNCH, 2u | (1u << 7) | (1u << 8));
   submit();
   CHECK(g_channel.faults == 1);
+}
+
+/* 3D textures, slice by slice: the copy, inline and 2D engines write slice
+ * `z` where the texture has it - blocks VOL_D_LOG2 GOBs deep - and the copy
+ * engine reads it back out. */
+#define VOL (MEM_BASE + 0x30000)
+#define VOL_IN (MEM_BASE + 0x2000)
+#define VOL_OUT (MEM_BASE + 0x3000)
+#define VOL_W 128u /* bytes */
+#define VOL_H 16u
+#define VOL_SLICES 6u /* past one slab */
+#define VOL_H_LOG2 1u
+#define VOL_D_LOG2 2u
+#define VOL_BLOCK ((VOL_H_LOG2 << 4) | (VOL_D_LOG2 << 8))
+static uint64_t volume_offset(uint32_t x, uint32_t y, uint32_t z) {
+  const uint64_t slab = (uint64_t)VOL_W * VOL_H << VOL_D_LOG2;
+  return (uint64_t)(z % (1u << VOL_D_LOG2)) * (BLOCK_LINEAR_GOB_BYTES << VOL_H_LOG2) + (z >> VOL_D_LOG2) * slab +
+         block_linear_offset_d(x, y, VOL_W, VOL_H_LOG2, VOL_D_LOG2);
+}
+static uint8_t volume_byte(uint32_t x, uint32_t y, uint32_t z) { return (uint8_t)(x + 3u * y + 41u * z + 1u); }
+
+static void test_volume_slices(void) {
+  one(3, 0, 0x902D);
+  for (uint32_t engine = 0; engine < 3u; engine++) { /* copy, inline, 2D */
+    memset(g_mem + (VOL - MEM_BASE), 0, 0x8000);
+    for (uint32_t z = 0; z < VOL_SLICES; z++) {
+      uint32_t words[VOL_W * VOL_H / 4u];
+      uint8_t *bytes = (uint8_t *)words;
+      for (uint32_t i = 0; i < sizeof(words); i++) bytes[i] = volume_byte(i % VOL_W, i / VOL_W, z);
+      memcpy(g_mem + (VOL_IN - MEM_BASE), words, sizeof(words));
+      if (engine == 0) {
+        set_offsets(VOL_IN, VOL);
+        const uint32_t lines[4] = {VOL_W, 0, VOL_W, VOL_H}, dst[6] = {VOL_BLOCK, VOL_W, VOL_H, VOL_SLICES, z, 0};
+        inc(1, R(0x410), lines, 4);
+        inc(1, R(0x70C), dst, 6);
+        one(1, LAUNCH, 2u | (1u << 7) | (1u << 9));
+      } else if (engine == 1) {
+        const uint32_t setup[13] = {VOL_W, VOL_H, 0, (uint32_t)VOL, 0, VOL_BLOCK, VOL_W, VOL_H, VOL_SLICES, z, 0, 0, 0};
+        inc(2, 0x60, setup, 13); /* ... LAUNCH_DMA, block-linear */
+        port(2, 0x6D, words, VOL_W * VOL_H / 4u);
+      } else {
+        const uint32_t src[10] = {0xD5, 1, 0, 1, 0, VOL_W, VOL_W / 4u, VOL_H, 0, (uint32_t)VOL_IN};
+        const uint32_t dst[10] = {0xD5, 0, VOL_BLOCK, VOL_SLICES, z, 0, VOL_W / 4u, VOL_H, 0, (uint32_t)VOL};
+        const uint32_t whole[12] = {0, 0, VOL_W / 4u, VOL_H, 0, 1, 0, 1, 0, 0, 0, 0};
+        inc(3, R(0x230), src, 10);
+        inc(3, R(0x200), dst, 10);
+        one(3, R(0x2AC), 3);
+        one(3, R(0x88C), 1);
+        inc(3, R(0x8B0), whole, 12);
+      }
+      submit();
+    }
+    uint32_t right = 0;
+    for (uint32_t z = 0; z < VOL_SLICES; z++)
+      for (uint32_t y = 0; y < VOL_H; y++)
+        for (uint32_t x = 0; x < VOL_W; x++) right += g_mem[(VOL - MEM_BASE) + volume_offset(x, y, z)] == volume_byte(x, y, z);
+    if (right != VOL_W * VOL_H * VOL_SLICES) printf("engine %u: %u bytes of the volume right\n", engine, right);
+    CHECK(right == VOL_W * VOL_H * VOL_SLICES);
+  }
+  /* Slice 5, from its row 8 on, back out in rows. */
+  set_offsets(VOL, VOL_OUT);
+  const uint32_t lines[4] = {0, VOL_W, VOL_W, 8}, src[6] = {VOL_BLOCK, VOL_W, VOL_H, VOL_SLICES, 5, 8u << 16};
+  inc(1, R(0x410), lines, 4);
+  inc(1, R(0x728), src, 6);
+  one(1, LAUNCH, 2u | (1u << 8) | (1u << 9));
+  submit();
+  uint32_t right = 0;
+  for (uint32_t i = 0; i < VOL_W * 8u; i++) right += g_mem[(VOL_OUT - MEM_BASE) + i] == volume_byte(i % VOL_W, 8u + i / VOL_W, 5);
+  CHECK(right == VOL_W * 8u && g_channel.faults == 0);
 }
 
 /* What a copy can write (gpu_channel_dma_dst_span): lengths count
@@ -283,14 +387,25 @@ static void test_dma_dst_span(void) {
   ch.dma[R(0x418)] = 0x100; /* line length */
   ch.dma[R(0x41C)] = 4;     /* lines */
   const uint32_t pitch = 2u | (1u << 7) | (1u << 8) | (1u << 9);
-  CHECK(gpu_channel_dma_dst_span(&ch, pitch) == 0x400u * 3u + 0x100u);
+  uint64_t first = 0;
+  CHECK(gpu_channel_dma_dst_span(&ch, pitch, &first) == 0x400u * 3u + 0x100u && first == 0);
   ch.dma[R(0x708)] = (1u << 16) | (1u << 20) | (2u << 24); /* 2-byte components, 2 in, 3 out */
-  CHECK(gpu_channel_dma_dst_span(&ch, pitch | (1u << 10)) == 0x400u * 3u + 0x100u * 6u);
-  /* Block-linear destination: its whole surface, width in elements. */
-  ch.dma[R(0x710)] = 64;  /* width */
-  ch.dma[R(0x714)] = 8;   /* height */
-  ch.dma[R(0x70C)] = 0;   /* one-GOB blocks */
-  CHECK(gpu_channel_dma_dst_span(&ch, 2u | (1u << 7) | (1u << 9)) == block_linear_size(64u, 8u, 0u));
+  CHECK(gpu_channel_dma_dst_span(&ch, pitch | (1u << 10), &first) == 0x400u * 3u + 0x100u * 6u);
+  /* Block-linear destination: the blocks the lines touch - here rows 16 to
+   * 19 of a surface four blocks wide, in its third row of one-GOB blocks,
+   * from the second block on. */
+  const uint32_t block = 2u | (1u << 7) | (1u << 9);
+  ch.dma[R(0x710)] = 256; /* width */
+  ch.dma[R(0x714)] = 64;  /* height */
+  ch.dma[R(0x70C)] = 0;
+  ch.dma[R(0x418)] = 128;
+  ch.dma[R(0x720)] = 64u | (16u << 16);
+  CHECK(gpu_channel_dma_dst_span(&ch, block, &first) == 2u * BLOCK_LINEAR_GOB_BYTES && first == 9u * BLOCK_LINEAR_GOB_BYTES);
+  /* All of it. */
+  ch.dma[R(0x418)] = 256;
+  ch.dma[R(0x41C)] = 64;
+  ch.dma[R(0x720)] = 0;
+  CHECK(gpu_channel_dma_dst_span(&ch, block, &first) == block_linear_size(256u, 64u, 0u) && first == 0);
 }
 
 #define FRAME_REPORTS 1000u    /* occlusion queries and fences in a busy frame */
@@ -905,6 +1020,7 @@ int main(void) {
   test_headers_and_host();
   test_pitch_to_block_linear();
   test_dma_dst_span();
+  test_volume_slices();
   test_linear_and_remap();
   test_3d_sync();
   test_release_timestamps();

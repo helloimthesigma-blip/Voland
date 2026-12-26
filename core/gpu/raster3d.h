@@ -276,6 +276,7 @@ typedef struct Raster3d_Gpu_Surface {
   uint64_t guest_bytes;
   uint32_t last_used;
   uint32_t written;     /* tick when last bound as a target or uploaded */
+  uint32_t bound;       /* tick when last bound as a target alone (compute_memo_show) */
   uint32_t changed;     /* the same, but not when bound for a depth test alone (gpu_gather copies again after) */
   uint32_t read_back;   /* `written` when its texels were last read back into guest memory */
   uint32_t small_sent;  /* `written` when last asked for by small_targets_send */
@@ -655,6 +656,14 @@ bool raster3d_writeback(Raster3d *r, const struct Gpu_Memory *mem, uint32_t id, 
  * without a consumer that offers GPU_CONSUMER_READBACK. */
 void raster3d_gpu_read_back(Raster3d *r, const struct Gpu_Memory *mem, uint64_t address, uint64_t bytes);
 
+/* GPU mode, before a copy overwrites part of the block-linear surface at
+ * `address` (its slice's own, for a 3D one): when that is a colour target of
+ * this very layout, drawn since guest memory last had its texels, they are
+ * read back, so the rows the copy touches keep what was drawn beside it. A
+ * target of another layout there is memory the guest reuses: left alone. */
+void raster3d_gpu_read_back_target(Raster3d *r, const struct Gpu_Memory *mem, uint64_t address, uint32_t width_bytes,
+                                   uint32_t block_height_log2, uint32_t block_depth_log2);
+
 /* GPU mode, after a submission's commands and before its fence is
  * reached: asks for the texels of the small colour targets it drew, waits
  * for those of pitch-linear ones and writes the answers that are there
@@ -722,6 +731,7 @@ typedef struct Raster3d_Surface_Ref {
   bool block_linear;
   uint32_t block_height_log2;
   uint32_t pitch;
+  uint32_t block_depth_log2; /* `address` is one slice of a 3D texture whose blocks are this deep */
 } Raster3d_Surface_Ref;
 
 /* GPU mode: a 2D-engine blit. True when the source is a GPU surface and a

@@ -69,10 +69,12 @@
 #define DMA_DST_BLOCK_SIZE (0x70Cu / 4u)
 #define DMA_DST_WIDTH (0x710u / 4u)
 #define DMA_DST_HEIGHT (0x714u / 4u)
+#define DMA_DST_LAYER (0x71Cu / 4u)
 #define DMA_DST_ORIGIN (0x720u / 4u)
 #define DMA_SRC_BLOCK_SIZE (0x728u / 4u)
 #define DMA_SRC_WIDTH (0x72Cu / 4u)
 #define DMA_SRC_HEIGHT (0x730u / 4u)
+#define DMA_SRC_LAYER (0x738u / 4u)
 #define DMA_SRC_ORIGIN (0x73Cu / 4u)
 
 /* B197 (word addresses; NVIDIA clb197.h byte offsets / 4). */
@@ -106,6 +108,8 @@
 #define I2M_PITCH 0x4u
 #define I2M_BLOCK_SIZE 0x5u
 #define I2M_WIDTH 0x6u
+#define I2M_HEIGHT 0x7u
+#define I2M_LAYER 0x9u
 #define I2M_ORIGIN_X 0xAu
 #define I2M_ORIGIN_Y 0xBu
 #define I2M_LAUNCH 0xCu
@@ -125,6 +129,7 @@
 #define M3D_DRAW_INDEX32_FIRST 0x5F9u             /* 32/16/8-bit FIRST, then SUBSEQUENT */
 #define M3D_DRAW_INDEX8_SUBSEQUENT 0x5FEu
 #define M3D_CLEAR_SURFACE 0x674u
+#define M3D_RASTER_ENABLE 0xdfu                   /* 0: primitives go no further than stream output */
 #define M3D_RENDER_ENABLE_A 0x554u                /* address of the condition's semaphores, high bits */
 #define M3D_RENDER_ENABLE_B 0x555u                /* low bits */
 #define M3D_RENDER_ENABLE_C 0x556u                /* mode */
@@ -167,6 +172,7 @@
 #define REMAP_MAX_COMPONENTS 4u
 
 #define BLOCK_HEIGHT_LOG2(reg) (((reg) >> 4) & 0xFu)
+#define BLOCK_DEPTH_LOG2(reg) (((reg) >> 8) & 0xFu)
 #define ORIGIN_X(reg) ((reg) & 0xFFFFu)
 #define ORIGIN_Y(reg) ((reg) >> 16)
 #define GOB_RUN 16u
@@ -199,6 +205,8 @@ void gpu_channel_init(Gpu_Channel *channel) {
   for (uint32_t i = 0; i < M3D_VIEWPORTS; i++) channel->engine3d[M3D_VIEWPORT_SWIZZLE(i)] = M3D_VIEWPORT_SWIZZLE_IDENTITY;
   /* Rendering is enabled at power-on: most titles never write SET_RENDER_ENABLE_C. */
   channel->engine3d[M3D_RENDER_ENABLE_C] = M3D_RENDER_ALWAYS;
+  /* So is rasterization: a driver need not write SET_RASTER_ENABLE. */
+  channel->engine3d[M3D_RASTER_ENABLE] = 1u;
   memcpy(channel->shadow3d, channel->engine3d, sizeof(channel->shadow3d));
 }
 
@@ -209,11 +217,13 @@ static uint64_t addr40(uint32_t upper, uint32_t lower) { return ((uint64_t)(uppe
 /* ------------------------------------------------------------------ */
 
 typedef struct Dma_Surface {
-  uint64_t base;
+  uint64_t base;         /* of the slice copied, for a 3D texture */
   bool pitch_linear;
   uint32_t pitch;        /* pitch layout */
   uint32_t width_bytes;  /* block-linear layout */
+  uint32_t height;
   uint32_t block_height_log2;
+  uint32_t block_depth_log2;
   uint32_t origin_x;     /* bytes */
   uint32_t origin_y;
 } Dma_Surface;
@@ -230,12 +240,55 @@ static bool surface_line(Gpu_Channel *ch, const Gpu_Memory *mem, const Dma_Surfa
   for (uint32_t done = 0; done < bytes;) {
     const uint32_t x = s->origin_x + done;
     const uint32_t run = GOB_RUN - x % GOB_RUN < bytes - done ? GOB_RUN - x % GOB_RUN : bytes - done;
-    const uint64_t va = s->base + block_linear_offset(x, s->origin_y + y, s->width_bytes, s->block_height_log2);
+    const uint64_t va =
+        s->base + block_linear_offset_d(x, s->origin_y + y, s->width_bytes, s->block_height_log2, s->block_depth_log2);
     const bool ok = write ? mem->write(mem->user, va, buffer + done, run) : mem->read(mem->user, va, buffer + done, run);
     if (!ok) return false;
     done += run;
   }
   return true;
+}
+
+/* Moves `s` to slice `layer` of the block-linear 3D texture it describes:
+ * the slices of one block lie a stack of GOBs apart, slabs of the block
+ * depth beyond (raster3d.c color_layer). */
+static void surface_slice(Dma_Surface *s, uint32_t layer) {
+  if (s->pitch_linear || !layer) return;
+  const uint64_t slab = block_linear_size(s->width_bytes, s->height, s->block_height_log2) << s->block_depth_log2;
+  s->base += ((uint64_t)(layer & ((1u << s->block_depth_log2) - 1u)) * BLOCK_LINEAR_GOB_BYTES << s->block_height_log2) +
+             (uint64_t)(layer >> s->block_depth_log2) * slab;
+}
+
+/* Moves `s` on by `bytes` of its lines. */
+static void surface_advance(Dma_Surface *s, uint32_t bytes) {
+  if (s->pitch_linear) s->base += bytes;
+  else s->origin_x += bytes;
+}
+
+/* The guest memory `lines` lines of `bytes` each take in `s`, from `*first`
+ * on: whole blocks of a block-linear one. */
+static uint64_t surface_range(const Dma_Surface *s, uint32_t lines, uint64_t bytes, uint64_t *first) {
+  *first = s->base;
+  if (!lines || !bytes) return 0;
+  if (s->pitch_linear) return (uint64_t)s->pitch * (lines - 1u) + bytes;
+  const uint64_t block = (uint64_t)BLOCK_LINEAR_GOB_BYTES << s->block_height_log2;
+  const uint32_t x1 = s->origin_x + (uint32_t)bytes - 1u, y1 = s->origin_y + lines - 1u;
+  const uint64_t lo = block_linear_offset_d(s->origin_x, s->origin_y, s->width_bytes, s->block_height_log2, s->block_depth_log2) / block;
+  const uint64_t hi = block_linear_offset_d(x1, y1, s->width_bytes, s->block_height_log2, s->block_depth_log2) / block;
+  *first += lo * block;
+  return (hi - lo + 1u) * block;
+}
+
+/* Before a copy writes `lines` lines of `bytes` each into a surface the
+ * GPU may have drawn into: a target takes back every block row the copy
+ * touches (raster3d_sync_range), so what was drawn beside the copy in
+ * those rows has to be in guest memory first. A copy of whole block rows
+ * leaves nothing beside it, and waits for nothing. */
+static void surface_keep_drawn(const Gpu_Memory *mem, const Dma_Surface *s, uint32_t lines, uint64_t bytes) {
+  if (!mem->renderer || s->pitch_linear || !lines || !bytes) return;
+  const uint32_t rows = BLOCK_LINEAR_GOB_HEIGHT << s->block_height_log2, end = s->origin_y + lines;
+  const bool whole = !s->origin_x && bytes >= s->width_bytes && s->origin_y % rows == 0u && (end % rows == 0u || end >= s->height);
+  if (!whole) raster3d_gpu_read_back_target(mem->renderer, mem, s->base, s->width_bytes, s->block_height_log2, s->block_depth_log2);
 }
 
 static Dma_Surface surface_of(const Gpu_Channel *ch, bool source, uint32_t launch, uint32_t element) {
@@ -247,7 +300,9 @@ static Dma_Surface surface_of(const Gpu_Channel *ch, bool source, uint32_t launc
     s.pitch_linear = (launch & LAUNCH_SRC_PITCH) != 0;
     s.pitch = r[DMA_PITCH_IN];
     s.width_bytes = r[DMA_SRC_WIDTH] * element;
+    s.height = r[DMA_SRC_HEIGHT];
     s.block_height_log2 = BLOCK_HEIGHT_LOG2(r[DMA_SRC_BLOCK_SIZE]);
+    s.block_depth_log2 = BLOCK_DEPTH_LOG2(r[DMA_SRC_BLOCK_SIZE]);
     s.origin_x = ORIGIN_X(r[DMA_SRC_ORIGIN]) * element;
     s.origin_y = ORIGIN_Y(r[DMA_SRC_ORIGIN]);
   } else {
@@ -255,11 +310,24 @@ static Dma_Surface surface_of(const Gpu_Channel *ch, bool source, uint32_t launc
     s.pitch_linear = (launch & LAUNCH_DST_PITCH) != 0;
     s.pitch = r[DMA_PITCH_OUT];
     s.width_bytes = r[DMA_DST_WIDTH] * element;
+    s.height = r[DMA_DST_HEIGHT];
     s.block_height_log2 = BLOCK_HEIGHT_LOG2(r[DMA_DST_BLOCK_SIZE]);
+    s.block_depth_log2 = BLOCK_DEPTH_LOG2(r[DMA_DST_BLOCK_SIZE]);
     s.origin_x = ORIGIN_X(r[DMA_DST_ORIGIN]) * element;
     s.origin_y = ORIGIN_Y(r[DMA_DST_ORIGIN]);
   }
+  surface_slice(&s, r[source ? DMA_SRC_LAYER : DMA_DST_LAYER]);
   return s;
+}
+
+/* Whether a remapped copy uses its source at all: a buffer clear is one
+ * of constants alone, and leaves OFFSET_IN at whatever it was. */
+static bool remap_reads_source(const Gpu_Channel *ch) {
+  const uint32_t rc = ch->dma[DMA_REMAP_COMPONENTS];
+  const uint32_t src_n = ((rc >> 20) & 3u) + 1u, dst_n = ((rc >> 24) & 3u) + 1u;
+  for (uint32_t i = 0; i < dst_n; i++)
+    if (((rc >> (4u * i)) & 7u) < src_n) return true;
+  return false;
 }
 
 /* Rebuilds each element from source components / constants. */
@@ -355,25 +423,12 @@ static void dma_elements(const Gpu_Channel *ch, uint32_t launch, uint32_t *src_e
   *dst_elem = remap ? comp * (((rc >> 24) & 3u) + 1u) : 1u;
 }
 
-uint64_t gpu_channel_dma_dst_span(const Gpu_Channel *ch, uint32_t launch) {
+uint64_t gpu_channel_dma_dst_span(const Gpu_Channel *ch, uint32_t launch, uint64_t *first) {
   uint32_t src_elem, dst_elem;
   dma_elements(ch, launch, &src_elem, &dst_elem);
-  const uint64_t lines = (launch & LAUNCH_MULTI_LINE) ? ch->dma[DMA_LINE_COUNT] : 1u;
-  if (launch & LAUNCH_DST_PITCH)
-    return (uint64_t)ch->dma[DMA_PITCH_OUT] * (lines ? lines - 1u : 0u) + (uint64_t)ch->dma[DMA_LINE_LENGTH_IN] * dst_elem;
-  return block_linear_size(ch->dma[DMA_DST_WIDTH] * dst_elem, ch->dma[DMA_DST_HEIGHT],
-                           BLOCK_HEIGHT_LOG2(ch->dma[DMA_DST_BLOCK_SIZE]));
-}
-
-/* The source's bytes, from its base (the destination's, mirrored). */
-static uint64_t dma_src_span(const Gpu_Channel *ch, uint32_t launch) {
-  uint32_t src_elem, dst_elem;
-  dma_elements(ch, launch, &src_elem, &dst_elem);
-  const uint64_t lines = (launch & LAUNCH_MULTI_LINE) ? ch->dma[DMA_LINE_COUNT] : 1u;
-  if (launch & LAUNCH_SRC_PITCH)
-    return (uint64_t)ch->dma[DMA_PITCH_IN] * (lines ? lines - 1u : 0u) + (uint64_t)ch->dma[DMA_LINE_LENGTH_IN] * src_elem;
-  return block_linear_size(ch->dma[DMA_SRC_WIDTH] * src_elem, ch->dma[DMA_SRC_HEIGHT],
-                           BLOCK_HEIGHT_LOG2(ch->dma[DMA_SRC_BLOCK_SIZE]));
+  const Dma_Surface dst = surface_of(ch, false, launch, dst_elem);
+  return surface_range(&dst, (launch & LAUNCH_MULTI_LINE) ? ch->dma[DMA_LINE_COUNT] : 1u,
+                       (uint64_t)ch->dma[DMA_LINE_LENGTH_IN] * dst_elem, first);
 }
 
 static void dma_launch(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t launch) {
@@ -383,59 +438,59 @@ static void dma_launch(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t launch) 
     raster3d_flush(mem->renderer, mem);
     raster3d_begin_submission(mem->renderer);
   }
-  if (mem->renderer && (launch & LAUNCH_TRANSFER_MASK)) {
-    /* GPU mode: a copy out of a render target reads what the GPU drew
-     * (Tears of the Kingdom copies its weapon icons out to save them). */
-    raster3d_gpu_read_back(mem->renderer, mem, addr40(ch->dma[DMA_OFFSET_IN_UPPER], ch->dma[DMA_OFFSET_IN_LOWER]),
-                           dma_src_span(ch, launch));
-  }
-  if (mem->renderer && (launch & LAUNCH_TRANSFER_MASK)) {
-    /* Decoded textures over the destination re-validate. */
-    const uint64_t dst_base = addr40(ch->dma[DMA_OFFSET_OUT_UPPER], ch->dma[DMA_OFFSET_OUT_LOWER]);
-    raster3d_sync_range(mem->renderer, mem, dst_base, gpu_channel_dma_dst_span(ch, launch), true);
-  }
   if (launch & LAUNCH_TRANSFER_MASK) {
     const bool remap = (launch & LAUNCH_REMAP) != 0;
+    const bool reads = !remap || remap_reads_source(ch);
     uint32_t src_elem, dst_elem;
     dma_elements(ch, launch, &src_elem, &dst_elem);
     const uint32_t length = ch->dma[DMA_LINE_LENGTH_IN];
     const uint32_t lines = (launch & LAUNCH_MULTI_LINE) ? ch->dma[DMA_LINE_COUNT] : 1u;
-    const Dma_Surface src = surface_of(ch, true, launch, src_elem);
-    const Dma_Surface dst = surface_of(ch, false, launch, dst_elem);
-    const uint64_t src_bytes = (uint64_t)length * src_elem, dst_bytes = (uint64_t)length * dst_elem;
+    Dma_Surface src = surface_of(ch, true, launch, src_elem);
+    Dma_Surface dst = surface_of(ch, false, launch, dst_elem);
     log_debug("[gpu] dma: %llx (%s) -> %llx (%s) %u x %u lines%s", (unsigned long long)src.base,
               src.pitch_linear ? "pitch" : "block", (unsigned long long)dst.base, dst.pitch_linear ? "pitch" : "block",
               length, lines, remap ? " remap" : "");
-    if (src.pitch_linear && dst.pitch_linear && !remap && lines == 1u) {
-      /* 1D copies (buffer to buffer) may exceed one staging line. */
-      for (uint64_t done = 0; done < src_bytes;) {
-        const uint32_t n = (uint32_t)(src_bytes - done < GPU_LINE_BYTES ? src_bytes - done : GPU_LINE_BYTES);
-        if (!mem->read(mem->user, src.base + done, ch->line, n) || !mem->write(mem->user, dst.base + done, ch->line, n)) {
-          dma_fault(ch, "unmapped 1D range", &src, &dst, length, lines, (uint32_t)(done / GPU_LINE_BYTES));
-          break;
-        }
-        done += n;
+    if (mem->renderer) {
+      uint64_t first = 0;
+      if (reads) {
+        /* GPU mode: a copy out of a render target reads what the GPU drew
+         * (Tears of the Kingdom copies its weapon icons out to save them). */
+        const uint64_t span = surface_range(&src, lines, (uint64_t)length * src_elem, &first);
+        raster3d_gpu_read_back(mem->renderer, mem, first, span);
       }
-    } else if (src_bytes > GPU_LINE_BYTES || dst_bytes > GPU_LINE_BYTES) {
-      dma_fault(ch, "line longer than the staging line", &src, &dst, length, lines, 0);
-    } else {
+      surface_keep_drawn(mem, &dst, lines, (uint64_t)length * dst_elem);
+      /* Decoded textures over the destination re-validate. */
+      const uint64_t span = gpu_channel_dma_dst_span(ch, launch, &first);
+      raster3d_sync_range(mem->renderer, mem, first, span, true);
+    }
+    /* A line may exceed the staging one (a buffer copied or cleared is one
+     * line): pieces of as many whole elements as it holds. */
+    const uint32_t piece = GPU_LINE_BYTES / (src_elem > dst_elem ? src_elem : dst_elem);
+    bool ok = true;
+    for (uint32_t done = 0, n; done < length && ok; done += n) {
+      n = length - done < piece ? length - done : piece;
+      const uint32_t src_bytes = n * src_elem, dst_bytes = n * dst_elem;
       for (uint32_t y = 0; y < lines; y++) {
-        if (!surface_line(ch, mem, &src, y, ch->line, (uint32_t)src_bytes, false)) {
+        if (reads && !surface_line(ch, mem, &src, y, ch->line, src_bytes, false)) {
           dma_fault(ch, "source unmapped", &src, &dst, length, lines, y);
+          ok = false;
           break;
         }
         uint8_t *out = ch->line;
         if (remap) {
           /* NO_WRITE components keep the destination's bytes. */
-          if (!surface_line(ch, mem, &dst, y, ch->line_out, (uint32_t)dst_bytes, false)) memset(ch->line_out, 0, dst_bytes);
-          remap_line(ch, ch->line, ch->line_out, length);
+          if (!surface_line(ch, mem, &dst, y, ch->line_out, dst_bytes, false)) memset(ch->line_out, 0, dst_bytes);
+          remap_line(ch, ch->line, ch->line_out, n);
           out = ch->line_out;
         }
-        if (!surface_line(ch, mem, &dst, y, out, (uint32_t)dst_bytes, true)) {
+        if (!surface_line(ch, mem, &dst, y, out, dst_bytes, true)) {
           dma_fault(ch, "destination unmapped", &src, &dst, length, lines, y);
+          ok = false;
           break;
         }
       }
+      surface_advance(&src, src_bytes);
+      surface_advance(&dst, dst_bytes);
     }
     ch->dma_copies++;
   }
@@ -526,14 +581,18 @@ static Blit_Surface t2d_surface(const uint32_t *r, uint32_t first) {
   b.s.pitch_linear = (r[first + 1u] & 1u) == T2D_LAYOUT_PITCH;
   b.s.pitch = r[first + 5u];
   b.s.width_bytes = b.width * b.bytes_per_pixel;
+  b.s.height = b.height;
   b.s.block_height_log2 = (r[first + 2u] >> 4) & 7u;
+  b.s.block_depth_log2 = (r[first + 2u] >> 8) & 7u;
+  /* The source has no layer register: its offset names the slice. */
+  if (first == T2D_DST_FORMAT) surface_slice(&b.s, r[first + 4u]);
   return b;
 }
 
 /* Guest bytes a surface spans (the range a copy reads or writes). */
 static uint64_t t2d_bytes(const Blit_Surface *b) {
   if (b->s.pitch_linear) return (uint64_t)b->s.pitch * b->height;
-  return block_linear_size(b->s.width_bytes, b->height, b->s.block_height_log2);
+  return block_linear_size_d(b->s.width_bytes, b->height, b->s.block_height_log2, b->s.block_depth_log2);
 }
 
 /* Rows move through one block row at a time: a block row (every block
@@ -545,7 +604,7 @@ static uint8_t g_t2d_src[T2D_STAGING_BYTES], g_t2d_dst[T2D_STAGING_BYTES];
 typedef struct Block_Rows {
   const Blit_Surface *b;
   uint8_t *buffer;
-  uint32_t rows;        /* rows per block row; 0: the surface is pitch-linear or too wide to stage */
+  uint32_t rows;        /* rows per block row; 0: the surface is pitch-linear, too wide to stage or a slice of deep blocks */
   uint64_t bytes;       /* one block row */
   int64_t loaded;       /* block row in `buffer`, or -1 */
   bool dirty;
@@ -557,7 +616,7 @@ static Block_Rows block_rows(const Blit_Surface *b, uint8_t *buffer) {
   r.b = b;
   r.buffer = buffer;
   r.loaded = -1;
-  if (b->s.pitch_linear) return r;
+  if (b->s.pitch_linear || b->s.block_depth_log2) return r;
   const uint32_t rows = BLOCK_LINEAR_GOB_HEIGHT << b->s.block_height_log2;
   const uint64_t bytes = block_linear_size(b->s.width_bytes, rows, b->s.block_height_log2);
   if (bytes <= T2D_STAGING_BYTES) {
@@ -620,9 +679,9 @@ static void t2d_blit(Gpu_Channel *ch, const Gpu_Memory *mem) {
     const int64_t dv_dy = fixed32(r[T2D_DU_DX_FRAC + 3u], r[T2D_DU_DX_FRAC + 2u]);
     const uint32_t w = r[T2D_DST_X0 + 2u], h = r[T2D_DST_X0 + 3u];
     const Raster3d_Surface_Ref sref = {src.s.base, src.width, src.height, src.format, !src.s.pitch_linear,
-                                       src.s.block_height_log2, src.s.pitch};
+                                       src.s.block_height_log2, src.s.pitch, src.s.block_depth_log2};
     const Raster3d_Surface_Ref dref = {dst.s.base, dst.width, dst.height, dst.format, !dst.s.pitch_linear,
-                                       dst.s.block_height_log2, dst.s.pitch};
+                                       dst.s.block_height_log2, dst.s.pitch, dst.s.block_depth_log2};
     const int32_t src_rect[4] = {(int32_t)r[T2D_SRC_X0_FRAC + 1u], (int32_t)r[T2D_SRC_Y0_INT],
                                  (int32_t)(((int64_t)w * du_dx) >> 32), (int32_t)(((int64_t)h * dv_dy) >> 32)};
     const int32_t dst_rect[4] = {(int32_t)r[T2D_DST_X0], (int32_t)r[T2D_DST_X0 + 1u], (int32_t)w, (int32_t)h};
@@ -644,12 +703,6 @@ static void t2d_blit(Gpu_Channel *ch, const Gpu_Memory *mem) {
              r[T2D_SAMPLE_MODE]);
     warned = true;
   }
-  if (mem->renderer) {
-    /* What the 3D engine drew into the source; what it cached over the
-     * destination. */
-    raster3d_sync_range(mem->renderer, mem, src.s.base, t2d_bytes(&src), false);
-    raster3d_sync_range(mem->renderer, mem, dst.s.base, t2d_bytes(&dst), true);
-  }
   const uint32_t dx0 = r[T2D_DST_X0], dy0 = r[T2D_DST_X0 + 1u];
   const uint32_t w = r[T2D_DST_X0 + 2u], h = r[T2D_DST_X0 + 3u];
   const int64_t du = fixed32(r[T2D_DU_DX_FRAC + 1u], r[T2D_DU_DX_FRAC]);
@@ -663,6 +716,22 @@ static void t2d_blit(Gpu_Channel *ch, const Gpu_Memory *mem) {
   if ((uint64_t)w * bpp > GPU_LINE_BYTES || (uint64_t)src.width * bpp > GPU_LINE_BYTES || !src.width || !src.height) {
     ch->faults++;
     return;
+  }
+  if (mem->renderer) {
+    /* What the 3D engine drew into the source; what it cached over the
+     * destination. In GPU mode a source still here may lie in a target it
+     * names by another base or width. One in rows is an upload the CPU
+     * wrote: nothing to wait for. */
+    raster3d_sync_range(mem->renderer, mem, src.s.base, t2d_bytes(&src), false);
+    if (!src.s.pitch_linear) raster3d_gpu_read_back(mem->renderer, mem, src.s.base, t2d_bytes(&src));
+    Dma_Surface to = dst.s;
+    if (to.pitch_linear) to.base += (uint64_t)dy0 * to.pitch;
+    else to.origin_y = dy0;
+    surface_advance(&to, dx0 * bpp);
+    surface_keep_drawn(mem, &to, h, (uint64_t)w * bpp);
+    uint64_t first = 0;
+    const uint64_t span = surface_range(&to, h, (uint64_t)w * bpp, &first);
+    raster3d_sync_range(mem->renderer, mem, first, span, true);
   }
   Block_Rows src_rows = block_rows(&src, g_t2d_src), dst_rows = block_rows(&dst, g_t2d_dst);
   if (src.s.base < dst.s.base + t2d_bytes(&dst) && dst.s.base < src.s.base + t2d_bytes(&src)) {
@@ -1074,22 +1143,21 @@ static void constant_buffer_load_run(Gpu_Channel *ch, const Gpu_Memory *mem, con
 
 /* ---- inline to memory ----------------------------------------------- */
 
-/* Writes one complete (or final partial) line from ch->line. */
-static void i2m_write_line(Gpu_Channel *ch, const Gpu_Memory *mem, uint64_t line, uint32_t bytes) {
-  const uint64_t base = addr40(ch->i2m[I2M_OFFSET_UPPER], ch->i2m[I2M_OFFSET]);
-  if (ch->i2m[I2M_LAUNCH] & I2M_LAYOUT_PITCH) {
-    if (!mem->write(mem->user, base + line * ch->i2m[I2M_PITCH], ch->line, bytes)) ch->faults++;
-    return;
-  }
-  const uint32_t bh = (ch->i2m[I2M_BLOCK_SIZE] >> 4) & 0xFu;
-  const uint32_t width = ch->i2m[I2M_WIDTH];
-  const uint32_t y = ch->i2m[I2M_ORIGIN_Y] + (uint32_t)line;
-  for (uint32_t x = 0; x < bytes;) {
-    const uint32_t gx = ch->i2m[I2M_ORIGIN_X] + x;
-    const uint32_t span = 16u - gx % 16u < bytes - x ? 16u - gx % 16u : bytes - x;
-    if (!mem->write(mem->user, base + block_linear_offset(gx, y, width, bh), ch->line + x, span)) ch->faults++;
-    x += span;
-  }
+/* The destination of an upload. */
+static Dma_Surface i2m_surface(const Gpu_Channel *ch) {
+  Dma_Surface s;
+  memset(&s, 0, sizeof(s));
+  s.base = addr40(ch->i2m[I2M_OFFSET_UPPER], ch->i2m[I2M_OFFSET]);
+  s.pitch_linear = (ch->i2m[I2M_LAUNCH] & I2M_LAYOUT_PITCH) != 0;
+  s.pitch = ch->i2m[I2M_PITCH];
+  s.width_bytes = ch->i2m[I2M_WIDTH];
+  s.height = ch->i2m[I2M_HEIGHT];
+  s.block_height_log2 = BLOCK_HEIGHT_LOG2(ch->i2m[I2M_BLOCK_SIZE]);
+  s.block_depth_log2 = BLOCK_DEPTH_LOG2(ch->i2m[I2M_BLOCK_SIZE]);
+  s.origin_x = ch->i2m[I2M_ORIGIN_X];
+  s.origin_y = ch->i2m[I2M_ORIGIN_Y];
+  surface_slice(&s, ch->i2m[I2M_LAYER]);
+  return s;
 }
 
 static void i2m_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t index, uint32_t data) {
@@ -1105,7 +1173,8 @@ static void i2m_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t index, u
       ch->line[ch->i2m_line_fill++] = (uint8_t)(data >> (8u * b));
       ch->i2m_received++;
       if (ch->i2m_line_fill == line_length) {
-        i2m_write_line(ch, mem, (ch->i2m_received - 1u) / line_length, line_length);
+        const Dma_Surface dst = i2m_surface(ch);
+        if (!surface_line(ch, mem, &dst, (uint32_t)((ch->i2m_received - 1u) / line_length), ch->line, line_length, true)) ch->faults++;
         ch->i2m_line_fill = 0;
       }
     }
@@ -1115,12 +1184,10 @@ static void i2m_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t index, u
       /* Shader code and textures may have changed under the renderer. */
       if (mem->renderer) {
         raster3d_begin_submission(mem->renderer);
-        const uint64_t base = addr40(ch->i2m[I2M_OFFSET_UPPER], ch->i2m[I2M_OFFSET]);
-        const uint64_t span = (ch->i2m[I2M_LAUNCH] & I2M_LAYOUT_PITCH)
-                                  ? (uint64_t)ch->i2m[I2M_PITCH] * ch->i2m[I2M_LINE_COUNT] + line_length
-                                  : block_linear_size(ch->i2m[I2M_WIDTH], ch->i2m[I2M_ORIGIN_Y] + ch->i2m[I2M_LINE_COUNT],
-                                                      (ch->i2m[I2M_BLOCK_SIZE] >> 4) & 0xFu);
-        raster3d_sync_range(mem->renderer, mem, base, span, true);
+        const Dma_Surface dst = i2m_surface(ch);
+        uint64_t first = 0;
+        const uint64_t span = surface_range(&dst, ch->i2m[I2M_LINE_COUNT], line_length, &first);
+        raster3d_sync_range(mem->renderer, mem, first, span, true);
       }
     }
     return;
@@ -1132,6 +1199,9 @@ static void i2m_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t index, u
     ch->i2m_active = true;
     ch->i2m_received = 0;
     ch->i2m_line_fill = 0;
+    if (data & I2M_LAYOUT_PITCH) return;
+    const Dma_Surface dst = i2m_surface(ch);
+    surface_keep_drawn(mem, &dst, ch->i2m[I2M_LINE_COUNT], ch->i2m[I2M_LINE_LENGTH]);
   }
 }
 

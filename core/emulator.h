@@ -516,7 +516,9 @@ void emulator_set_debug_output(Emulator *emulator, HLE_Debug_Output_Fn fn, void 
 /* textures, GPU render targets) are not saved; they are revalidated.   */
 /* ------------------------------------------------------------------ */
 
-#define SAVESTATE_VERSION 1u
+/* 2: the 3D registers hold their power-on SET_RASTER_ENABLE (gpu_channel_init);
+ * a version 1 state has 0 there, which would discard every draw. */
+#define SAVESTATE_VERSION 2u
 #define SAVESTATE_MAX_RANGES 12u
 
 typedef enum Savestate_Kind {

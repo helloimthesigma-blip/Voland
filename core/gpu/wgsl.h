@@ -268,6 +268,10 @@ typedef struct Wgsl_Program_Desc {
   uint32_t target_count;
   uint32_t target_int_mask;
   uint32_t target_sint_mask;
+  /* Bit per target: a fixed-point format kept as floats, which clamp nothing:
+   * its colour is clamped here, to 0..1 (unorm) or -1..1 (snorm), NaN to 0. */
+  uint32_t target_unorm_mask;
+  uint32_t target_snorm_mask;
   bool mrt;               /* each target gets its own colour (else target 0's) */
   bool drop_depth;        /* no depth target: a depth output is dropped (WebGPU rejects frag_depth without one) */
   /* Dual-source blending (WebGPU "dual-source-blending", one float target):
@@ -396,6 +400,9 @@ bool wgsl_trace_handle(const Sm_Program *program, uint32_t pc, uint32_t *slot, u
  * address keep a window-mode translation on the CPU), dropped in pool mode
  * (like ATOM / RED) so the draw renders; generic LD / ST still refuse. */
 bool wgsl_find_pixel_globals(const Sm_Program *program, Wgsl_Globals *out);
+/* Compute programs: the buffers its stores and atomics alone write
+ * (buffer_of and `also` of each; 0xff: not traced). */
+void wgsl_find_store_globals(const Sm_Program *program, Wgsl_Globals *out);
 bool wgsl_reads_globals(const Sm_Program *program);
 /* Whether `program` translated with `desc` stores to its windows: a pixel
  * program with STG in window mode (its mirrors bind read-write). */

@@ -1752,6 +1752,28 @@ static void structural(void) {
   r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
   CHECK(r.ok && strstr(g_text, "frag_depth") == NULL && strstr(g_text, "fo.depth") == NULL &&
         strstr(g_text, "fo.c0") != NULL);
+  /* A fixed-point target kept as floats: its colour is clamped, the other's
+   * is not, and only then does the cache key change. */
+  begin(&b);
+  b.bytes[0x48] = 0x0f; /* RT0 rgba */
+  emit(&b, EXIT());
+  sm_program_decode(b.bytes, SM_SPH_BYTES + 8u * b.words, 0, &g_prog);
+  wgsl_default_desc(&g_prog, &desc, WGSL_BASE_VARYINGS);
+  desc.target_count = 2u;
+  const uint64_t unclamped = wgsl_desc_hash(&desc, &g_prog);
+  r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+  CHECK(r.ok && strstr(g_text, "fo.c0 = bitcast<vec4<f32>>(vec4<u32>(r0, r1, r2, r3));") != NULL);
+  desc.target_unorm_mask = 1u;
+  const uint64_t unorm = wgsl_desc_hash(&desc, &g_prog);
+  r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+  CHECK(r.ok && unorm != unclamped &&
+        strstr(g_text, "fo.c0 = bitcast<vec4<f32>>(vec4<u32>(U(sat(F(r0))), U(sat(F(r1))), U(sat(F(r2))), U(sat(F(r3)))));") != NULL);
+  desc.target_unorm_mask = 0;
+  desc.target_snorm_mask = 2u;
+  CHECK(wgsl_desc_hash(&desc, &g_prog) != unclamped && wgsl_desc_hash(&desc, &g_prog) != unorm);
+  r = wgsl_translate(&g_prog, &desc, g_text, sizeof(g_text));
+  CHECK(r.ok && strstr(g_text, "fo.c0 = bitcast<vec4<f32>>(vec4<u32>(r0, ") != NULL &&
+        strstr(g_text, "fo.c1 = bitcast<vec4<f32>>(vec4<u32>(U(select(clamp(F(r0), -1.0, 1.0), 0.0, isnan_(F(r0)))), ") != NULL);
   /* More texture instructions than bindings: the first WGSL_MAX_TEXTURES
    * get one each, the rest none - from the per-program defaults too. */
   begin(&b);

@@ -640,6 +640,8 @@ target's layout (`write_surface_texels`, the save states' writeback) and
 the copy proceeds. A consumer that does not set feature bit 1 is never
 asked: a native run writing the stream to a file has none.
 
+A copy into part of a drawn block-linear target (copy engine, 2D engine on the CPU, inline upload) reads that target back too (`raster3d_gpu_read_back_target`), as the block rows it touches are uploaded again from guest memory. Copies of whole block rows, and into targets guest memory already holds, do not wait. A block-linear source of a 2D copy done on the CPU is read back like the DMA engine's.
+
 A compute program that runs on the CPU (its first profiling runs, or one
 that cannot run on the GPU) samples textures from guest memory too. Each
 run notes which of the textures it sampled are GPU render targets (up to
@@ -827,24 +829,35 @@ write is read back as vertex streams (269 of 276 MB in a fight).
   reads that land outside every window. A program that makes them stays
   on the CPU, because on the GPU those reads would see zeros. TOTK's
   particle programs read a buffer that no storage descriptor names, and
-  their embers turned purple.
+  their embers turned purple. A program that stores to memory in no window,
+  or has a store naming a storage buffer past the sixth, runs there too: on
+  the GPU the store would be lost. Only while one of its windows holds a
+  dispatch's output does it run on the GPU without that store, because on
+  the CPU it would work from an old copy of its input.
 - **Windows.** NVN puts each storage buffer's {address, size} at
   c[0][0x310 + 16 k]. They are read from guest memory: the program's copy
   of c[0] ends where its reads end, which is often before a size. A size
-  of 0 means up to 1 MiB of the buffer's mapping.
+  of 0 means up to 1 MiB of the buffer's mapping. A buffer past an unbound
+  one is a window if the program is known to use it.
 - **Mirrors.** Each window is bound as a GPU buffer mirroring that guest
   memory (`core/gpu/gpu_mirror.{h,c}`), bound once even when several
   windows lie in it. Pages are 4 KiB:
   - CPU-owned pages are hashed at most once per submission, where a window
     uses them, and changed ones are uploaded (BUFFER_WRITE).
   - Pages a dispatch writes become GPU-owned. The first two dispatches of
-    a program run on the CPU and record which windows it writes.
+    a program run on the CPU and record which windows it writes. A run that
+    wrote nothing (no particle alive yet) does not count, up to 32 of them,
+    unless what the program reads is a dispatch's output, whose old copy it
+    saw. A window that a store names (`wgsl_find_store_globals`) counts as
+    written though no run got to it.
   - Where the guest copy of a GPU-owned page changes, the guest wrote
     there: those blocks of 256 bytes go up, beside the dispatch's bytes
     (Pokemon Scarlet writes small vertex runs into the pages its particle
     dispatches write), and are the guest's until the next dispatch. If more
     than half of the page changed at once, it was put to another use and
-    becomes CPU-owned again.
+    becomes CPU-owned again. Of what a DMA copy, an inline upload or a
+    dispatch on the CPU writes there, exactly the blocks it touches go up,
+    changed or not.
   - A mirror is whole aligned chunks of 1 MiB, so small buffers near each
     other share one (at most 32 exist, and one destroyed to make room takes
     its GPU-owned pages with it: a Terastallizing Pokemon has more buffers).

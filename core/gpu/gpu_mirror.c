@@ -29,9 +29,10 @@
  * a dispatch's bytes goes up beside them. A page most of whose blocks
  * changed was put to another use, and is the guest's again: a block written
  * with what guest memory held before looks unwritten. */
-#define BLOCK_BYTES 256u
+#define BLOCK_BYTES GPU_MIRROR_BLOCK_BYTES
 #define BLOCKS (GPU_MIRROR_PAGE_BYTES / BLOCK_BYTES)
 #define BLOCKS_REUSED (BLOCKS / 2u) /* more changed at once: another use */
+#define BLOCKS_ALL ((1u << BLOCKS) - 1u)
 
 _Static_assert(BLOCKS == 16u, "a page's blocks are bits of a uint16_t");
 
@@ -49,6 +50,8 @@ typedef struct Mirror {
   bool gpu_owned[PAGES];
   uint32_t block[PAGES][BLOCKS]; /* what `hash` is of, by block */
   uint16_t guest[PAGES];     /* the blocks of a GPU-owned page the guest wrote since it was taken */
+  uint16_t placed[PAGES];    /* those the CPU side wrote itself since (gpu_mirror_cpu_wrote): known, not found by comparing */
+  uint16_t unsent[PAGES];    /* of these, the ones to upload yet, changed or not */
   uint32_t writer[PAGES];    /* the program that wrote a GPU-owned page */
   bool behind[PAGES];        /* another mirror has newer bytes of the page: copied, or read again, before the next use */
   uint32_t behind_pages;
@@ -129,7 +132,8 @@ static uint32_t blocks_in(const Mirror *m, uint32_t p, uint64_t va, uint64_t byt
  * or in another mirror. */
 static bool gpu_wrote(const Mirror *m, uint32_t p, uint64_t va, uint64_t bytes) {
   if (m->behind[p]) return true;
-  return m->gpu_owned[p] && (!m->guest[p] || (blocks_in(m, p, va, bytes) & ~(uint32_t)m->guest[p]));
+  const uint32_t theirs = m->guest[p] | m->placed[p];
+  return m->gpu_owned[p] && (!theirs || (blocks_in(m, p, va, bytes) & ~theirs));
 }
 
 static bool behind_in(const Mirror *m, uint64_t va, uint64_t bytes) {
@@ -209,6 +213,8 @@ static void catch_up(Gpu_Stream *s, Mirror *m, uint32_t first, uint32_t last) {
     m->checked[p] = o->checked[q];
     m->unchanged[p] = o->unchanged[q];
     m->guest[p] = o->guest[q];
+    m->placed[p] = o->placed[q];
+    m->unsent[p] = o->unsent[q];
     m->writer[p] = o->writer[q];
     memcpy(m->block[p], o->block[q], sizeof(m->block[p]));
     g_stats.pages_carried++;
@@ -267,20 +273,24 @@ static void upload_block(Gpu_Stream *s, const Mirror *m, uint32_t p, uint32_t b)
 
 /* GPU-owned page `p`, whose guest copy changed: what changed goes up, and
  * of the blocks in `read` (a mask: those a draw reads as one), all if one
- * did. False: the page was put to another use, and nothing went up. A draw
+ * did. Blocks known to be written (unsent) go up too, and say nothing about
+ * the others. False: the page was put to another use, and nothing went up. A draw
  * whose own blocks did not change still reads the GPU's. */
 static bool renew(Gpu_Stream *s, const Gpu_Memory *mem, Mirror *m, uint32_t p, uint32_t read) {
   const uint64_t h = guest_page_read(mem, m->va + (uint64_t)p * GPU_MIRROR_PAGE_BYTES, g_page);
+  const uint32_t unsent = m->unsent[p];
   uint32_t hashes[BLOCKS], changed = 0, count = 0;
+  m->unsent[p] = 0;
   hash_blocks(hashes, g_page);
   for (uint32_t b = 0; b < BLOCKS; b++) {
-    if (hashes[b] == m->block[p][b]) continue;
+    if (hashes[b] == m->block[p][b] || ((unsent >> b) & 1u)) continue;
     changed |= 1u << b;
     count++;
   }
   if (count > BLOCKS_REUSED && (!read || (changed & read))) return false;
   if (changed & read) changed |= read;
   m->guest[p] |= (uint16_t)changed;
+  changed |= unsent;
   for (uint32_t b = 0; b < BLOCKS; b++) {
     if (!((changed >> b) & 1u)) continue;
     upload_block(s, m, p, b);
@@ -309,7 +319,7 @@ static bool sync_page(Gpu_Stream *s, const Gpu_Memory *mem, Mirror *m, uint32_t 
   const uint64_t at = m->va + (uint64_t)p * GPU_MIRROR_PAGE_BYTES;
   uint64_t h = guest_page_hash(mem, at);
   g_stats.pages_hashed++;
-  if (m->gpu_owned[p] && m->known[p] && h != m->hash[p]) {
+  if (m->gpu_owned[p] && m->known[p] && (h != m->hash[p] || m->unsent[p])) {
     m->unchanged[p] = 0;
     if (renew(s, mem, m, p, 0)) {
       h = m->hash[p];
@@ -461,7 +471,7 @@ void gpu_mirror_take(const Gpu_Memory *mem, const uint32_t *bound, uint32_t boun
     if (!m) continue;
     const uint32_t p = page_of(m, at);
     m->writer[p] = writer;
-    m->guest[p] = 0;
+    m->guest[p] = m->placed[p] = m->unsent[p] = 0;
     if (m->behind[p]) {
       m->behind[p] = false;
       m->behind_pages--;
@@ -501,7 +511,7 @@ void gpu_mirror_refresh(Gpu_Stream *stream, const Gpu_Memory *mem, uint64_t va, 
     }
     const uint64_t page = m->va + (uint64_t)p * GPU_MIRROR_PAGE_BYTES;
     g_stats.pages_hashed++;
-    if (!m->known[p] || guest_page_hash(mem, page) != m->hash[p]) {
+    if (!m->known[p] || (m->gpu_owned[p] && m->unsent[p]) || guest_page_hash(mem, page) != m->hash[p]) {
       g_stats.pages_refreshed++;
       if (!m->gpu_owned[p] || !renew(stream, mem, m, p, read)) {
         if (m->gpu_owned[p]) give_back(m, page);
@@ -558,11 +568,20 @@ void gpu_mirror_cpu_wrote(uint64_t va, uint64_t bytes) {
     if (!bytes || !m->id || va >= end_of(m) || va + bytes <= m->va) continue;
     const uint64_t lo = va > m->va ? va : m->va, hi = va + bytes < end_of(m) ? va + bytes : end_of(m);
     for (uint32_t p = page_of(m, lo); p <= page_of(m, hi - 1u); p++) {
+      const uint32_t over = blocks_in(m, p, va, bytes);
+      m->checked[p] = m->synced[p] = 0;
+      if (over != BLOCKS_ALL && m->behind[p]) continue; /* copied from the owner, with what is noted there */
+      if (over != BLOCKS_ALL && m->gpu_owned[p]) {
+        m->placed[p] |= (uint16_t)over;
+        m->unsent[p] |= (uint16_t)over;
+        m->guest[p] &= (uint16_t)~over;
+        m->unchanged[p] = 0;
+        continue;
+      }
       if (m->behind[p]) m->behind_pages--;
       m->behind[p] = false;
       m->gpu_owned[p] = false;
       m->known[p] = false; /* uploads at the next sync */
-      m->checked[p] = m->synced[p] = 0;
     }
   }
 }

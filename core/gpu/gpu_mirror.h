@@ -17,7 +17,8 @@
  *     bytes), beside the dispatch's bytes. If most of the page changed it
  *     was put to another use, and is CPU-owned again. A sync finds out, and
  *     before a draw's read gpu_mirror_refresh, for the game may have freed
- *     the memory and never dispatch into it again.
+ *     the memory and never dispatch into it again. What the CPU side wrote
+ *     itself is known exactly (gpu_mirror_cpu_wrote): those blocks go up.
  * When a dispatch wrote pages that another mirror holds too, the two become
  * one at the other's next window, or if that is too large, it copies those
  * pages before its next use (GPU_REC_BUFFER_COPY).
@@ -35,6 +36,7 @@
 struct Gpu_Memory;
 
 #define GPU_MIRROR_PAGE_BYTES 4096u
+#define GPU_MIRROR_BLOCK_BYTES 256u /* a GPU-owned page is shared out in these */
 #define GPU_MIRROR_CHUNK_BYTES (1u << 20) /* mirrors are made of these, aligned */
 #define GPU_MIRROR_WINDOW_BYTES (4u << 20) /* the largest window, wherever it starts */
 /* The largest mirror made by merging. Only one holding GPU-written pages
@@ -101,8 +103,11 @@ void gpu_mirror_refresh(Gpu_Stream *stream, const struct Gpu_Memory *mem, uint64
  * all: readers must use the mirror (its id, and va's offset in it). */
 bool gpu_mirror_resident(uint64_t va, uint64_t bytes, uint32_t prefer, uint32_t *id, uint32_t *offset);
 
-/* The CPU side wrote [va, va + bytes) itself (a compute dispatch run on
- * the CPU): the pages are CPU-owned and upload at the next sync. */
+/* The CPU side wrote [va, va + bytes) itself (a DMA copy, an inline upload,
+ * a compute dispatch run on the CPU), or is about to: the pages are
+ * CPU-owned and upload at the next sync. Of a GPU-owned page written in part
+ * only the blocks touched are, whether or not their bytes changed: the rest
+ * is what a dispatch wrote, which guest memory never had. */
 void gpu_mirror_cpu_wrote(uint64_t va, uint64_t bytes);
 
 /* The size in bytes of mirror `id` (0: none). */
