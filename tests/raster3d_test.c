@@ -877,6 +877,30 @@ static void test_texture_change(Raster3d *r) {
   fill_rows(0, TEX_CHANGE_SIZE, red);
   draw_textured_quad(r);
   CHECK(rgba_is(pixel(RT, false, 30, 30), 255, 0, 0, 255), "texture change: first frame red");
+  /* Pitch-linear: memory the CPU writes. Its very first change shows in the
+   * next frame, though no sample sees it and nothing changed before. */
+  r->fixed_frame_us = RASTER_TEXTURE_WATCH_US_MAX;
+  raster3d_end_frame(r);
+  draw_textured_quad(r);
+  fill_rows(TEX_CHANGE_ROW, 1, blue);
+  raster3d_end_frame(r);
+  draw_textured_quad(r);
+  CHECK(rgba_is(pixel(RT, false, 30, TEX_CHANGE_ROW), 0, 0, 255, 255),
+        "texture change: the first change to a pitch-linear texture shows in the next frame");
+  /* Unused for a few frames and changed meanwhile: right in its first frame
+   * back, however short the frames. */
+  r->fixed_frame_us = 1u;
+  for (uint32_t i = 0; i < RASTER_TEXTURE_STRIPES; i++) {
+    raster3d_end_frame(r);
+    draw_textured_quad(r);
+    raster3d_end_frame(r);
+    raster3d_end_frame(r);
+    fill_rows(TEX_CHANGE_ROW2, 1, i & 1u ? red : green);
+    draw_textured_quad(r);
+    CHECK(rgba_is(pixel(RT, false, 30, TEX_CHANGE_ROW2), i & 1u ? 255 : 0, i & 1u ? 0 : 255, 0, 255),
+          "texture change: changed while it was not drawn, right in its first frame back, %u", i);
+  }
+  r->fixed_frame_us = 0;
   raster3d_end_frame(r);
   fill_rows(0, TEX_CHANGE_SIZE, green);
   draw_textured_quad(r);

@@ -2616,14 +2616,14 @@ static bool periodic_room(Raster3d *r, uint64_t bytes) {
   return true;
 }
 
-/* Hashes this frame's stripes of a watched texture: whether they are what
- * they were when it was decoded. */
-static bool watched_stripes_same(Raster3d *r, Raster3d_Texture *t, const Gpu_Memory *mem) {
+/* Hashes this frame's stripes of a watched texture - every one if `all` -:
+ * whether they are what they were when it was decoded. */
+static bool watched_stripes_same(Raster3d *r, Raster3d_Texture *t, const Gpu_Memory *mem, bool all) {
   const uint64_t budget = (uint64_t)r->frame_us * RASTER_TEXTURE_WATCH_BYTES_PER_US;
   const uint64_t shared = r->watched_bytes_last > t->raw_bytes ? r->watched_bytes_last : t->raw_bytes;
   uint64_t stripes = budget * RASTER_TEXTURE_STRIPES / shared;
   if (stripes < 1u) stripes = 1u;
-  if (stripes > RASTER_TEXTURE_STRIPES) stripes = RASTER_TEXTURE_STRIPES;
+  if (all || stripes > RASTER_TEXTURE_STRIPES) stripes = RASTER_TEXTURE_STRIPES;
   r->watched_bytes += t->raw_bytes;
   bool same = true;
   for (uint64_t i = 0; i < stripes && same; i++) {
@@ -2656,6 +2656,8 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
   Raster3d_Texture *view = surface_view(r, tic);
   if (view) return view;
   Raster3d_Texture *t = texture_find(r, tic);
+  /* Not drawn in the last frame: what was written since shows at once. */
+  const bool returned = t && r->texture_epoch - t->used_epoch > 1u;
   if (t) {
     t->last_used = r->draw_serial;
     t->used_epoch = r->texture_epoch;
@@ -2689,7 +2691,7 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
   const bool sampled = guest_sample_hash(mem, h.address, raw_bytes, &sample);
   /* Watched: this frame's stripes too. */
   const bool stripe_changed = usable && t->watched && sampled && t->raw_bytes == raw_bytes && t->sample_hash == sample &&
-                              !watched_stripes_same(r, t, mem);
+                              !watched_stripes_same(r, t, mem, returned);
   /* A whole hash overdue past the frame budget is taken anyway: a texture
    * drawn after the scene's (a font atlas) otherwise found the budget spent
    * every frame. */
@@ -2732,8 +2734,11 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
    * blank for seconds). A forced re-hash (the GPU wrote there) does not. */
   bool watch = usable && t->raw_bytes == raw_bytes && (t->watched || !was_forced);
   if (watch && sampled) watched_range_add(r, h.address, raw_bytes);
-  /* Loaded anew over bytes known to change: from its first frame. */
-  if (!usable && sampled) watch = watched_range(r, h.address, raw_bytes);
+  /* Loaded anew over bytes known to change: from its first frame. So is a
+   * pitch-linear texture: games give that layout to memory the CPU writes,
+   * font atlases above all, whose first new letters stayed blank for up to
+   * RASTER_TEXTURE_OVERDUE frames (Animal Crossing's keyboard). */
+  if (!usable && sampled) watch = h.layout == TEX_LAYOUT_PITCH || watched_range(r, h.address, raw_bytes);
   /* Its stripes are hashed before its texels are read: what the guest writes
    * from here on differs from them, and shows next frame. Hashed after, they
    * took in letters the texels had missed (Pokemon Scarlet's "ok dex"),

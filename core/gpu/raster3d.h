@@ -106,6 +106,10 @@ struct Gpu_Stream;
  * fps still take one or two stripes. */
 #define RASTER_TEXTURE_STRIPES 16u
 #define RASTER_TEXTURE_WATCH_BYTES_PER_US 128u
+/* Pitch-linear textures are watched from their first frame: games give
+ * that layout to memory the CPU writes, font atlases above all (Animal
+ * Crossing, Tears of the Kingdom, Smash, Scarlet). A watched texture that
+ * was not drawn in the last frame has every stripe hashed at once. */
 /* The latest guest ranges a texture was seen changing in: one loaded anew
  * over the same bytes, by whatever descriptor, is watched from its first
  * frame. Pokemon Scarlet's font atlas, loaded anew, missed the letters
