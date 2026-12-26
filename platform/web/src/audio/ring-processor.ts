@@ -5,13 +5,15 @@
  * counts it); resamples by the §14 PI-controlled ratio (ring-control.ts)
  * with linear interpolation. Below full speed (the core producing less
  * than real time), it time-stretches instead (slow-stretch.ts): continuous
- * sound at the original pitch instead of clicking bursts and gaps.
+ * sound at the original pitch instead of clicking bursts and gaps. While
+ * the core is stopped (paused, loading) it is silent, and starts again once
+ * the ring holds the setpoint's cushion of new sound.
  *
  * Ring (core/audio/audio_ring.h): +0 write index, +4 read index (u32
  * frames), +8 float32 stereo frames.
  */
-import { nextRatio, nextSetpoint, type RateState, type SetpointState } from "./ring-control";
-import { RateMeter, RING_NEARLY_FULL, type RingAccess, SLOW_ENTER, SLOW_FLOOR, SLOW_LEAVE, SlowStretch } from "./slow-stretch";
+import { nextRatio, nextSetpoint, type RateState, type SetpointState } from "./ring-control.ts";
+import { PlaybackGate, type RingAccess, SlowStretch } from "./slow-stretch.ts";
 
 /* The AudioWorkletGlobalScope surface this module uses (not in lib.dom). */
 declare abstract class AudioWorkletProcessor {
@@ -54,10 +56,9 @@ class RingProcessor extends AudioWorkletProcessor {
   private setpoint: SetpointState;
   private readonly fixedSetpoint: boolean;
   private blocks = 0;
-  private readonly meter = new RateMeter();
+  private readonly gate = new PlaybackGate();
   private readonly stretch = new SlowStretch();
   private readonly ring: RingAccess;
-  private slow = false;
 
   constructor(options: { processorOptions: RingOptions }) {
     super(options);
@@ -83,25 +84,30 @@ class RingProcessor extends AudioWorkletProcessor {
     const right = out?.[1] ?? left;
     if (!left || !right) return true;
     const write = Atomics.load(this.indices, 0) >>> 0;
+    const fill = (write - (Atomics.load(this.indices, 1) >>> 0)) >>> 0;
     /* Below full speed: stretch (no gaps or clicks). At full speed the
      * plain path below runs, adding no latency. */
-    const speed = this.meter.sample(write, left.length);
-    if (!this.slow && speed < SLOW_ENTER && speed > SLOW_FLOOR) {
-      this.slow = true;
-    } else if (this.slow && (speed > SLOW_LEAVE || speed < SLOW_FLOOR ||
-               ((write - (Atomics.load(this.indices, 1) >>> 0)) >>> 0) > RING_NEARLY_FULL)) {
-      this.slow = false;
-      this.stretch.reset();
-    }
-    if (this.slow) {
-      this.stretch.render(this.ring, left, right, speed);
+    const before = this.gate.mode;
+    const mode = this.gate.next(write, left.length, fill, this.setpoint.frames);
+    if (before === "stretch" && mode !== "stretch") this.stretch.reset();
+    if (mode === "stretch") {
+      this.stretch.render(this.ring, left, right, this.gate.speed);
       if (++this.blocks % REPORT_EVERY_BLOCKS === 0) {
-        this.port.postMessage({ blocks: this.blocks, underruns: this.underruns, dropouts: this.dropouts, fill: (write - (Atomics.load(this.indices, 1) >>> 0)) >>> 0, ratio: 1, speed, stretching: true });
+        this.port.postMessage({ blocks: this.blocks, underruns: this.underruns, dropouts: this.dropouts, fill: (write - (Atomics.load(this.indices, 1) >>> 0)) >>> 0, ratio: 1, speed: this.gate.speed, stretching: true });
+      }
+      return true;
+    }
+    if (mode === "wait") {
+      left.fill(0);
+      right.fill(0);
+      /* What is left from before the stop was heard already (or is a scrap). */
+      if (this.gate.stopped && fill > 0) this.ring.setReadIndex(write);
+      if (++this.blocks % REPORT_EVERY_BLOCKS === 0) {
+        this.port.postMessage({ blocks: this.blocks, underruns: this.underruns, dropouts: this.dropouts, fill, ratio: 1, setpoint: this.setpoint.frames });
       }
       return true;
     }
     let read = Atomics.load(this.indices, 1) >>> 0;
-    const fill = (write - read) >>> 0;
     const step = nextRatio(this.rate, fill, this.capacity, this.setpoint.frames);
     const dropoutsBefore = this.dropouts;
     this.rate = step.state;

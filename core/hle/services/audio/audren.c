@@ -1729,10 +1729,11 @@ static void parse_voice(Audren_Renderer *s, HLE_Context *c, const uint8_t *p, ui
   if (id >= AUDREN_MAX_VOICES) return;
   Audren_Voice *v = &s->voices[id];
   const bool is_new = p[0x08] != 0;
-  v->used = true;
   const uint32_t head = (uint32_t)(int16_t)(p[0x40] | (p[0x41] << 8)) & 3u;
   if (is_new) reset_voice_progress(v, head);
   if (is_new) v->volume_primed = false;
+  const bool was_stopped = is_new || !v->used || v->state == VOICE_STOPPED;
+  v->used = true;
   v->state = p[0x0A];
   v->format = p[0x0B];
   v->sample_rate = rd32(p + 0x0C);
@@ -1794,23 +1795,30 @@ static void parse_voice(Audren_Renderer *s, HLE_Context *c, const uint8_t *p, ui
    * count move only when the game takes released buffers back, often
    * updates after we report them consumed, so counting from them played
    * a finished buffer again (Pokemon Scarlet's queue count went negative
-   * and its next wave buffer was written over the voice list's links). */
-  for (uint32_t k = 0; k < AUDREN_WAVEBUFS; k++) {
-    const bool queued = ((k - v->ring) & 3u) < v->pending;
-    const uint8_t *w = p + 0x60u + k * WAVEBUF_BYTES;
-    if (!queued && w[WAVEBUF_SENT] == 0 && rd64(w) != 0 && v->pending < AUDREN_WAVEBUFS) v->pending++;
+   * and its next wave buffer was written over the voice list's links).
+   * Slots are walked in queue order from the end of our queue as it was,
+   * so buffers appended across the wrap from slot 3 to 0 all join. One
+   * joins per new slot, no more: the client must never be told of more
+   * buffers consumed than it appended. */
+  const uint32_t queue_end = v->ring + v->pending;
+  const uint32_t free_slots = AUDREN_WAVEBUFS - v->pending;
+  for (uint32_t i = 0; i < free_slots; i++) {
+    const uint8_t *w = p + 0x60u + ((queue_end + i) & 3u) * WAVEBUF_BYTES;
+    if (w[WAVEBUF_SENT] == 0 && rd64(w) != 0) v->pending++;
   }
   if (v->used_log < AUDREN_QUEUE_LOG && ((v->ring + v->pending) & 3u) != ((head + count) & 3u) && v->state == VOICE_STARTED) {
     v->used_log++;
     log_debug("[audren] voice %u: queue ends at %u, the client's at %u (head %u, count %u)", id, (v->ring + v->pending) & 3u,
               (head + count) & 3u, head, count);
   }
-  /* A stopped voice gives back everything queued (the DSP drops it), as
-   * does an explicit flush of the queue's head: both count as consumed,
-   * which is what clients wait for before they reuse or free a voice
-   * (Animal Crossing's sound thread spins until its stopped voices drain). */
+  /* A voice that stops gives back everything queued (the DSP drops it),
+   * this update's buffers too, as does an explicit flush of the queue's
+   * head: both count as consumed, which is what clients wait for before
+   * they reuse or free a voice (Animal Crossing's sound thread spins until
+   * its stopped voices drain). Buffers appended while it is already
+   * stopped (a new voice is) wait for its start. */
   uint32_t flush = p[VOICE_IN_FLUSH_COUNT];
-  if (v->state == VOICE_STOPPED) {
+  if (v->state == VOICE_STOPPED && !was_stopped) {
     flush = v->pending;
     v->played = 0;
   }

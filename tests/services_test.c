@@ -2505,6 +2505,151 @@ static void test_audren_sessions(void) {
   close_handle(c);
 }
 
+/* A voice's wave-buffer queue as a client drives it: the 4-slot ring, a
+ * sent byte cleared on append and set after each update, and the consumed
+ * count the renderer answers with. The voice names a mix that does not
+ * exist, so the update is its header and one voice: it plays unheard. */
+enum { QUEUE_SAMPLES = 240, QUEUE_IN_BYTES = 0x40 + 0x170 };
+enum { QUEUE_STARTED, QUEUE_STOPPED, QUEUE_PAUSED };
+
+typedef struct Queue_Client {
+  uint32_t renderer;
+  uint64_t now;      /* the renderer's virtual time */
+  uint32_t end;      /* the slot the next append takes */
+  uint64_t played;   /* as the last update answered */
+  uint32_t consumed;
+  uint8_t in[QUEUE_IN_BYTES];
+} Queue_Client;
+
+static void queue_open(Queue_Client *q, uint32_t manager, uint32_t head) {
+  Test_Ipc_Reply r;
+  memset(q, 0, sizeof(*q));
+  q->renderer = open_renderer(manager, QUEUE_SAMPLES, 0, &r);
+  q->end = head;
+  put32(q->in + 0x00, 0x34564552u); /* REV4 */
+  put32(q->in + 0x0C, 0x170);
+  put32(q->in + 0x3C, sizeof(q->in));
+  uint8_t *voice = q->in + 0x40;
+  voice[0x08] = 1; /* new */
+  voice[0x09] = 1; /* used */
+  voice[0x0B] = 2; /* PCM16 */
+  put32(voice + 0x0C, 48000);
+  put32(voice + 0x18, 1);
+  putf(voice + 0x1C, 1.0f);
+  putf(voice + 0x20, 1.0f);
+  put16(voice + 0x40, (uint16_t)head);
+  put32(voice + 0x58, 9); /* no such mix */
+  put32(voice + 0x5C, 0xFFFFFFFFu);
+  (void)call(q->renderer, 5, NULL, 0, NULL); /* Start */
+  q->now = g_emu.scheduler.ticks;
+}
+
+/* Each buffer lasts one frame. */
+static void queue_append(Queue_Client *q, uint32_t count) {
+  for (uint32_t i = 0; i < count; i++, q->end = (q->end + 1u) & 3u) {
+    uint8_t *w = q->in + 0x40 + 0x60 + 0x38u * q->end;
+    put64(w, SCRATCH(0x20000));
+    put64(w + 0x08, QUEUE_SAMPLES * 2u);
+    put32(w + 0x14, QUEUE_SAMPLES);
+    w[0x1A] = 0;
+  }
+}
+
+static void queue_update(Queue_Client *q, uint8_t state) {
+  uint8_t *voice = q->in + 0x40;
+  voice[0x0A] = state;
+  CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x10000), q->in, sizeof(q->in)));
+  Test_Ipc_Message m;
+  memset(&m, 0, sizeof(m));
+  m.receives[0] = (Test_Ipc_Buffer){SCRATCH(0x18000), 0x1000, 0};
+  m.receives[1] = (Test_Ipc_Buffer){SCRATCH(0x19000), 0, 0};
+  m.receive_count = 2;
+  m.sends[0] = (Test_Ipc_Buffer){SCRATCH(0x10000), sizeof(q->in), 0};
+  m.send_count = 1;
+  (void)call(q->renderer, 4, NULL, 0, &m);
+  uint8_t out[0x10];
+  CHECK_OK(vmm_read_block(g_emu.vmm, SCRATCH(0x18040), out, sizeof(out)));
+  q->played = test_le64(out);
+  q->consumed = test_le32(out + 8);
+  voice[0x08] = 0;
+  for (uint32_t i = 0; i < 4u; i++) voice[0x60 + 0x38u * i + 0x1A] = 1;
+}
+
+static void queue_play(Queue_Client *q, uint32_t frames) {
+  q->now += (uint64_t)frames * AUDREN_TICKS_PER_FRAME;
+  audren_update(g_emu.audren, &g_emu.hle, q->now);
+}
+
+static void queue_close(Queue_Client *q) {
+  (void)call(q->renderer, 6, NULL, 0, NULL);
+  close_handle(q->renderer);
+}
+
+static void test_audren_queue(void) {
+  const uint32_t manager = service("audren:u");
+  static const uint8_t silence[QUEUE_SAMPLES * 2];
+  CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x20000), silence, sizeof(silence)));
+  Queue_Client q;
+
+  /* Every fill: from each head, some buffers queued, then as many more in
+   * one update as fit or fewer - all play once, wherever the slots wrap. */
+  for (uint32_t head = 0; head < 4u; head++)
+    for (uint32_t first = 0; first < 4u; first++)
+      for (uint32_t more = 1; first + more <= 4u; more++) {
+        queue_open(&q, manager, head);
+        queue_append(&q, first);
+        queue_update(&q, QUEUE_STARTED);
+        queue_append(&q, more);
+        queue_update(&q, QUEUE_STARTED);
+        CHECK(q.consumed == 0);
+        queue_play(&q, 6);
+        queue_update(&q, QUEUE_STARTED);
+        CHECK(q.consumed == first + more && q.played == (uint64_t)(first + more) * QUEUE_SAMPLES);
+        queue_close(&q);
+      }
+
+  /* Prepared while stopped, started an update later: the buffers wait,
+   * across the wrap too, and then play. */
+  queue_open(&q, manager, 3);
+  queue_append(&q, 1);
+  queue_update(&q, QUEUE_STOPPED);
+  queue_append(&q, 1);
+  queue_update(&q, QUEUE_STOPPED);
+  queue_play(&q, 3);
+  queue_update(&q, QUEUE_STOPPED);
+  CHECK(q.consumed == 0 && q.played == 0);
+  queue_update(&q, QUEUE_STARTED);
+  queue_play(&q, 3);
+  queue_update(&q, QUEUE_STARTED);
+  CHECK(q.consumed == 2 && q.played == 2u * QUEUE_SAMPLES);
+
+  /* A voice that stops gives everything back in that update, a buffer
+   * appended with the stop too (Animal Crossing waits for it), and starts
+   * its sample count over. */
+  queue_append(&q, 2);
+  queue_update(&q, QUEUE_STARTED);
+  queue_append(&q, 1);
+  queue_update(&q, QUEUE_STOPPED);
+  CHECK(q.consumed == 5 && q.played == 0);
+  /* From here it is a stopped voice: what is appended now waits. */
+  queue_append(&q, 1);
+  queue_update(&q, QUEUE_STOPPED);
+  CHECK(q.consumed == 5);
+  queue_update(&q, QUEUE_STARTED);
+  queue_play(&q, 2);
+  queue_update(&q, QUEUE_STARTED);
+  CHECK(q.consumed == 6 && q.played == QUEUE_SAMPLES);
+  /* A paused voice holds its buffers; stopping it gives them back. */
+  queue_append(&q, 2);
+  queue_update(&q, QUEUE_PAUSED);
+  queue_play(&q, 2);
+  queue_update(&q, QUEUE_PAUSED);
+  CHECK(q.consumed == 6);
+  queue_update(&q, QUEUE_STOPPED);
+  CHECK(q.consumed == 8);
+  queue_close(&q);
+}
+
 /* §14 mixing: the renderer and audio-out play at once, so their frames
  * are summed (clamped), as many as both have made; the rest waits for the
  * next flush, a stream far ahead is trimmed, and nothing live drains. */
@@ -2824,6 +2969,7 @@ int main(void) {
   test_audren(AUDREN_REVERB_LATE);
   test_audren(AUDREN_MIXER);
   test_audren_sessions();
+  test_audren_queue();
   test_sd_manifest();
   test_sd_leaves_room_for_saves();
   test_system_queries();
