@@ -30,6 +30,10 @@ void scheduler_init(Scheduler *sched, const CPU_Backend *backend, VMM_Context *v
   sched->next_thread_id = 1;
   sched->device_wake_at = SCHEDULER_WAIT_FOREVER;
   sched->cpu_percent = SCHEDULER_CPU_PERCENT_DEFAULT;
+  /* Virtual time starts over: with the last game's latest clock read kept,
+   * the next game's clock stood still until it had run for as long (its
+   * 1 ms waits went on for all that time). */
+  cpu_clock_reset();
 }
 
 void scheduler_set_cpu_percent(Scheduler *sched, uint32_t percent) {

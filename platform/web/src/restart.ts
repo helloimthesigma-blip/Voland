@@ -1,9 +1,9 @@
 /**
  * Restarting the running game from elsewhere on the page (the Mods tab
- * after a mod is added: mods apply at load). LoadPanel registers how to
- * start the game it last launched from the library; anything else asks
- * through restartGame(). Nothing crosses to the workers here - it is the
- * same launch the library tile does.
+ * after a mod is added: mods apply at load; a title that asks to be
+ * started again, main.ts). LoadPanel registers how to start the game it
+ * last loaded; anything else asks through restartGame(). Nothing crosses
+ * to the workers here - it is an ordinary load.
  */
 import { createSignal } from "solid-js";
 
@@ -12,7 +12,7 @@ type Restarter = { readonly titleId: string; readonly restart: () => Promise<boo
 const [restarter, setRestarter] = createSignal<Restarter | null>(null);
 
 /** LoadPanel: the game now running and how to start it again (null when
- * there is none, or it was not launched from the library). */
+ * there is none). */
 export function registerRestart(next: Restarter | null): void {
   setRestarter(next);
 }

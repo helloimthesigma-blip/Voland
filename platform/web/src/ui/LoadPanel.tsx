@@ -183,7 +183,7 @@ function LoadPanel(props: LoadPanelProps) {
       await refreshLibrary();
     }
     const relaunch = outcome.success && gameId ? games().find((g) => g.id === gameId) ?? null : null;
-    registerRestart(relaunch && outcome.success ? { titleId: outcome.titleId, restart: () => launch(relaunch) } : null);
+    registerRestart(outcome.success ? { titleId: outcome.titleId, restart: () => startAgain(file, gameId, extras, relaunch) } : null);
     setState(outcome.success
       ? { kind: "loaded", fileName: file.name, titleId: outcome.titleId, entryPoint: outcome.entryPoint }
       : { kind: "failed", fileName: file.name, failure: outcome.failure });
@@ -194,6 +194,16 @@ function LoadPanel(props: LoadPanelProps) {
     pendingContinue = null;
     if (outcome.success && resume && resume.titleId === outcome.titleId) await applyContinue(resume);
     return outcome.success;
+  }
+
+  /* The running game from the start: the files it was loaded from, which
+   * a browser without file handles could not open again by itself. Only if
+   * they changed on the disk since (reading them then fails) is the game
+   * opened anew. */
+  async function startAgain(file: File, gameId: string | null, extras: readonly File[], game: LibraryGame | null): Promise<boolean> {
+    const readable = await Promise.all([file, ...extras].map((f) => f.slice(0, 1).arrayBuffer())).then(() => true, () => false);
+    if (readable) return load(file, gameId, extras);
+    return game ? launch(game) : false;
   }
 
   async function onFileChosen(event: Event & { currentTarget: HTMLInputElement }): Promise<void> {

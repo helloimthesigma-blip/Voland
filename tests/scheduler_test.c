@@ -32,7 +32,18 @@ typedef struct Program {
   const char *expected;
 } Program;
 
+/* A program started after another reads its own time, not the time the
+ * last one had reached (cpu_clock_monotonic, several cores). */
+#define EARLIER_PROGRAMS_TIME (3600ull * SCHEDULER_TIMER_HZ)
+static void test_clock_starts_over(void) {
+  (void)cpu_clock_monotonic(EARLIER_PROGRAMS_TIME);
+  guest_boot(&g_run, &CPU_BACKEND_INTERPRETER, k_guest_threads, sizeof(k_guest_threads));
+  CHECK(cpu_clock_monotonic(1u) == 1u);
+  guest_shutdown(&g_run);
+}
+
 int main(void) {
+  test_clock_starts_over();
   static const Program programs[] = {
       {"threads", k_guest_threads, sizeof(k_guest_threads), "counter 2000, sleep ok"},
       {"condvar", k_guest_condvar, sizeof(k_guest_condvar), "sum 125250, timeouts ok"},
