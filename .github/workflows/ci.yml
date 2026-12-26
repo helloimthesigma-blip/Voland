@@ -31,7 +31,6 @@ jobs:
   checks:
     name: Native tests with memory checks
     runs-on: ubuntu-latest
-    continue-on-error: true # until its first run is clean
     steps:
       - uses: actions/checkout@v4
       - name: Install Ninja
