@@ -45,6 +45,7 @@ import { phoneVibrator } from "./input/rumble";
 import { rumblePlays } from "./input/rumble-setting";
 import { effectiveLanguage, storedLanguageChoice } from "./console-language";
 import { appendLogLine, setStatus } from "./log";
+import { restartGame } from "./restart";
 import { createWirelessLink } from "./net/wireless.ts";
 import type { WirelessLink } from "./net/wireless.ts";
 import { readIceServers } from "./net/ice-servers.ts";
@@ -347,6 +348,12 @@ async function boot(): Promise<BootResult | null> {
         setGuestRunState(msg.state, msg.detail, msg.advice);
         if (msg.state === "running" && guestPause.mustStop(document.hidden)) {
           cpuWorker.postMessage({ type: "pause" } satisfies MainToCPUMessage);
+        }
+        if (msg.state === "exited" && msg.relaunch) {
+          /* Super Smash Bros. Ultimate after a change of its language. */
+          void restartGame().then((started) => {
+            if (!started) appendLogLine("warn", "the game wants to be started again: open it once more");
+          });
         }
       } else if (handleSavesMessage(msg)) {
         /* game-save backup replies (src/saves.ts) */

@@ -22,18 +22,29 @@
 #define CMD_GET_STATE 0u
 #define CMD_GET_NETWORK_INFO 1u
 #define CMD_GET_IPV4 2u
+#define CMD_GET_SECURITY_PARAMETER 4u
 #define CMD_ATTACH_EVENT 100u
 #define CMD_SCAN 102u
 #define CMD_OPEN_AP 200u
+#define CMD_CLOSE_AP 201u
 #define CMD_CREATE_NETWORK 202u
+#define CMD_CREATE_NETWORK_PRIVATE 203u
 #define CMD_DESTROY_NETWORK 204u
 #define CMD_SET_ADVERTISE 206u
 #define CMD_OPEN_STATION 300u
 #define CMD_CLOSE_STATION 301u
 #define CMD_CONNECT 302u
+#define CMD_CONNECT_PRIVATE 303u
 #define CMD_INITIALIZE 400u
 #define CMD_FINALIZE 401u
 #define CREATE_ARGS_BYTES 0x98u
+#define CREATE_PRIVATE_BYTES 0xB8u
+#define CONNECT_PRIVATE_BYTES 0xC0u
+#define PRIVATE_PARAMETER_OFFSET 0x44u
+#define PRIVATE_USER_OFFSET 0x64u
+#define CREATE_PRIVATE_CONFIG_OFFSET 0x98u
+#define CONNECT_PRIVATE_VERSION_OFFSET 0x94u
+#define CONNECT_PRIVATE_CONFIG_OFFSET 0xA0u
 #define CREATE_USER_OFFSET 0x44u
 #define CREATE_CONFIG_OFFSET 0x78u
 #define TEST_LOCAL_ID 0x0100152000022000ull
@@ -160,6 +171,56 @@ static void udp_round_trip(uint32_t bsd, uint32_t own_ip) {
   CHECK(word(&reply, 0) == 0 && word(&reply, 1) == 0);
 }
 
+/* The host left: one of the others hosts under the session id they all
+ * derive from the old one, the rest join it by that id. Read with the
+ * plain commands' layouts, the first advertised a session nobody looked for
+ * and the second always failed. */
+static void private_session(uint32_t ldn, const Ldn_Network_Config *config) {
+  Ldn_Security_Parameter parameter;
+  for (uint32_t i = 0; i < sizeof(parameter.data); i++) {
+    parameter.data[i] = (uint8_t)(0xA0u + i);
+    parameter.session_id[i] = (uint8_t)(0x10u + i);
+  }
+  uint8_t args[CREATE_PRIVATE_BYTES];
+  memset(args, 0, sizeof(args));
+  memcpy(args + PRIVATE_PARAMETER_OFFSET, &parameter, sizeof(parameter));
+  memcpy(args + PRIVATE_USER_OFFSET, "Heir", 5);
+  memcpy(args + CREATE_PRIVATE_CONFIG_OFFSET, config, sizeof(*config));
+  CHECK(call(ldn, CMD_CREATE_NETWORK_PRIVATE, args, sizeof(args), NULL).result == 0);
+  CHECK(state(ldn) == LDN_STATE_ACCESS_POINT_CREATED);
+  const Ldn_Network_Info hosted = g_emu.network.ldn.net.network;
+  CHECK(memcmp(hosted.session_id, parameter.session_id, sizeof(hosted.session_id)) == 0);
+  CHECK(hosted.intent.local_communication_id == TEST_LOCAL_ID && hosted.intent.scene_id == TEST_SCENE);
+  CHECK(strcmp(hosted.nodes[0].user_name, "Heir") == 0 && hosted.node_count_max == TEST_MAX_NODES);
+  const Test_Ipc_Reply again = call(ldn, CMD_GET_SECURITY_PARAMETER, NULL, 0, NULL);
+  CHECK(again.result == 0 && memcmp(again.data, &parameter, sizeof(parameter)) == 0);
+  CHECK(simple(ldn, CMD_DESTROY_NETWORK) == 0 && simple(ldn, CMD_CLOSE_AP) == 0);
+
+  g_emu.scheduler.ticks += LDN_NET_ADVERTISE_TICKS; /* a console is never at tick 0 */
+  /* As one of the rest: not heard yet, then advertised by console STATION_ID. */
+  CHECK(simple(ldn, CMD_OPEN_STATION) == 0);
+  uint8_t join[CONNECT_PRIVATE_BYTES];
+  memset(join, 0, sizeof(join));
+  memcpy(join + PRIVATE_PARAMETER_OFFSET, &parameter, sizeof(parameter));
+  memcpy(join + PRIVATE_USER_OFFSET, "Bee", 4);
+  join[CONNECT_PRIVATE_VERSION_OFFSET] = TEST_VERSION;
+  memcpy(join + CONNECT_PRIVATE_CONFIG_OFFSET, config, sizeof(*config));
+  CHECK(call(ldn, CMD_CONNECT_PRIVATE, join, sizeof(join), NULL).result == LDN_RESULT_NETWORK_NOT_FOUND);
+  CHECK(state(ldn) == LDN_STATE_STATION);
+  static uint8_t message[LDN_NET_MESSAGE_MAX];
+  memset(message, 0, sizeof(message));
+  message[0] = LDN_MSG_ADVERTISE;
+  message[1] = LDN_NET_VERSION;
+  message[4] = STATION_ID;
+  memcpy(message + LDN_NET_HEADER_BYTES, &hosted, sizeof(hosted));
+  CHECK(net_ring_write(g_emu.network.rx, 0, message, sizeof(message)));
+  CHECK(call(ldn, CMD_CONNECT_PRIVATE, join, sizeof(join), NULL).result == 0);
+  CHECK(state(ldn) == LDN_STATE_STATION_CONNECTED);
+  const Ldn_Node_Info *self = &g_emu.network.ldn.net.network.nodes[1];
+  CHECK(self->is_connected && strcmp(self->user_name, "Bee") == 0 && self->local_communication_version == TEST_VERSION);
+  CHECK(simple(ldn, CMD_CLOSE_STATION) == 0 && simple(ldn, CMD_OPEN_AP) == 0);
+}
+
 int main(void) {
   ipc_fixture_boot(&g_emu);
   const uint32_t creator = get_service("ldn:u");
@@ -279,6 +340,7 @@ int main(void) {
   CHECK(event->signaled && g_emu.network.ldn.net.network.node_count == 3);
 
   CHECK(simple(ldn, CMD_DESTROY_NETWORK) == 0 && state(ldn) == LDN_STATE_ACCESS_POINT);
+  private_session(ldn, &config);
   CHECK(simple(ldn, CMD_FINALIZE) == 0 && state(ldn) == LDN_STATE_NONE);
   CHECK(event->signaled);
 

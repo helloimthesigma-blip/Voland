@@ -492,6 +492,8 @@ static void reset_process_services(Emulator* emulator) {
   ns_set_addons(&emulator->ns, NULL, 0);
   vi_init(&emulator->vi, &emulator->nvdrv, emulator->vi_scratch);
   emulator->vi.frame_skip = emulator->frame_skip;
+  grc_init(&emulator->grc, &emulator->vi);
+  am_set_movie_maker(&emulator->am, grc_movie_maker(&emulator->grc));
   network_init(&emulator->network);
   if (emulator->console_id) network_set_console_id(&emulator->network, emulator->console_id);
   network_attach_region(&emulator->network, (uint8_t *)(uintptr_t)layout_get()->network_region_base,
@@ -949,6 +951,7 @@ static void find_control(Emulator* emulator, uint64_t program_id) {
 
 /* §12 "what load a game actually does", step 1 through 4, with the §1.6
  * encrypted-input diagnosis surfaced before any structural parse. */
+#define ENTROPY_SEED_MIX 0x9E3779B97F4A7C15ull /* odd: no two seeds give one product */
 Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
                             uint64_t aslr_seed) {
   if (!emulator || !nca_source) {
@@ -1054,6 +1057,11 @@ Error emulator_load_program(Emulator* emulator, const Byte_Source* nca_source,
     process_teardown(&emulator->process, emulator->vmm, &emulator->pages);
     drop_guest_pages(emulator);
     return err;
+  }
+  /* A host that tells consoles apart gets random words of this start. */
+  if (emulator->console_id) {
+    emulator->process.entropy_seed = (emulator->console_id ^ (uint64_t)emulator->rtc) * ENTROPY_SEED_MIX;
+    emulator->misc.random_state ^= emulator->process.entropy_seed;
   }
   return finish_load(emulator, nca_source, false);
 }
@@ -1192,7 +1200,9 @@ static void update_devices(Emulator* emulator) {
   const Memory_Layout* layout = layout_get();
   if (hid_update(&emulator->hid, &emulator->hle, layout ? (const void*)(uintptr_t)layout->input_region_base : NULL,
                  emulator->scheduler.ticks)) {
-    am_controller_available(&emulator->am, &emulator->hle);
+    Am_Controllers controllers;
+    controllers.players = hid_players(&emulator->hid, &controllers.first_npad, &controllers.cancel_held);
+    am_controller_available(&emulator->am, &emulator->hle, &controllers);
   }
   hid_publish_rumble(&emulator->hid, layout ? (void*)(uintptr_t)layout->input_region_base : NULL);
   nfp_update(&emulator->nfp, &emulator->hle); /* amiibo put on or taken off the reader */

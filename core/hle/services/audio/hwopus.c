@@ -150,7 +150,7 @@ static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IP
   uint32_t rate = 0, channels = 0;
   (void)ipc_request_read_u32(req, 0, &rate);
   (void)ipc_request_read_u32(req, 4, &channels);
-  if (!rate || !channels || channels > OPUS_MAX_CHANNELS) return HWOPUS_RESULT_INVALID_PACKET;
+  if (!rate || !channels || channels > OPUS_MAX_CHANNELS) return HWOPUS_RESULT_INVALID_ARGUMENT;
   Hwopus_State *s = state_of(self);
   const uint64_t state = open_single(s, rate, channels);
   if (!error_is_ok(ipc_response_push_object(res, &s->decoder, state))) release_slots(s, state);
@@ -163,9 +163,9 @@ static HLE_ServiceResult cmd_open_multistream(HLE_Context *c, Service_Object *se
   Opus_Multistream_Params params;
   memset(&params, 0, sizeof(params));
   if (service_read_in(c, req, 0, &params, sizeof(params)) < offsetof(Opus_Multistream_Params, mapping))
-    return HWOPUS_RESULT_INVALID_PACKET;
+    return HWOPUS_RESULT_INVALID_ARGUMENT;
   if (!params.sample_rate || !params.channels || params.channels > OPUS_MAX_CHANNELS)
-    return HWOPUS_RESULT_INVALID_PACKET;
+    return HWOPUS_RESULT_INVALID_ARGUMENT;
   Hwopus_State *s = state_of(self);
   const uint64_t state = open_multistream(s, &params);
   if (!error_is_ok(ipc_response_push_object(res, &s->decoder, state))) release_slots(s, state);
@@ -266,7 +266,7 @@ static HLE_ServiceResult decode(HLE_Context *c, Service_Object *self, const IPC_
   if (size == 0 || size > OPUS_MAX_PACKET_BYTES || HWOPUS_PACKET_HEADER_BYTES + size > got) return HWOPUS_RESULT_INVALID_PACKET;
   const uint8_t *body = packet + HWOPUS_PACKET_HEADER_BYTES;
   const IPC_Buffer *out = service_out_buffer(req, 0);
-  if (!out) return HWOPUS_RESULT_INVALID_PACKET;
+  if (!out) return HWOPUS_RESULT_INVALID_ARGUMENT;
   uint32_t samples = 0;
   if (state_first_slot(state) && channels <= HWOPUS_MAX_CHANNELS) {
     uint32_t reset_word = 0;

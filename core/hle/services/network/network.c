@@ -406,9 +406,12 @@ static const Service_Command k_request_commands[] = {
     {13, service_cmd_ok, "SetInstant_stub"},
     {14, service_cmd_ok, "SetSustainable_stub"},
     {15, service_cmd_ok, "SetRawPriority_stub"},
-    {17, service_cmd_ok, "SetGreedy_stub"},
-    {18, service_cmd_ok, "SetSharable_stub"},
-    {19, service_cmd_ok, "SetRequirementByRevision_stub"},
+    {16, service_cmd_ok, "SetGreedy_stub"},
+    {17, service_cmd_ok, "SetSharable_stub"},
+    {18, service_cmd_ok, "SetRequirementByRevision_stub"},
+    {19, service_cmd_ok, "GetRequirement_stub"},
+    {20, service_cmd_out_u8_false, "GetRevision_stub"},
+    {21, cmd_not_connected, "GetAppletInfo"}, /* no connection applet: the title shows its own error */
 };
 
 static HLE_ServiceResult cmd_ssl_create_context(HLE_Context *c, Service_Object *self, const IPC_Request *req,

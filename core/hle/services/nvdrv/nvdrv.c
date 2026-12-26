@@ -273,6 +273,12 @@ static uint32_t ctrl_ioctl(Nvdrv_State *s, const Nv_Fd *f, uint32_t nr, uint8_t 
     if (nr != 0x1C) events[slot].registered = nr == 0x1F;
     return NV_SUCCESS;
   }
+  case 0x21: { /* EVENT_UNREGISTER_BATCH {u64 mask of slots}: the SDK's as it closes the device */
+    const uint64_t slots = rd32(d) | (uint64_t)rd32(d + 4) << 32;
+    for (uint32_t i = 0; i < NVDRV_MAX_EVENTS && i < 64u; i++)
+      if (slots >> i & 1u) events[i].waiting = events[i].registered = false;
+    return NV_SUCCESS;
+  }
   case 0x1B: /* GET_CONFIG: no configuration keys exist here */
     return NV_NOT_SUPPORTED;
   default:

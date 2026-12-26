@@ -368,7 +368,7 @@ int main(void) {
     hle_on_svc(emu.cpu_state, 0x06, &emu.hle);
     HLE_Memory_Info info;
     CHECK_OK(vmm_read_block(emu.vmm, out, &info, sizeof(info)));
-    CHECK(info.type == HLE_MEMTYPE_NORMAL && info.perm == VMM_PERM_RW);
+    CHECK(info.type == HLE_MEMTYPE_HEAP && info.perm == VMM_PERM_RW);
     /* Overlapping re-map: the existing pages keep their contents. */
     set_svc_args3(regs, base, 6 * PAGE, 0);
     hle_on_svc(emu.cpu_state, 0x2c, &emu.hle);

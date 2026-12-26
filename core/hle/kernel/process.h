@@ -170,6 +170,7 @@ typedef struct Process {
   Shared_Mapping shared_mappings[PROCESS_MAX_SHARED_MAPPINGS]; /* active svcMapSharedMemory views */
   Address_Region loader_env; /* the homebrew-ABI block the emulator maps for NROs; size 0 if none */
   uint32_t shared_mapping_count;
+  uint64_t entropy_seed; /* svcGetInfo's random words (0: the same in every run of a title) */
 } Process;
 
 typedef struct Process_Bootstrap_Params {

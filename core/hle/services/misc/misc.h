@@ -24,7 +24,13 @@
  *        Event; nothing is ever plugged in, so the events never fire and
  *        7 AcquireUsbIf fails.
  *   ectx:aw error-context recording: 0 CreateContextRegistrar ->
- *        IContextRegistrar {0 Complete} - contexts accepted and dropped.
+ *        IContextRegistrar {0 Complete -> a new context descriptor},
+ *        1 CommitContext - contexts accepted and dropped.
+ *   nsd:u, nsd:a the network service discovery client: 11 Get-
+ *        EnvironmentIdentifier is empty and 20/21 Resolve(Ex) hand a host
+ *        name back as it came. Voland knows no servers and connects to
+ *        none; without the service a title that looks up a name stops
+ *        inside the SDK instead of finding itself offline.
  *   pctl, pctl:a, pctl:r, pctl:s parental controls, never restricted:
  *        0/1 CreateService(WithoutInitialize) -> IParentalControlService
  *        (permission checks pass, restriction off, safety level 0, the
@@ -92,6 +98,8 @@ typedef struct Misc_State {
   Service_Interface pctl_service;
   Kernel_Event *pctl_event;
   Service_Interface ectx_registrar;
+  uint32_t ectx_descriptor; /* the last one Complete gave out */
+  Service_Interface nsd;
   Service_Interface logger;
   Kernel_Event *usb_hs_event;
   Service_Interface mm;

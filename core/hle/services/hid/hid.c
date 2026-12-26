@@ -363,6 +363,15 @@ static void push_touch(HLE_Context *c, Hid_State *s, const Input_Touch_State *to
   s->touch_count = count;
 }
 
+uint32_t hid_players(const Hid_State *s, uint32_t *first_npad, bool *b_held) {
+  uint32_t first = 0;
+  while (first < HID_NPAD_HANDHELD_INDEX && !s->npads[first].style) first++;
+  if (first < HID_NPAD_HANDHELD_INDEX) *first_npad = first;
+  else *first_npad = s->npads[HID_NPAD_HANDHELD_INDEX].style ? HID_NPAD_ID_HANDHELD : 0u;
+  *b_held = s->b_slots != 0u;
+  return (uint32_t)__builtin_popcount(s->connected_slots);
+}
+
 bool hid_update(Hid_State *s, HLE_Context *c, const void *input_region, uint64_t now_ticks) {
   if (!s->shared_memory) return true;
   if (s->sampled_once && now_ticks - s->last_sample_ticks < HID_TICKS_PER_SAMPLE) return false;
@@ -374,6 +383,7 @@ bool hid_update(Hid_State *s, HLE_Context *c, const void *input_region, uint64_t
   memset(has_input, 0, sizeof(has_input));
   memset(styles, 0, sizeof(styles));
   bool plugged = !input_region;
+  uint32_t connected_slots = 0, b_slots = 0;
   const uint32_t player = player_style(s->supported_styles);
   for (uint32_t slot = 0; slot < HID_PLAYER_SLOTS && input_region; slot++) {
     Input_Controller_State in;
@@ -383,6 +393,8 @@ bool hid_update(Hid_State *s, HLE_Context *c, const void *input_region, uint64_t
     if (!input_region_read_slot(input_region, slot, &in)) return false;
     if (!input_state_is_connected(&in)) continue;
     plugged = true;
+    connected_slots |= 1u << slot;
+    if (in.buttons & INPUT_BUTTON_B) b_slots |= 1u << slot;
     uint32_t index = slot, style = player;
     if (slot == 0 && (!(s->supported_ids & 1u) || !player) && (s->supported_ids & HID_ID_BIT_HANDHELD) &&
         (s->supported_styles & HID_STYLE_HANDHELD)) {
@@ -394,6 +406,8 @@ bool hid_update(Hid_State *s, HLE_Context *c, const void *input_region, uint64_t
     has_input[index] = true;
     styles[index] = style;
   }
+  s->connected_slots = connected_slots;
+  s->b_slots = b_slots;
   s->sampled_once = true;
   s->last_sample_ticks = now_ticks;
   s->sampling_number++;
@@ -419,6 +433,20 @@ bool hid_update(Hid_State *s, HLE_Context *c, const void *input_region, uint64_t
 /* Commands.                                                           */
 /* ------------------------------------------------------------------ */
 
+/* The debug pad, the mouse and the keyboard: one sample, all zero (not
+ * connected, nothing held). With none at all the SDK's readers leave their
+ * caller's struct as it was - Animal Crossing took what lay on its stack
+ * for a mouse and a keyboard. */
+static void write_idle_devices(HLE_Context *c, const Hid_State *s) {
+  static const uint64_t k_sections[] = {HID_DEBUG_PAD_SECTION_OFFSET, HID_MOUSE_SECTION_OFFSET, HID_KEYBOARD_SECTION_OFFSET};
+  uint8_t header[0x18];
+  wr64(header, HID_LIFO_ENTRIES);
+  wr64(header + 0x8, 0);  /* tail: the first entry */
+  wr64(header + 0x10, 1); /* count */
+  for (uint32_t i = 0; i < sizeof(k_sections) / sizeof(k_sections[0]); i++)
+    (void)vmm_write_physical(c->vmm, s->shared_memory->guest_pa + k_sections[i] + HID_LIFO_HEADER_BUFFER_COUNT, header, sizeof(header));
+}
+
 static HLE_ServiceResult cmd_create_applet_resource(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                                     IPC_Response *res) {
   (void)req;
@@ -428,6 +456,7 @@ static HLE_ServiceResult cmd_create_applet_resource(HLE_Context *c, Service_Obje
         shared_memory_create(s->pool, c->vmm, HID_SHARED_MEMORY_BYTES, SHARED_MEMORY_PERM_R, &s->shared_memory);
     if (!error_is_ok(err)) return HLE_RESULT_OUT_OF_MEMORY;
     for (uint32_t i = 0; i < HID_NPAD_COUNT; i++) write_npad_header(c, s, i, 0);
+    write_idle_devices(c, s);
   }
   (void)ipc_response_push_object(res, &s->applet_resource, 0);
   return HLE_RESULT_SUCCESS;

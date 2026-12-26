@@ -20,6 +20,10 @@
  *   206 SetAdvertiseData, 207 SetStationAcceptPolicy, 208/209 accept
  *   filter, 300/301 Open/CloseStation, 302/303 Connect(Private),
  *   304 Disconnect, 400 Initialize, 401 Finalize, 402 Initialize2.
+ *
+ * The Private pair carries a group on when its host leaves: one of the
+ * others hosts under a session id they all derive from the old one, and
+ * the rest join by that id instead of a scan result.
  */
 #ifndef SWITCH_HLE_SERVICES_NETWORK_LDN_H
 #define SWITCH_HLE_SERVICES_NETWORK_LDN_H
@@ -36,6 +40,7 @@
 #define LDN_MODULE 203u
 #define LDN_RESULT_BAD_STATE ((32u << 9) | LDN_MODULE)
 #define LDN_RESULT_CONNECTION_FAILED ((64u << 9) | LDN_MODULE)
+#define LDN_RESULT_NETWORK_NOT_FOUND ((67u << 9) | LDN_MODULE) /* titles call ConnectPrivate once more on it */
 
 /* nn::ldn::State. */
 typedef enum Ldn_Status {

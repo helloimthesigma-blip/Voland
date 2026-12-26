@@ -485,6 +485,44 @@ static void test_touch_screen(void) {
   set_touch(0, 0, 0, 0, 0, 0);
 }
 
+/* Debug pad, mouse and keyboard: one idle sample from the start - a ring
+ * with none left the SDK's callers with what their struct held before. */
+static void test_idle_devices(void) {
+  static const uint64_t k_sections[] = {HID_DEBUG_PAD_SECTION_OFFSET, HID_MOUSE_SECTION_OFFSET, HID_KEYBOARD_SECTION_OFFSET};
+  for (uint32_t i = 0; i < 3u; i++) {
+    const uint64_t ring = g_shmem_gva + k_sections[i];
+    CHECK(rd64(ring + HID_LIFO_HEADER_BUFFER_COUNT) == HID_LIFO_ENTRIES && rd64(ring + HID_LIFO_HEADER_COUNT) == 1);
+    for (uint64_t at = 0; at < 0x38u; at += 8u) CHECK(rd64(ring + HID_LIFO_STORAGE_OFFSET + at) == 0);
+  }
+}
+
+/* hid_players: what controller setup is told - every controller plugged
+ * in, also those of ids the title does not accept yet. */
+#define PLAYER_SLOTS 8u
+#define ID_HANDHELD (1u << HID_NPAD_HANDHELD_INDEX)
+static void test_players(void) {
+  const uint32_t ids = g_emu.hid.supported_ids, styles = g_emu.hid.supported_styles;
+  uint32_t first = 7;
+  bool b = true;
+  for (uint32_t slot = 0; slot < PLAYER_SLOTS; slot++) set_slot(slot, 0, 0, 0, false);
+  (void)sample();
+  CHECK(hid_players(&g_emu.hid, &first, &b) == 0 && first == 0 && !b);
+  g_emu.hid.supported_ids = 1u | ID_HANDHELD; /* No1 and the console itself */
+  g_emu.hid.supported_styles = HID_STYLE_FULL_KEY | HID_STYLE_HANDHELD;
+  set_slot(0, 0, 0, 0, true);
+  set_slot(1, INPUT_BUTTON_B, 0, 0, true);
+  (void)sample();
+  CHECK(!g_emu.hid.npads[1].style && hid_players(&g_emu.hid, &first, &b) == 2 && first == 0 && b);
+  set_slot(1, 0, 0, 0, false);
+  g_emu.hid.supported_ids = ID_HANDHELD;
+  (void)sample();
+  CHECK(hid_players(&g_emu.hid, &first, &b) == 1 && first == HID_NPAD_ID_HANDHELD && !b);
+  set_slot(0, 0, 0, 0, false);
+  g_emu.hid.supported_ids = ids;
+  g_emu.hid.supported_styles = styles;
+  (void)sample();
+}
+
 static void test_misc_commands(void) {
   const uint32_t hid = get_service("hid");
   const struct { uint32_t id, pad; uint64_t aruid; } led = {2, 0, 0};
@@ -559,6 +597,8 @@ int main(void) {
   ipc_fixture_boot(&g_emu);
   test_shared_memory_and_npads();
   test_touch_screen();
+  test_idle_devices();
+  test_players();
   test_misc_commands();
   test_vibration();
   test_rumble_of_the_last_title();

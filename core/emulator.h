@@ -35,6 +35,7 @@
 #include "hle/services/pl/pl.h"
 #include "hle/services/misc/misc.h"
 #include "hle/services/social/social.h"
+#include "hle/services/grc/grc.h"
 #include "hle/services/nfp/nfp.h"
 #include "hle/services/audio/hwopus.h"
 #include "hle/services/set/set.h"
@@ -121,6 +122,7 @@ typedef struct Emulator
   Pl_State pl;           /* shared font */
   Misc_State misc;       /* psm, ts */
   Social_State social;   /* prepo, friend, bcat, caps, fatal, mii: offline answers */
+  Grc_State grc;         /* the movie maker: set up, never records */
   Nfp_State nfp;         /* amiibo: the virtual reader (nfp_tap) */
   bool nfp_ready;        /* nfp_init ran: later processes keep the figure (nfp_restart) */
   Hwopus_State hwopus;   /* Opus decoding (silent until a decoder lands) */

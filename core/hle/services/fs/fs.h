@@ -76,7 +76,16 @@ typedef struct Fs_Save {
   uint8_t space;
   uint8_t key[FS_SAVE_ATTRIBUTE_BYTES]; /* SaveDataAttribute as sent */
   uint32_t root;
+  bool deleted; /* by the title (DeleteCacheStorage): emptied and gone, its root kept - an open IFileSystem names it */
 } Fs_Save;
+
+/* An ISaveDataInfoReader: lists the running title's cache storages. */
+#define FS_MAX_SAVE_READERS 4u
+typedef struct Fs_Save_Reader {
+  bool used;
+  bool cache_only; /* false: lists nothing (the readers over every save) */
+  uint32_t next;   /* the save slot to look at next */
+} Fs_Save_Reader;
 
 /* A system data archive the process opened (hle/fs/system_data.h). */
 typedef struct Fs_System_Data {
@@ -109,6 +118,7 @@ typedef struct Fs_State {
   uint64_t commits;              /* save commits this process (event log) */
   Service_Interface device_operator;
   Service_Interface multi_commit; /* object state: multi-commit slot */
+  Service_Interface save_reader;  /* object state: save-reader slot */
   Ramfs_Pool *pool;              /* the Emulator's; outlives processes */
   uint32_t sd_root;
   Fs_Save saves[FS_MAX_SAVES];   /* survive reloads with the pool */
@@ -133,6 +143,7 @@ typedef struct Fs_State {
   uint64_t program_id;           /* the running program's; fills attribute program id 0 */
   Fs_Open_File files[FS_MAX_OPEN_FILES];
   Fs_Open_Directory directories[FS_MAX_OPEN_DIRECTORIES];
+  Fs_Save_Reader save_readers[FS_MAX_SAVE_READERS];
   Fs_Multi_Commit multi_commits[FS_MAX_MULTI_COMMITS];
   uint8_t bounce[FS_BOUNCE_BYTES];
 } Fs_State;

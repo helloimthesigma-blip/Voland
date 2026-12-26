@@ -48,6 +48,7 @@ set(SWITCH_CORE_SOURCES
   hle/services/time/time.c
   hle/services/fs/fs.c
   hle/services/vi/vi.c
+  hle/services/grc/grc.c
   hle/services/network/bsd_udp.c
   hle/services/network/ldn.c
   hle/services/network/ldn_net.c

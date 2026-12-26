@@ -16,8 +16,11 @@
  * @0x80 - plus the automatic-correction flag @0xC8; each is a u32 counter
  * then two copies, the reader taking copy (counter & 1).
  *
- * Time zones: one location, "UTC". LoadTimeZoneRule hands out an opaque
- * all-zero rule that every conversion treats as UTC.
+ * Time zones: the device's location is the host's offset from UTC, named
+ * after it ("Etc/GMT+5", five hours west; "UTC"). LoadTimeZoneRule knows it,
+ * UTC and Japan's names, and every whole-hour "Etc/GMT" name; its rule is
+ * opaque to titles and carries the location's offset, which the conversions
+ * that take a rule use. No daylight-saving rules of other places.
  */
 #ifndef SWITCH_HLE_SERVICES_TIME_TIME_H
 #define SWITCH_HLE_SERVICES_TIME_TIME_H

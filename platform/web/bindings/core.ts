@@ -44,6 +44,7 @@ export interface SwitchCoreExports {
   readonly _emulator_virtual_ticks_ffi: () => bigint;
   readonly _emulator_crash_pc_ffi:      () => bigint;
   readonly _emulator_wanted_system_data_ffi: () => bigint;
+  readonly _emulator_relaunch_wanted_ffi: () => number; /* the title ended asking to be started again */
   /* Perf counters (wasm_entry.c): writes up to `capacity` uint64s at
    * `out` (ticks, SVCs, GPU stream bytes, GPU stream stalls, stream wait ns); returns the count. */
   readonly _emulator_perf_counters_ffi: (out: bigint, capacity: number) => number;

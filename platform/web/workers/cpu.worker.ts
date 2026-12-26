@@ -569,8 +569,8 @@ function applyHostCores(target: SwitchCoreExports): void {
   log("info", `guest threads on ${inEffect === 0 ? "the serial scheduler" : `${inEffect} host core(s)`}`);
 }
 
-function postRunState(state: "running" | "exited" | "crashed" | "deadlock" | "paused", detail: string, advice = ""): void {
-  const msg: CPUToMainMessage = { type: "run-state", state, detail, advice };
+function postRunState(state: "running" | "exited" | "crashed" | "deadlock" | "paused", detail: string, advice = "", relaunch = false): void {
+  const msg: CPUToMainMessage = { type: "run-state", state, detail, advice, relaunch };
   self.postMessage(msg);
 }
 
@@ -632,7 +632,8 @@ function runBurst(): void {
         const recent = readCString((coreMemory as WebAssembly.Memory).buffer, Number(core._emulator_recent_problems_ffi()), RECENT_PROBLEMS_MAX_BYTES);
         for (const line of recent.split("\n").filter((l) => l.length > 0)) log("warn", `core: ${line}`);
       }
-      postRunState(finished, detail, wantedSystemFileNote(core._emulator_wanted_system_data_ffi()));
+      const relaunch = finished === "exited" && core._emulator_relaunch_wanted_ffi() === 1;
+      postRunState(finished, detail, wantedSystemFileNote(core._emulator_wanted_system_data_ffi()), relaunch);
       return;
     }
   }

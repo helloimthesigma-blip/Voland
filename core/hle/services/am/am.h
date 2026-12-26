@@ -31,7 +31,8 @@
  * the CLI's --swkbd); it then completes with the keyboard's output
  * storage {u32 close result, UTF-16 text}. Controller support (0xC),
  * player select (0x10) and the rest complete at once with the outputs
- * their callers parse (one handheld player, the local user) or none.
+ * their callers parse (the players there are, the local user) or none; web
+ * and shop pages are closed at once by their exit button.
  * IStorage / IStorageAccessor are real.
  */
 #ifndef SWITCH_HLE_SERVICES_AM_AM_H
@@ -82,7 +83,13 @@
 #define AM_APPLET_MII_EDIT 0x12u
 #define AM_APPLET_WEB 0x13u         /* News, a game's web pages */
 #define AM_APPLET_OFFLINE_WEB 0x17u /* manuals and help pages shipped in the game */
-#define AM_WEB_REPLY_BYTES 0x2000u
+#define AM_APPLET_SHOP 0x14u        /* the shop's page of a game or its add-ons */
+#define AM_WEB_REPLY_BYTES 0x2000u        /* 0x13 since applet version 8.0.0: typed entries */
+#define AM_WEB_FIXED_REPLY_BYTES 0x1010u  /* every other web page: a fixed struct */
+/* Controller setup that wants more controllers than there are closes as
+ * cancelled after this long: the title waits on it, and nothing else in it
+ * runs. */
+#define AM_CONTROLLER_WAIT_TICKS (30ull * 19200000ull)
 
 typedef struct Am_Storage {
   bool in_use;
@@ -101,6 +108,10 @@ typedef struct Am_Applet {
   Kernel_Event *interactive_out_event;
   bool started;
   bool completed;
+  uint32_t min_players;          /* controller setup: how many it asks for (1 to 8) */
+  uint32_t max_players;
+  uint64_t give_up_ticks;        /* ...and when it closes with fewer; 0: not waiting for more */
+  bool cancel_armed;             /* its B counts: it was up since setup opened */
   uint32_t result;               /* GetResult */
   uint32_t in[AM_APPLET_STORAGES];   /* storage indices pushed in */
   uint32_t in_count;
@@ -146,6 +157,7 @@ typedef struct Am_State {
   Service_Interface storage;            /* object state = storage index */
   Service_Interface storage_accessor;   /* object state = storage index */
   Service_Interface library_applet_accessor; /* object state = applet index */
+  const Service_Interface *movie_maker;      /* CreateMovieMaker's object (am_set_movie_maker) */
 
   uint32_t messages[AM_MESSAGE_QUEUE];
   uint32_t message_head;
@@ -169,6 +181,7 @@ typedef struct Am_State {
   uint32_t screenshot_permission; /* SetScreenShotPermission */
   bool capture_message_wanted;    /* SetRequiresCaptureButtonShortPressedMessage */
   bool album_taken_wanted;        /* SetAlbumImageTakenNotificationEnabled */
+  bool relaunch_wanted;           /* the title asked to be started again (am_relaunch_wanted) */
   bool preselected_user_popped; /* PopLaunchParameter(PreselectedUser) is one-shot */
 
   Am_Storage storages[AM_STORAGE_CAPACITY];
@@ -181,6 +194,8 @@ typedef struct Am_State {
 void am_init(Am_State *state, uint8_t *storage_pool);
 /* The Mii database MiiEdit's AppendMii adds to (NULL: it cancels). */
 void am_set_social(Am_State *state, struct Social_State *social);
+/* The movie maker CreateMovieMaker hands out (grc.h). */
+void am_set_movie_maker(Am_State *state, const Service_Interface *movie_maker);
 Error am_register(Am_State *state, SM_Registry *registry);
 
 /* The pending software-keyboard request, or NULL. */
@@ -189,9 +204,24 @@ const Am_Text_Request *am_text_request(const Am_State *state);
  * keyboard applet (its state event fires; PopOutData returns the text). */
 void am_text_respond(Am_State *state, HLE_Context *context, const char *utf8, bool accepted);
 
+/* The controllers plugged in, also those whose npads the title does not
+ * accept yet (hid_players). */
+typedef struct Am_Controllers {
+  uint32_t players;     /* one each */
+  uint32_t first_npad;  /* NpadId of the first the title can read */
+  bool cancel_held;     /* B on any of them */
+} Am_Controllers;
+
 /* A controller is there for the title to read (hid_update): controller
- * setup, which stays open while none is, answers and closes. */
-void am_controller_available(Am_State *state, HLE_Context *context);
+ * setup, which stays open while none is, answers and closes. One that asks
+ * for more players than there are controllers waits for them, until B or
+ * AM_CONTROLLER_WAIT_TICKS closes it as cancelled. */
+void am_controller_available(Am_State *state, HLE_Context *context, const Am_Controllers *controllers);
+
+/* The title ended by asking to be started again (nn::oe::
+ * RequestToRelaunchApplication: Super Smash Bros. Ultimate after a change of
+ * its language). The host's to do. */
+static inline bool am_relaunch_wanted(const Am_State *state) { return state->relaunch_wanted; }
 
 /* Queues an applet message and signals the message event. */
 void am_push_message(Am_State *state, HLE_Context *context, uint32_t message);

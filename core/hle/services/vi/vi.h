@@ -11,6 +11,8 @@
  *         SetDisplayEnabled; 1102 GetDisplayResolution; 2020 OpenLayer;
  *         2021 CloseLayer; 2030/2031 Create/DestroyStrayLayer; 2101
  *         SetLayerScalingMode; 5202 GetDisplayVsyncEvent.
+ *   Off-screen layers (the movie maker's) share the binder and are never
+ *     shown.
  *   IHOSBinderDriver: 0/3 TransactParcel(Auto), 1 AdjustRefcount,
  *     2 GetNativeHandle (the buffer-release event).
  *
@@ -86,6 +88,10 @@ typedef struct Vi_Slot {
 
 typedef struct Vi_Layer {
   bool used;
+  /* An off-screen layer (the movie maker's, grc.h) has its own size and no
+   * display: what is queued on it is given back at the next vsync. */
+  bool offscreen;
+  uint32_t width, height; /* off-screen only */
   uint64_t id;
   bool connected;
   uint64_t queue_counter;
@@ -144,5 +150,12 @@ void vi_update(Vi_State *state, HLE_Context *context, uint64_t now_ticks);
 /* When the next vsync can wake a waiting thread: the next vsync time once
  * the program has a display (a layer or a vsync event), else UINT64_MAX. */
 uint64_t vi_next_wake(const Vi_State *state);
+
+/* Off-screen layers for other services: a new one's binder id (0: no layer
+ * free), and the IHOSBinderDriver its producer answers on. Closing an id
+ * that is not open does nothing. */
+int32_t vi_open_offscreen_layer(Vi_State *state, uint64_t id, uint32_t width, uint32_t height);
+void vi_close_layer(Vi_State *state, uint64_t id);
+const Service_Interface *vi_binder_driver(const Vi_State *state);
 
 #endif /* SWITCH_HLE_SERVICES_VI_VI_H */

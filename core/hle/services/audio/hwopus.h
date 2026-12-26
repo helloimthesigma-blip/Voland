@@ -31,7 +31,10 @@
 #define HWOPUS_WORK_BUFFER_BYTES 0x40000u
 #define HWOPUS_PACKET_HEADER_BYTES 8u
 #define HWOPUS_MODULE 111u
-#define HWOPUS_RESULT_INVALID_PACKET ((6u << 9) | HWOPUS_MODULE)
+#define HWOPUS_RESULT_INVALID_ARGUMENT ((6u << 9) | HWOPUS_MODULE)
+/* A packet that cannot be decoded: the one result nn::codec hands its
+ * caller (OpusResult_InvalidPacket); it stops the process on any other. */
+#define HWOPUS_RESULT_INVALID_PACKET ((17u << 9) | HWOPUS_MODULE)
 
 /* The decoder pool. One slot holds a mono or stereo decoder or a
  * two-stream multistream one (libopus 1.5.2 fixed point: 17860, 26580 and

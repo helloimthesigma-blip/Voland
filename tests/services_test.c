@@ -907,6 +907,33 @@ static int64_t adjusted_steady_seconds(uint64_t view, uint64_t ticks) {
   return (now_ns + (adjusted > e ? adjusted : e)) / (int64_t)k_ns_per_second;
 }
 
+/* ToPosixTime of a calendar with location `name`'s rule; ToCalendarTime with
+ * it must give the calendar back. */
+#define ZONE_RULE SCRATCH(0x4000)
+#define ZONE_RULE_BYTES 0x4000u
+static uint64_t zone_seconds(uint32_t zone, const char *name, const uint8_t calendar[8]) {
+  char wire[0x24];
+  memset(wire, 0, sizeof(wire));
+  memcpy(wire, name, strlen(name));
+  Test_Ipc_Message load;
+  memset(&load, 0, sizeof(load));
+  load.receives[0] = (Test_Ipc_Buffer){ZONE_RULE, ZONE_RULE_BYTES, 0};
+  load.receive_count = 1;
+  CHECK(call(zone, 4, wire, sizeof(wire), &load).result == 0);
+  Test_Ipc_Message convert;
+  memset(&convert, 0, sizeof(convert));
+  convert.sends[0] = (Test_Ipc_Buffer){ZONE_RULE, ZONE_RULE_BYTES, 0};
+  convert.send_count = 1;
+  convert.receive_list[0] = (Test_Ipc_Buffer){SCRATCH(0x9000), 8, 0};
+  convert.receive_list_count = 1;
+  CHECK(test_le32(call(zone, 201, calendar, 8, &convert).data) == 1);
+  const uint64_t seconds = rd64(SCRATCH(0x9000));
+  convert.receive_list_count = 0;
+  const Test_Ipc_Reply back = call(zone, 100, &seconds, sizeof(seconds), &convert);
+  CHECK(memcmp(back.data, calendar, 7) == 0);
+  return seconds;
+}
+
 static void test_time(void) {
   const Time_Calendar cal = time_to_calendar(TIME_DEFAULT_RTC);
   CHECK(cal.year == 2026 && cal.month == 1 && cal.day == 1 && cal.hour == 0 && cal.weekday == 4 && cal.yearday == 0);
@@ -939,7 +966,24 @@ static void test_time(void) {
   pc.receive_list_count = 1;
   r = call(zone, 202, local, sizeof(local), &pc);
   CHECK(test_le32(r.data) == 1 && rd64(SCRATCH(0x9000)) == stamp);
+  /* The device's location has a name (five hours west: "Etc/GMT+5"), whose
+   * rule is the device's; "GMT", "JST" and other offsets are their own
+   * (Pokemon Scarlet's local seconds went through the "GMT" rule). */
+  char device[0x24];
+  r = call(zone, 0, NULL, 0, NULL);
+  memcpy(device, r.data, sizeof(device));
+  CHECK(strcmp(device, "Etc/GMT+5") == 0);
+  CHECK(zone_seconds(zone, device, local) == stamp && zone_seconds(zone, "Mars/Olympus", local) == stamp);
+  CHECK(zone_seconds(zone, "GMT", local) == stamp + (uint64_t)(int64_t)k_west);
+  CHECK(zone_seconds(zone, "JST", local) == stamp + (uint64_t)(int64_t)(k_west - 9 * 3600));
+  CHECK(zone_seconds(zone, "Etc/GMT-9", local) == stamp + (uint64_t)(int64_t)(k_west - 9 * 3600));
+  g_emu.time.utc_offset = 5 * 3600 + 45 * 60;
+  r = call(zone, 0, NULL, 0, NULL);
+  CHECK(strcmp((const char *)r.data, "Asia/Kathmandu") == 0);
+  CHECK(zone_seconds(zone, "UTC", local) == stamp + (uint64_t)(int64_t)k_west);
   g_emu.time.utc_offset = 0;
+  r = call(zone, 0, NULL, 0, NULL);
+  CHECK(strcmp((const char *)r.data, "UTC") == 0);
 
   /* The clock shared memory, mapped read-only: the context is the steady
    * clock's time, unshifted. */
@@ -1263,6 +1307,28 @@ static void test_sd_manifest(void) {
 
 /* ns:am2 (no installed titles), pdm:qry (no history), pm:shell (no other
  * application), fsp-srv save-data info readers (empty). */
+/* svcGetInfo's random words: those that seed a title's UUIDs change with
+ * the host's seed, those that place its thread stacks do not. */
+#define INFO_RANDOM_ENTROPY 11u
+static uint64_t random_word(uint64_t index) {
+  CPU_Register_File *regs = g_emu.cpu_backend->get_register_file(g_emu.cpu_state);
+  regs->x[1] = INFO_RANDOM_ENTROPY;
+  regs->x[2] = 0;
+  regs->x[3] = index;
+  hle_on_svc(g_emu.cpu_state, 0x29, &g_emu.hle);
+  CHECK(regs->x[0] == 0);
+  return regs->x[1];
+}
+
+static void test_random_entropy(void) {
+  uint64_t words[4];
+  for (uint64_t i = 0; i < 4u; i++) words[i] = random_word(i);
+  g_emu.process.entropy_seed = 0x1234;
+  for (uint64_t i = 0; i < 4u; i++) CHECK((random_word(i) != words[i]) == (i < 2u) && random_word(i) == random_word(i));
+  g_emu.process.entropy_seed = 0;
+  CHECK(random_word(0) == words[0]);
+}
+
 /* svcSetThreadActivity / svcGetThreadContext3: a created thread can be
  * paused (never picked) and resumed, and its context read back - what
  * Unity's garbage collector does to every thread. */
@@ -1474,7 +1540,25 @@ static void test_sdk_startup_services(void) {
   CHECK(call(logger, 0, NULL, 0, NULL).result == 0);
   const uint32_t ectx = service("ectx:aw");
   const uint32_t registrar = object(ectx, 0, NULL, 0);
-  CHECK(call(registrar, 0, NULL, 0, NULL).result == 0);
+  const uint32_t descriptor = test_le32(call(registrar, 0, NULL, 0, NULL).data);
+  CHECK(descriptor != 0 && test_le32(call(registrar, 0, NULL, 0, NULL).data) == descriptor + 1u);
+  /* nsd: names come back as they were; there is no environment. */
+  {
+    const uint32_t nsd = service("nsd:u");
+    static const char k_host[0x100] = "example.invalid";
+    CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x9000), k_host, sizeof(k_host)));
+    Test_Ipc_Message resolve = with_x(SCRATCH(0x9000), sizeof(k_host));
+    resolve.receive_list[0] = (Test_Ipc_Buffer){SCRATCH(0x9100), sizeof(k_host), 0};
+    resolve.receive_list_count = 1;
+    CHECK(test_le32(call(nsd, 21, NULL, 0, &resolve).data) == 0);
+    char host[sizeof(k_host)];
+    CHECK_OK(vmm_read_block(g_emu.vmm, SCRATCH(0x9100), host, sizeof(host)));
+    CHECK(memcmp(host, k_host, sizeof(host)) == 0);
+    CHECK_OK(vmm_write64(g_emu.vmm, SCRATCH(0x9100), UINT64_MAX));
+    resolve.static_count = 0;
+    resolve.receive_list[0].size = 8;
+    CHECK(call(nsd, 11, NULL, 0, &resolve).result == 0 && rd64(SCRATCH(0x9100)) == 0);
+  }
   const uint32_t ro = service("ldr:ro");
   CHECK(call(ro, 4, NULL, 0, NULL).result == 0);
   /* LoadModule: a 3-page NRO (.text, .rodata, .data) plus a 1-page .bss
@@ -1547,6 +1631,7 @@ static void test_sdk_startup_services(void) {
     const uint32_t friends = object(service("friend:u"), 0, NULL, 0);
     CHECK(test_le32(call(friends, 10100, NULL, 0, NULL).data) == 0);
     CHECK(call(friends, 0, NULL, 0, NULL).copy_count == 1);
+    CHECK(g_emu.social.friend_done_event->signaled); /* nobody waits on it for ever */
     const uint32_t notifications = object(service("friend:u"), 1, NULL, 0);
     (void)call_ex(notifications, 2, NULL, 0, NULL, FRIENDS_RESULT_NO_NOTIFICATION);
     const uint32_t storage = object(service("bcat:u"), 1, NULL, 0);
@@ -1580,6 +1665,25 @@ static void test_sdk_startup_services(void) {
       CHECK(hwopus_test_decode(decoder, 8, k_tone_1, sizeof(k_tone_1), pcm, sizeof(pcm)) == 960);
       CHECK(hwopus_test_decode(decoder, 0, k_tone_2, sizeof(k_tone_2), pcm, sizeof(pcm)) == 960);
       CHECK(hwopus_test_is_tone(pcm, 2));
+      /* A code 3 packet whose frames run past its end: InvalidPacket, the
+       * only result nn::codec hands its caller; the next packet decodes. */
+      {
+        const uint8_t broken[2] = {k_tone_0[0] | 3u, 0x3F};
+        uint8_t wire[HWOPUS_PACKET_HEADER_BYTES + sizeof(broken)];
+        memset(wire, 0, sizeof(wire));
+        wire[3] = sizeof(broken); /* big-endian */
+        memcpy(wire + HWOPUS_PACKET_HEADER_BYTES, broken, sizeof(broken));
+        CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x9000), wire, sizeof(wire)));
+        Test_Ipc_Message d;
+        memset(&d, 0, sizeof(d));
+        d.sends[0] = (Test_Ipc_Buffer){SCRATCH(0x9000), sizeof(wire), 0};
+        d.send_count = 1;
+        d.receives[0] = (Test_Ipc_Buffer){SCRATCH(0x10000), 3840, 0};
+        d.receive_count = 1;
+        const uint32_t reset = 0;
+        (void)call_ex(decoder, 8, &reset, sizeof(reset), &d, HWOPUS_RESULT_INVALID_PACKET);
+        CHECK(HWOPUS_RESULT_INVALID_PACKET == 0x226Fu);
+      }
       /* Multistream: two mono streams onto two channels. */
       static uint32_t ms_params[4 + 64];
       memset(ms_params, 0, sizeof(ms_params));
@@ -1822,7 +1926,9 @@ static void test_fs_multi_commit(void) {
   uint8_t open_in[8u + FS_SAVE_ATTRIBUTE_BYTES];
   memset(open_in, 0, sizeof(open_in));
   open_in[0] = 1;       /* the user space */
-  open_in[8] = 0x6c;    /* a program of its own */
+  open_in[8] = 0x6c;    /* a program of its own, running now */
+  const uint64_t program_id = g_emu.fs.program_id;
+  g_emu.fs.program_id = 0x6c;
   Test_Ipc_Message add[2];
   memset(add, 0, sizeof(add));
   for (uint32_t i = 0; i < 2u; i++) {
@@ -1832,6 +1938,7 @@ static void test_fs_multi_commit(void) {
     add[i].in_objects[0] = r.object_ids[0];
     add[i].in_object_count = 1;
   }
+  g_emu.fs.program_id = program_id;
   const uint64_t before = g_emu.fs.save_commits;
   Test_Ipc_Reply r = dom(fsp, 1, FSP_OPEN_MULTI_COMMIT, NULL, 0, NULL, 0);
   CHECK(r.result == 0 && r.object_count == 1);
@@ -1960,10 +2067,153 @@ static void test_software_keyboard(void) {
   CHECK(dom(oe, applet, 101, NULL, 0, NULL, 0).result == AM_RESULT_NO_DATA_IN_CHANNEL);
 }
 
+/* appletOE as a domain: its ICommonStateGetter, ILibraryAppletCreator and
+ * IApplicationFunctions. */
+typedef struct Applet_Session {
+  uint32_t oe, getter, creator, functions;
+} Applet_Session;
+
+static Applet_Session applet_session(void) {
+  Applet_Session a;
+  a.oe = service("appletOE");
+  Test_Ipc_Message control;
+  memset(&control, 0, sizeof(control));
+  control.framing = TEST_IPC_CONTROL;
+  control.command_id = IPC_CONTROL_CONVERT_CURRENT_OBJECT_TO_DOMAIN;
+  CHECK(ipc_fixture_send(&g_emu, a.oe, &control, g_reply) == 0);
+  const uint64_t pid = 0;
+  Test_Ipc_Message pid_msg;
+  memset(&pid_msg, 0, sizeof(pid_msg));
+  pid_msg.send_pid = true;
+  const uint32_t proxy = dom(a.oe, 1, 0, &pid, sizeof(pid), &pid_msg, 0).object_ids[0];
+  a.getter = dom(a.oe, proxy, 0, NULL, 0, NULL, 0).object_ids[0];
+  a.creator = dom(a.oe, proxy, 11, NULL, 0, NULL, 0).object_ids[0];
+  a.functions = dom(a.oe, proxy, 20, NULL, 0, NULL, 0).object_ids[0];
+  return a;
+}
+
+/* A library applet with its input storages pushed, not started. */
+static uint32_t applet_open(const Applet_Session *a, uint32_t id, const void *const *in, const uint32_t *in_bytes, uint32_t in_count) {
+  const uint32_t create_in[2] = {id, 0};
+  const Test_Ipc_Reply r = dom(a->oe, a->creator, 0, create_in, sizeof(create_in), NULL, 0);
+  CHECK(r.result == 0 && r.object_count == 1);
+  const uint32_t applet = r.object_ids[0];
+  for (uint32_t i = 0; i < in_count; i++) {
+    Test_Ipc_Message push;
+    memset(&push, 0, sizeof(push));
+    push.in_objects[0] = dom_storage(a->oe, a->creator, in[i], in_bytes[i]);
+    push.in_object_count = 1;
+    CHECK(dom(a->oe, applet, 100, NULL, 0, &push, 0).result == 0);
+  }
+  return applet;
+}
+
+static void applet_close(const Applet_Session *a, uint32_t applet) {
+  Test_Ipc_Message close;
+  memset(&close, 0, sizeof(close));
+  close.framing = TEST_IPC_CMIF;
+  close.domain = true;
+  close.domain_type = 2;
+  close.object_id = applet;
+  CHECK(ipc_fixture_send(&g_emu, a->oe, &close, g_reply) == 0);
+}
+
+static bool applet_completed(const Applet_Session *a, uint32_t applet) {
+  return test_le32(dom(a->oe, applet, 1, NULL, 0, NULL, 4).data) == 1;
+}
+
+/* PopOutData into SCRATCH(0xB800), `bytes` of it; the storage's size. */
+static uint64_t applet_reply(const Applet_Session *a, uint32_t applet, uint32_t bytes) {
+  Test_Ipc_Reply r = dom(a->oe, applet, 101, NULL, 0, NULL, 0);
+  CHECK(r.result == 0 && r.object_count == 1);
+  const uint32_t accessor = dom(a->oe, r.object_ids[0], 0, NULL, 0, NULL, 0).object_ids[0];
+  const uint64_t size = test_le64(dom(a->oe, accessor, 0, NULL, 0, NULL, 8).data);
+  Test_Ipc_Message rd;
+  memset(&rd, 0, sizeof(rd));
+  rd.receives[0] = (Test_Ipc_Buffer){SCRATCH(0xB800), bytes, 0};
+  rd.receive_count = 1;
+  const uint64_t offset = 0;
+  CHECK(dom(a->oe, accessor, 11, &offset, sizeof(offset), &rd, 0).result == 0);
+  return size;
+}
+
+/* Two-player modes ask for exactly two controllers (Super Mario Odyssey):
+ * told "one player, success" it started one anyway, then opened setup again
+ * and again. With one there, setup waits for the other; B - once it was up -
+ * or half a minute closes it as cancelled. */
+static uint32_t open_two_player_setup(const Applet_Session *a) {
+  static const uint8_t k_common[0x20], k_private[0x14];
+  uint8_t arg[0x21C];
+  memset(arg, 0, sizeof(arg));
+  arg[0] = arg[1] = 2;
+  const void *const in[] = {k_common, k_private, arg};
+  const uint32_t bytes[] = {sizeof(k_common), sizeof(k_private), sizeof(arg)};
+  const uint32_t applet = applet_open(a, AM_APPLET_CONTROLLER, in, bytes, 3);
+  CHECK(dom(a->oe, applet, 10, NULL, 0, NULL, 0).result == 0);
+  return applet;
+}
+
+static void test_controller_applet_players(void) {
+  const Applet_Session a = applet_session();
+  const Am_Controllers one = {.players = 1}, one_b = {.players = 1, .cancel_held = true}, three = {.players = 3, .first_npad = 1};
+  /* The second is plugged in: two players, however many there are. */
+  uint32_t applet = open_two_player_setup(&a);
+  am_controller_available(&g_emu.am, &g_emu.hle, &one);
+  CHECK(!applet_completed(&a, applet));
+  am_controller_available(&g_emu.am, &g_emu.hle, &three);
+  CHECK(applet_completed(&a, applet));
+  CHECK(applet_reply(&a, applet, 12) == 12);
+  CHECK(rd32(SCRATCH(0xB800)) == 2 && rd32(SCRATCH(0xB804)) == 1 && rd32(SCRATCH(0xB808)) == 0);
+  applet_close(&a, applet);
+  /* B, not the press that opened the menu. */
+  applet = open_two_player_setup(&a);
+  am_controller_available(&g_emu.am, &g_emu.hle, &one_b);
+  CHECK(!applet_completed(&a, applet));
+  am_controller_available(&g_emu.am, &g_emu.hle, &one);
+  CHECK(!applet_completed(&a, applet));
+  am_controller_available(&g_emu.am, &g_emu.hle, &one_b);
+  CHECK(applet_completed(&a, applet));
+  (void)applet_reply(&a, applet, 12);
+  CHECK(rd32(SCRATCH(0xB800)) == 1 && rd32(SCRATCH(0xB808)) == 1); /* cancelled */
+  applet_close(&a, applet);
+  /* Nobody answers. */
+  applet = open_two_player_setup(&a);
+  am_controller_available(&g_emu.am, &g_emu.hle, &one);
+  const uint64_t ticks = g_emu.scheduler.ticks;
+  g_emu.scheduler.ticks += AM_CONTROLLER_WAIT_TICKS - 1u;
+  am_controller_available(&g_emu.am, &g_emu.hle, &one);
+  CHECK(!applet_completed(&a, applet));
+  g_emu.scheduler.ticks += 1u;
+  am_controller_available(&g_emu.am, &g_emu.hle, &one);
+  CHECK(applet_completed(&a, applet));
+  (void)applet_reply(&a, applet, 12);
+  CHECK(rd32(SCRATCH(0xB808)) == 1);
+  applet_close(&a, applet);
+  g_emu.scheduler.ticks = ticks;
+  while (dom(a.oe, a.getter, 1, NULL, 0, NULL, 4).result == 0) {} /* drain the messages */
+}
+
+/* CreateApplicationAndRequestToStart (nn::oe::RequestToRelaunchApplication:
+ * Super Smash Bros. Ultimate's change of language) ends the title and has
+ * the host start it again; another title's id only ends it. */
+static void test_relaunch(void) {
+  const Applet_Session a = applet_session();
+  CHECK(!am_relaunch_wanted(&g_emu.am) && !g_emu.scheduler.process_exited);
+  const uint64_t other = 0x0100000000001000ull, self = 0;
+  CHECK(dom(a.oe, a.functions, 12, &other, sizeof(other), NULL, 0).result == 0);
+  CHECK(!am_relaunch_wanted(&g_emu.am) && g_emu.scheduler.process_exited);
+  g_emu.scheduler.process_exited = false;
+  CHECK(dom(a.oe, a.functions, 12, &self, sizeof(self), NULL, 0).result == 0);
+  CHECK(am_relaunch_wanted(&g_emu.am) && g_emu.scheduler.process_exited);
+  g_emu.scheduler.process_exited = false;
+  g_emu.am.relaunch_wanted = false;
+}
+
 /* Controller setup stays open until a controller is there for the title
  * to read (am_controller_available), then answers one player on No1. The
  * title is out of focus meanwhile, and told so both ways. */
 static void test_controller_applet(void) {
+  static const Am_Controllers k_one = {.players = 1};
   const uint32_t oe = service("appletOE");
   Test_Ipc_Message control;
   memset(&control, 0, sizeof(control));
@@ -1985,7 +2235,7 @@ static void test_controller_applet(void) {
   CHECK(r.result == 0 && r.object_count == 1);
   const uint32_t applet = r.object_ids[0];
   while (dom(oe, getter, 1, NULL, 0, NULL, 4).result == 0) {} /* drain the messages */
-  am_controller_available(&g_emu.am, &g_emu.hle); /* not started: nothing to answer */
+  am_controller_available(&g_emu.am, &g_emu.hle, &k_one); /* not started: nothing to answer */
   CHECK(g_emu.am.message_count == 0);
   CHECK(dom(oe, applet, 10, NULL, 0, NULL, 0).result == 0); /* Start */
   r = dom(oe, applet, 1, NULL, 0, NULL, 4);
@@ -1996,7 +2246,7 @@ static void test_controller_applet(void) {
   r = dom(oe, getter, 9, NULL, 0, NULL, 4);
   CHECK(r.data[0] == AM_FOCUS_OUT_OF_FOCUS);
 
-  am_controller_available(&g_emu.am, &g_emu.hle);
+  am_controller_available(&g_emu.am, &g_emu.hle, &k_one);
   r = dom(oe, applet, 1, NULL, 0, NULL, 4);
   CHECK(test_le32(r.data) == 1); /* completed */
   r = dom(oe, getter, 1, NULL, 0, NULL, 4);
@@ -2016,7 +2266,7 @@ static void test_controller_applet(void) {
   /* ControllerSupportResultInfo: one player, npad No1, success. */
   CHECK(rd32(SCRATCH(0xB900)) == 1 && rd32(SCRATCH(0xB904)) == 0 && rd32(SCRATCH(0xB908)) == 0);
   /* Answered once. */
-  am_controller_available(&g_emu.am, &g_emu.hle);
+  am_controller_available(&g_emu.am, &g_emu.hle, &k_one);
   CHECK(dom(oe, applet, 101, NULL, 0, NULL, 0).result == AM_RESULT_NO_DATA_IN_CHANNEL);
   CHECK(g_emu.am.message_count == 0);
 }
@@ -2128,59 +2378,250 @@ static void test_mii_edit_append(void) {
   (void)call_ex(database, 21, char_info, sizeof(char_info), NULL, (4u << 9) | 126u); /* nn::mii NotFound */
 }
 
-/* Web and offline web (News, help, manuals): closed at once with a reply
- * of the applet's TLV form - its size the web arguments', the input's
- * shim kind, exit reason 0 - since a game that reads no reply stops
- * (Super Smash Bros. Ultimate's News and Local Wireless help did). */
-static void test_web_applet_closes(void) {
-  const uint32_t oe = service("appletOE");
-  Test_Ipc_Message control;
-  memset(&control, 0, sizeof(control));
-  control.framing = TEST_IPC_CONTROL;
-  control.command_id = IPC_CONTROL_CONVERT_CURRENT_OBJECT_TO_DOMAIN;
-  CHECK(ipc_fixture_send(&g_emu, oe, &control, g_reply) == 0);
-  const uint64_t pid = 0;
-  Test_Ipc_Message pid_msg;
-  memset(&pid_msg, 0, sizeof(pid_msg));
-  pid_msg.send_pid = true;
-  Test_Ipc_Reply r = dom(oe, 1, 0, &pid, sizeof(pid), &pid_msg, 0);
-  const uint32_t proxy = r.object_ids[0];
-  r = dom(oe, proxy, 11, NULL, 0, NULL, 0);
-  const uint32_t creator = r.object_ids[0];
-  const uint32_t create_in[2] = {AM_APPLET_OFFLINE_WEB, 0};
-  r = dom(oe, creator, 0, create_in, sizeof(create_in), NULL, 0);
+/* CreateMovieMaker and what its SDK does at once with it: every step must
+ * succeed (it stops the title otherwise), frames drawn for the movie are
+ * taken and never shown, and the check before a recording refuses. */
+static void test_movie_maker(void) {
+  const Applet_Session a = applet_session();
+  const uint64_t work_bytes = 0x600000;
+  Test_Ipc_Reply r = dom(a.oe, a.functions, 1000, &work_bytes, sizeof(work_bytes), NULL, 0);
   CHECK(r.result == 0 && r.object_count == 1);
-  const uint32_t applet = r.object_ids[0];
-  static uint8_t common[0x20], web[0x2000];
-  memset(common, 0, sizeof(common));
+  const uint32_t maker = r.object_ids[0];
+  r = dom(a.oe, maker, 0, NULL, 0, NULL, 0);
+  CHECK(r.result == 0 && r.object_count == 1);
+  const uint32_t recorder = r.object_ids[0];
+  const uint64_t layer = test_le64(dom(a.oe, maker, 1, NULL, 0, NULL, 8).data);
+  CHECK(dom(a.oe, recorder, 2, NULL, 0, NULL, 0).object_count == 1);
+  r = dom(a.oe, recorder, 10, &layer, sizeof(layer), NULL, 4);
+  const int32_t binder = (int32_t)test_le32(r.data);
+  CHECK(r.result == 0 && binder >= 1);
+  CHECK(dom(a.oe, recorder, 50, &layer, sizeof(layer), NULL, 0).copy_count == 1);
+  CHECK(dom(a.oe, recorder, 52, &layer, sizeof(layer), NULL, 0).copy_count == 1);
+
+  /* The surface: 1280x720 whatever the display is; one buffer goes round. */
+  const uint32_t policy = 0;
+  const uint32_t relay = object(object(service("vi:u"), 0, &policy, sizeof(policy)), 100, NULL, 0);
+  uint32_t n = 0;
+  Parcel p;
+  memset(&p, 0, sizeof(p));
+  p_token(&p);
+  p_i32(&p, 0);
+  p_i32(&p, 2);
+  p_i32(&p, 0);
+  const bool docked = g_emu.hle.docked;
+  g_emu.hle.docked = true;
+  const uint8_t *out = transact(relay, binder, 10 /* CONNECT */, &p, &n);
+  g_emu.hle.docked = docked;
+  CHECK(status_of(out, n) == 0 && test_le32(out) == GRC_LAYER_WIDTH && test_le32(out + 4) == GRC_LAYER_HEIGHT);
+  uint8_t gbfr[0x28 + 0x144];
+  memset(gbfr, 0, sizeof(gbfr));
+  const uint32_t head[10] = {0x47424652u, GRC_LAYER_WIDTH, GRC_LAYER_HEIGHT, GRC_LAYER_WIDTH, 1, 0xB00, 42, 0, 0, 0x144 / 4};
+  memcpy(gbfr, head, sizeof(head));
+  memset(&p, 0, sizeof(p));
+  p_token(&p);
+  p_i32(&p, 0);
+  p_i32(&p, 1);
+  p_i32(&p, (int32_t)sizeof(gbfr));
+  p_i32(&p, 0);
+  p_bytes(&p, gbfr, sizeof(gbfr));
+  CHECK(status_of(transact(relay, binder, 14 /* SET_PREALLOCATED */, &p, &n), n) == 0);
+  const uint64_t shown = g_emu.vi.frames_presented, queued = g_emu.vi.frames_queued;
+  for (uint32_t frame = 0; frame < 3u; frame++) {
+    memset(&p, 0, sizeof(p));
+    p_token(&p);
+    const int32_t dq[5] = {1, 0, 0, 0, 0xB00};
+    for (int i = 0; i < 5; i++) p_i32(&p, dq[i]);
+    Parcel again = p;
+    out = transact(relay, binder, 3 /* DEQUEUE */, &p, &n);
+    CHECK(status_of(out, n) == 0 && test_le32(out) == 0);
+    memset(&p, 0, sizeof(p));
+    p_token(&p);
+    p_i32(&p, 0);
+    uint8_t input[0x54];
+    memset(input, 0, sizeof(input));
+    p_i32(&p, (int32_t)sizeof(input));
+    p_i32(&p, 0);
+    p_bytes(&p, input, sizeof(input));
+    CHECK(status_of(transact(relay, binder, 7 /* QUEUE */, &p, &n), n) == 0);
+    CHECK(status_of(transact(relay, binder, 3, &again, &n), n) == -11); /* not back before the vsync */
+    vi_update(&g_emu.vi, &g_emu.hle, g_emu.vi.next_vsync_ticks);
+  }
+  CHECK(g_emu.vi.frames_presented == shown && g_emu.vi.frames_queued == queued);
+
+  /* No recording: refused before it starts, and if it is started anyway. */
+  const uint64_t check[3] = {1, 0x1000000, 0};
+  (void)call_ex(service("caps:u"), 130, check, sizeof(check), NULL, GRC_RESULT_NO_ROOM);
+  uint8_t start[0x88];
+  memset(start, 0, sizeof(start));
+  memcpy(start, &layer, sizeof(layer));
+  CHECK(dom(a.oe, recorder, 24, start, sizeof(start), NULL, 0).result == GRC_RESULT_NO_ROOM);
+  CHECK(dom(a.oe, recorder, 21, &layer, sizeof(layer), NULL, 0).result == 0);
+
+  /* Closed and opened again: the same place, empty. */
+  CHECK(dom(a.oe, recorder, 11, &layer, sizeof(layer), NULL, 0).result == 0);
+  CHECK(!g_emu.vi.layers[binder - 1].used);
+  for (uint32_t i = 0; i < 2u * VI_MAX_LAYERS; i++) {
+    CHECK((int32_t)test_le32(dom(a.oe, recorder, 10, &layer, sizeof(layer), NULL, 4).data) == binder);
+    CHECK(!g_emu.vi.layers[binder - 1].slots[0].preallocated);
+  }
+  CHECK(dom(a.oe, recorder, 11, &layer, sizeof(layer), NULL, 0).result == 0);
+}
+
+/* BuildRandom: another Mii each time, of the gender asked for. */
+static void test_mii_random(void) {
+  const uint32_t database = object(service("mii:u"), 0, NULL, 0);
+  uint8_t first[0x58];
+  bool varied = false;
+  for (uint32_t i = 0; i < 8u; i++) {
+    const uint32_t gender = i % 3u, desc[3] = {3, gender, 3};
+    const Test_Ipc_Reply r = call(database, 6, desc, sizeof(desc), NULL);
+    CHECK((r.data[6] & 0xF0u) == 0x40u && (r.data[8] & 0xC0u) == 0x80u);
+    CHECK(gender == 2u ? r.data[0x28] < 2u : r.data[0x28] == gender);
+    CHECK(r.data[0x27] < 12u && r.data[0x29] < 128u && r.data[0x2A] < 128u && r.data[0x2D] < 12u && r.data[0x31] < 132u && r.data[0x34] < 60u);
+    if (i == 0) memcpy(first, r.data, sizeof(first));
+    else CHECK(memcmp(r.data, first, 16) != 0); /* its own create id */
+    varied |= r.data[0x31] != first[0x31];
+  }
+  CHECK(varied);
+}
+
+/* Cache storages: listed once committed or opened (fsp-srv 62), deleted by
+ * index (33) with what the host keeps of them. Another title's save is
+ * there only if that title saved; temporary storage goes with its title. */
+#define FS_TEST_CACHE_TYPE 5u
+static uint32_t open_save(uint32_t fsp, uint32_t command, uint8_t space, uint8_t type, uint64_t program_id, uint16_t index, uint32_t expect) {
+  uint8_t in[8 + FS_SAVE_ATTRIBUTE_BYTES];
+  memset(in, 0, sizeof(in));
+  in[0] = space;
+  memcpy(in + 8, &program_id, sizeof(program_id));
+  in[8 + 0x20] = type;
+  memcpy(in + 8 + 0x22, &index, sizeof(index));
+  const Test_Ipc_Reply r = call_ex(fsp, command, in, sizeof(in), NULL, expect);
+  return expect ? 0u : r.move_handles[0];
+}
+
+static uint32_t list_caches(uint32_t fsp, uint16_t indices[4]) {
+  const uint32_t reader = object(fsp, 62, NULL, 0);
+  Test_Ipc_Message out;
+  memset(&out, 0, sizeof(out));
+  out.receives[0] = (Test_Ipc_Buffer){SCRATCH(0x9000), 0x60, 0};
+  out.receive_count = 1;
+  uint32_t n = 0;
+  while (test_le64(call(reader, 0, NULL, 0, &out).data) == 1) { /* as the SDK: until it answers 0 */
+    CHECK(n < 4u && (rd32(SCRATCH(0x9008)) & 0xFFFFu) == (1u | FS_TEST_CACHE_TYPE << 8) && rd64(SCRATCH(0x9028)) == g_emu.fs.program_id);
+    indices[n++] = (uint16_t)rd32(SCRATCH(0x9038));
+  }
+  CPU_Register_File *regs = g_emu.cpu_backend->get_register_file(g_emu.cpu_state);
+  regs->x[0] = reader;
+  hle_on_svc(g_emu.cpu_state, 0x16, &g_emu.hle); /* svcCloseHandle: the reader's slot is free again */
+  CHECK(regs->x[0] == 0);
+  return n;
+}
+
+static void test_cache_storages(void) {
+  const uint32_t fsp = service("fsp-srv");
+  uint16_t index[4];
+  const uint64_t program_id = g_emu.fs.program_id;
+  g_emu.fs.program_id = 0x0100AAAA00000000ull;
+  CHECK(list_caches(fsp, index) == 0);
+  const uint32_t first = open_save(fsp, 51, 1, FS_TEST_CACHE_TYPE, 0, 0, 0);
+  (void)open_save(fsp, 51, 1, FS_TEST_CACHE_TYPE, 0, 3, 0);
+  CHECK(list_caches(fsp, index) == 2 && index[0] == 0 && index[1] == 3);
+  /* One with a file in it, committed: deleting it takes the archive too. */
+  Test_Ipc_Message path = with_x(SCRATCH(0x9100), 0x301);
+  CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x9100), "/kept", 6));
+  const uint64_t create[2] = {0, 16};
+  CHECK(call(first, 0, create, sizeof(create), &path).result == 0);
+  CHECK(call(first, 10, NULL, 0, NULL).result == 0);
+  static char manifest[0x4000];
+  uint64_t n = emulator_save_committed_manifest(&g_emu, manifest, sizeof(manifest));
+  const uint64_t commits = emulator_save_commits(&g_emu);
+  const uint16_t zero = 0, three = 3;
+  CHECK(call(fsp, 33, &zero, sizeof(zero), NULL).result == 0);
+  CHECK(emulator_save_commits(&g_emu) == commits + 1u && emulator_save_committed_manifest(&g_emu, manifest, sizeof(manifest)) < n);
+  CHECK(list_caches(fsp, index) == 1 && index[0] == 3);
+  (void)call_ex(fsp, 33, &zero, sizeof(zero), NULL, FS_RESULT_TARGET_NOT_FOUND);
+  /* A commit through the handle still open keeps nothing. */
+  n = emulator_save_committed_manifest(&g_emu, manifest, sizeof(manifest));
+  CHECK(call(first, 10, NULL, 0, NULL).result == 0);
+  CHECK(emulator_save_committed_manifest(&g_emu, manifest, sizeof(manifest)) == n);
+  /* Made again: empty. */
+  const uint32_t again = open_save(fsp, 51, 1, FS_TEST_CACHE_TYPE, 0, 0, 0);
+  (void)call_ex(again, 7, NULL, 0, &path, FS_RESULT_PATH_NOT_FOUND);
+  CHECK(list_caches(fsp, index) == 2);
+  CHECK(call(fsp, 33, &zero, sizeof(zero), NULL).result == 0 && call(fsp, 33, &three, sizeof(three), NULL).result == 0);
+  /* Another title's account save: absent, for both kinds of open, until it
+   * is there; its own is created. */
+  const uint64_t other = 0x0100BBBB00000000ull;
+  (void)open_save(fsp, 51, 1, 1, other, 0, FS_RESULT_TARGET_NOT_FOUND);
+  (void)open_save(fsp, 53, 1, 1, other, 0, FS_RESULT_TARGET_NOT_FOUND);
+  (void)open_save(fsp, 51, 1, 1, g_emu.fs.program_id, 0, 0);
+  g_emu.fs.program_id = other;
+  (void)open_save(fsp, 51, 1, 1, 0, 0, 0);
+  g_emu.fs.program_id = 0x0100AAAA00000000ull;
+  (void)open_save(fsp, 53, 1, 1, other, 0, 0);
+  /* Temporary storage: never archived, gone with the title. */
+  const uint32_t temporary = open_save(fsp, 51, 3, 4, 0, 0, 0);
+  CHECK(call(temporary, 0, create, sizeof(create), &path).result == 0);
+  n = emulator_save_committed_manifest(&g_emu, manifest, sizeof(manifest));
+  CHECK(call(temporary, 10, NULL, 0, NULL).result == 0);
+  CHECK(emulator_save_committed_manifest(&g_emu, manifest, sizeof(manifest)) == n);
+  uint8_t key[FS_SAVE_ATTRIBUTE_BYTES];
+  memset(key, 0, sizeof(key));
+  memcpy(key, &g_emu.fs.program_id, sizeof(g_emu.fs.program_id));
+  key[0x20] = 4;
+  uint32_t root = 0;
+  CHECK(fs_save_root(&g_emu.fs, 3, key, false, &root) == 0);
+  fs_reset_process(&g_emu.fs, g_emu.fs.romfs, program_id);
+  CHECK(fs_save_root(&g_emu.fs, 3, key, false, &root) == FS_RESULT_TARGET_NOT_FOUND);
+  /* Saves emptied by the host (deleted by the player) are gone at the next
+   * start; the one with a file in it is still listed. */
+  g_emu.fs.program_id = 0x0100AAAA00000000ull;
+  const uint32_t full = open_save(fsp, 51, 1, FS_TEST_CACHE_TYPE, 0, 1, 0);
+  CHECK(call(full, 0, create, sizeof(create), &path).result == 0);
+  (void)open_save(fsp, 51, 1, FS_TEST_CACHE_TYPE, 0, 2, 0);
+  CHECK(list_caches(fsp, index) == 2);
+  fs_reset_process(&g_emu.fs, g_emu.fs.romfs, 0x0100AAAA00000000ull);
+  CHECK(list_caches(fsp, index) == 1 && index[0] == 1);
+  (void)open_save(fsp, 51, 1, 1, other, 0, FS_RESULT_TARGET_NOT_FOUND);
+  g_emu.fs.program_id = program_id;
+}
+
+/* Web, offline web and shop pages (News, manuals, the game's page in the
+ * shop): closed at once with the reply their SDK reads - a game that gets
+ * none, or one of another size, stops (Super Smash Bros. Ultimate's News,
+ * help and shop did). The web applet since version 8.0.0 replies in typed
+ * entries, with the input's shim kind; all others in a fixed struct. */
+static uint64_t web_page_reply(const Applet_Session *a, uint32_t id, uint32_t version) {
+  uint32_t common[8] = {1, 0x20, version};
+  static uint8_t web[0x2000];
   memset(web, 0, sizeof(web));
-  const uint32_t shim_offline = 3;
-  memcpy(web + 4, &shim_offline, sizeof(shim_offline));
-  Test_Ipc_Message push;
-  memset(&push, 0, sizeof(push));
-  push.in_objects[0] = dom_storage(oe, creator, common, sizeof(common));
-  push.in_object_count = 1;
-  CHECK(dom(oe, applet, 100, NULL, 0, &push, 0).result == 0);
-  push.in_objects[0] = dom_storage(oe, creator, web, sizeof(web));
-  CHECK(dom(oe, applet, 100, NULL, 0, &push, 0).result == 0);
-  CHECK(dom(oe, applet, 10, NULL, 0, NULL, 0).result == 0); /* Start */
-  r = dom(oe, applet, 1, NULL, 0, NULL, 4);
-  CHECK(test_le32(r.data) == 1); /* completed */
-  r = dom(oe, applet, 101, NULL, 0, NULL, 0);                /* PopOutData */
-  CHECK(r.result == 0 && r.object_count == 1);
-  r = dom(oe, r.object_ids[0], 0, NULL, 0, NULL, 0);         /* Open */
-  const uint32_t accessor = r.object_ids[0];
-  r = dom(oe, accessor, 0, NULL, 0, NULL, 8);                /* GetSize */
-  CHECK(test_le64(r.data) == sizeof(web));
-  Test_Ipc_Message rd;
-  memset(&rd, 0, sizeof(rd));
-  rd.receives[0] = (Test_Ipc_Buffer){SCRATCH(0xB800), 0x30, 0};
-  rd.receive_count = 1;
-  const uint64_t offset = 0;
-  CHECK(dom(oe, accessor, 11, &offset, sizeof(offset), &rd, 0).result == 0);
-  CHECK(rd32(SCRATCH(0xB800)) == 2 && rd32(SCRATCH(0xB804)) == shim_offline); /* two entries */
+  const uint32_t shim_web = 7;
+  memcpy(web + 4, &shim_web, sizeof(shim_web));
+  const void *const in[] = {common, web};
+  const uint32_t bytes[] = {sizeof(common), sizeof(web)};
+  const uint32_t applet = applet_open(a, id, in, bytes, 2);
+  CHECK(dom(a->oe, applet, 10, NULL, 0, NULL, 0).result == 0);
+  CHECK(applet_completed(a, applet));
+  CHECK(dom(a->oe, applet, 30, NULL, 0, NULL, 0).result == 0);
+  const uint64_t size = applet_reply(a, applet, 0x30);
+  applet_close(a, applet);
+  return size;
+}
+
+static void test_web_applet_closes(void) {
+  const Applet_Session a = applet_session();
+  CHECK(web_page_reply(&a, AM_APPLET_WEB, 0x80000u) == 0x2000u);
+  CHECK(rd32(SCRATCH(0xB800)) == 2 && rd32(SCRATCH(0xB804)) == 7);                 /* two entries */
   CHECK(rd32(SCRATCH(0xB808)) == (1u | 4u << 16) && rd32(SCRATCH(0xB810)) == 0); /* exit reason: exit button */
   CHECK(rd32(SCRATCH(0xB814)) == (3u | 8u << 16));                               /* last URL size */
+  const struct { uint32_t id, version; } k_fixed[] = {
+      {AM_APPLET_WEB, 0x50000u}, {AM_APPLET_OFFLINE_WEB, 0x80000u}, {AM_APPLET_SHOP, 0x80000u}};
+  for (uint32_t i = 0; i < sizeof(k_fixed) / sizeof(k_fixed[0]); i++) {
+    CHECK(web_page_reply(&a, k_fixed[i].id, k_fixed[i].version) == 0x1010u);
+    CHECK(rd32(SCRATCH(0xB800)) == 0 && rd32(SCRATCH(0xB808)) == 0); /* exit button, no URL */
+  }
+  while (dom(a.oe, a.getter, 1, NULL, 0, NULL, 4).result == 0) {} /* drain the messages */
 }
 
 /* unmixed: the voice names a mix the renderer does not have (a splitter's);
@@ -3202,6 +3643,7 @@ int main(void) {
   test_system_queries();
   test_pctl();
   test_thread_activity();
+  test_random_entropy();
   test_core_mask_moves_ideal_core();
   test_thread_reclaim();
   test_sdk_startup_services();
@@ -3211,6 +3653,11 @@ int main(void) {
   test_controller_applet();
   test_mii_edit_append();
   test_web_applet_closes();
+  test_controller_applet_players();
+  test_relaunch();
+  test_movie_maker();
+  test_mii_random();
+  test_cache_storages();
   test_acc();
   test_capture_button();
   test_album_photo();

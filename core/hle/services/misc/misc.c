@@ -422,12 +422,52 @@ static const Service_Command k_ldr_ro_commands[] = {
     {10, service_cmd_ok, "RegisterProcessModuleInfo"},
 };
 
+/* Complete -> u32 context descriptor, never -1 (none). */
+static HLE_ServiceResult cmd_ectx_complete(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                           IPC_Response *res) {
+  (void)c;
+  (void)req;
+  Misc_State *s = (Misc_State *)self->interface->service_state;
+  (void)ipc_response_push_u32(res, ++s->ectx_descriptor & INT32_MAX);
+  return HLE_RESULT_SUCCESS;
+}
+
 static const Service_Command k_ectx_commands[] = {
     {0, cmd_create_registrar, "CreateContextRegistrar"},
+    {1, service_cmd_ok, "CommitContext"},
 };
 
 static const Service_Command k_ectx_registrar_commands[] = {
-    {0, service_cmd_ok, "Complete"},
+    {0, cmd_ectx_complete, "Complete"},
+};
+
+/* nsd: a host name (nn::nsd::Fqdn) goes out as it came in. */
+#define NSD_FQDN_BYTES 0x100u
+#define NSD_ENVIRONMENT_BYTES 8u
+static HLE_ServiceResult cmd_nsd_environment(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                             IPC_Response *res) {
+  (void)self;
+  (void)res;
+  static const char k_none[NSD_ENVIRONMENT_BYTES];
+  return service_write_out(c, req, 0, k_none, sizeof(k_none)) ? HLE_RESULT_SUCCESS : HLE_RESULT_INVALID_POINTER;
+}
+
+static HLE_ServiceResult cmd_nsd_resolve(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                         IPC_Response *res) {
+  (void)self;
+  char name[NSD_FQDN_BYTES] = {0};
+  const IPC_Buffer *in = service_in_buffer(req, 0);
+  const uint64_t size = in && in->size < sizeof(name) ? in->size : sizeof(name) - 1u;
+  if (!in || !error_is_ok(vmm_read_block(c->vmm, in->gva, name, size))) return HLE_RESULT_INVALID_POINTER;
+  if (!service_write_out(c, req, 0, name, sizeof(name))) return HLE_RESULT_INVALID_POINTER;
+  (void)ipc_response_push_u32(res, 0); /* ResolveEx: the name's own result */
+  return HLE_RESULT_SUCCESS;
+}
+
+static const Service_Command k_nsd_commands[] = {
+    {11, cmd_nsd_environment, "GetEnvironmentIdentifier"},
+    {20, cmd_nsd_resolve, "Resolve"},
+    {21, cmd_nsd_resolve, "ResolveEx"},
 };
 
 /* mm:u: clock requests are remembered, nothing is clocked. */
@@ -555,6 +595,7 @@ void misc_init(Misc_State *s) {
   for (uint32_t i = 0; i < 4u; i++) s->pctl[i] = SERVICE_INTERFACE(k_pctl_ports[i], k_pctl_commands, 0, s);
   s->pctl_service = SERVICE_INTERFACE("IParentalControlService", k_pctl_service_commands, 0, s);
   s->ectx_registrar = SERVICE_INTERFACE("IContextRegistrar", k_ectx_registrar_commands, 0, s);
+  s->nsd = SERVICE_INTERFACE("nsd:u", k_nsd_commands, 0, s);
   s->logger = SERVICE_INTERFACE("ILogger", k_logger_commands, 0, s);
   s->mm = SERVICE_INTERFACE("mm:u", k_mm_commands, 0, s);
 }
@@ -572,6 +613,8 @@ Error misc_register(Misc_State *s, SM_Registry *registry) {
   if (error_is_ok(err)) err = sm_registry_add(registry, "ectx:aw", &s->ectx);
   if (error_is_ok(err)) err = sm_registry_add(registry, "ldr:ro", &s->ldr_ro);
   if (error_is_ok(err)) err = sm_registry_add(registry, "mm:u", &s->mm);
+  if (error_is_ok(err)) err = sm_registry_add(registry, "nsd:u", &s->nsd);
+  if (error_is_ok(err)) err = sm_registry_add(registry, "nsd:a", &s->nsd);
   for (uint32_t i = 0; i < 4u && error_is_ok(err); i++) err = sm_registry_add(registry, s->pctl[i].name, &s->pctl[i]);
   return err;
 }

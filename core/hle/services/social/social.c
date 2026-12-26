@@ -2,6 +2,7 @@
 
 #include "common/log.h"
 #include "hle/kernel/scheduler.h"
+#include "hle/services/grc/grc.h"
 #include "hle/services/service_util.h"
 #include "hle/services/time/time.h"
 
@@ -48,6 +49,35 @@ static HLE_ServiceResult cmd_friend_event(HLE_Context *c, Service_Object *self, 
   return service_push_event(c, res, &state_of(self)->friend_event);
 }
 
+/* GetCompletionEvent: signalled as it is handed out, so that no caller waits
+ * on it for ever (Super Mario Odyssey's friend profiles, wanted only with
+ * balloon data from online). The SDK asks for it before it sends the
+ * request: woken this early, the caller finds the request not finished and
+ * treats it as failed - on a console without friends or a network the
+ * answer it would have had. */
+static HLE_ServiceResult cmd_friend_done_event(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                               IPC_Response *res) {
+  (void)req;
+  Social_State *s = state_of(self);
+  const HLE_ServiceResult result = service_push_event(c, res, &s->friend_done_event);
+  if (result == HLE_RESULT_SUCCESS) hle_signal_event(c, s->friend_done_event);
+  return result;
+}
+
+/* GetProfileList: nobody's profile is known; the records are all empty. */
+static HLE_ServiceResult cmd_friend_profiles(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                             IPC_Response *res) {
+  (void)self;
+  (void)res;
+  static const uint8_t k_zero[0x100];
+  const IPC_Buffer *out = service_out_buffer(req, 0);
+  for (uint64_t at = 0; out && at < out->size; at += sizeof(k_zero)) {
+    const uint64_t n = out->size - at < sizeof(k_zero) ? out->size - at : sizeof(k_zero);
+    if (!error_is_ok(vmm_write_block(c->vmm, out->gva + at, k_zero, n))) return HLE_RESULT_INVALID_POINTER;
+  }
+  return HLE_RESULT_SUCCESS;
+}
+
 static HLE_ServiceResult cmd_create_friend_service(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                                    IPC_Response *res) {
   (void)c;
@@ -80,7 +110,7 @@ static const Service_Command k_friend_commands[] = {
 };
 
 static const Service_Command k_friend_service_commands[] = {
-    {0, cmd_friend_event, "GetCompletionEvent"},
+    {0, cmd_friend_done_event, "GetCompletionEvent"},
     {1, service_cmd_ok, "Cancel"},
     {10100, cmd_zero_u32, "GetFriendListIds"},
     {10101, cmd_zero_u32, "GetFriendList"},
@@ -93,7 +123,7 @@ static const Service_Command k_friend_service_commands[] = {
     {10400, cmd_zero_u32, "GetBlockedUserListIds"},
     {10420, service_cmd_out_u8_false, "IsBlockedUserListCacheAvailable"},
     {10421, service_cmd_ok, "EnsureBlockedUserListAvailable"},
-    {10500, service_cmd_ok, "GetProfileList"},
+    {10500, cmd_friend_profiles, "GetProfileList"},
     {10600, service_cmd_ok, "DeclareOpenOnlinePlaySession"},
     {10601, service_cmd_ok, "DeclareCloseOnlinePlaySession"},
     {10610, service_cmd_ok, "UpdateUserPresence"},
@@ -255,9 +285,22 @@ static const Service_Command k_caps_su_commands[] = {
     {210, cmd_save_screenshot, "SaveScreenShotEx2"},
 };
 
+/* {u8 contents type, u64 size, u64 aruid}: room for a movie of `size`
+ * bytes? Movies are not recorded (grc.h), so there is none, and the title
+ * says so instead of starting one. */
+static HLE_ServiceResult cmd_precheck_contents(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                               IPC_Response *res) {
+  (void)c;
+  (void)self;
+  (void)req;
+  (void)res;
+  return GRC_RESULT_NO_ROOM;
+}
+
 static const Service_Command k_caps_u_commands[] = {
     {32, service_cmd_ok, "SetShimLibraryVersion"},
     {102, cmd_zero_u32, "GetAlbumContentsFileListForApplication"},
+    {130, cmd_precheck_contents, "PrecheckToCreateContentsByAruid"},
     {142, cmd_zero_u32, "GetAlbumFileList3AaeAruid"},
     {143, cmd_zero_u32, "GetAlbumFileList4AaeUidAruid"},
 };
@@ -370,6 +413,54 @@ static HLE_ServiceResult cmd_mii_build(HLE_Context *c, Service_Object *self, con
   (void)ipc_request_read_u32(req, 0, &index);
   uint8_t info[MII_CHAR_INFO_BYTES];
   mii_fill(info, index);
+  (void)ipc_response_push_bytes(res, info, sizeof(info));
+  return HLE_RESULT_SUCCESS;
+}
+
+/* BuildRandom(s32 age, s32 gender, s32 race): a new Mii each time. Super
+ * Smash Bros. Ultimate's random Mii Fighters were all the same one. The
+ * parameters stay inside nn::mii's limits, and the sequence is the same in
+ * every run. */
+#define MII_ANY_GENDER 2u
+#define MII_FACELINE_TYPES 12u
+#define MII_FACELINE_COLORS 10u
+#define MII_HAIR_TYPES 132u
+#define MII_HAIR_COLORS 8u
+#define MII_EYE_TYPES 60u
+#define MII_EYE_COLORS 6u
+#define MII_BODY_VALUES 128u /* height, build */
+#define MII_HEIGHT_OFFSET 0x29u
+#define MII_BUILD_OFFSET 0x2Au
+#define MII_FACELINE_OFFSET 0x2Du /* type, then color */
+#define MII_HAIR_OFFSET 0x31u     /* type, then color */
+#define MII_EYE_OFFSET 0x34u      /* type, then color */
+static HLE_ServiceResult cmd_mii_build_random(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                              IPC_Response *res) {
+  (void)c;
+  Social_State *s = state_of(self);
+  uint32_t gender = MII_ANY_GENDER;
+  (void)ipc_request_read_u32(req, 4, &gender);
+  uint64_t random = ++s->random_miis * 0x9E3779B97F4A7C15ull; /* splitmix64 */
+  uint8_t info[MII_CHAR_INFO_BYTES];
+  mii_fill(info, 0);
+  for (uint32_t i = 0; i < MII_CREATE_ID_BYTES; i++) {
+    random = (random ^ (random >> 27)) * 0x94D049BB133111EBull;
+    info[i] = (uint8_t)(random >> 56);
+  }
+  info[6] = (uint8_t)((info[6] & 0x0Fu) | 0x40u); /* a version 4 UUID, as the others' */
+  info[8] = (uint8_t)((info[8] & 0x3Fu) | 0x80u);
+  const struct { uint32_t offset, values; } k_varied[] = {
+      {MII_FAVORITE_COLOR_OFFSET, MII_FAVORITE_COLORS}, {MII_GENDER_OFFSET, MII_ANY_GENDER},
+      {MII_HEIGHT_OFFSET, MII_BODY_VALUES}, {MII_BUILD_OFFSET, MII_BODY_VALUES},
+      {MII_FACELINE_OFFSET, MII_FACELINE_TYPES}, {MII_FACELINE_OFFSET + 1u, MII_FACELINE_COLORS},
+      {MII_HAIR_OFFSET, MII_HAIR_TYPES}, {MII_HAIR_OFFSET + 1u, MII_HAIR_COLORS},
+      {MII_EYE_OFFSET, MII_EYE_TYPES}, {MII_EYE_OFFSET + 1u, MII_EYE_COLORS},
+  };
+  for (uint32_t i = 0; i < sizeof(k_varied) / sizeof(k_varied[0]); i++) {
+    random = (random ^ (random >> 27)) * 0x94D049BB133111EBull;
+    info[k_varied[i].offset] = (uint8_t)((random >> 32) % k_varied[i].values);
+  }
+  if (gender < MII_ANY_GENDER) info[MII_GENDER_OFFSET] = (uint8_t)gender;
   (void)ipc_response_push_bytes(res, info, sizeof(info));
   return HLE_RESULT_SUCCESS;
 }
@@ -527,7 +618,7 @@ static const Service_Command k_mii_database_commands[] = {
     {3, cmd_mii_get, "Get"},
     {4, cmd_mii_get1, "Get1"},
     {5, cmd_mii_update_latest, "UpdateLatest"},
-    {6, cmd_mii_build, "BuildRandom"},
+    {6, cmd_mii_build_random, "BuildRandom"},
     {7, cmd_mii_build, "BuildDefault"},
     {8, cmd_zero_u32, "Get2"},
     {9, cmd_zero_u32, "Get3"},

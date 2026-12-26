@@ -422,6 +422,16 @@ static void present_layer(Vi_State *s, HLE_Context *c, Vi_Layer *layer, uint64_t
    * 2, and steps its world by 1/30 s a frame whatever the clock says. Shown
    * for one vsync each, its frames come at 60 a second and Breath of the
    * Wild plays at double speed on a host fast enough. */
+  if (layer->offscreen) { /* consumed, not shown */
+    bool freed = false;
+    for (uint32_t i = 0; i < VI_MAX_SLOTS; i++) {
+      if (layer->slots[i].state != VI_SLOT_QUEUED) continue;
+      layer->slots[i].state = VI_SLOT_FREE;
+      freed = true;
+    }
+    if (freed) update_release_event(c, layer);
+    return;
+  }
   layer->vsyncs_held = vsyncs < layer->vsyncs_held ? layer->vsyncs_held - (uint32_t)vsyncs : 0u;
   if (layer->vsyncs_held) return;
   const int32_t next = oldest_slot(layer, VI_SLOT_QUEUED);
@@ -462,10 +472,18 @@ uint64_t vi_next_wake(const Vi_State *s) {
 /* IGraphicBufferProducer.                                             */
 /* ------------------------------------------------------------------ */
 
+static uint32_t layer_width(const HLE_Context *c, const Vi_Layer *layer) {
+  return layer->offscreen ? layer->width : hle_display_width(c);
+}
+
+static uint32_t layer_height(const HLE_Context *c, const Vi_Layer *layer) {
+  return layer->offscreen ? layer->height : hle_display_height(c);
+}
+
 static void put_buffer_output(const HLE_Context *c, Parcel_Writer *w, const Vi_Layer *layer) {
   uint32_t pending = 0;
   for (uint32_t i = 0; i < VI_MAX_SLOTS; i++) pending += layer->slots[i].state == VI_SLOT_QUEUED;
-  const uint32_t out[4] = {hle_display_width(c), hle_display_height(c), 0, pending};
+  const uint32_t out[4] = {layer_width(c, layer), layer_height(c, layer), 0, pending};
   parcel_put(w, out, sizeof(out));
 }
 
@@ -675,7 +693,7 @@ static int32_t transact(Vi_State *s, HLE_Context *c, Vi_Layer *layer, uint32_t c
       slot->crop_bottom = (int32_t)rd32(input + QBI_CROP + 12u);
       slot->transform = rd32(input + QBI_TRANSFORM);
     }
-    frame_skip_on_queue(s, c, slot);
+    if (!layer->offscreen) frame_skip_on_queue(s, c, slot); /* a frame ends with the display's buffer */
     slot->state = VI_SLOT_QUEUED;
     slot->queue_order = ++layer->queue_counter;
     put_buffer_output(c, w, layer);
@@ -692,8 +710,8 @@ static int32_t transact(Vi_State *s, HLE_Context *c, Vi_Layer *layer, uint32_t c
   case BQ_QUERY: {
     const int32_t what = parcel_i32(r);
     int32_t value = 0;
-    if (what == QUERY_WIDTH) value = (int32_t)hle_display_width(c);
-    else if (what == QUERY_HEIGHT) value = (int32_t)hle_display_height(c);
+    if (what == QUERY_WIDTH) value = (int32_t)layer_width(c, layer);
+    else if (what == QUERY_HEIGHT) value = (int32_t)layer_height(c, layer);
     else if (what == QUERY_FORMAT) value = PIXEL_RGBA_8888;
     else if (what == QUERY_MIN_UNDEQUEUED) value = 1;
     parcel_put_i32(w, value);
@@ -866,6 +884,25 @@ static HLE_ServiceResult cmd_create_stray_layer(HLE_Context *c, Service_Object *
   return HLE_RESULT_SUCCESS;
 }
 
+int32_t vi_open_offscreen_layer(Vi_State *s, uint64_t id, uint32_t width, uint32_t height) {
+  Vi_Layer *layer = open_layer(s, id);
+  if (!layer) return 0;
+  layer->offscreen = true;
+  layer->width = width;
+  layer->height = height;
+  return binder_of(s, layer);
+}
+
+void vi_close_layer(Vi_State *s, uint64_t id) {
+  Vi_Layer *layer = layer_by_id(s, id);
+  if (!layer) return;
+  Kernel_Event *event = layer->release_event;
+  memset(layer, 0, sizeof(*layer));
+  layer->release_event = event;
+}
+
+const Service_Interface *vi_binder_driver(const Vi_State *s) { return &s->relay; }
+
 static HLE_ServiceResult cmd_close_layer(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                          IPC_Response *res) {
   (void)c;
@@ -873,12 +910,7 @@ static HLE_ServiceResult cmd_close_layer(HLE_Context *c, Service_Object *self, c
   Vi_State *s = state_of(self);
   uint64_t id = 0;
   (void)ipc_request_read_u64(req, 0, &id);
-  Vi_Layer *layer = layer_by_id(s, id);
-  if (layer) {
-    Kernel_Event *event = layer->release_event;
-    memset(layer, 0, sizeof(*layer));
-    layer->release_event = event;
-  }
+  vi_close_layer(s, id);
   return HLE_RESULT_SUCCESS;
 }
 

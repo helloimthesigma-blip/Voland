@@ -786,9 +786,14 @@ static uint64_t used_memory(const Process *p) {
   return p->code_bytes_mapped + p->heap_size + p->main_thread_stack.size;
 }
 
+#define ENTROPY_SEEDED_WORDS 2u
 static uint64_t entropy(const Process *p, uint64_t subtype) {
-  /* splitmix64 over the program id: deterministic per title, distinct words. */
+  /* splitmix64 over the program id: deterministic per title, distinct words.
+   * The first two seed nn::os::GenerateRandomBytes and so every UUID a title
+   * makes (saved data, wireless play): the host's seed is in them. The other
+   * two place thread stacks and stay the same. */
   uint64_t z = p->npdm.program_id + 0x9E3779B97F4A7C15ull * (subtype + 1u);
+  if (subtype < ENTROPY_SEEDED_WORDS) z ^= p->entropy_seed;
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
   z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
   return z ^ (z >> 31);

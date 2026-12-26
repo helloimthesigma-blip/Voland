@@ -37,6 +37,12 @@ typedef struct Ldn_Security_Config {
   uint8_t passphrase[0x40];
 } Ldn_Security_Config; /* 0x44 */
 
+/* Names a session to those who were in it (GetSecurityParameter). */
+typedef struct Ldn_Security_Parameter {
+  uint8_t data[LDN_SECURITY_BYTES];
+  uint8_t session_id[0x10];
+} Ldn_Security_Parameter; /* 0x20 */
+
 typedef struct Ldn_User_Config {
   char user_name[LDN_USER_NAME_BYTES];
   uint8_t reserved[0xF];

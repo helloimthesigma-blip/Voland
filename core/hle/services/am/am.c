@@ -395,6 +395,26 @@ static HLE_ServiceResult cmd_get_save_data_size(HLE_Context *c, Service_Object *
   return HLE_RESULT_SUCCESS;
 }
 
+/* CreateApplicationAndRequestToStart (u64 application id, 0 = this title)
+ * and CreateApplicationAndPushAndRequestToStart (with a launch parameter):
+ * the title is ended and started - Super Smash Bros. Ultimate after a
+ * change of its language, once it has saved. Voland starts no title from
+ * another: it ends this one, and the host starts it again. */
+static HLE_ServiceResult cmd_request_to_start(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                              IPC_Response *res) {
+  (void)res;
+  uint64_t id = 0;
+  if (!error_is_ok(ipc_request_read_u64(req, 0, &id))) return IPC_RESULT_SF_INVALID_IN_HEADER;
+  if (id == 0) {
+    log_notice("the game asked to be started again");
+    state_of(self)->relaunch_wanted = true;
+  } else {
+    log_notice("the game asked for another title (%016llx) to be started: open it from the library", (unsigned long long)id);
+  }
+  if (c->scheduler) c->scheduler->process_exited = true;
+  return HLE_RESULT_SUCCESS;
+}
+
 /* EnsureSaveData -> u64 required size (0: nothing to do). */
 static HLE_ServiceResult cmd_ensure_save_data(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                               IPC_Response *res) {
@@ -687,6 +707,20 @@ _Static_assert(SWKBD_SUB_TEXT == SWKBD_HEADER_TEXT + 2u * SWKBD_HEADER_UNITS && 
 #define SWKBD_ARG_MIN_BYTES 0x3C8u
 
 #define AM_CONTROLLER_RESULT_BYTES 12u
+/* ControllerSupportResultInfo.result; the SDK turns any other than success
+ * into its "cancelled". */
+#define AM_CONTROLLER_RESULT_SUCCESS 0u
+#define AM_CONTROLLER_RESULT_CANCELLED 1u
+/* What a title pushes: common arguments, private argument (its mode byte:
+ * controller setup, or a help page or a firmware update), and the
+ * ControllerSupportArg, whose first bytes are the same in every version. */
+#define AM_CONTROLLER_PRIVATE_STORAGE 1u
+#define AM_CONTROLLER_PRIVATE_MODE 0x0Au
+#define AM_CONTROLLER_MODE_SETUP 0u
+#define AM_CONTROLLER_ARG_STORAGE 2u
+#define AM_CONTROLLER_ARG_HEAD_BYTES 6u /* s8 minimum, s8 maximum, 3 flags, u8 single mode */
+#define AM_CONTROLLER_ARG_SINGLE_MODE 5u
+#define AM_CONTROLLER_PLAYERS_MAX 8u
 #define AM_MII_EDIT_OUTPUT_BYTES 0x20u
 #define AM_MII_EDIT_SUCCESS 0u
 #define AM_MII_EDIT_CANCEL 1u
@@ -754,13 +788,52 @@ void am_text_respond(Am_State *s, HLE_Context *c, const char *utf8, bool accepte
   am_push_message(s, c, AM_MESSAGE_FOCUS_STATE_CHANGED); /* the title is in front again */
 }
 
-void am_controller_available(Am_State *s, HLE_Context *c) {
+static uint64_t am_now_ticks(const HLE_Context *c) { return c->scheduler ? c->scheduler->ticks : 0; }
+
+/* How many players controller setup asks for: one, unless its argument
+ * says more (Super Mario Odyssey's two-player mode asks for exactly two). */
+static void controller_setup_read(Am_State *s, HLE_Context *c, Am_Applet *applet) {
+  applet->min_players = applet->max_players = 1u;
+  applet->give_up_ticks = 0;
+  applet->cancel_armed = false;
+  uint8_t mode = AM_CONTROLLER_MODE_SETUP;
+  int8_t arg[AM_CONTROLLER_ARG_HEAD_BYTES];
+  if (applet->in_count <= AM_CONTROLLER_ARG_STORAGE) return;
+  if (!storage_read(c, &s->storages[applet->in[AM_CONTROLLER_PRIVATE_STORAGE]], AM_CONTROLLER_PRIVATE_MODE, &mode, sizeof(mode)) ||
+      mode != AM_CONTROLLER_MODE_SETUP)
+    return;
+  if (!storage_read(c, &s->storages[applet->in[AM_CONTROLLER_ARG_STORAGE]], 0, arg, sizeof(arg))) return;
+  if (arg[AM_CONTROLLER_ARG_SINGLE_MODE] || arg[1] <= 1) return;
+  applet->max_players = (uint32_t)arg[1] < AM_CONTROLLER_PLAYERS_MAX ? (uint32_t)arg[1] : AM_CONTROLLER_PLAYERS_MAX;
+  applet->min_players = arg[0] < 1 ? 1u : (uint32_t)arg[0] < applet->max_players ? (uint32_t)arg[0] : applet->max_players;
+}
+
+/* Fewer controllers than it asks for: false while it waits for more. */
+static bool controller_setup_gives_up(const HLE_Context *c, Am_Applet *applet, const Am_Controllers *controllers) {
+  if (!applet->give_up_ticks) {
+    applet->give_up_ticks = am_now_ticks(c) + AM_CONTROLLER_WAIT_TICKS;
+    log_notice("the game asks for %u controllers and there %s %u: connect another and press a button on it, or press B to go on "
+               "without", applet->min_players, controllers->players == 1u ? "is" : "are", controllers->players);
+  }
+  if (!controllers->cancel_held) applet->cancel_armed = true;
+  return (controllers->cancel_held && applet->cancel_armed) || am_now_ticks(c) >= applet->give_up_ticks;
+}
+
+void am_controller_available(Am_State *s, HLE_Context *c, const Am_Controllers *controllers) {
   for (uint32_t i = 0; i < AM_APPLET_CAPACITY; i++) {
     Am_Applet *applet = &s->applets[i];
     if (!applet->in_use || applet->applet_id != AM_APPLET_CONTROLLER || !applet->started || applet->completed) continue;
+    uint32_t players = controllers->players ? controllers->players : 1u, result = AM_CONTROLLER_RESULT_SUCCESS;
+    if (players < applet->min_players) {
+      if (!controller_setup_gives_up(c, applet, controllers)) continue;
+      result = AM_CONTROLLER_RESULT_CANCELLED;
+    }
+    if (players > applet->max_players) players = applet->max_players;
     /* ControllerSupportResultInfo {s8 player count, pad[3], u32 selected
-     * npad id (0 = player 1), u32 result}. */
-    const uint8_t info[AM_CONTROLLER_RESULT_BYTES] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+     * npad id, u32 result}. */
+    uint8_t info[AM_CONTROLLER_RESULT_BYTES] = {(uint8_t)players};
+    memcpy(info + 4, &controllers->first_npad, sizeof(controllers->first_npad));
+    memcpy(info + 8, &result, sizeof(result));
     (void)applet_push_out(s, c, applet, info, sizeof(info));
     applet_complete(c, applet, 0);
     am_push_message(s, c, AM_MESSAGE_FOCUS_STATE_CHANGED); /* the title is in front again */
@@ -813,13 +886,18 @@ static HLE_ServiceResult cmd_applet_interactive_event(HLE_Context *c, Service_Ob
   return service_push_event(c, res, &applet->interactive_out_event);
 }
 
-/* Web and offline web (News, a game's help and manual): there is no
- * browser, so the page is closed at once, as if by its exit button. A
- * game that reads no reply stops (Super Smash Bros. Ultimate's News and
- * Help ended in svcBreak). The reply is the applet's TLV form: a header
- * {u16 entries, u16 pad, u32 shim kind - the input's} and entries
- * {u16 type, u16 size, u32 pad, data}: exit reason (u32) and last URL
- * size (u64, no URL). */
+/* Web, offline web and shop pages (News, a game's help and manual, its
+ * page in the shop): there is no browser, so the page is closed at once, as
+ * if by its exit button. A game that reads no reply stops (Super Smash
+ * Bros. Ultimate's News and Help ended in svcBreak). The reply is a fixed
+ * struct {u32 exit reason, u32 pad, char last URL[0x1000], u64 its size} -
+ * but from the web applet since version 8.0.0, whose reply is typed: a
+ * header {u16 entries, u16 pad, u32 shim kind - the input's} and entries
+ * {u16 type, u16 size, u32 pad, data}: exit reason (u32) and last URL size
+ * (u64, no URL). The version is in the common arguments. */
+#define WEB_COMMON_STORAGE 0u
+#define WEB_COMMON_APPLET_VERSION 8u /* {u32 version, u32 size, u32 applet version, ...} */
+#define WEB_TYPED_REPLY_VERSION 0x80000u
 #define WEB_HEADER_BYTES 8u
 #define WEB_TLV_HEADER_BYTES 8u
 #define WEB_REPLY_EXIT_REASON 1u
@@ -835,8 +913,15 @@ static uint32_t web_put(uint8_t *out, uint32_t at, uint16_t type, const void *va
 
 static void web_closed(Am_State *s, HLE_Context *c, Am_Applet *applet) {
   static uint8_t out[AM_WEB_REPLY_BYTES];
-  memset(out, 0, sizeof(out));
-  uint32_t shim_kind = 0;
+  memset(out, 0, sizeof(out)); /* the fixed form: exit reason 0 (the exit button), no URL */
+  uint32_t version = 0, shim_kind = 0;
+  if (applet->in_count > WEB_COMMON_STORAGE)
+    (void)storage_read(c, &s->storages[applet->in[WEB_COMMON_STORAGE]], WEB_COMMON_APPLET_VERSION, &version, sizeof(version));
+  if (applet->applet_id != AM_APPLET_WEB || version < WEB_TYPED_REPLY_VERSION) {
+    (void)applet_push_out(s, c, applet, out, AM_WEB_FIXED_REPLY_BYTES);
+    log_info("[am] web applet 0x%x (version 0x%x): closed at once (no browser)", applet->applet_id, version);
+    return;
+  }
   if (applet->in_count > WEB_ARGS_STORAGE)
     (void)storage_read(c, &s->storages[applet->in[WEB_ARGS_STORAGE]], 4, &shim_kind, sizeof(shim_kind));
   const uint16_t entries = 2;
@@ -864,7 +949,8 @@ static HLE_ServiceResult cmd_applet_start(HLE_Context *c, Service_Object *self, 
                      : applet->applet_id == AM_APPLET_PLAYER_SELECT ? "the user picker"
                      : applet->applet_id == AM_APPLET_MII_EDIT ? "the Mii editor"
                      : applet->applet_id == AM_APPLET_WEB || applet->applet_id == AM_APPLET_OFFLINE_WEB
-                         ? "a web page (Voland closes it: there is no browser)" : NULL;
+                         ? "a web page (Voland closes it: there is no browser)"
+                     : applet->applet_id == AM_APPLET_SHOP ? "the shop (Voland closes it: there is none)" : NULL;
     if (what) log_notice("the game opened %s", what);
     else log_notice("the game opened system applet 0x%x (Voland answers it as cancelled or with defaults)", applet->applet_id);
   }
@@ -884,6 +970,7 @@ static HLE_ServiceResult cmd_applet_start(HLE_Context *c, Service_Object *self, 
      * (am_controller_available), and the title is out of focus meanwhile:
      * Mario Kart 8 Deluxe stops the race when its controller leaves and
      * resumes only when told it is back in focus. */
+    controller_setup_read(s, c, applet);
     am_push_message(s, c, AM_MESSAGE_FOCUS_STATE_CHANGED);
     return HLE_RESULT_SUCCESS;
   }
@@ -922,6 +1009,7 @@ static HLE_ServiceResult cmd_applet_start(HLE_Context *c, Service_Object *self, 
   }
   case AM_APPLET_WEB:
   case AM_APPLET_OFFLINE_WEB:
+  case AM_APPLET_SHOP:
     web_closed(s, c, applet);
     break;
   default:
@@ -1177,8 +1265,22 @@ static const Service_Command k_library_applet_creator_commands[] = {
     {12, cmd_create_handle_storage, "CreateHandleStorage"},
 };
 
+/* {u64 transfer memory size} + its handle -> IMovieMaker. The memory is the
+ * encoder's work area: nothing is encoded, so it is never touched. */
+static HLE_ServiceResult cmd_create_movie_maker(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                IPC_Response *res) {
+  (void)c;
+  (void)req;
+  const Am_State *s = state_of(self);
+  if (!s->movie_maker) return IPC_RESULT_SF_UNKNOWN_COMMAND;
+  (void)ipc_response_push_object(res, s->movie_maker, 0);
+  return HLE_RESULT_SUCCESS;
+}
+
 static const Service_Command k_application_functions_commands[] = {
     {1, cmd_pop_launch_parameter, "PopLaunchParameter"},
+    {10, cmd_request_to_start, "CreateApplicationAndPushAndRequestToStart"},
+    {12, cmd_request_to_start, "CreateApplicationAndRequestToStart"},
     {20, cmd_ensure_save_data, "EnsureSaveData"},
     {21, cmd_get_desired_language, "GetDesiredLanguage"},
     {22, service_cmd_ok, "SetTerminateResult_stub"},
@@ -1215,6 +1317,7 @@ static const Service_Command k_application_functions_commands[] = {
     {160, cmd_health_warning_event, "GetHealthWarningDisappearedSystemEvent"},
     {170, service_cmd_ok, "SetHdcpAuthenticationActivated_stub"},
     {210, cmd_event_210, "GetEvent210"},
+    {1000, cmd_create_movie_maker, "CreateMovieMaker"},
 };
 
 static const Service_Command k_debug_functions_commands[] = {
@@ -1254,6 +1357,8 @@ static const Service_Command k_library_applet_accessor_commands[] = {
 #define AM_INTERFACE(name, table, state) SERVICE_INTERFACE(name, table, 0, state)
 
 void am_set_social(Am_State *s, struct Social_State *social) { s->social = social; }
+
+void am_set_movie_maker(Am_State *s, const Service_Interface *movie_maker) { s->movie_maker = movie_maker; }
 
 void am_init(Am_State *s, uint8_t *storage_pool) {
   memset(s, 0, sizeof(*s));

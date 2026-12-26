@@ -85,15 +85,15 @@ static uint32_t classify_type(const Process *process, uint64_t gva, bool is_mapp
       return HLE_MEMTYPE_CODE_MUTABLE;
     return HLE_MEMTYPE_CODE_STATIC;
   }
-  if (address_region_contains(&as->heap, gva, 1)) {
+  /* svcMapPhysicalMemory backing is KMemoryState Normal too, the state of
+   * the heap (nn::os asks for it when a thread's stack cannot be mapped). */
+  if (address_region_contains(&as->heap, gva, 1) || address_region_contains(&as->alias, gva, 1)) {
     return borrow_overlaps_src(process, gva, 1) ? HLE_MEMTYPE_WEIRD_MAPPED_MEM : HLE_MEMTYPE_HEAP;
   }
   if (address_region_contains(&as->stack, gva, 1)) {
     return find_borrow_by_dst(process, gva) ? HLE_MEMTYPE_MAPPED_MEMORY : HLE_MEMTYPE_NORMAL;
   }
   if (address_region_contains(&as->tls_io, gva, 1)) return HLE_MEMTYPE_THREAD_LOCAL;
-  /* svcMapPhysicalMemory backing (KMemoryState Normal). */
-  if (address_region_contains(&as->alias, gva, 1)) return HLE_MEMTYPE_NORMAL;
   return HLE_MEMTYPE_UNMAPPED;
 }
 

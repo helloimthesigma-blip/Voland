@@ -16,6 +16,11 @@ _Static_assert(sizeof(Ldn_Network_Info) == 0x480, "NetworkInfo");
  * channel, then the ScanFilter at 8 (its NetworkId's local id first). */
 #define LDN_CREATE_USER_OFFSET 0x44u
 #define LDN_CREATE_CONFIG_OFFSET 0x78u
+#define LDN_PRIVATE_SECURITY_OFFSET 0x44u /* CreateNetworkPrivate, ConnectPrivate: Ldn_Security_Parameter */
+#define LDN_PRIVATE_USER_OFFSET 0x64u
+#define LDN_CREATE_PRIVATE_CONFIG_OFFSET 0x98u
+#define LDN_CONNECT_PRIVATE_VERSION_OFFSET 0x94u
+#define LDN_CONNECT_PRIVATE_CONFIG_OFFSET 0xA0u
 #define LDN_CONNECT_USER_OFFSET 0x44u
 #define LDN_CONNECT_VERSION_OFFSET 0x74u
 #define LDN_SCAN_FILTER_LOCAL_ID_OFFSET 8u
@@ -237,6 +242,44 @@ static HLE_ServiceResult cmd_close_access_point(HLE_Context *c, Service_Object *
   return HLE_RESULT_SUCCESS;
 }
 
+/* `parameter`: the session to host again, NULL for a new one. */
+static HLE_ServiceResult create_network(HLE_Context *c, Ldn_State *s, const Ldn_Security_Config *security,
+                                        const Ldn_Security_Parameter *parameter, const Ldn_User_Config *user) {
+  Ldn_Network_Info network;
+  build_network(s, &network, security, user, now_ticks(c));
+  if (parameter) {
+    memcpy(network.security_parameter, parameter->data, sizeof(network.security_parameter));
+    memcpy(network.session_id, parameter->session_id, sizeof(network.session_id));
+  }
+  network.advertise_data_size = s->advertise_size;
+  memcpy(network.advertise_data, s->advertise, s->advertise_size);
+  ldn_net_host(&s->net, &network, now_ticks(c));
+  log_info("[ldn] hosting a network: local communication id %llx, scene %u, up to %u consoles%s",
+           (unsigned long long)s->config.intent.local_communication_id, s->config.intent.scene_id,
+           network.node_count_max, parameter ? " (an earlier session)" : "");
+  set_status(c, s, LDN_STATE_ACCESS_POINT_CREATED);
+  return HLE_RESULT_SUCCESS;
+}
+
+/* {security config, security parameter, user, network config} + the
+ * addresses the consoles had (not kept: every host is .1, ldn_net.h). */
+static HLE_ServiceResult cmd_create_network_private(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                    IPC_Response *res) {
+  (void)res;
+  Ldn_State *s = state_of(self);
+  const HLE_ServiceResult result = in_state(s, LDN_STATE_ACCESS_POINT);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  Ldn_Security_Config security;
+  Ldn_Security_Parameter parameter;
+  Ldn_User_Config user;
+  if (!error_is_ok(ipc_request_read_bytes(req, 0, &security, sizeof(security))) ||
+      !error_is_ok(ipc_request_read_bytes(req, LDN_PRIVATE_SECURITY_OFFSET, &parameter, sizeof(parameter))) ||
+      !error_is_ok(ipc_request_read_bytes(req, LDN_PRIVATE_USER_OFFSET, &user, sizeof(user))) ||
+      !error_is_ok(ipc_request_read_bytes(req, LDN_CREATE_PRIVATE_CONFIG_OFFSET, &s->config, sizeof(s->config))))
+    return IPC_RESULT_SF_INVALID_IN_HEADER;
+  return create_network(c, s, &security, &parameter, &user);
+}
+
 static HLE_ServiceResult cmd_create_network(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                             IPC_Response *res) {
   (void)res;
@@ -249,16 +292,7 @@ static HLE_ServiceResult cmd_create_network(HLE_Context *c, Service_Object *self
       !error_is_ok(ipc_request_read_bytes(req, LDN_CREATE_USER_OFFSET, &user, sizeof(user))) ||
       !error_is_ok(ipc_request_read_bytes(req, LDN_CREATE_CONFIG_OFFSET, &s->config, sizeof(s->config))))
     return IPC_RESULT_SF_INVALID_IN_HEADER;
-  Ldn_Network_Info network;
-  build_network(s, &network, &security, &user, now_ticks(c));
-  network.advertise_data_size = s->advertise_size;
-  memcpy(network.advertise_data, s->advertise, s->advertise_size);
-  ldn_net_host(&s->net, &network, now_ticks(c));
-  log_info("[ldn] hosting a network: local communication id %llx, scene %u, up to %u consoles",
-           (unsigned long long)s->config.intent.local_communication_id, s->config.intent.scene_id,
-           network.node_count_max);
-  set_status(c, s, LDN_STATE_ACCESS_POINT_CREATED);
-  return HLE_RESULT_SUCCESS;
+  return create_network(c, s, &security, NULL, &user);
 }
 
 static HLE_ServiceResult cmd_destroy_network(HLE_Context *c, Service_Object *self, const IPC_Request *req,
@@ -318,6 +352,42 @@ static HLE_ServiceResult cmd_close_station(HLE_Context *c, Service_Object *self,
   return HLE_RESULT_SUCCESS;
 }
 
+static HLE_ServiceResult connect_to(HLE_Context *c, Ldn_State *s, const Ldn_Network_Info *target, Ldn_User_Config *user,
+                                    uint32_t version, HLE_ServiceResult not_found) {
+  user->user_name[LDN_USER_NAME_BYTES - 1u] = '\0';
+  if (!ldn_net_join(&s->net, target, user->user_name, (uint16_t)version, now_ticks(c))) return not_found;
+  s->disconnect_reason = LDN_DISCONNECT_NONE;
+  log_info("[ldn] joined a network as node %d", s->net.own_node);
+  set_status(c, s, LDN_STATE_STATION_CONNECTED);
+  return HLE_RESULT_SUCCESS;
+}
+
+/* Joins the session named by a security parameter: {security config,
+ * security parameter, user, version, option, network config}. A console
+ * searches a while for the new host; this answers from what was heard. */
+static HLE_ServiceResult cmd_connect_private(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                             IPC_Response *res) {
+  (void)res;
+  Ldn_State *s = state_of(self);
+  ldn_sync(c, s);
+  const HLE_ServiceResult result = in_state(s, LDN_STATE_STATION);
+  if (result != HLE_RESULT_SUCCESS) return result;
+  Ldn_Security_Parameter parameter;
+  Ldn_User_Config user;
+  uint32_t version = 0;
+  Ldn_Network_Config config;
+  if (!error_is_ok(ipc_request_read_bytes(req, LDN_PRIVATE_SECURITY_OFFSET, &parameter, sizeof(parameter))) ||
+      !error_is_ok(ipc_request_read_bytes(req, LDN_PRIVATE_USER_OFFSET, &user, sizeof(user))) ||
+      !error_is_ok(ipc_request_read_u32(req, LDN_CONNECT_PRIVATE_VERSION_OFFSET, &version)) ||
+      !error_is_ok(ipc_request_read_bytes(req, LDN_CONNECT_PRIVATE_CONFIG_OFFSET, &config, sizeof(config))))
+    return IPC_RESULT_SF_INVALID_IN_HEADER;
+  Ldn_Network_Info target;
+  memset(&target, 0, sizeof(target));
+  target.intent = config.intent;
+  memcpy(target.session_id, parameter.session_id, sizeof(target.session_id));
+  return connect_to(c, s, &target, &user, version, LDN_RESULT_NETWORK_NOT_FOUND);
+}
+
 /* Joins a scanned network (the NetworkInfo the guest passes back). */
 static HLE_ServiceResult cmd_connect(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)res;
@@ -332,13 +402,7 @@ static HLE_ServiceResult cmd_connect(HLE_Context *c, Service_Object *self, const
       !error_is_ok(ipc_request_read_u32(req, LDN_CONNECT_VERSION_OFFSET, &version)) ||
       service_read_in(c, req, 0, &target, sizeof(target)) != sizeof(target))
     return IPC_RESULT_SF_INVALID_IN_HEADER;
-  user.user_name[LDN_USER_NAME_BYTES - 1u] = '\0';
-  if (!ldn_net_join(&s->net, &target, user.user_name, (uint16_t)version, now_ticks(c)))
-    return LDN_RESULT_CONNECTION_FAILED;
-  s->disconnect_reason = LDN_DISCONNECT_NONE;
-  log_info("[ldn] joined a network as node %d", s->net.own_node);
-  set_status(c, s, LDN_STATE_STATION_CONNECTED);
-  return HLE_RESULT_SUCCESS;
+  return connect_to(c, s, &target, &user, version, LDN_RESULT_CONNECTION_FAILED);
 }
 
 static HLE_ServiceResult cmd_disconnect(HLE_Context *c, Service_Object *self, const IPC_Request *req,
@@ -397,7 +461,7 @@ static const Service_Command k_service_commands[] = {
     {200, cmd_open_access_point, "OpenAccessPoint"},
     {201, cmd_close_access_point, "CloseAccessPoint"},
     {202, cmd_create_network, "CreateNetwork"},
-    {203, cmd_create_network, "CreateNetworkPrivate"},
+    {203, cmd_create_network_private, "CreateNetworkPrivate"},
     {204, cmd_destroy_network, "DestroyNetwork"},
     {205, service_cmd_ok, "Reject"},
     {206, cmd_set_advertise_data, "SetAdvertiseData"},
@@ -407,7 +471,7 @@ static const Service_Command k_service_commands[] = {
     {300, cmd_open_station, "OpenStation"},
     {301, cmd_close_station, "CloseStation"},
     {302, cmd_connect, "Connect"},
-    {303, cmd_connect, "ConnectPrivate"},
+    {303, cmd_connect_private, "ConnectPrivate"},
     {304, cmd_disconnect, "Disconnect"},
     {400, cmd_initialize, "Initialize"},
     {401, cmd_finalize, "Finalize"},

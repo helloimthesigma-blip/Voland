@@ -1,8 +1,12 @@
 /**
  * time service: clocks over virtual time, the clock shared memory, and a
- * time zone service with one fixed-offset location. See time.h.
+ * time zone service of fixed-offset locations. See time.h.
  */
 #include "hle/services/time/time.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "hle/kernel/scheduler.h"
 #include "hle/services/service_util.h"
@@ -15,6 +19,7 @@
 #define TIME_CALENDAR_BYTES 0x8u
 #define TIME_ADDITIONAL_INFO_BYTES 0x18u
 #define TIME_LOCATION_NAME_BYTES 0x24u
+#define TIME_SNAPSHOT_LOCATION_NAME 0xA8u
 #define TIME_RULE_BYTES 0x4000u
 #define TIME_RULE_VERSION_BYTES 0x10u
 #define TIME_SNAPSHOT_BYTES 0xD0u
@@ -60,6 +65,7 @@ static int64_t rd64s(const uint8_t *p) {
 #define DAYS_PER_ERA 146097
 #define YEARS_PER_ERA 400
 #define SECONDS_PER_DAY 86400
+#define TIME_SECONDS_PER_HOUR 3600
 #define EPOCH_SHIFT_DAYS 719468 /* 0000-03-01 to 1970-01-01 */
 
 static int64_t floor_div(int64_t a, int64_t b) { return a / b - ((a % b != 0) && ((a < 0) != (b < 0))); }
@@ -117,6 +123,69 @@ static void encode_calendar(uint8_t out[TIME_CALENDAR_BYTES + TIME_ADDITIONAL_IN
   wr32(info + 4, cal.yearday);
   memcpy(info + 8, "UTC", sizeof("UTC"));
   wr32(info + TIME_INFO_UTC_OFFSET, (uint32_t)utc_offset); /* DST 0 */
+}
+
+/* ------------------------------------------------------------------ */
+/* Locations.                                                          */
+/* ------------------------------------------------------------------ */
+
+/* The location names (tz database) Voland tells apart, each a fixed offset
+ * from UTC: the host gives an offset, not a name, and has no rules of
+ * other places. Whole hours have the database's "Etc/GMT-9" names (their
+ * sign is the other way round: nine hours EAST of UTC); the others are
+ * these places'. */
+#define TIME_MINUTES(hours, minutes) (((hours) * 60 + (minutes)) * 60)
+#define TIME_ETC_PREFIX "Etc/GMT"
+#define TIME_ETC_HOURS_MAX 14
+typedef struct Time_Location {
+  const char *name;
+  int32_t utc_offset;
+} Time_Location;
+static const Time_Location k_locations[] = {
+    {"UTC", 0},      {"GMT", 0},        {"Etc/UTC", 0},   {"Etc/GMT", 0},   {"Etc/UCT", 0},
+    {"UCT", 0},      {"Zulu", 0},       {"Universal", 0}, {"Greenwich", 0}, {"Etc/Zulu", 0},
+    {"JST", TIME_MINUTES(9, 0)}, {"Japan", TIME_MINUTES(9, 0)}, {"Asia/Tokyo", TIME_MINUTES(9, 0)},
+    {"Pacific/Marquesas", -TIME_MINUTES(9, 30)}, {"America/St_Johns", -TIME_MINUTES(3, 30)},
+    {"Asia/Tehran", TIME_MINUTES(3, 30)},        {"Asia/Kabul", TIME_MINUTES(4, 30)},
+    {"Asia/Kolkata", TIME_MINUTES(5, 30)},       {"Asia/Kathmandu", TIME_MINUTES(5, 45)},
+    {"Asia/Yangon", TIME_MINUTES(6, 30)},        {"Australia/Eucla", TIME_MINUTES(8, 45)},
+    {"Australia/Darwin", TIME_MINUTES(9, 30)},   {"Australia/Lord_Howe", TIME_MINUTES(10, 30)},
+    {"Pacific/Chatham", TIME_MINUTES(12, 45)},
+};
+#define TIME_LOCATION_COUNT (sizeof(k_locations) / sizeof(k_locations[0]))
+
+/* The device's location: a name of its offset. An offset with none (a zone
+ * in its summer half hour) gets the empty name, which loads as the device's
+ * own rule all the same. */
+static void device_location_name(const Time_State *s, char name[TIME_LOCATION_NAME_BYTES]) {
+  memset(name, 0, TIME_LOCATION_NAME_BYTES);
+  const int32_t hours = s->utc_offset / TIME_SECONDS_PER_HOUR;
+  if (s->utc_offset != 0 && s->utc_offset % TIME_SECONDS_PER_HOUR == 0 && hours <= TIME_ETC_HOURS_MAX && hours >= -TIME_ETC_HOURS_MAX) {
+    (void)snprintf(name, TIME_LOCATION_NAME_BYTES, TIME_ETC_PREFIX "%+d", -hours);
+    return;
+  }
+  for (size_t i = 0; i < TIME_LOCATION_COUNT; i++) {
+    if (k_locations[i].utc_offset != s->utc_offset) continue;
+    (void)snprintf(name, TIME_LOCATION_NAME_BYTES, "%s", k_locations[i].name);
+    return;
+  }
+}
+
+/* The seconds east of UTC of a location name; false for one Voland does
+ * not know. */
+static bool location_offset(const char name[TIME_LOCATION_NAME_BYTES], int32_t *utc_offset) {
+  for (size_t i = 0; i < TIME_LOCATION_COUNT; i++) {
+    if (strcmp(name, k_locations[i].name) != 0) continue;
+    *utc_offset = k_locations[i].utc_offset;
+    return true;
+  }
+  const size_t prefix = sizeof(TIME_ETC_PREFIX) - 1u;
+  if (strncmp(name, TIME_ETC_PREFIX, prefix) != 0 || (name[prefix] != '+' && name[prefix] != '-')) return false;
+  char *end = NULL;
+  const long hours = strtol(name + prefix, &end, 10);
+  if (*end || hours > TIME_ETC_HOURS_MAX || hours < -TIME_ETC_HOURS_MAX) return false;
+  *utc_offset = (int32_t)-hours * TIME_SECONDS_PER_HOUR;
+  return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -286,7 +355,9 @@ static void build_snapshot(uint8_t out[TIME_SNAPSHOT_BYTES], const Time_State *s
   memcpy(out + 0x60, cal + TIME_CALENDAR_BYTES, TIME_ADDITIONAL_INFO_BYTES);
   memcpy(out + 0x78, cal + TIME_CALENDAR_BYTES, TIME_ADDITIONAL_INFO_BYTES);
   encode_steady_point(out + TIME_SNAPSHOT_STEADY_POINT, steady_seconds(s, c));
-  memcpy(out + 0xA8, "UTC", sizeof("UTC"));
+  char location[TIME_LOCATION_NAME_BYTES];
+  device_location_name(s, location);
+  memcpy(out + TIME_SNAPSHOT_LOCATION_NAME, location, sizeof(location));
   out[0xCD] = type;
 }
 
@@ -394,17 +465,28 @@ static HLE_ServiceResult cmd_steady_rtc_value(HLE_Context *c, Service_Object *se
 }
 
 /* ------------------------------------------------------------------ */
-/* ITimeZoneService (one location).                                   */
+/* ITimeZoneService.                                                   */
 /* ------------------------------------------------------------------ */
+
+/* A loaded rule (TimeZoneRule, opaque to titles): a mark and the
+ * location's offset. A rule without the mark - the device's own location,
+ * one Voland does not know, a rule never loaded - is the device's offset
+ * of the moment. */
+#define TIME_RULE_MARK 0x52544C56u /* "VLTR" */
+#define TIME_RULE_HEAD_WORDS 2u
+static int32_t rule_offset(HLE_Context *c, const Time_State *s, const IPC_Request *req) {
+  const IPC_Buffer *rule = service_in_buffer(req, 0);
+  uint32_t head[TIME_RULE_HEAD_WORDS] = {0, 0};
+  if (!rule || rule->size < sizeof(head) || !error_is_ok(vmm_read_block(c->vmm, rule->gva, head, sizeof(head)))) return s->utc_offset;
+  return head[0] == TIME_RULE_MARK ? (int32_t)head[1] : s->utc_offset;
+}
 
 static HLE_ServiceResult cmd_get_location_name(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                                IPC_Response *res) {
   (void)c;
-  (void)self;
   (void)req;
   char name[TIME_LOCATION_NAME_BYTES];
-  memset(name, 0, sizeof(name));
-  memcpy(name, "UTC", sizeof("UTC"));
+  device_location_name(state_of(self), name);
   (void)ipc_response_push_bytes(res, name, sizeof(name));
   return HLE_RESULT_SUCCESS;
 }
@@ -420,21 +502,27 @@ static HLE_ServiceResult cmd_get_location_count(HLE_Context *c, Service_Object *
 
 static HLE_ServiceResult cmd_load_location_names(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                                  IPC_Response *res) {
-  (void)self;
   uint32_t index = 0;
   (void)ipc_request_read_u32(req, 0, &index);
   char name[TIME_LOCATION_NAME_BYTES];
-  memset(name, 0, sizeof(name));
-  memcpy(name, "UTC", sizeof("UTC"));
+  device_location_name(state_of(self), name);
   const uint32_t count = index == 0 && service_write_out(c, req, 0, name, sizeof(name)) ? 1u : 0u;
   (void)ipc_response_push_u32(res, count);
   return HLE_RESULT_SUCCESS;
 }
 
+/* LoadTimeZoneRule (location name) -> the rule. "GMT" is how Pokemon
+ * Scarlet turns its local calendar into seconds: with the device's rule for
+ * every name, its clock was the player's offset from UTC out. */
 static HLE_ServiceResult cmd_load_rule(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                        IPC_Response *res) {
-  (void)self;
   (void)res;
+  char name[TIME_LOCATION_NAME_BYTES + 1u] = {0}, device[TIME_LOCATION_NAME_BYTES];
+  if (!error_is_ok(ipc_request_read_bytes(req, 0, name, TIME_LOCATION_NAME_BYTES))) return IPC_RESULT_SF_INVALID_IN_HEADER;
+  device_location_name(state_of(self), device);
+  int32_t offset = 0;
+  const bool own = strcmp(name, device) == 0, known = !own && location_offset(name, &offset);
+  if (!own && !known) log_warn("[time] LoadTimeZoneRule(\"%s\"): not a location Voland knows; the device's is used", name);
   const IPC_Buffer *buf = service_out_buffer(req, 0);
   if (!buf) return HLE_RESULT_SUCCESS;
   static const uint8_t k_zero[0x400];
@@ -442,6 +530,8 @@ static HLE_ServiceResult cmd_load_rule(HLE_Context *c, Service_Object *self, con
     const uint64_t n = buf->size - at < sizeof(k_zero) ? buf->size - at : sizeof(k_zero);
     if (!error_is_ok(vmm_write_block(c->vmm, buf->gva + at, k_zero, n))) return HLE_RESULT_INVALID_POINTER;
   }
+  const uint32_t head[TIME_RULE_HEAD_WORDS] = {TIME_RULE_MARK, (uint32_t)offset};
+  if (known && buf->size >= sizeof(head) && !error_is_ok(vmm_write_block(c->vmm, buf->gva, head, sizeof(head)))) return HLE_RESULT_INVALID_POINTER;
   return HLE_RESULT_SUCCESS;
 }
 
@@ -457,15 +547,13 @@ static HLE_ServiceResult cmd_get_rule_version(HLE_Context *c, Service_Object *se
   return HLE_RESULT_SUCCESS;
 }
 
-/* One location exists, so a loaded rule (LoadTimeZoneRule) and "my rule"
- * are both the device's offset. */
+/* With a loaded rule, or ("my rule", no buffer) in the device's location. */
 static HLE_ServiceResult cmd_to_calendar_time(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                               IPC_Response *res) {
-  (void)c;
   uint64_t posix = 0;
   if (!error_is_ok(ipc_request_read_u64(req, 0, &posix))) return IPC_RESULT_SF_INVALID_IN_HEADER;
   uint8_t out[TIME_CALENDAR_BYTES + TIME_ADDITIONAL_INFO_BYTES];
-  encode_calendar(out, (int64_t)posix, state_of(self)->utc_offset);
+  encode_calendar(out, (int64_t)posix, rule_offset(c, state_of(self), req));
   (void)ipc_response_push_bytes(res, out, sizeof(out));
   return HLE_RESULT_SUCCESS;
 }
@@ -480,7 +568,7 @@ static HLE_ServiceResult cmd_to_posix_time(HLE_Context *c, Service_Object *self,
   if (cal[2] < 1 || cal[2] > 12 || cal[3] < 1 || cal[3] > 31 || cal[4] > 23 || cal[5] > 59 || cal[6] > 60) {
     return TIME_RESULT_OUT_OF_RANGE;
   }
-  const int64_t posix = time_from_calendar(year, cal[2], cal[3], cal[4], cal[5], cal[6]) - state_of(self)->utc_offset;
+  const int64_t posix = time_from_calendar(year, cal[2], cal[3], cal[4], cal[5], cal[6]) - rule_offset(c, state_of(self), req);
   const uint32_t count = service_write_out(c, req, 0, &posix, sizeof(posix)) ? 1u : 0u;
   (void)ipc_response_push_u32(res, count);
   return HLE_RESULT_SUCCESS;

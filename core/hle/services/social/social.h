@@ -8,7 +8,7 @@
  *        dropped; GetTransmissionStatus 0 (idle), GetSystemSessionId 0.
  *   friend:u/v/m/s/a    0 CreateFriendService -> IFriendService: no
  *        friends, no blocked users, presence and play-session declarations
- *        accepted, the completion event never fires; 1 CreateNotification-
+ *        accepted, the completion event always signalled; 1 CreateNotification-
  *        Service -> INotificationService (event never fires, Pop: nothing).
  *   bcat:u/s/m/a        0 CreateBcatService -> IBcatService (requests
  *        accepted), 1/2 CreateDeliveryCacheStorageService(WithApplicationId)
@@ -17,7 +17,7 @@
  *   caps:su / caps:u    album: SetShimLibraryVersion accepted. SaveScreenShot*
  *        (201/203/205/210) hands the title's 1280x720 RGBA8 picture to the
  *        host (HLE_Context.album_photo) and answers with its album entry;
- *        the album itself lists nothing.
+ *        the album itself lists nothing. 130, before a movie: no room.
  *   fatal:u             0/1/2 ThrowFatal*: the result is logged as an error
  *        and the process stops as crashed (a console shows the fatal screen).
  *   mii:e / mii:u       the Mii database: 0 GetDatabaseService ->
@@ -50,6 +50,7 @@ typedef struct Social_State {
   Service_Interface friend_service;
   Service_Interface friend_notifications;
   Kernel_Event *friend_event;
+  Kernel_Event *friend_done_event; /* IFriendService's requests: always signalled (GetCompletionEvent) */
   Service_Interface bcat[SOCIAL_BCAT_PORTS];
   Service_Interface bcat_service;
   Service_Interface bcat_storage;
@@ -59,6 +60,7 @@ typedef struct Social_State {
   Service_Interface mii[SOCIAL_MII_PORTS];
   Service_Interface mii_database;
   uint32_t user_mii_count; /* Miis "created" through MiiEdit: Voland-generated, not saved yet */
+  uint32_t random_miis;    /* BuildRandom's so far this process */
   bool user_miis_updated;  /* IsUpdated(SourceFlag_Database) reports the change once */
   const struct Time_State *time; /* dates album entries (social_set_time) */
   uint8_t album_id;        /* the last album entry's, never 0 once one was made */

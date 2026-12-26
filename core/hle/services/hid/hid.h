@@ -75,6 +75,9 @@
 #define HID_RUMBLE_DEVICES 2u         /* a controller's left and right actuators */
 #define HID_TICKS_PER_SAMPLE 96000u  /* 19.2MHz / 200Hz */
 #define HID_TOUCH_SECTION_OFFSET 0x400u
+#define HID_DEBUG_PAD_SECTION_OFFSET 0x0u /* rings that say "nothing connected" */
+#define HID_MOUSE_SECTION_OFFSET 0x3400u
+#define HID_KEYBOARD_SECTION_OFFSET 0x3800u
 /* The Nintendo SDK's NpadCondition block (its hid client reads it from
  * shared memory, not over IPC): u32 joy hold type @+8, u8 initialized
  * @+0xC. Written at activation and on every SetNpadJoyHoldType. */
@@ -189,6 +192,8 @@ typedef struct Hid_State {
   uint64_t sampling_number;
   uint64_t last_sample_ticks;
   bool sampled_once;
+  uint32_t connected_slots;             /* bit per input slot plugged in at the last sample, */
+  uint32_t b_slots;                     /* and those holding B */
   Hid_Npad npads[HID_NPAD_COUNT];
   /* touch screen LIFO */
   uint32_t touch_tail, touch_count;
@@ -218,6 +223,12 @@ Error hid_register(Hid_State *state, SM_Registry *registry);
  * wait for (no applet resource, no input region). False while every
  * controller is unplugged, and on calls that do not sample. */
 bool hid_update(Hid_State *state, HLE_Context *context, const void *input_region, uint64_t now_ticks);
+
+/* Controllers plugged in at the last sample, one player each, whether or
+ * not the title accepts them yet: Animal Crossing asks controller setup
+ * for its second player before it allows a second npad. Also the NpadId of
+ * the first the title can read, and whether B is held on any of them. */
+uint32_t hid_players(const Hid_State *state, uint32_t *first_npad, bool *b_held);
 
 /* Writes the controllers whose vibration changed into the input region's
  * rumble block (input_region.h): per slot, the stronger of its actuators

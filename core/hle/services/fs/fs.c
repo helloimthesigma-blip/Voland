@@ -70,6 +70,9 @@ static HLE_ServiceResult cmd_open_bis(HLE_Context *c, Service_Object *self, cons
   return HLE_RESULT_SUCCESS;
 }
 
+/* SaveDataSpaceId of temporary storage: gone when its title ends. */
+#define FS_SAVE_SPACE_TEMPORARY 3u
+
 uint32_t fs_save_root(Fs_State *s, uint8_t space, const uint8_t key[FS_SAVE_ATTRIBUTE_BYTES], bool create,
                       uint32_t *root) {
   if (!s->pool) return FS_RESULT_TARGET_NOT_FOUND;
@@ -81,6 +84,8 @@ uint32_t fs_save_root(Fs_State *s, uint8_t space, const uint8_t key[FS_SAVE_ATTR
       continue;
     }
     if (save->space == space && memcmp(save->key, key, FS_SAVE_ATTRIBUTE_BYTES) == 0) {
+      if (save->deleted && !create) return FS_RESULT_TARGET_NOT_FOUND;
+      save->deleted = false;
       *root = save->root;
       return 0;
     }
@@ -165,9 +170,12 @@ uint32_t fs_commit_saves(Fs_State *s, const uint32_t *roots, uint32_t count) {
   if (!s->pool || s->committed_root == RAMFS_NO_NODE) return 0;
   const Fs_Save *saves[FS_MULTI_COMMIT_SAVES];
   uint32_t n = 0;
-  for (uint32_t r = 0; r < count; r++) /* the SD card and BIS partitions are none of these */
+  /* The SD card and BIS partitions are none of these; temporary storage is
+   * never kept, nor is a cache storage the title has deleted. */
+  for (uint32_t r = 0; r < count; r++)
     for (uint32_t i = 0; i < FS_MAX_SAVES && n < FS_MULTI_COMMIT_SAVES; i++)
-      if (s->saves[i].used && s->saves[i].root == roots[r]) saves[n++] = &s->saves[i];
+      if (s->saves[i].used && s->saves[i].root == roots[r] && s->saves[i].space != FS_SAVE_SPACE_TEMPORARY && !s->saves[i].deleted)
+        saves[n++] = &s->saves[i];
   /* All into temporary files, and only then over the old snapshots: a full
    * pool keeps the previous commit of every one of them. */
   char temp[COMMIT_TEMP_BYTES];
@@ -279,6 +287,13 @@ static HLE_ServiceResult cmd_multi_commit_commit(HLE_Context *c, Service_Object 
 #define FS_SAVE_TYPE_SYSTEM 0u
 #define FS_SAVE_TYPE_SYSTEM_BCAT 6u
 
+#define FS_SAVE_TYPE_CACHE 5u
+/* A cache storage's index, two bytes into the fields after the type. */
+#define FS_ATTRIBUTE_INDEX_OFFSET 0x22u
+#define FS_SAVE_SPACE_USER 1u
+/* Program ids that differ below this are one application's programs. */
+#define FS_APPLICATION_PROGRAMS 0x100u
+
 /* Saves that belong to a title (account, device, BCAT, cache, temporary). */
 static bool is_title_save(const uint8_t key[FS_SAVE_ATTRIBUTE_BYTES]) {
   const uint8_t type = key[FS_ATTRIBUTE_TYPE_OFFSET];
@@ -332,11 +347,15 @@ static HLE_ServiceResult cmd_open_save_data(HLE_Context *c, Service_Object *self
   if (!error_is_ok(ipc_request_read_bytes(req, 0, in, sizeof(in)))) return IPC_RESULT_SF_INVALID_IN_HEADER;
   uint8_t *key = in + 8;
   uint32_t root = 0;
+  const uint64_t owner = attribute_program_id(key);
+  /* Another title's: there only if that title has saved. A game asks whether
+   * its predecessor's save exists by opening it (nn::fs::IsSaveDataExisting). */
+  const bool own = owner == 0 || s->program_id == 0 || owner / FS_APPLICATION_PROGRAMS == s->program_id / FS_APPLICATION_PROGRAMS;
   if (attribute_program_id(key) == 0 && s->program_id != 0 && is_title_save(key)) {
     set_attribute_program_id(key, s->program_id);
     if (fs_save_root(s, in[0], key, false, &root) == FS_RESULT_TARGET_NOT_FOUND) adopt_unkeyed_save(s, in[0], key);
   }
-  const uint32_t rc = fs_save_root(s, in[0], key, true, &root);
+  const uint32_t rc = fs_save_root(s, in[0], key, own || !is_title_save(key), &root);
   if (rc) return rc;
   (void)ipc_response_push_object(res, &s->filesystem, root);
   return HLE_RESULT_SUCCESS;
@@ -830,14 +849,59 @@ static HLE_ServiceResult cmd_unsupported(HLE_Context *c, Service_Object *self, c
 /* Tables.                                                             */
 /* ------------------------------------------------------------------ */
 
-/* ISaveDataInfoReader: Voland keeps no save-data index yet, so readers
- * list nothing (homebrew save managers then show an empty list). */
+/* The running title's cache storage in slot `i`. */
+static bool is_own_cache(const Fs_State *s, uint32_t i) {
+  const Fs_Save *save = &s->saves[i];
+  return save->used && !save->deleted && save->space == FS_SAVE_SPACE_USER && save->key[FS_ATTRIBUTE_TYPE_OFFSET] == FS_SAVE_TYPE_CACHE &&
+         attribute_program_id(save->key) == s->program_id;
+}
+
+static uint16_t attribute_index(const uint8_t key[FS_SAVE_ATTRIBUTE_BYTES]) {
+  return (uint16_t)(key[FS_ATTRIBUTE_INDEX_OFFSET] | key[FS_ATTRIBUTE_INDEX_OFFSET + 1u] << 8);
+}
+
+/* SaveDataInfo: {u64 save id, u8 space, u8 type, pad, u128 user, u64 system
+ * save id, u64 program id, u64 size, u16 index, ...}. */
+#define FS_SAVE_INFO_BYTES 0x60u
+#define FS_SAVE_INFO_SPACE 0x08u
+#define FS_SAVE_INFO_TYPE 0x09u
+#define FS_SAVE_INFO_USER 0x10u
+#define FS_SAVE_INFO_PROGRAM_ID 0x28u
+#define FS_SAVE_INFO_SIZE 0x30u
+#define FS_SAVE_INFO_INDEX 0x38u
+#define FS_ATTRIBUTE_USER_OFFSET 0x08u
+#define FS_ATTRIBUTE_USER_BYTES 0x18u /* user id and system save id, side by side in both */
+#define FS_CACHE_STORAGE_BYTES (64ull * 1024 * 1024) /* what one can hold, as reported: they grow as needed */
+
+static void build_save_info(const Fs_Save *save, uint64_t id, uint8_t out[FS_SAVE_INFO_BYTES]) {
+  memset(out, 0, FS_SAVE_INFO_BYTES);
+  memcpy(out, &id, sizeof(id));
+  out[FS_SAVE_INFO_SPACE] = save->space;
+  out[FS_SAVE_INFO_TYPE] = save->key[FS_ATTRIBUTE_TYPE_OFFSET];
+  memcpy(out + FS_SAVE_INFO_USER, save->key + FS_ATTRIBUTE_USER_OFFSET, FS_ATTRIBUTE_USER_BYTES);
+  memcpy(out + FS_SAVE_INFO_PROGRAM_ID, save->key, FS_ATTRIBUTE_PROGRAM_ID_BYTES);
+  const uint64_t size = FS_CACHE_STORAGE_BYTES;
+  memcpy(out + FS_SAVE_INFO_SIZE, &size, sizeof(size));
+  memcpy(out + FS_SAVE_INFO_INDEX, save->key + FS_ATTRIBUTE_INDEX_OFFSET, sizeof(uint16_t));
+}
+
+/* ReadSaveDataInfo -> s64 entries written: as many as fit, and none once
+ * all were read (nn::fs::OpenCacheStorageList reads until then). */
 static HLE_ServiceResult cmd_read_save_info(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                             IPC_Response *res) {
-  (void)c;
-  (void)self;
-  (void)req;
-  (void)ipc_response_push_u64(res, 0);
+  Fs_State *s = state_of(self);
+  Fs_Save_Reader *reader = &s->save_readers[self->state];
+  const IPC_Buffer *out = service_out_buffer(req, 0);
+  const uint64_t room = out ? out->size / FS_SAVE_INFO_BYTES : 0;
+  uint64_t count = 0;
+  for (; reader->cache_only && count < room && reader->next < FS_MAX_SAVES; reader->next++) {
+    if (!is_own_cache(s, reader->next)) continue;
+    uint8_t info[FS_SAVE_INFO_BYTES];
+    build_save_info(&s->saves[reader->next], (uint64_t)reader->next + 1u, info);
+    if (!error_is_ok(vmm_write_block(c->vmm, out->gva + count * sizeof(info), info, sizeof(info)))) return HLE_RESULT_INVALID_POINTER;
+    count++;
+  }
+  (void)ipc_response_push_u64(res, count);
   return HLE_RESULT_SUCCESS;
 }
 
@@ -845,16 +909,60 @@ static const Service_Command k_save_info_reader_commands[] = {
     {0, cmd_read_save_info, "ReadSaveDataInfo"},
 };
 
-static Service_Interface g_save_info_reader =
-    SERVICE_INTERFACE("ISaveDataInfoReader", k_save_info_reader_commands, 0, NULL);
+static void save_reader_on_close(void *service_state, uint64_t object_state) {
+  Fs_State *s = (Fs_State *)service_state;
+  if (object_state < FS_MAX_SAVE_READERS) s->save_readers[object_state].used = false;
+}
 
+static HLE_ServiceResult open_save_reader(Fs_State *s, IPC_Response *res, bool cache_only) {
+  for (uint32_t i = 0; i < FS_MAX_SAVE_READERS; i++) {
+    if (s->save_readers[i].used) continue;
+    s->save_readers[i] = (Fs_Save_Reader){.used = true, .cache_only = cache_only};
+    (void)ipc_response_push_object(res, &s->save_reader, i);
+    return HLE_RESULT_SUCCESS;
+  }
+  return FS_RESULT_ALLOCATION_TABLE_FULL;
+}
+
+/* The readers over every save list nothing: homebrew save managers then
+ * show an empty list. */
 static HLE_ServiceResult cmd_open_save_info_reader(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                                    IPC_Response *res) {
   (void)c;
-  (void)self;
   (void)req;
-  (void)ipc_response_push_object(res, &g_save_info_reader, 0);
-  return HLE_RESULT_SUCCESS;
+  return open_save_reader(state_of(self), res, false);
+}
+
+static HLE_ServiceResult cmd_open_cache_reader(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                               IPC_Response *res) {
+  (void)c;
+  (void)req;
+  return open_save_reader(state_of(self), res, true);
+}
+
+/* DeleteCacheStorage (u16 index). Any result outside fs's own stops the
+ * title inside the SDK. */
+static HLE_ServiceResult cmd_delete_cache_storage(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                  IPC_Response *res) {
+  (void)c;
+  (void)res;
+  Fs_State *s = state_of(self);
+  uint16_t index = 0;
+  if (!error_is_ok(ipc_request_read_bytes(req, 0, &index, sizeof(index)))) return IPC_RESULT_SF_INVALID_IN_HEADER;
+  for (uint32_t i = 0; i < FS_MAX_SAVES && s->pool; i++) {
+    Fs_Save *save = &s->saves[i];
+    if (!is_own_cache(s, i) || attribute_index(save->key) != index) continue;
+    const uint32_t rc = ramfs_delete_directory(s->pool, save->root, "/", true, true); /* one of its files is open: TargetLocked */
+    if (rc) return rc;
+    save->deleted = true;
+    char path[FS_SAVE_NAME_BYTES + 1u];
+    path[0] = '/';
+    fs_save_name(save, path + 1);
+    if (s->committed_root != RAMFS_NO_NODE && ramfs_delete_file(s->pool, s->committed_root, path) == 0) s->save_commits++;
+    log_info("[fs] cache storage %u deleted", index);
+    return HLE_RESULT_SUCCESS;
+  }
+  return FS_RESULT_TARGET_NOT_FOUND;
 }
 
 /* IDeviceOperator: the SD card is always inserted (the ramfs pool is its
@@ -889,12 +997,13 @@ static const Service_Command k_proxy_commands[] = {
     {18, cmd_open_sd_card, "OpenSdCardFileSystem"},
     {22, service_cmd_ok, "CreateSaveDataFileSystem"},
     {23, service_cmd_ok, "CreateSaveDataFileSystemBySystemSaveDataId"},
+    {33, cmd_delete_cache_storage, "DeleteCacheStorage"},
     {51, cmd_open_save_data, "OpenSaveDataFileSystem"},
     {52, cmd_open_save_data, "OpenSaveDataFileSystemBySystemSaveDataId"},
     {53, cmd_open_save_data, "OpenReadOnlySaveDataFileSystem"},
     {60, cmd_open_save_info_reader, "OpenSaveDataInfoReader"},
     {61, cmd_open_save_info_reader, "OpenSaveDataInfoReaderBySaveDataSpaceId"},
-    {62, cmd_open_save_info_reader, "OpenSaveDataInfoReaderOnlyCacheStorage"},
+    {62, cmd_open_cache_reader, "OpenSaveDataInfoReaderOnlyCacheStorage"},
     {68, cmd_open_save_info_reader, "OpenSaveDataInfoReaderWithFilter"},
     {200, cmd_open_data_storage_self, "OpenDataStorageByCurrentProcess"},
     {202, cmd_open_data_storage_by_id, "OpenDataStorageByDataId"},
@@ -967,6 +1076,8 @@ void fs_init(Fs_State *s, Ramfs_Pool *pool) {
   s->device_operator = SERVICE_INTERFACE("IDeviceOperator", k_device_operator_commands, 0, s);
   s->multi_commit = SERVICE_INTERFACE("IMultiCommitManager", k_multi_commit_commands, 0, s);
   s->multi_commit.on_close = multi_commit_on_close;
+  s->save_reader = SERVICE_INTERFACE("ISaveDataInfoReader", k_save_info_reader_commands, 0, s);
+  s->save_reader.on_close = save_reader_on_close;
   s->sd_root = RAMFS_NO_NODE;
   if (pool && ramfs_create_filesystem(pool, &s->sd_root) != 0) s->sd_root = RAMFS_NO_NODE;
   s->committed_root = RAMFS_NO_NODE;
@@ -981,6 +1092,17 @@ void fs_reset_process(Fs_State *s, const Byte_Source *romfs, uint64_t program_id
   memset(s->files, 0, sizeof(s->files));
   memset(s->directories, 0, sizeof(s->directories));
   memset(s->multi_commits, 0, sizeof(s->multi_commits));
+  memset(s->save_readers, 0, sizeof(s->save_readers));
+  /* Temporary storage lasts as long as its title runs. A save with nothing
+   * in it is none either: the host empties one the player deleted, and a
+   * cache storage listed but empty is not what its title left there. */
+  for (uint32_t i = 0; i < FS_MAX_SAVES && s->pool; i++) {
+    if (!s->saves[i].used) continue;
+    const bool empty = s->pool->nodes[s->saves[i].root].first_child == RAMFS_NO_NODE;
+    if (s->saves[i].space != FS_SAVE_SPACE_TEMPORARY && !empty) continue;
+    ramfs_destroy_filesystem(s->pool, s->saves[i].root);
+    memset(&s->saves[i], 0, sizeof(s->saves[i]));
+  }
   memset(s->system_data, 0, sizeof(s->system_data));
   s->wanted_data = 0;
   s->wanted_refused = false;
