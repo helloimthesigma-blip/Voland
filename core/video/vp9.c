@@ -308,21 +308,6 @@ size_t vp9_write_frame_headers(const Vp9_Frame_Header *h, const Vp9_Probs *probs
 
 /* ---- contexts (spec 7.2 setup_past_independence, refresh_probs) ----- */
 
-uint32_t vp9_closest_context(const Vp9_Contexts *c, const Vp9_Probs *probs) {
-  if (!c->valid) return 0;
-  uint32_t best = 0, best_diff = UINT32_MAX;
-  for (uint32_t i = 0; i < VP9_CONTEXTS; i++) {
-    const uint8_t *a = (const uint8_t *)&c->saved[i], *b = (const uint8_t *)probs;
-    uint32_t diff = 0;
-    for (size_t k = 0; k < sizeof(Vp9_Probs); k++) diff += a[k] != b[k];
-    if (diff < best_diff) {
-      best_diff = diff;
-      best = i;
-    }
-  }
-  return best;
-}
-
 void vp9_contexts_begin(Vp9_Contexts *c, const Vp9_Frame_Header *h, const Vp9_Probs *defaults, Vp9_Probs *base) {
   if (!c->valid) {
     for (uint32_t i = 0; i < VP9_CONTEXTS; i++) c->saved[i] = *defaults;

@@ -132,12 +132,6 @@ typedef struct Vp9_Contexts {
   bool valid;
 } Vp9_Contexts;
 
-/* The saved context closest to `probs` (fewest differing bytes): an
- * inter frame starts from it, which recovers the original stream's own
- * context choice (NVDEC is not told frame_context_idx) - needed because
- * MV probability updates can only reach odd values. */
-uint32_t vp9_closest_context(const Vp9_Contexts *c, const Vp9_Probs *probs);
-
 /* The probabilities the decoder starts frame `h` from (after its header's
  * resets), into `base`; `defaults` is the specification's default set. */
 void vp9_contexts_begin(Vp9_Contexts *c, const Vp9_Frame_Header *h, const Vp9_Probs *defaults, Vp9_Probs *base);

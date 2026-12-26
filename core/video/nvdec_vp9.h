@@ -51,10 +51,19 @@ void nvdec_vp9_probs(const uint8_t entropy[NVDEC_VP9_ENTROPY_BYTES], Vp9_Probs *
  * 0x434 and 0x438 its last, golden and altref references.
  *
  * The rebuilt stream does not copy the original's reference slots or
- * context scheme: slots are assigned here by surface (least recently
- * used first), and every frame refreshes context 0 in frame-parallel mode
- * (no backward adaptation), so the decoder holds exactly the tables NVDEC
- * was given. */
+ * context scheme (NVDEC is told neither): slots are assigned here by
+ * surface (least recently used first), and every frame codes its tables
+ * against the default ones, saving none (refresh_frame_context 0, frame
+ * parallel). The defaults reach every table such a stream can hold:
+ * coefficient and mode probabilities take any value, and a motion-vector
+ * probability is either still its default or was coded, which only odd
+ * values can be. Starting from the tables of an earlier frame does not:
+ * a default (even) value is out of reach once that frame changed it, and
+ * the film decodes to garbage from there (Kirby and the Forgotten Land's
+ * opening, whose hidden frames use a second context). It costs a header
+ * of up to about 2 KB a frame.
+ * Limit: a stream with backward adaptation (frame parallel off) needs the
+ * symbol counts NVDEC writes back, which are not produced here. */
 
 #define NVDEC_VP9_SETUP_BYTES 0x400u
 
@@ -93,7 +102,6 @@ bool nvdec_vp9_previous_shown(const uint8_t setup[NVDEC_VP9_SETUP_BYTES]);
  * next shown one and both leave as one superframe, so every chunk is one
  * picture (what WebCodecs expects). */
 typedef struct Nvdec_Vp9_Stream {
-  Vp9_Contexts contexts;
   Nvdec_Vp9_State state;
   Vp9_Probs defaults;
   bool started;          /* a key frame has been rebuilt */

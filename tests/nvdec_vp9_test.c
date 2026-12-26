@@ -3,7 +3,8 @@
  * submission late with show_frame from the next setup; a hidden frame
  * leaves with the next shown one as a superframe; a surface the guest
  * reuses replaces the slots that held it; show_existing_frame bytes name
- * the right slot. (The rebuilt headers themselves are checked against
+ * the right slot; a frame's headers do not depend on the tables of the
+ * frames before it. (The rebuilt headers themselves are checked against
  * ffmpeg by tests/vp9_roundtrip.sh and nvdec_vp9_replay.)
  */
 #define CHECK_NAME "nvdec_vp9_test"
@@ -85,6 +86,24 @@ int main(void) {
   CHECK(push_s(0, 0xD, 0xA, 0xB, 0xE, &c) == 0); /* B' was hidden: held */
   CHECK(nvdec_vp9_show_existing(&g_stream, 0xB, &byte) && (byte & 7u) == b_slot);
   CHECK(nvdec_vp9_flush(&g_stream, &c) == 1 && c.surface == 0xE);
+
+  /* The same frame after two different histories (whose tables differ in
+   * every entry) is rebuilt to the same bytes: nothing is carried over. */
+  static uint8_t rebuilt[2][4096];
+  uint32_t rebuilt_bytes[2] = {0, 0};
+  for (uint32_t run = 0; run < 2u; run++) {
+    nvdec_vp9_stream_init(&g_stream);
+    memset(g_entropy, 128, sizeof(g_entropy));
+    CHECK(push_s(FLAG_KEY, 0, 0, 0, 0xA, &c) == 0);
+    memset(g_entropy, run ? 77 : 201, sizeof(g_entropy));
+    CHECK(push_s(FLAG_PREVIOUS_SHOWN, 0xA, 0xA, 0xA, 0xB, &c) == 1);
+    memset(g_entropy, 129, sizeof(g_entropy));
+    CHECK(push_s(FLAG_PREVIOUS_SHOWN, 0xB, 0xA, 0xA, 0xC, &c) == 1);
+    CHECK(nvdec_vp9_flush(&g_stream, &c) == 1 && c.surface == 0xC && c.bytes <= sizeof(rebuilt[run]));
+    rebuilt_bytes[run] = c.bytes;
+    memcpy(rebuilt[run], c.data, c.bytes);
+  }
+  CHECK(rebuilt_bytes[0] == rebuilt_bytes[1] && memcmp(rebuilt[0], rebuilt[1], rebuilt_bytes[0]) == 0);
 
   /* An unknown surface has no slot; a stream without a key frame yields
    * nothing. */

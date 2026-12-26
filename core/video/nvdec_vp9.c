@@ -124,9 +124,9 @@ bool nvdec_vp9_header(const uint8_t s[NVDEC_VP9_SETUP_BYTES], const uint32_t sur
   h->bit_depth = 8;
   h->color_space = VP9_CS_BT709;
   h->subsampling_x = h->subsampling_y = true;
-  /* Every frame refreshes the context it started from (the caller picks
-   * it: vp9_closest_context), with no backward adaptation. */
-  h->refresh_frame_context = true;
+  /* Every frame starts from the default tables: a key frame resets all
+   * contexts to them and no frame saves its own (nvdec_vp9.h). */
+  h->refresh_frame_context = false;
   h->frame_parallel = true;
   h->frame_context_idx = 0;
   h->lf_level = s[S_LF_LEVEL];
@@ -219,22 +219,16 @@ static int complete_pending(Nvdec_Vp9_Stream *s, bool shown, Nvdec_Vp9_Chunk *ch
     s->height = height;
     s->held_bytes = 0; /* a key frame starts over */
     s->held_count = 0;
-    if (chunk->new_stream) {
-      memset(&s->contexts, 0, sizeof(s->contexts));
-      memset(&s->state, 0, sizeof(s->state));
-    }
+    if (chunk->new_stream) memset(&s->state, 0, sizeof(s->state));
   }
   if (!s->started) return 0; /* no key frame yet */
   Vp9_Frame_Header h;
   if (!nvdec_vp9_header(s->setup, s->surfaces, shown, &s->state, &h)) return -1;
-  Vp9_Probs probs, base;
+  Vp9_Probs probs;
   nvdec_vp9_probs(s->entropy, &probs);
-  if (h.frame_type != VP9_KEY_FRAME) h.frame_context_idx = vp9_closest_context(&s->contexts, &probs);
-  vp9_contexts_begin(&s->contexts, &h, &s->defaults, &base);
   uint8_t *frame = s->chunk + s->held_bytes;
   const size_t room = sizeof(s->chunk) - s->held_bytes - NVDEC_VP9_SUPERFRAME_INDEX;
-  const size_t head = vp9_write_frame_headers(&h, &probs, &base, frame, room - s->tile_bytes);
-  vp9_contexts_end(&s->contexts, &h, &probs, &base);
+  const size_t head = vp9_write_frame_headers(&h, &probs, &s->defaults, frame, room - s->tile_bytes);
   if (!head) return -1;
   memcpy(frame + head, s->tiles, s->tile_bytes);
   const uint32_t bytes = (uint32_t)head + s->tile_bytes;

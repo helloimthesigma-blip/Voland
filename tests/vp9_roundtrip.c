@@ -7,7 +7,11 @@
  * of the original tile data. If the rebuilt stream decodes to the same
  * pixels, the writer is right.
  *
- *   vp9_roundtrip IN.ivf OUT.ivf
+ *   vp9_roundtrip IN.ivf OUT.ivf [nvdec]
+ *
+ * With "nvdec" every frame codes its tables against the defaults and
+ * saves none, as core/video/nvdec_vp9.c does (streams without backward
+ * adaptation only).
  *
  * The parser's default probabilities are placeholders: the writer only
  * needs to agree with the decoder about the base each delta applies to,
@@ -346,6 +350,7 @@ static void parse_compressed(Bools *r, Vp9_Frame_Header *h, Vp9_Probs *p) {
 
 static Vp9_Contexts g_in_ctx, g_out_ctx;
 static Vp9_Probs g_defaults;
+static bool g_as_nvdec;
 
 /* One frame in, rebuilt into `out`; returns its size (0 on error). */
 static size_t rebuild(const uint8_t *in, size_t size, uint8_t *out, size_t capacity) {
@@ -393,6 +398,10 @@ static size_t rebuild(const uint8_t *in, size_t size, uint8_t *out, size_t capac
     if (h.refresh_frame_flags & (1u << i)) g_ref_size[i] = (Ref_Size){h.width, h.height};
   /* Rebuild. */
   Vp9_Probs base;
+  if (g_as_nvdec) {
+    h.refresh_frame_context = false;
+    h.frame_context_idx = 0;
+  }
   vp9_contexts_begin(&g_out_ctx, &h, &g_defaults, &base);
   const size_t n = vp9_write_frame_headers(&h, &probs, &base, out, capacity);
   {
@@ -427,7 +436,8 @@ static size_t rebuild(const uint8_t *in, size_t size, uint8_t *out, size_t capac
                                              orig_rec[k] >> 16, (orig_rec[k] >> 8) & 255, orig_rec[k] & 255, g_rec[k] >> 16,
                                              (g_rec[k] >> 8) & 255, g_rec[k] & 255);
     }
-    if (memcmp(&p2, &probs, sizeof(p2)) != 0 || head2 + hs2 != n) {
+    /* (Against the defaults, tables the frame cannot use stay behind.) */
+    if ((!g_as_nvdec && memcmp(&p2, &probs, sizeof(p2)) != 0) || head2 + hs2 != n) {
       const uint8_t *x = (const uint8_t *)&p2, *y = (const uint8_t *)&probs;
       size_t k = 0;
       while (k < sizeof(p2) && x[k] == y[k]) k++;
@@ -456,10 +466,11 @@ static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | 
 static void wr32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24); }
 
 int main(int argc, char **argv) {
-  if (argc != 3) {
-    fprintf(stderr, "usage: vp9_roundtrip IN.ivf OUT.ivf\n");
+  if (argc != 3 && argc != 4) {
+    fprintf(stderr, "usage: vp9_roundtrip IN.ivf OUT.ivf [nvdec]\n");
     return 2;
   }
+  g_as_nvdec = argc == 4 && strcmp(argv[3], "nvdec") == 0;
   vp9_default_probs(&g_defaults);
   FILE *in = fopen(argv[1], "rb"), *out = fopen(argv[2], "wb");
   if (!in || !out) return 2;
