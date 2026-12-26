@@ -466,6 +466,27 @@ int main(void) {
   const uint32_t iova = rd32(d + 16);
   CHECK(iova != 0 && (iova & 0xFFu) == 0);
   for (uint32_t i = 0; i < 10u; i++) CHECK(rd32(d + 12 + i * 8u + 4u) == iova);
+  /* A buffer freed while still mapped is the first to give up its place. */
+  {
+    memset(d, 0, sizeof(d));
+    wr32(d, 0x2000);
+    CHECK(ioctl(nvmap, IOWR(0x01u, 0x01u, 8), d) == 0);
+    const uint32_t gone = rd32(d + 4);
+    memset(d, 0, sizeof(d));
+    wr32(d, gone); wr32(d + 12, 0x1000); wr64(d + 24, 0x80004000ull);
+    CHECK(ioctl(nvmap, IOWR(0x01u, 0x04u, 32), d) == 0);
+    memset(d, 0, sizeof(d));
+    wr32(d, 1); wr32(d + 12, gone);
+    CHECK(ioctl(vic, IOWR(0x00u, 0x09u, 20), d) == 0 && rd32(d + 16) != 0);
+    const Mm_Iova *table = &g_emu.nvdrv.iova;
+    const Mm_Iova_Map *map = NULL;
+    for (uint32_t i = 0; i < MM_MAX_IOVA_MAPS; i++) if (table->maps[i].handle == gone) map = &table->maps[i];
+    CHECK(map && map->refs == 1u && map->used != 0);
+    memset(d, 0, sizeof(d));
+    wr32(d, gone);
+    CHECK(ioctl(nvmap, IOWR(0x01u, 0x05u, 24), d) == 0 && rd32(d + 20) == 0);
+    CHECK(map->refs == 0 && map->used == 0);
+  }
 
   /* Characteristics: GM20B. */
   memset(d, 0, sizeof(d));

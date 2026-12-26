@@ -207,6 +207,8 @@ static void note_cbuf(Sm_Program *p, uint32_t slot, uint32_t end) {
   if (end > p->cbuf_extent[slot]) p->cbuf_extent[slot] = end;
 }
 
+/* Memory access sizes (LDG/LDL/LDC "size" fields): 0 u8, 1 s8, 2 u16,
+ * 3 s16, 4 32, 5 64, 6 128, 7 unaligned 128. Returns bytes. */
 static uint32_t access_bytes(uint32_t size) {
   switch (size) {
   case 0: case 1: return 1;
@@ -1320,8 +1322,6 @@ static uint32_t lop3(uint32_t lut, uint32_t a, uint32_t b, uint32_t c) {
   return r;
 }
 
-/* Memory access sizes (LDG/LDL/LDC "size" fields): 0 u8, 1 s8, 2 u16,
- * 3 s16, 4 32, 5 64, 6 128, 7 unaligned 128. Returns bytes. */
 static void load_to_regs(Sm_Thread *t, uint32_t d, uint32_t size, const uint8_t *src, uint32_t l) {
   const uint32_t n = access_bytes(size);
   if (n < 4u) {

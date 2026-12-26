@@ -119,48 +119,85 @@ void mm_iova_init(Mm_Iova *iova) {
   iova->next = MM_IOVA_BASE;
 }
 
+/* The bytes of address space a mapping takes. */
+static uint64_t iova_span(uint32_t size) {
+  return ((uint64_t)size + MM_IOVA_ALIGN - 1u) & ~(uint64_t)(MM_IOVA_ALIGN - 1u);
+}
+
+/* The unmapped entry to give up: a freed handle's (used 0), else the one
+ * mapped longest ago. NULL if every entry is mapped. */
+static Mm_Iova_Map *iova_oldest_idle(Mm_Iova *iova) {
+  Mm_Iova_Map *oldest = NULL;
+  for (uint32_t i = 0; i < MM_MAX_IOVA_MAPS; i++) {
+    Mm_Iova_Map *m = &iova->maps[i];
+    if (m->handle && !m->refs && (!oldest || m->used < oldest->used)) oldest = m;
+  }
+  return oldest;
+}
+
+/* The first free range of `span` bytes from `at` that ends by `limit`, 0 if none. */
+static uint32_t iova_range_in(const Mm_Iova *iova, uint64_t at, uint64_t limit, uint64_t span) {
+  while (at + span <= limit) {
+    uint64_t past = 0;
+    for (uint32_t i = 0; i < MM_MAX_IOVA_MAPS && !past; i++) {
+      const Mm_Iova_Map *m = &iova->maps[i];
+      const uint64_t end = (uint64_t)m->iova + iova_span(m->size);
+      if (m->handle && m->iova < at + span && end > at) past = end;
+    }
+    if (!past) return (uint32_t)at;
+    at = past;
+  }
+  return 0;
+}
+
+/* From the last range on, then from the start: an address comes back late. */
+static uint32_t iova_free_range(const Mm_Iova *iova, uint64_t span) {
+  const uint32_t range = iova_range_in(iova, iova->next, UINT32_MAX, span);
+  return range ? range : iova_range_in(iova, MM_IOVA_BASE, UINT32_MAX, span);
+}
+
 uint32_t mm_iova_map(Mm_Iova *iova, uint32_t handle, uint64_t guest_va, uint32_t size) {
-  Mm_Iova_Map *free_slot = NULL, *idle = NULL;
+  Mm_Iova_Map *slot = NULL;
   for (uint32_t i = 0; i < MM_MAX_IOVA_MAPS; i++) {
     Mm_Iova_Map *m = &iova->maps[i];
     if (m->handle == handle && handle) {
       if (m->guest_va == guest_va && m->size >= size) {
         m->refs++;
+        m->used = ++iova->clock;
         return m->iova;
       }
       m->handle = 0; /* the handle was reallocated: map it afresh */
     }
-    if (!m->handle && !free_slot) free_slot = m;
-    if (m->handle && !m->refs && !idle) idle = m;
+    if (!m->handle && !slot) slot = m;
   }
-  const uint64_t span = ((uint64_t)size + MM_IOVA_ALIGN - 1u) & ~(uint64_t)(MM_IOVA_ALIGN - 1u);
-  if (!free_slot && idle) {
-    /* Every slot is taken: reclaim an unmapped one, reusing its range
-     * when the new buffer fits (IOVA space is not otherwise recycled). */
-    free_slot = idle;
-    const uint64_t old_span = ((uint64_t)idle->size + MM_IOVA_ALIGN - 1u) & ~(uint64_t)(MM_IOVA_ALIGN - 1u);
-    if (span <= old_span) {
-      idle->handle = handle;
-      idle->size = size;
-      idle->guest_va = guest_va;
-      idle->refs = 1;
-      return idle->iova;
-    }
+  const uint64_t span = iova_span(size);
+  uint32_t range = slot ? iova_free_range(iova, span) : 0;
+  while (!range) {
+    Mm_Iova_Map *idle = iova_oldest_idle(iova);
+    if (!idle) return 0;
+    idle->handle = 0;
+    if (!slot) slot = idle;
+    range = iova_free_range(iova, span);
   }
-  if (!free_slot || (uint64_t)iova->next + span > UINT32_MAX) return 0;
-  free_slot->handle = handle;
-  free_slot->iova = iova->next;
-  free_slot->size = size;
-  free_slot->guest_va = guest_va;
-  free_slot->refs = 1;
-  iova->next += (uint32_t)span;
-  return free_slot->iova;
+  *slot = (Mm_Iova_Map){.handle = handle, .iova = range, .size = size, .refs = 1, .used = ++iova->clock, .guest_va = guest_va};
+  const uint64_t next = (uint64_t)range + span;
+  iova->next = next < UINT32_MAX ? (uint32_t)next : MM_IOVA_BASE;
+  return range;
 }
 
 void mm_iova_unmap(Mm_Iova *iova, uint32_t handle) {
   for (uint32_t i = 0; i < MM_MAX_IOVA_MAPS; i++) {
     Mm_Iova_Map *m = &iova->maps[i];
     if (m->handle == handle && handle && m->refs) m->refs--;
+  }
+}
+
+void mm_iova_release(Mm_Iova *iova, uint32_t handle) {
+  for (uint32_t i = 0; i < MM_MAX_IOVA_MAPS; i++) {
+    Mm_Iova_Map *m = &iova->maps[i];
+    if (m->handle != handle || !handle) continue;
+    m->refs = 0;
+    m->used = 0;
   }
 }
 
@@ -205,6 +242,7 @@ void mm_video_init(Mm_Video *video) {
   memset(video->surface_sequence, 0, sizeof(video->surface_sequence));
   video->next_surface = 0;
   video->frames = video->conversions = video->missing = 0;
+  video->vp9_lost = 0;
 }
 
 void mm_video_forget_decoder(Mm_Video *video) {
@@ -504,7 +542,12 @@ static void nvdec_vp9(Mm_Engine *e, const Mm_Context *c) {
   Nvdec_Vp9_Chunk chunk;
   const int got = nvdec_vp9_push(&v->vp9, setup, entropy, surfaces, v->access_unit, tiles, &chunk);
   if (previous) note_hidden_surface(v, previous, !previous_shown);
-  if (got < 0) log_warn("[video] VP9 frame not rebuilt (segmentation, or a reference never decoded)");
+  if (got < 0) {
+    if (!v->vp9_lost++) log_warn("[video] VP9 frame not rebuilt (segmentation, or a reference never decoded)");
+  } else if (v->vp9_lost) {
+    log_warn("[video] %u VP9 frames in a row were not rebuilt", v->vp9_lost);
+    v->vp9_lost = 0;
+  }
   if (got <= 0) return;
   if (chunk.new_stream) {
     v->codec = MM_CODEC_VP9;

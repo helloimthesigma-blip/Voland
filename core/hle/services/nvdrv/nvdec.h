@@ -47,23 +47,30 @@ typedef struct Mm_Iova_Map {
   uint32_t iova;
   uint32_t size;
   uint32_t refs; /* MAP_BUFFERs not yet unmapped; 0 = kept for a remap, reclaimable */
+  uint64_t used; /* Mm_Iova.clock when last mapped; 0 = the handle was freed */
   uint64_t guest_va;
 } Mm_Iova_Map;
 
 typedef struct Mm_Iova {
   Mm_Iova_Map maps[MM_MAX_IOVA_MAPS];
-  uint32_t next;
+  uint32_t next;  /* where the search for a free range starts (it wraps) */
+  uint64_t clock; /* counts mappings, for the order of use */
 } Mm_Iova;
 
 void mm_iova_init(Mm_Iova *iova);
 /* The IOVA for an nvmap handle backed by guest_va/size (stable per handle
  * while the backing stays the same, across unmaps too: NVDEC and VIC map
- * the same surfaces, and VP9 references are known by their IOVA). 0 when
- * every slot is in use. */
+ * the same surfaces, and VP9 references are known by their IOVA). When the
+ * table or the address space is full, unmapped buffers give way: freed
+ * handles' first, then the one mapped longest ago. A film's surfaces are
+ * all unmapped between two frames, so any other order takes a reference
+ * from under it. 0 when nothing can give way. */
 uint32_t mm_iova_map(Mm_Iova *iova, uint32_t handle, uint64_t guest_va, uint32_t size);
 /* Drops one map of the handle; at zero its slot may be reclaimed by a new
  * handle when the table is otherwise full. */
 void mm_iova_unmap(Mm_Iova *iova, uint32_t handle);
+/* The handle was freed: its slot is the next to be reclaimed. */
+void mm_iova_release(Mm_Iova *iova, uint32_t handle);
 /* IOVA -> guest VA and the bytes left in that buffer. */
 bool mm_iova_translate(const Mm_Iova *iova, uint64_t address, uint64_t *guest_va, uint64_t *remaining);
 /* IOVA -> the nvmap handle and the offset into it. */
@@ -98,6 +105,7 @@ typedef struct Mm_Video {
   uint32_t surface_sequence[MM_MAX_SURFACES];
   uint32_t next_surface;
   uint64_t frames, conversions, missing; /* diagnostics */
+  uint32_t vp9_lost; /* VP9 frames in a row that could not be rebuilt (logged once per run) */
   uint8_t access_unit[MM_MAX_ACCESS_UNIT];
 } Mm_Video;
 

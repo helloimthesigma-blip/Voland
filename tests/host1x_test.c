@@ -108,15 +108,87 @@ static void test_iova(void) {
   mm_iova_unmap(&iova, 2);
   CHECK(mm_iova_map(&iova, 2, 0x1234560000ull, 0x200000) == b);
   mm_iova_unmap(&iova, 2);
-  /* A full table reclaims an unmapped slot, reusing its range. */
+  /* A full table reclaims an unmapped slot; its old address goes nowhere. */
   for (uint32_t h = 3; h < 3u + MM_MAX_IOVA_MAPS - 2u; h++) CHECK(mm_iova_map(&iova, h, 0x100000000ull + h * 0x10000ull, 0x1000));
-  CHECK(mm_iova_map(&iova, 999, 0x200000000ull, 0x1000) == b);
-  CHECK(mm_iova_translate(&iova, b, &gva, &left) && gva == 0x200000000ull);
+  const uint32_t late = mm_iova_map(&iova, 999, 0x200000000ull, 0x1000);
+  CHECK(late && late != b && mm_iova_translate(&iova, late, &gva, &left) && gva == 0x200000000ull);
+  CHECK(!mm_iova_translate(&iova, b, &gva, &left));
   CHECK(!mm_iova_map(&iova, 1000, 0x300000000ull, 0x1000)); /* nothing left to reclaim */
   /* A handle whose backing changed gets a fresh mapping. */
   const uint32_t a2 = mm_iova_map(&iova, 1, 0x90000000ull, 0x3000);
   CHECK(a2 != a && mm_iova_translate(&iova, a2, &gva, &left) && gva == 0x90000000ull);
   CHECK(!mm_iova_translate(&iova, a, &gva, &left));
+}
+
+/* A film's surfaces, mapped and unmapped around every frame, keep their
+ * addresses however many other buffers come and go: its references are
+ * known by them. (The first unmapped slot used to give way, so a full
+ * table took a running film's surfaces: Kirby's guide films went black.) */
+#define FILM_SURFACES 12u
+#define FILM_FIRST_HANDLE 100u
+#define FILM_FRAMES 3000u
+#define FILM_BYTES 0x380000u
+static uint32_t film_map(Mm_Iova *iova, uint32_t i) {
+  return mm_iova_map(iova, FILM_FIRST_HANDLE + i, 0x500000000ull + (uint64_t)i * FILM_BYTES, FILM_BYTES);
+}
+
+static void test_iova_film(bool free_others) {
+  static Mm_Iova iova;
+  mm_iova_init(&iova);
+  /* A buffer that stays mapped throughout is never moved either. */
+  const uint32_t pinned = mm_iova_map(&iova, 1, 0x80000000ull, 0x1000);
+  /* The film's surfaces are the first slots of the table, unmapped now. */
+  uint32_t at[FILM_SURFACES];
+  for (uint32_t i = 0; i < FILM_SURFACES; i++) {
+    at[i] = film_map(&iova, i);
+    mm_iova_unmap(&iova, FILM_FIRST_HANDLE + i);
+  }
+  for (uint32_t h = 2; h < 20u; h++) {
+    CHECK(mm_iova_map(&iova, h, 0x400000000ull + h * 0x1000000ull, 0x1000000u));
+    mm_iova_unmap(&iova, h);
+    if (free_others) mm_iova_release(&iova, h);
+  }
+  for (uint32_t frame = 0; frame < FILM_FRAMES; frame++) {
+    for (uint32_t i = 0; i < FILM_SURFACES; i++) CHECK(film_map(&iova, i) == at[i]);
+    for (uint32_t i = 0; i < FILM_SURFACES; i++) mm_iova_unmap(&iova, FILM_FIRST_HANDLE + i);
+    /* Another buffer between two frames, new every time and of changing
+     * sizes: over the run far more slots and address space than there are. */
+    const uint32_t handle = 1000u + frame, size = 0x1000u + (frame % 7u) * MM_IOVA_ALIGN;
+    const uint32_t other = mm_iova_map(&iova, handle, 0x600000000ull + frame * 0x1000000ull, size);
+    CHECK(other && (other & (MM_IOVA_ALIGN - 1u)) == 0);
+    /* No two live buffers share an address. */
+    CHECK(other + (uint64_t)size <= pinned || other >= pinned + 0x1000u);
+    for (uint32_t i = 0; i < FILM_SURFACES; i++) CHECK(other + (uint64_t)size <= at[i] || other >= (uint64_t)at[i] + FILM_BYTES);
+    uint64_t gva = 0, left = 0;
+    CHECK(mm_iova_translate(&iova, other, &gva, &left) && gva == 0x600000000ull + frame * 0x1000000ull && left == size);
+    mm_iova_unmap(&iova, handle);
+    if (free_others) mm_iova_release(&iova, handle);
+  }
+  CHECK(mm_iova_map(&iova, 1, 0x80000000ull, 0x1000) == pinned);
+}
+
+/* Freed handles give way before a paused film's surfaces; address space
+ * runs out before the slots do, and is found again. */
+static void test_iova_release(void) {
+  static Mm_Iova iova;
+  mm_iova_init(&iova);
+  const uint32_t paused = mm_iova_map(&iova, 1, 0x80000000ull, 0x1000);
+  mm_iova_unmap(&iova, 1);
+  for (uint32_t h = 2; h < 2u + 4u * MM_MAX_IOVA_MAPS; h++) {
+    CHECK(mm_iova_map(&iova, h, h * 0x1000000ull, 0x1000));
+    mm_iova_release(&iova, h); /* freed while still mapped */
+  }
+  CHECK(mm_iova_map(&iova, 1, 0x80000000ull, 0x1000) == paused);
+  mm_iova_init(&iova);
+  const uint32_t big = 0x30000000u; /* five of them fit */
+  for (uint32_t h = 1; h <= 5u; h++) CHECK(mm_iova_map(&iova, h, h * 0x100000000ull, big));
+  CHECK(!mm_iova_map(&iova, 6, 0x600000000ull, big)); /* all mapped: nothing gives way */
+  mm_iova_unmap(&iova, 3);
+  const uint32_t sixth = mm_iova_map(&iova, 6, 0x600000000ull, big);
+  uint64_t gva = 0, left = 0;
+  CHECK(sixth && mm_iova_translate(&iova, sixth, &gva, &left) && gva == 0x600000000ull);
+  for (uint32_t h = 1; h <= 5u; h++)
+    if (h != 3u) CHECK(mm_iova_map(&iova, h, h * 0x100000000ull, big) != sixth);
 }
 
 static void test_vic_convert(void) {
@@ -151,6 +223,9 @@ int main(void) {
   test_vic_convert();
   test_latch();
   test_iova();
+  test_iova_film(false);
+  test_iova_film(true);
+  test_iova_release();
   printf("[host1x_test] passed\n");
   return 0;
 }

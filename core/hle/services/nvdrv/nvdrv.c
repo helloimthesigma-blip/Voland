@@ -160,7 +160,10 @@ static uint32_t nvmap_ioctl(Nvdrv_State *s, uint32_t nr, uint8_t *d) {
     wr32(d + 16, h->size);
     h->references--;
     wr32(d + 20, h->references ? 1u : 0u); /* 1 = not freed yet (still referenced) */
-    if (!h->references) memset(h, 0, sizeof(*h));
+    if (!h->references) {
+      memset(h, 0, sizeof(*h));
+      mm_iova_release(&s->iova, rd32(d));
+    }
     return NV_SUCCESS;
   }
   case 0x09: { /* PARAM {handle, param, result out} */
