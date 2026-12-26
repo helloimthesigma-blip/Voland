@@ -55,6 +55,10 @@
  *   +0   u32  sequence
  *   +4   u32  count      touching points, 0..INPUT_TOUCH_MAX
  *   +8   u16  x, u16 y   per point (INPUT_TOUCH_MAX of them)
+ *   +16  u32  press id   per point: the writer's own count of presses, the
+ *                        same while that finger stays down and new for
+ *                        every press. A point's index is no identity: the
+ *                        rest move up when an earlier finger lifts.
  *   rest reserved, written 0
  * Rumble block (after the touch block; the one core -> host part): one
  * u32 per slot, stored whole with one atomic store, so it needs no
@@ -158,6 +162,7 @@ typedef enum Input_Device_Kind {
 #define INPUT_TOUCH_OFFSET_SEQUENCE 0u
 #define INPUT_TOUCH_OFFSET_COUNT 4u
 #define INPUT_TOUCH_OFFSET_POINTS 8u
+#define INPUT_TOUCH_OFFSET_PRESS_IDS 16u
 #define INPUT_TOUCH_MAX 2u
 #define INPUT_TOUCH_WIDTH 1280u
 #define INPUT_TOUCH_HEIGHT 720u
@@ -166,6 +171,7 @@ typedef struct Input_Touch_State {
   uint32_t count;
   uint16_t x[INPUT_TOUCH_MAX];
   uint16_t y[INPUT_TOUCH_MAX];
+  uint32_t press_ids[INPUT_TOUCH_MAX];
 } Input_Touch_State;
 
 /* Seqlock read of the touch block; same contract as input_region_read_slot. */
@@ -177,6 +183,7 @@ void input_region_write_touch(void *region_base, const Input_Touch_State *state)
 #define INPUT_RUMBLE_AMPLITUDE_MAX 255u
 #define INPUT_RUMBLE_HIGH_SHIFT 8u
 #define INPUT_RUMBLE_COUNTER_SHIFT 16u
+#define INPUT_RUMBLE_AMPLITUDES_MASK ((1u << INPUT_RUMBLE_COUNTER_SHIFT) - 1u) /* both bands, without the counter */
 
 /* The rumble word of `slot` (core side: the hid service's publish). */
 void input_region_write_rumble(void *region_base, uint32_t slot, uint32_t low, uint32_t high);

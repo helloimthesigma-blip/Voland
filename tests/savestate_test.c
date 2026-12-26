@@ -10,6 +10,8 @@
  *      several cores: the program still counts right, the cores (with the code
  *      they compiled) stay the same ones, the guest's clock goes back
  *      with the state, and a file that breaks off does no harm.
+ *   4. The input region's rumble is the session's: a state saved while the
+ *      controllers were still stops one that rumbles when it is loaded.
  */
 #define CHECK_NAME "savestate_test"
 #include "check.h"
@@ -191,9 +193,28 @@ static void test_saves_and_loads(const char *name, const uint8_t *code, size_t s
   printf("[savestate_test] %s on %u core(s)%s: %u loads, counted right\n", name, cores, free_running ? ", free-running" : "", loads);
 }
 
+static void test_rumble_stops_with_a_load(void) {
+  static _Alignas(8) uint8_t region[LAYOUT_INPUT_REGION_SIZE];
+  guest_boot(&g_run, &CPU_BACKEND_INTERPRETER, k_guest_threads, sizeof(k_guest_threads));
+  Hid_State *hid = &g_run.emu.hid;
+  hid_publish_rumble(hid, region); /* what the boot left to check */
+  save_state();
+  hid->rumble_low[0][0] = INPUT_RUMBLE_AMPLITUDE_MAX; /* SendVibrationValue */
+  hid->rumble_dirty = 1u;
+  hid_publish_rumble(hid, region);
+  CHECK((input_region_read_rumble(region, 0) & INPUT_RUMBLE_AMPLITUDES_MASK) == INPUT_RUMBLE_AMPLITUDE_MAX);
+  load_state();
+  hid_publish_rumble(hid, region);
+  CHECK((input_region_read_rumble(region, 0) & INPUT_RUMBLE_AMPLITUDES_MASK) == 0u);
+  guest_shutdown(&g_run);
+  drop_state();
+  printf("[savestate_test] a rumble stops when a quiet state is loaded\n");
+}
+
 int main(void) {
   test_latency_ring_from_another_session();
   test_identity_matches_a_plan();
+  test_rumble_stops_with_a_load();
   for (uint32_t cores = 0; cores <= MAX_CORES; cores += MAX_CORES) {
     for (uint32_t free_running = 0; free_running <= (cores ? 1u : 0u); free_running++) {
       test_saves_and_loads("atomics", k_guest_atomics, sizeof(k_guest_atomics), "counters 150000 ok", cores, free_running != 0u);

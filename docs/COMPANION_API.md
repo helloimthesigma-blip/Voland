@@ -56,7 +56,7 @@ otherwise the answer is 401.
 
 The `data` of each message is one of `src/net/wireless.ts`'s signals:
 
-- `{kind: "hello", from}`: a player is in the room, and anyone who hears it answers with its own hello.
+- `{kind: "hello", from}`: a player is in the room, and anyone who hears it answers with its own hello. After a link failed it is sent every 3 s until the two are connected again.
 - `{kind: "bye", from}`: the player left.
 - `{kind: "offer" | "answer", from, to, sdp}`: of each pair, the smaller id offers.
 - `{kind: "ice", from, to, candidate}`.

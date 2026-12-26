@@ -25,6 +25,7 @@ import {
   type PhoneVibrator,
   type RumbleActuator,
 } from "../../src/input/rumble.ts";
+import { rumblePlays } from "../../src/input/rumble-setting.ts";
 
 const word = (low: number, high: number, counter: number): number => (low | (high << 8) | (counter << 16)) >>> 0;
 
@@ -124,4 +125,9 @@ test("applyPhoneRumble vibrates, holds a repeated pattern until the re-arm, and 
   assert.deepEqual(state, PHONE_RUMBLE_IDLE);
   assert.deepEqual(applyPhoneRumble(null, PHONE_RUMBLE_IDLE, full, 0), PHONE_RUMBLE_IDLE);
   assert.deepEqual(calls, [[RUMBLE_EFFECT_MS], [RUMBLE_EFFECT_MS], [20], 0]);
+});
+
+test("only a running game rumbles: a pause, crash or exit stops a held value", () => {
+  assert.equal(rumblePlays("running"), true); /* on by default */
+  for (const state of ["idle", "paused", "crashed", "deadlock", "exited"] as const) assert.equal(rumblePlays(state), false, state);
 });

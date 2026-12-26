@@ -52,12 +52,23 @@ function addCrossOriginIsolationHeaders(response: Response): Response {
   });
 }
 
+/* Keeps a copy for offline use. Full storage must not cost the page its
+ * answer: the older copy goes too, so offline never mixes two versions. */
+async function keepCopy(cache: Cache, key: Request, response: Response): Promise<void> {
+  try {
+    await cache.put(key, response.clone());
+  } catch {
+    await response.clone().arrayBuffer(); /* throws if it was the download that broke off */
+    await cache.delete(key).catch(() => false);
+  }
+}
+
 /* Network first; the cached copy only when the network fails (offline). */
 async function networkFirst(request: Request, cacheName: string, key: Request = request): Promise<Response> {
   const cache = await sw.caches.open(cacheName);
   try {
     const response = await fetch(request);
-    if (response.ok) await cache.put(key, response.clone());
+    if (response.ok) await keepCopy(cache, key, response);
     return addCrossOriginIsolationHeaders(response);
   } catch (e) {
     const cached = await cache.match(key);

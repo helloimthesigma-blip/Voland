@@ -35,8 +35,9 @@
  * Touch screen (HidTouchScreenLifo @0x400: header, 17 storages of 0x298
  * {sampling_number, HidTouchScreenState {sampling_number, count,
  * reserved, HidTouchState[16] of 0x28}}) is fed from the input region's
- * touch block at the same 200Hz: a point that just went down carries the
- * Start attribute and a fresh finger id.
+ * touch block at the same 200Hz: a point that just went down (a press id
+ * the last sample did not have) carries the Start attribute and a fresh
+ * finger id, which it keeps while down.
  *
  * Six-axis: each sample also feeds the npad's six-axis LIFOs (the one
  * for its style, both JoyDual halves for JoyDual): a controller lying at
@@ -56,6 +57,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "common/input_region.h"
 #include "hle/kernel/event.h"
 #include "hle/kernel/ipc.h"
 #include "hle/kernel/shared_memory.h"
@@ -69,6 +71,7 @@
 #define HID_NPAD_ID_OTHER 0x10u
 #define HID_LIFO_ENTRIES 17u
 #define HID_RUMBLE_SLOTS 8u           /* input-region slots that carry rumble */
+#define HID_RUMBLE_ALL_SLOTS ((1u << HID_RUMBLE_SLOTS) - 1u) /* rumble_dirty: every slot */
 #define HID_RUMBLE_DEVICES 2u         /* a controller's left and right actuators */
 #define HID_TICKS_PER_SAMPLE 96000u  /* 19.2MHz / 200Hz */
 #define HID_TOUCH_SECTION_OFFSET 0x400u
@@ -190,13 +193,14 @@ typedef struct Hid_State {
   /* touch screen LIFO */
   uint32_t touch_tail, touch_count;
   uint32_t touch_down;                  /* points down at the last sample */
-  uint32_t finger_ids[2];
+  uint32_t press_ids[INPUT_TOUCH_MAX];  /* theirs: the input region's press ids, */
+  uint32_t finger_ids[INPUT_TOUCH_MAX]; /* and the ids the title knows them by */
   uint32_t next_finger_id;
   /* Rumble: each controller's last SendVibrationValue(s) amplitudes per
    * actuator (0-255), published to the input region by hid_publish_rumble. */
   uint8_t rumble_low[HID_RUMBLE_SLOTS][HID_RUMBLE_DEVICES];
   uint8_t rumble_high[HID_RUMBLE_SLOTS][HID_RUMBLE_DEVICES];
-  uint32_t rumble_dirty;                /* bit per slot changed since the last publish */
+  uint32_t rumble_dirty;                /* bit per slot the input region may not hold yet */
   bool rumble_seen;                     /* logged the first vibration */
 } Hid_State;
 
@@ -217,7 +221,12 @@ bool hid_update(Hid_State *state, HLE_Context *context, const void *input_region
 
 /* Writes the controllers whose vibration changed into the input region's
  * rumble block (input_region.h): per slot, the stronger of its actuators
- * in each band. `input_region` NULL: nothing. */
+ * in each band; a slot that already holds them is left alone.
+ * `input_region` NULL: nothing. */
 void hid_publish_rumble(Hid_State *state, void *input_region);
+
+/* The input region may hold another machine's rumble (a save state was
+ * loaded): the next publish checks every slot. */
+void hid_recheck_rumble(Hid_State *state);
 
 #endif /* SWITCH_HLE_SERVICES_HID_HID_H */

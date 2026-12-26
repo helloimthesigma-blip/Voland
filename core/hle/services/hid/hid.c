@@ -329,22 +329,29 @@ static void push_touch(HLE_Context *c, Hid_State *s, const Input_Touch_State *to
   wr64(state, s->sampling_number);
   const uint32_t points = touch ? touch->count : 0u;
   memcpy(state + 8u, &points, 4);
-  for (uint32_t p = 0; p < points && p < 2u; p++) {
+  uint32_t fingers[INPUT_TOUCH_MAX] = {0};
+  for (uint32_t p = 0; p < points && p < INPUT_TOUCH_MAX; p++) {
     uint8_t *point = state + HID_TOUCH_POINTS_OFFSET + p * HID_TOUCH_POINT_BYTES;
     uint32_t attributes = 0;
-    if (p >= s->touch_down) { /* newly down */
-      s->finger_ids[p] = s->next_finger_id++;
+    uint32_t before = 0; /* the same press in the last sample, wherever it was listed */
+    while (before < s->touch_down && s->press_ids[before] != touch->press_ids[p]) before++;
+    if (before < s->touch_down) {
+      fingers[p] = s->finger_ids[before];
+    } else { /* newly down */
+      fingers[p] = s->next_finger_id++;
       attributes |= HID_TOUCH_ATTRIBUTE_START;
     }
     const uint32_t x = touch->x[p], y = touch->y[p], diameter = HID_TOUCH_DIAMETER;
     memcpy(point + 0x08, &attributes, 4);
-    memcpy(point + 0x0C, &s->finger_ids[p], 4);
+    memcpy(point + 0x0C, &fingers[p], 4);
     memcpy(point + 0x10, &x, 4);
     memcpy(point + 0x14, &y, 4);
     memcpy(point + 0x18, &diameter, 4);
     memcpy(point + 0x1C, &diameter, 4);
   }
   s->touch_down = points;
+  memcpy(s->finger_ids, fingers, sizeof(fingers));
+  if (touch) memcpy(s->press_ids, touch->press_ids, sizeof(s->press_ids));
   write_storage(c, base + HID_LIFO_STORAGE_OFFSET + (uint64_t)tail * HID_TOUCH_STORAGE_BYTES, storage, sizeof(storage),
                 s->sampling_number);
   uint8_t header[0x18];
@@ -701,10 +708,13 @@ void hid_publish_rumble(Hid_State *s, void *input_region) {
       if (s->rumble_low[slot][d] > low) low = s->rumble_low[slot][d];
       if (s->rumble_high[slot][d] > high) high = s->rumble_high[slot][d];
     }
-    input_region_write_rumble(input_region, slot, low, high);
+    const uint32_t held = input_region_read_rumble(input_region, slot) & INPUT_RUMBLE_AMPLITUDES_MASK;
+    if (held != (low | (high << INPUT_RUMBLE_HIGH_SHIFT))) input_region_write_rumble(input_region, slot, low, high);
   }
   s->rumble_dirty = 0;
 }
+
+void hid_recheck_rumble(Hid_State *s) { s->rumble_dirty = HID_RUMBLE_ALL_SLOTS; }
 
 /* IsSixAxisSensorAtRest(handle, aruid) -> bool: not while its npad is
  * being shaken. The handle is {u8 style_index, u8 npad id, u8 device, u8}. */
@@ -819,6 +829,7 @@ void hid_init(Hid_State *state, Shared_Memory_Pool *pool) {
   state->pool = pool;
   state->supported_styles = HID_STYLE_STANDARD;
   state->supported_ids = HID_ALL_IDS;
+  hid_recheck_rumble(state); /* the last title may have ended while its controllers rumbled */
   state->interface = SERVICE_INTERFACE("hid", k_hid_commands, 0, state);
   state->applet_resource = SERVICE_INTERFACE("IAppletResource", k_applet_resource_commands, 0, state);
   state->vibration_list = SERVICE_INTERFACE("IActiveVibrationDeviceList", k_vibration_list_commands, 0, state);

@@ -15,6 +15,7 @@ import {
   INPUT_TOUCH_MAX,
   InputButton,
   InputDeviceKind,
+  TOUCH_BLOCK_BYTES,
   createInputRegionWriter,
 } from "../../src/input/input-region.ts";
 import { type GamepadLike, mapStandardGamepad, toStickUnits } from "../../src/input/gamepad-mapping.ts";
@@ -32,8 +33,26 @@ function hex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+function vectorLines(touch: boolean): readonly string[] {
+  return readFileSync(VECTORS, "utf8").split("\n").filter((l) => l && !l.startsWith("#") && l.startsWith("touch ") === touch);
+}
+
+test("touch block bytes match the shared C/TS vectors", () => {
+  const lines = vectorLines(true);
+  assert.ok(lines.length >= 3);
+  for (const line of lines) {
+    const fields = line.trim().split(/\s+/).slice(1);
+    const [count = 0, x0 = 0, y0 = 0, id0 = 0, x1 = 0, y1 = 0, id1 = 0] = fields.slice(0, 7).map(Number);
+    const buffer = sharedBuffer();
+    createInputRegionWriter(buffer, REGION_BASE)
+      .writeTouch([{ x: x0, y: y0, pressId: id0 }, { x: x1, y: y1, pressId: id1 }].slice(0, count));
+    const block = new Uint8Array(buffer, REGION_BASE + INPUT_REGION_SLOT_COUNT * INPUT_REGION_SLOT_BYTES, TOUCH_BLOCK_BYTES);
+    assert.equal(hex(block), fields[7], line);
+  }
+});
+
 test("writer bytes match the shared C/TS vectors", () => {
-  const lines = readFileSync(VECTORS, "utf8").split("\n").filter((l) => l && !l.startsWith("#"));
+  const lines = vectorLines(false);
   assert.ok(lines.length >= 5);
   for (const line of lines) {
     const fields = line.trim().split(/\s+/);
@@ -125,16 +144,19 @@ test("touch block: seqlock, count, packed points, clamped", () => {
   const writer = createInputRegionWriter(buffer, REGION_BASE);
   const touchBase = REGION_BASE + INPUT_REGION_SLOT_COUNT * INPUT_REGION_SLOT_BYTES;
   const view = new DataView(buffer);
-  writer.writeTouch([{ x: 100, y: 200 }, { x: 5000, y: -3 }, { x: 1, y: 1 }]);
+  writer.writeTouch([{ x: 100, y: 200, pressId: 7 }, { x: 5000, y: -3, pressId: 9 }, { x: 1, y: 1, pressId: 10 }]);
   assert.equal(view.getUint32(touchBase, true), 2); // two increments: published
   assert.equal(view.getUint32(touchBase + 4, true), INPUT_TOUCH_MAX);
   assert.equal(view.getUint32(touchBase + 8, true), 100 | (200 << 16));
   assert.equal(view.getUint16(touchBase + 12, true), 1279);
   assert.equal(view.getUint16(touchBase + 14, true), 0);
+  assert.equal(view.getUint32(touchBase + 16, true), 7);
+  assert.equal(view.getUint32(touchBase + 20, true), 9);
   writer.writeTouch([]);
   assert.equal(view.getUint32(touchBase, true), 4);
   assert.equal(view.getUint32(touchBase + 4, true), 0);
   assert.equal(view.getUint32(touchBase + 8, true), 0);
+  assert.equal(view.getUint32(touchBase + 16, true), 0);
   // The slots are not touched by the touch writer.
   assert.equal(view.getUint32(REGION_BASE, true), 0);
 });

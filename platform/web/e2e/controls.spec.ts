@@ -41,6 +41,30 @@ test("controls panel remaps a key and keeps it across a reload", async ({ page }
   await expect(page.getByTestId("bind-key-B")).toHaveText("X");
 });
 
+/* A clicked checkbox keeps the focus: the game's keys must go on reaching
+ * the game (which prevents their default), and not switch the box back. */
+test("game keys work after clicking a checkbox", async ({ page }) => {
+  await page.goto("/");
+  await openTab(page, "controls");
+  await page.getByTestId("bind-key-A").click();
+  await page.keyboard.press("Space");
+  await expect(page.getByTestId("bind-key-A")).toHaveText("Space");
+
+  await openTab(page, "settings");
+  const rumble = page.getByTestId("rumble").locator('input[type="checkbox"]');
+  const before = await rumble.isChecked();
+  await rumble.click();
+  await expect(rumble).toBeFocused();
+  await page.evaluate(() => {
+    window.addEventListener("keydown", (event) => {
+      document.body.dataset["gameTook"] = `${event.code} ${event.defaultPrevented}`;
+    });
+  });
+  await page.keyboard.press("Space");
+  await expect(page.locator("body")).toHaveAttribute("data-game-took", "Space true");
+  expect(await rumble.isChecked()).toBe(!before);
+});
+
 test("fullscreen shows the game canvas", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });

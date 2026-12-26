@@ -36,6 +36,11 @@ const SHORT_ID = 8;
 /* ICE gathering for a code: the code carries every candidate, so it waits
  * for them - at most this long (a STUN server that never answers). */
 const GATHER_TIMEOUT_MS = 5000;
+/* After a link in a room failed: hello again this often until the player is
+ * back. An attempt still not open after this many hellos' time lost its
+ * offer or answer on the way, and starts over. */
+const REJOIN_MS = 3000;
+const REJOIN_ATTEMPT_TICKS = 5;
 
 export type WirelessPeerState = "connecting" | "open" | "closed";
 
@@ -139,8 +144,8 @@ export function createWirelessLink(options: WirelessOptions): WirelessLink {
     changed();
   };
 
-  const connect = (id: string, initiator: boolean, onCandidate: ((c: RTCIceCandidateInit) => void) | null)
-    : RTCPeerConnection => {
+  const connect = (id: string, initiator: boolean, onCandidate: ((c: RTCIceCandidateInit) => void) | null,
+                   onFailed: (() => void) | null): RTCPeerConnection => {
     drop(id);
     const connection = new RTCPeerConnection({ iceServers: options.iceServers() });
     connections.set(id, connection);
@@ -148,8 +153,11 @@ export function createWirelessLink(options: WirelessOptions): WirelessLink {
       if (event.candidate && onCandidate) onCandidate(event.candidate.toJSON());
     };
     connection.onconnectionstatechange = () => {
-      if (connection.connectionState === "failed" || connection.connectionState === "closed") drop(id);
+      if (connections.get(id) !== connection) return; /* a newer connection took its place */
+      const state = connection.connectionState;
+      if (state === "failed" || state === "closed") drop(id);
       else changed();
+      if (state === "failed") onFailed?.();
     };
     if (initiator) adopt(id, connection.createDataChannel(DATA_CHANNEL_LABEL, { ordered: false, maxRetransmits: 0 }));
     else connection.ondatachannel = (event) => adopt(id, event.channel);
@@ -170,9 +178,37 @@ export function createWirelessLink(options: WirelessOptions): WirelessLink {
     const known = new Set<string>(); /* tabs that said hello */
     const pendingIce = new Map<string, RTCIceCandidateInit[]>(); /* until the remote description is set */
     const post = (signal: Signal): void => bus.post(signal);
+    /* Players whose link failed or closed, and the ticks the present attempt has taken. Hellos repeat
+     * because the network is usually still away when a link fails, and posts get lost with it. */
+    const lost = new Map<string, number>();
+    let rejoinTimer = 0;
+    const rejoin = (): void => {
+      for (const [id, ticks] of [...lost]) {
+        if (channels.get(id)?.readyState === "open") lost.delete(id);
+        else if (known.has(id) && ticks < REJOIN_ATTEMPT_TICKS) lost.set(id, ticks + 1);
+        else {
+          known.delete(id);
+          lost.set(id, 0);
+        }
+      }
+      if (lost.size === 0) {
+        window.clearInterval(rejoinTimer);
+        rejoinTimer = 0;
+      } else if ([...lost.keys()].some((id) => !known.has(id))) post({ kind: "hello", from: self });
+    };
+    const watchRejoin = (id: string): void => {
+      lost.set(id, 0);
+      if (rejoinTimer === 0) rejoinTimer = window.setInterval(rejoin, REJOIN_MS);
+    };
+    const linkFailed = (id: string): void => {
+      known.delete(id);
+      watchRejoin(id);
+      post({ kind: "hello", from: self });
+    };
     const roomConnect = (id: string, initiator: boolean): RTCPeerConnection => {
       pendingIce.set(id, []);
-      return connect(id, initiator, (candidate) => post({ kind: "ice", from: self, to: id, candidate }));
+      return connect(id, initiator, (candidate) => post({ kind: "ice", from: self, to: id, candidate }),
+                     () => linkFailed(id));
     };
     const setRemote = async (id: string, description: RTCSessionDescriptionInit): Promise<void> => {
       const connection = connections.get(id);
@@ -185,7 +221,12 @@ export function createWirelessLink(options: WirelessOptions): WirelessLink {
     const onSignal = async (signal: Signal): Promise<void> => {
       if (signal.from === self) return;
       if (signal.kind === "hello") {
-        if (known.has(signal.from)) return;
+        const state = channels.get(signal.from)?.readyState;
+        if (state === "open") return; /* also one that opened after its attempt was given up */
+        if (known.has(signal.from)) {
+          if (state !== "closed") return;
+          watchRejoin(signal.from); /* the player gave the link up first, and starts over */
+        }
         known.add(signal.from);
         post({ kind: "hello", from: self }); /* so a newcomer learns of this tab */
         if (self < signal.from) {
@@ -197,6 +238,7 @@ export function createWirelessLink(options: WirelessOptions): WirelessLink {
       }
       if (signal.kind === "bye") {
         known.delete(signal.from);
+        lost.delete(signal.from);
         drop(signal.from);
         return;
       }
@@ -240,7 +282,7 @@ export function createWirelessLink(options: WirelessOptions): WirelessLink {
 
   const createInvite = async (): Promise<string> => {
     const id = crypto.randomUUID();
-    const connection = connect(id, true, null);
+    const connection = connect(id, true, null, null);
     invited.add(id);
     await connection.setLocalDescription(await connection.createOffer());
     await gathered(connection);
@@ -258,7 +300,7 @@ export function createWirelessLink(options: WirelessOptions): WirelessLink {
   const answerInvite = async (code: string): Promise<string> => {
     const invite = await decodeWirelessCode(code);
     if (invite.kind !== "invite") throw new Error("that is a reply, not an invitation");
-    const connection = connect(invite.id, false, null);
+    const connection = connect(invite.id, false, null, null);
     await connection.setRemoteDescription({ type: "offer", sdp: invite.sdp });
     await connection.setLocalDescription(await connection.createAnswer());
     await gathered(connection);

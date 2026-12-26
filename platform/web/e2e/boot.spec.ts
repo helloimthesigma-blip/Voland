@@ -28,3 +28,13 @@ test("boots, cross-origin isolation is active, and the full guest memory allocat
   // is a meaningful assertion even before anyone has built the C core.
   expect(pageErrors).toEqual([]);
 });
+
+test("an isolated boot allows the automatic isolation reload again", async ({ page }) => {
+  await page.goto("/");
+  await page.waitForFunction(() => window.__VOLAND_E2E__ !== undefined, { timeout: 15_000 });
+  /* As the first visit to a host without isolation headers leaves it. */
+  await page.evaluate(() => sessionStorage.setItem("voland-coi-reload-attempted", "1"));
+  await page.reload();
+  await page.waitForFunction(() => window.__VOLAND_E2E__ !== undefined, { timeout: 15_000 });
+  expect(await page.evaluate(() => sessionStorage.getItem("voland-coi-reload-attempted"))).toBeNull();
+});

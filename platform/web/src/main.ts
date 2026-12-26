@@ -13,6 +13,9 @@
 
 import type { AmiiboReader } from "./ui/AmiiboPanel";
 import { inLauncherFrame } from "./blank-launch";
+import { claimIsolationReload, isolationReached } from "./isolation-reload";
+import { workersStarted } from "./worker-start";
+import { GuestPause } from "./guest-pause";
 import type { CPUToMainMessage, DebugTargetImage, GPUToMainMessage, MainToCPUMessage, MainToGPUMessage } from "@bindings/protocol";
 import { AUDIO_RING_CAPACITY_FRAMES, type MemoryLayout, toByteOffset } from "@bindings/layout";
 import type { GameLoadOutcome, SdImportOutcome, SystemFileOutcome, SystemFilesApi } from "@bindings/load";
@@ -33,13 +36,13 @@ import {
   COMPRESSION_ASTC, COMPRESSION_BC, DEVICE_CLIP_DISTANCES, DEVICE_DUAL_SOURCE, DEVICE_FLOAT32_FILTERABLE, DEVICE_NORM16, DEVICE_SUBGROUPS,
   GPU_STREAM_HEADER_BYTES, OFF_PRESENTS,
 } from "@bindings/gpu-records";
-import { appendGuestOutput, resetGuestConsole, setGpuTrouble, setGuestFps, setGuestRunState } from "./guest-console";
+import { appendGuestOutput, getGuestConsole, resetGuestConsole, setGpuTrouble, setGuestFps, setGuestRunState } from "./guest-console";
 import { clearTextInput, showTextInput } from "./text-input-store";
 import { setAudioMuted, startAudioOutput } from "./audio/audio-output";
 import { startInputLoop } from "./input/input-loop";
 import { getBindings } from "./input/bindings-store";
 import { phoneVibrator } from "./input/rumble";
-import { rumbleEnabled } from "./input/rumble-setting";
+import { rumblePlays } from "./input/rumble-setting";
 import { effectiveLanguage, storedLanguageChoice } from "./console-language";
 import { appendLogLine, setStatus } from "./log";
 import { createWirelessLink } from "./net/wireless.ts";
@@ -84,8 +87,7 @@ function reportCapabilities(caps: PlatformCapabilities): void {
  * headers (rather than real server headers) gets a second pass once the
  * Service Worker actually controls the page (§16). */
 async function reloadOnceForCrossOriginIsolation(): Promise<boolean> {
-  if (sessionStorage.getItem("voland-coi-reload-attempted")) return false;
-  sessionStorage.setItem("voland-coi-reload-attempted", "1");
+  if (!claimIsolationReload()) return false;
   if ("serviceWorker" in navigator) {
     await navigator.serviceWorker.ready;
   }
@@ -227,6 +229,7 @@ async function boot(): Promise<BootResult | null> {
           "COOP: same-origin and COEP: require-corp (§16).");
     return null;
   }
+  isolationReached();
 
   const caps = detectCapabilities();
   reportCapabilities(caps);
@@ -274,7 +277,7 @@ async function boot(): Promise<BootResult | null> {
   /* At most one load in flight: the worker answers each load-game with
    * exactly one game-loaded or load-failed, in order. */
   let pendingLoad: ((outcome: GameLoadOutcome) => void) | null = null;
-  let heldPaused = false; /* paused by the player or for a lost graphics device, not by a hidden tab */
+  const guestPause = new GuestPause();
   let loadingFileName = "";
   /* SD imports queue in order; the worker answers each with one sd-files-added. */
   const pendingSd: ((outcome: SdImportOutcome) => void)[] = [];
@@ -342,6 +345,9 @@ async function boot(): Promise<BootResult | null> {
       } else if (msg.type === "run-state") {
         appendLogLine(msg.state === "crashed" ? "error" : "info", `guest ${msg.state}${msg.detail ? `: ${msg.detail}` : ""}`);
         setGuestRunState(msg.state, msg.detail);
+        if (msg.state === "running" && guestPause.mustStop(document.hidden)) {
+          cpuWorker.postMessage({ type: "pause" } satisfies MainToCPUMessage);
+        }
       } else if (handleSavesMessage(msg)) {
         /* game-save backup replies (src/saves.ts) */
       } else if (handleReportMessage(msg)) {
@@ -449,7 +455,8 @@ async function boot(): Promise<BootResult | null> {
         /* Running on would only draw black frames: stop the guest where it is
          * so the player can save-state or close other tabs first. */
         appendLogLine("error", `gpu: ${msg.reason}: ${msg.detail}`);
-        setPaused(true);
+        guestPause.gpuTrouble(msg.reason);
+        cpuWorker.postMessage({ type: "pause" } satisfies MainToCPUMessage);
         setGpuTrouble(msg.reason);
         return;
       }
@@ -580,21 +587,22 @@ async function boot(): Promise<BootResult | null> {
     }, () => { gpuSlot = "failed"; updateStatus(); resolve(); });
   });
 
-  const timeout = new Promise<void>((resolve) => {
-    window.setTimeout(() => {
-      if (cpuSlot === "pending") { cpuSlot = "failed"; appendLogLine("error", `cpu worker did not report within ${WORKER_READY_TIMEOUT_MS}ms`); }
-      if (gpuSlot === "pending") { gpuSlot = "failed"; appendLogLine("error", `gpu worker did not report within ${WORKER_READY_TIMEOUT_MS}ms`); }
-      updateStatus();
-      resolve();
-    }, WORKER_READY_TIMEOUT_MS);
-  });
-
   cpuWorker.postMessage({ type: "init", memory } satisfies MainToCPUMessage);
   /* The console language before any game can load (LanguageSetting changes it later). */
   cpuWorker.postMessage({ type: "set-language", language: effectiveLanguage(storedLanguageChoice(), navigator.language) } satisfies MainToCPUMessage);
   appendLogLine("debug", "cpu worker posted init message; awaiting layout handshake");
 
-  await Promise.race([Promise.all([cpuReady, gpuReady]), timeout]);
+  await workersStarted({
+    cpu: cpuReady,
+    gpu: gpuReady,
+    limitMs: WORKER_READY_TIMEOUT_MS,
+    onCpuSlow: () => appendLogLine("warn", "still starting: downloading the emulator core and restoring your saves takes long (a slow connection or disk)"),
+    onGpuSilent: () => {
+      gpuSlot = "failed";
+      appendLogLine("error", `gpu worker did not report within ${WORKER_READY_TIMEOUT_MS}ms`);
+      updateStatus();
+    },
+  });
 
   /* Input (§18): written into the shared region every frame once the
    * layout is known; only connect/disconnect goes to the worker (§16). */
@@ -607,7 +615,7 @@ async function boot(): Promise<BootResult | null> {
       touchTarget: canvas,
       guestFps: () => window.__VOLAND_STATS__?.fps ?? 0,
       bindings: getBindings,
-      rumble: rumbleEnabled,
+      rumble: () => rumblePlays(getGuestConsole().runState),
       onCapture: () => { void takePicture(); },
       phoneVibrator: phoneVibrator(),
       unplugged: () => performance.now() < unpluggedUntil,
@@ -633,9 +641,8 @@ async function boot(): Promise<BootResult | null> {
   /* rAF stops in hidden tabs, freezing input writes (§18); auto-pause
    * keeps the policy explicit instead of leaving it as a silent symptom. */
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && heldPaused) return; /* the player's pause, or a lost graphics device's, outlasts a look at another tab */
-    const msg: MainToCPUMessage = { type: document.hidden ? "pause" : "resume" };
-    cpuWorker.postMessage(msg);
+    const type = guestPause.onVisibility(document.hidden);
+    if (type) cpuWorker.postMessage({ type } satisfies MainToCPUMessage);
   });
 
   // TypeScript's control flow analysis doesn't see assignments made inside
@@ -700,6 +707,10 @@ async function boot(): Promise<BootResult | null> {
         failure: { reason: "internal", message: "the CPU worker is not running, so nothing can be loaded" },
       });
     }
+    const refusal = guestPause.refuseLoad();
+    if (refusal !== null) {
+      return Promise.resolve<GameLoadOutcome>({ success: false, failure: { reason: "internal", message: refusal } });
+    }
     muteUntilFirstPicture();
     /* A load is a user gesture: the moment browsers allow audio to start. */
     if (finalLayout && memory) {
@@ -711,7 +722,6 @@ async function boot(): Promise<BootResult | null> {
     return new Promise<GameLoadOutcome>((resolve) => {
       pendingLoad = resolve;
       loadingFileName = file.name;
-      heldPaused = false;
       resetGuestConsole();
       noteGameStarting();
       cpuWorker.postMessage({ type: "load-game", file, extras } satisfies MainToCPUMessage);
@@ -759,8 +769,9 @@ async function boot(): Promise<BootResult | null> {
   }
 
   function setPaused(paused: boolean): void {
-    heldPaused = paused;
-    if (!paused) setGpuTrouble("");
+    if (paused) guestPause.hold();
+    else if (guestPause.release()) setGpuTrouble("");
+    else return; /* the picture cannot come back: the note asking for a reload stays */
     cpuWorker.postMessage((paused ? { type: "pause" } : { type: "resume" }) satisfies MainToCPUMessage);
   }
 

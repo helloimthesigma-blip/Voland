@@ -46,13 +46,40 @@ static void test_constants(void) {
   CHECK(INPUT_REGION_SLOT_BYTES == SLOT_BYTES && INPUT_REGION_SLOT_COUNT == SLOT_COUNT);
 }
 
+static void check_hex(const uint8_t *bytes, const char *hex) {
+  for (uint32_t i = 0; i < SLOT_BYTES; i++) {
+    unsigned byte = 0;
+    CHECK(sscanf(hex + 2u * i, "%2x", &byte) == 1);
+    CHECK(bytes[i] == byte);
+  }
+}
+
+static void check_touch_vector(const char *line) {
+  static _Alignas(8) uint8_t region[LAYOUT_INPUT_REGION_SIZE];
+  Input_Touch_State state, back;
+  char hex[65];
+  CHECK(LAYOUT_INPUT_REGION_TOUCH_BYTES == SLOT_BYTES);
+  CHECK(sscanf(line, "touch %u %hu %hu %u %hu %hu %u %64s", &state.count, &state.x[0], &state.y[0], &state.press_ids[0],
+               &state.x[1], &state.y[1], &state.press_ids[1], hex) == 8);
+  memset(region, 0, sizeof(region));
+  input_region_write_touch(region, &state);
+  check_hex(region + INPUT_TOUCH_OFFSET, hex);
+  CHECK(input_region_read_touch(region, &back));
+  CHECK(memcmp(&back, &state, sizeof(back)) == 0);
+}
+
 static void test_vectors(const char *path) {
   FILE *file = fopen(path, "r");
   CHECK(file != NULL);
   char line[512];
-  uint32_t vectors = 0;
+  uint32_t vectors = 0, touch_vectors = 0;
   while (fgets(line, sizeof(line), file)) {
     if (line[0] == '#' || line[0] == '\n') continue;
+    if (strncmp(line, "touch ", 6) == 0) {
+      check_touch_vector(line);
+      touch_vectors++;
+      continue;
+    }
     Input_Controller_State state;
     int axes[8];
     char hex[65];
@@ -62,11 +89,7 @@ static void test_vectors(const char *path) {
 
     memset(g_region, 0, sizeof(g_region));
     write_slot(3, &state);
-    for (uint32_t i = 0; i < SLOT_BYTES; i++) {
-      unsigned byte = 0;
-      CHECK(sscanf(hex + 2u * i, "%2x", &byte) == 1);
-      CHECK(REGION[3u * SLOT_BYTES + i] == byte);
-    }
+    check_hex(REGION + 3u * SLOT_BYTES, hex);
     Input_Controller_State back;
     CHECK(input_region_read_slot(REGION, 3, &back));
     CHECK(back.buttons == state.buttons && back.flags == state.flags);
@@ -74,7 +97,7 @@ static void test_vectors(const char *path) {
     vectors++;
   }
   fclose(file);
-  CHECK(vectors >= 5);
+  CHECK(vectors >= 5 && touch_vectors >= 3);
 }
 
 static void test_slots_are_independent(void) {

@@ -86,7 +86,9 @@ void input_region_write_end(void *region_base, uint32_t slot) {
 
 /* ---- touch block ---------------------------------------------------- */
 
-#define INPUT_TOUCH_PAYLOAD_WORDS (1u + INPUT_TOUCH_MAX) /* count, then one x|y word per point */
+#define INPUT_TOUCH_PAYLOAD_WORDS (1u + 2u * INPUT_TOUCH_MAX) /* count, one x|y word per point, one press id per point */
+_Static_assert(INPUT_TOUCH_OFFSET_PRESS_IDS == INPUT_TOUCH_OFFSET_POINTS + 4u * INPUT_TOUCH_MAX,
+               "the press ids follow the points");
 
 static Input_Word *touch_words(const void *region_base) {
   return (Input_Word *)((uintptr_t)region_base + (uintptr_t)INPUT_TOUCH_OFFSET);
@@ -108,6 +110,7 @@ bool input_region_read_touch(const void *region_base, Input_Touch_State *out) {
     for (uint32_t p = 0; p < INPUT_TOUCH_MAX; p++) {
       out->x[p] = (uint16_t)(payload[1u + p] & 0xFFFFu);
       out->y[p] = (uint16_t)(payload[1u + p] >> 16);
+      out->press_ids[p] = payload[1u + INPUT_TOUCH_MAX + p];
     }
     return true;
   }
@@ -123,6 +126,7 @@ void input_region_write_touch(void *region_base, const Input_Touch_State *state)
   for (uint32_t p = 0; p < INPUT_TOUCH_MAX; p++) {
     atomic_store_explicit(&words[INPUT_TOUCH_OFFSET_POINTS / 4u + p], (uint32_t)state->x[p] | ((uint32_t)state->y[p] << 16),
                           memory_order_relaxed);
+    atomic_store_explicit(&words[INPUT_TOUCH_OFFSET_PRESS_IDS / 4u + p], state->press_ids[p], memory_order_relaxed);
   }
   atomic_fetch_add_explicit(&words[0], 1u, memory_order_release);
 }

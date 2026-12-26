@@ -102,6 +102,7 @@ export const INPUT_TOUCH_HEIGHT = 720;
 export const TOUCH_BLOCK_BYTES = 32;
 const TOUCH_OFFSET_COUNT = 4;
 const TOUCH_OFFSET_POINTS = 8;
+const TOUCH_OFFSET_PRESS_IDS = 16;
 const TOUCH_POINT_BYTES = 4;
 
 export interface TouchPoint {
@@ -109,10 +110,16 @@ export interface TouchPoint {
   readonly y: number;
 }
 
+/** A finger on the screen. `pressId` stays the same while it is down and is
+ * new for every press, so the core can follow it when others lift. */
+export interface TouchPress extends TouchPoint {
+  readonly pressId: number;
+}
+
 export interface InputRegionWriter {
   writeSlot(slot: number, state: ControllerState): void;
   /** The touch screen: up to INPUT_TOUCH_MAX points in 1280x720 space. */
-  writeTouch(points: readonly TouchPoint[]): void;
+  writeTouch(points: readonly TouchPress[]): void;
 }
 
 /** `regionBase` is layout.inputRegionBase as a byte offset (toByteOffset). */
@@ -140,7 +147,7 @@ export function createInputRegionWriter(buffer: ArrayBufferLike, regionBase: num
       view.setUint32(base + OFFSET_RESERVED, 0, true);
       Atomics.add(words, sequenceIndex, 1); // even: published
     },
-    writeTouch(points: readonly TouchPoint[]): void {
+    writeTouch(points: readonly TouchPress[]): void {
       const count = Math.min(points.length, INPUT_TOUCH_MAX);
       Atomics.add(touchWords, 0, 1); // odd: write in progress
       touchView.setUint32(TOUCH_OFFSET_COUNT, count, true);
@@ -149,6 +156,7 @@ export function createInputRegionWriter(buffer: ArrayBufferLike, regionBase: num
         const at = TOUCH_OFFSET_POINTS + i * TOUCH_POINT_BYTES;
         touchView.setUint16(at, clamp(point.x, INPUT_TOUCH_WIDTH), true);
         touchView.setUint16(at + 2, clamp(point.y, INPUT_TOUCH_HEIGHT), true);
+        touchView.setUint32(TOUCH_OFFSET_PRESS_IDS + i * Uint32Array.BYTES_PER_ELEMENT, point.pressId, true);
       });
       Atomics.add(touchWords, 0, 1); // even: published
     },

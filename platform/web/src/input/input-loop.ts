@@ -37,6 +37,7 @@ import {
   INPUT_TOUCH_HEIGHT,
   INPUT_TOUCH_WIDTH,
   type TouchPoint,
+  type TouchPress,
   createInputRegionWriter,
 } from "./input-region.ts";
 import { type GamepadLike, mapStandardGamepad } from "./gamepad-mapping.ts";
@@ -195,9 +196,19 @@ export function captureDown(states: readonly ControllerState[], pressedKeys: Rea
     (bindings.keyboard["Capture"] ?? []).some((code) => pressedKeys.has(code));
 }
 
+/* <input> types nobody types into. A clicked checkbox keeps the focus, and
+ * the game's keys must go on working. */
+const NON_TEXT_INPUTS: ReadonlySet<string> =
+  new Set(["checkbox", "radio", "button", "submit", "reset", "image", "range", "file", "color"]);
+
+/** Whether an element takes typed text (`inputType`: an <input>'s type). Pure. */
+export function takesText(tagName: string, inputType: string): boolean {
+  return tagName === "TEXTAREA" || (tagName === "INPUT" && !NON_TEXT_INPUTS.has(inputType));
+}
+
 function isTextEntry(target: EventTarget | null): boolean {
   return target instanceof HTMLElement &&
-    (target.isContentEditable || target.tagName === "INPUT" || target.tagName === "TEXTAREA");
+    (target.isContentEditable || takesText(target.tagName, target instanceof HTMLInputElement ? target.type : ""));
 }
 
 /** Ctrl+C, Command+C and the like are the browser's, unless Ctrl or Command itself is a game key. Pure. */
@@ -238,7 +249,8 @@ export function startInputLoop(options: InputLoopOptions): () => void {
   window.addEventListener("blur", onBlur);
 
   // Touch screen: pointers pressed on the screen, in press order.
-  const pointers = new SeenPresses<number, TouchPoint>();
+  const pointers = new SeenPresses<number, TouchPress>();
+  let lastPressId = 0; /* counted here: a browser may use a pointerId again */
   const target = options.touchTarget;
   const onPointer = (event: PointerEvent): void => {
     if (!target) return;
@@ -247,10 +259,12 @@ export function startInputLoop(options: InputLoopOptions): () => void {
     if (event.type === "pointerdown") {
       if (!point) return;
       target.setPointerCapture(event.pointerId);
-      pointers.press(event.pointerId, point);
+      lastPressId += 1;
+      pointers.press(event.pointerId, { ...point, pressId: lastPressId });
       event.preventDefault();
     } else if (point) {
-      pointers.move(event.pointerId, point);
+      const press = pointers.held.get(event.pointerId);
+      if (press) pointers.move(event.pointerId, { ...point, pressId: press.pressId });
     }
   };
   const onPointerEnd = (event: PointerEvent): void => {

@@ -5,8 +5,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { bindKey, DEFAULT_BINDINGS } from "../../src/input/bindings.ts";
-import { DISCONNECTED, InputButton } from "../../src/input/input-region.ts";
-import { applyMinimumHold, type HoldState, isBrowserShortcut, minimumHoldMs, captureDown, SeenPresses } from "../../src/input/input-loop.ts";
+import { DISCONNECTED, INPUT_REGION_SLOT_BYTES, INPUT_REGION_SLOT_COUNT, InputButton } from "../../src/input/input-region.ts";
+import { applyMinimumHold, type HoldState, isBrowserShortcut, minimumHoldMs, captureDown, SeenPresses, startInputLoop, takesText } from "../../src/input/input-loop.ts";
 
 test("minimumHoldMs is two guest frames, bounded", () => {
   assert.equal(minimumHoldMs(10), 200);
@@ -88,4 +88,71 @@ test("Ctrl with a letter is the browser's shortcut, unless Ctrl is a game key", 
   assert.equal(isBrowserShortcut(keys(true, false), { ...keyboard, A: ["ControlLeft"] }), false);
   assert.equal(isBrowserShortcut(keys(false, true), { ...keyboard, A: ["MetaRight"] }), false);
   assert.equal(isBrowserShortcut(keys(false, true), { ...keyboard, A: ["ControlLeft"] }), true);
+});
+
+/** The page as the pump sees it: event targets, and animation frames run by hand. */
+function fakePage(): { readonly screen: HTMLElement; readonly frame: () => void; readonly restore: () => void } {
+  const screen = Object.assign(new EventTarget(), {
+    style: {},
+    setPointerCapture: () => undefined,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+  });
+  const callbacks: (() => void)[] = [];
+  const globals = {
+    window: new EventTarget(),
+    document: {},
+    requestAnimationFrame: (callback: () => void) => callbacks.push(callback),
+    cancelAnimationFrame: () => undefined,
+  };
+  const before = Object.keys(globals).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
+  Object.entries(globals).forEach(([name, value]) => Object.defineProperty(globalThis, name, { value, configurable: true }));
+  return {
+    screen: screen as unknown as HTMLElement,
+    frame: () => callbacks.splice(0).forEach((callback) => callback()),
+    restore: () => before.forEach(([name, own]) => {
+      if (own) Object.defineProperty(globalThis, name, own);
+      else Reflect.deleteProperty(globalThis, name);
+    }),
+  };
+}
+
+test("touch: a finger keeps its press id when an earlier one lifts, and every press gets a new one", () => {
+  const { screen, frame, restore } = fakePage();
+  const buffer = new WebAssembly.Memory({ initial: 1, maximum: 1, shared: true }).buffer;
+  const block = new DataView(buffer, INPUT_REGION_SLOT_COUNT * INPUT_REGION_SLOT_BYTES);
+  const pointer = (type: string, pointerId: number, clientX: number): boolean =>
+    screen.dispatchEvent(Object.assign(new Event(type), { pointerId, clientX, clientY: 0, button: 0 }));
+  /** [x, press id] of each finger down after the next frame. */
+  const fingers = (): readonly (readonly number[])[] => {
+    frame();
+    return Array.from({ length: block.getUint32(4, true) }, (_, i) =>
+      [block.getUint16(8 + 4 * i, true), block.getUint32(16 + 4 * i, true)]);
+  };
+  const stop = startInputLoop({ buffer, regionBase: 0, getGamepads: () => [], onConnectionChange: () => undefined, touchTarget: screen });
+  try {
+    pointer("pointerdown", 5, 100);
+    pointer("pointerdown", 6, 900);
+    assert.deepEqual(fingers(), [[100, 1], [900, 2]]);
+    pointer("pointerup", 5, 100);
+    pointer("pointermove", 6, 910);
+    assert.deepEqual(fingers(), [[910, 2]]);
+    /* Lifted and down again between two frames, under the same pointerId. */
+    pointer("pointerup", 6, 910);
+    pointer("pointerdown", 6, 300);
+    assert.deepEqual(fingers(), [[300, 3]]);
+    pointer("pointerup", 6, 300);
+    assert.deepEqual(fingers(), []);
+  } finally {
+    stop();
+    restore();
+  }
+});
+
+test("takesText: only fields one types into keep the keyboard from the game", () => {
+  for (const type of ["text", "search", "url", "password", "number", ""]) assert.equal(takesText("INPUT", type), true, type);
+  assert.equal(takesText("TEXTAREA", ""), true);
+  /* A clicked checkbox keeps the focus: the game's keys must go on working. */
+  for (const type of ["checkbox", "radio", "button", "range", "file"]) assert.equal(takesText("INPUT", type), false, type);
+  assert.equal(takesText("BUTTON", ""), false);
+  assert.equal(takesText("SELECT", ""), false);
 });

@@ -2639,6 +2639,7 @@ Error emulator_savestate_finish_restore(Emulator* emulator, bool applied) {
     emulator->dock_request = before->hle.docked ? EMULATOR_DOCK_DOCKED : EMULATOR_DOCK_HANDHELD;
   emulator->pacing = before->pacing;
   emulator->pacing_origin_ns = 0; /* re-anchored at the next slice */
+  hid_recheck_rumble(&emulator->hid); /* the input region holds this session's rumble, not the state's */
   /* The latency ring counts this session's GPU thread calls: a state from
    * a longer session would wait for calls this one never makes. */
   emulator->nvdrv.submit_head = emulator->nvdrv.submit_tail;

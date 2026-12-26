@@ -901,10 +901,11 @@ async function init(canvas: OffscreenCanvas, memory: WebAssembly.Memory, layout:
     maxVertexAttributes: adapter.limits.maxVertexAttributes,
   };
   const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
-  /* One report per burst: an exhausted device fails every allocation. */
+  /* One report per burst: an exhausted device fails every allocation. A
+   * lost device is always reported (it often follows such a burst). */
   let lastTroubleMs = -Infinity;
   const reportTrouble = (reason: "out-of-memory" | "device-lost", detail: string): void => {
-    if (performance.now() - lastTroubleMs < TROUBLE_REPORT_INTERVAL_MS) return;
+    if (reason === "out-of-memory" && performance.now() - lastTroubleMs < TROUBLE_REPORT_INTERVAL_MS) return;
     lastTroubleMs = performance.now();
     const msg: GPUToMainMessage = { type: "gpu-trouble", reason, detail };
     self.postMessage(msg);
