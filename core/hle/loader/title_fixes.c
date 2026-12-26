@@ -55,22 +55,68 @@ static const uint32_t k_scarlet_item_table_first[] = {
     0x39790128u, 0x14000005u, 0xD0009EC9u, 0x91390129u, 0x52800028u, 0x39000128u,
 };
 
+/*
+ * Pokemon Scarlet 1.0.0, about one start in forty: a loading thread builds
+ * an object from a template and queues its pieces one by one. Every frame
+ * the object's update moves what the queue (0x670 to 0x678) holds into the
+ * object's list (0x638 to 0x640) and then notes, in byte 0x7C1, whether
+ * every piece in the list is finished. The question "is it set up?"
+ * answers no while the template is being worked on, then with that note.
+ * When an update fell between two pieces of the player and the first one
+ * finished at once, the note says yes for one piece while the others wait
+ * in the queue; if the question comes before the next update, the player's
+ * script, a later piece, is looked up a frame after that without a check.
+ * The script error ends the main thread.
+ *
+ * So an object with some pieces in its list and others in its queue is not
+ * set up. An object with all of them in the queue has not had an update
+ * yet and keeps the engine's answer. (The engine's own "still loading"
+ * byte, 0x720, is no substitute: it holds other objects back for up to two
+ * seconds, and scripts that ask only once then fail.)
+ *
+ * The routine is the last step of the question: x0 is the object, x8 the
+ * answer; x9, x10 and the flags are free.
+ *
+ *   ldrb w8, [x0, #0x7C1]     the replaced instruction
+ *   ldr  x9, [x0, #0x670]
+ *   ldr  x10, [x0, #0x678]
+ *   cmp  x9, x10
+ *   b.eq out                  nothing waits
+ *   ldr  x9, [x0, #0x638]
+ *   ldr  x10, [x0, #0x640]
+ *   cmp  x9, x10
+ *   b.eq out                  nothing has arrived
+ *   mov  w8, wzr
+ * out:
+ */
+static const uint32_t k_scarlet_partly_arrived[] = {0x395F0408u, 0xF9433809u, 0xF9433C0Au, 0xEB0A013Fu, 0x540000C0u,
+                                                 0xF9431C09u, 0xF943200Au, 0xEB0A013Fu, 0x54000040u, 0x2A1F03E8u};
+
+#define ROUTINE(words) .routine = (words), .routine_words = sizeof(words) / sizeof((words)[0])
+#define SCARLET_1_0_0 \
+  { 0xCA, 0x44, 0xE7, 0xDD, 0x62, 0xE6, 0x1A, 0x2A, 0x4E, 0x88, 0x89, 0xB3, 0x31, 0x9A, 0xE1, 0x73, 0x37, 0x57, 0x70, 0xFD }
+
+/* The routines sit against the code page's very end: cheats take the start of the tail. */
 static const Title_Fix k_fixes[] = {
     {.name = "the item table starts before the TM machine's",
-     .module_id = {0xCA, 0x44, 0xE7, 0xDD, 0x62, 0xE6, 0x1A, 0x2A, 0x4E, 0x88,
-                   0x89, 0xB3, 0x31, 0x9A, 0xE1, 0x73, 0x37, 0x57, 0x70, 0xFD},
+     .module_id = SCARLET_1_0_0,
      .hook_offset = 0x1AEA3F4u,
      .hook_original = 0x39450268u,
-     .routine_offset = 0x301AFA4u, /* the page's very end: cheats take the start of the tail */
-     .routine = k_scarlet_item_table_first,
-     .routine_words = sizeof(k_scarlet_item_table_first) / sizeof(k_scarlet_item_table_first[0]),
+     .routine_offset = 0x301AFA4u,
+     ROUTINE(k_scarlet_item_table_first),
      .state_offset = 0x43F4E40u,
      .state_bytes = 1u},
+    {.name = "an object with only some of its pieces is not set up",
+     .module_id = SCARLET_1_0_0,
+     .hook_offset = 0x26B39ECu,
+     .hook_original = 0x395F0408u,
+     .routine_offset = 0x301AF78u,
+     ROUTINE(k_scarlet_partly_arrived)},
 };
 
-const Title_Fix *title_fix_find(const uint8_t module_id[NSO_MODULE_ID_SIZE]) {
+const Title_Fix *title_fix_find(const uint8_t module_id[NSO_MODULE_ID_SIZE], uint32_t index) {
   for (size_t i = 0; i < sizeof(k_fixes) / sizeof(k_fixes[0]); i++)
-    if (memcmp(k_fixes[i].module_id, module_id, NSO_MODULE_ID_SIZE) == 0) return &k_fixes[i];
+    if (memcmp(k_fixes[i].module_id, module_id, NSO_MODULE_ID_SIZE) == 0 && index-- == 0) return &k_fixes[i];
   return NULL;
 }
 
@@ -120,13 +166,12 @@ bool title_fix_apply(const Title_Fix *fix, uint8_t *image, uint64_t size) {
 }
 
 void title_fixes_patch_module(const uint8_t module_id[NSO_MODULE_ID_SIZE], uint8_t *image, uint64_t size) {
-  const Title_Fix *fix = title_fix_find(module_id);
-  if (!fix) return;
   const char *setting = getenv("VOLAND_TITLE_FIXES");
-  if (setting && setting[0] == '0') {
-    log_notice("title fix off (VOLAND_TITLE_FIXES=0): %s", fix->name);
-    return;
+  const bool off = setting && setting[0] == '0';
+  const Title_Fix *fix = NULL;
+  for (uint32_t i = 0; (fix = title_fix_find(module_id, i)) != NULL; i++) {
+    if (off) log_notice("title fix off (VOLAND_TITLE_FIXES=0): %s", fix->name);
+    else if (title_fix_apply(fix, image, size)) log_notice("title fix applied: %s", fix->name);
+    else log_warn("title fix skipped, the module differs from what it expects: %s", fix->name);
   }
-  if (title_fix_apply(fix, image, size)) log_notice("title fix applied: %s", fix->name);
-  else log_warn("title fix skipped, the module differs from what it expects: %s", fix->name);
 }

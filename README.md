@@ -81,17 +81,16 @@ Yes, and you can check that without taking our word for it:
   input, audio and display.
   21,000 are the GPU: they process the game's Maxwell command stream and
   translate its compiled shaders to WebGPU's shading language. 23,000 more
-  lines are tests (71 suites). They include real ARM64 programs run on the
+  lines are tests (81 suites). They include real ARM64 programs run on the
   emulated kernel, and differential tests that check every JIT block
   against the interpreter. The [design document](docs/DESIGN.md) and
   [JIT.md](docs/JIT.md) explain how the pieces fit.
 - **There are almost no per-game code paths.** The core emulates the
   console and does not look at which game is running, with one exception:
   `core/hle/loader/title_fixes.c`, a table for races in a game's own
-  loading code. It has one entry, for Pokemon Scarlet, which stopped with
-  a script error in about one start in twenty
-  (`VOLAND_TITLE_FIXES=0` turns it off; a second, rarer script error while
-  loading is still open). The one per-game setting is a
+  loading code. It has two entries, both for Pokemon Scarlet, which stopped
+  with a script error in about one start in fifteen
+  (`VOLAND_TITLE_FIXES=0` turns them off). The one per-game setting is a
   thread-placement default for Hollow Knight in
   `platform/web/workers/cpu.worker.ts`. To check, read that table and
   search for game IDs:

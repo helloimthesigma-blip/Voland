@@ -35,18 +35,18 @@ typedef struct Title_Fix {
   const uint32_t *routine; /* A64; a branch back to hook_offset + 4 is appended */
   uint32_t routine_words;
   uint32_t state_offset;   /* zero bytes after .bss, in its last page */
-  uint32_t state_bytes;
+  uint32_t state_bytes;    /* 0: the routine keeps nothing */
 } Title_Fix;
 
-/* The fix for the module, or NULL. */
-const Title_Fix *title_fix_find(const uint8_t module_id[NSO_MODULE_ID_SIZE]);
+/* The module's fix number `index`, or NULL past its last one. */
+const Title_Fix *title_fix_find(const uint8_t module_id[NSO_MODULE_ID_SIZE], uint32_t index);
 
 /* Writes `fix` into a module image (offset 0 = the module base). False,
  * with the image untouched, when a range lies outside it or does not hold
  * what the fix expects. */
 bool title_fix_apply(const Title_Fix *fix, uint8_t *image, uint64_t size);
 
-/* Finds and applies the module's fix and logs the outcome. */
+/* Applies all of the module's fixes, each on its own, and logs the outcome. */
 void title_fixes_patch_module(const uint8_t module_id[NSO_MODULE_ID_SIZE], uint8_t *image, uint64_t size);
 
 #endif /* SWITCH_HLE_LOADER_TITLE_FIXES_H */
