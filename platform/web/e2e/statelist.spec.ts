@@ -123,6 +123,38 @@ test("states of other versions are deleted together, this version's stay", async
   await expect(page.getByTestId("state-clear-stale")).toHaveCount(0);
 });
 
+test("the older states go together and the newest three stay", async ({ page }) => {
+  const demo = readFileSync(new URL("../public/demo/hello.nro", import.meta.url));
+  await page.goto("/");
+  await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });
+  await page.getByTestId("load-input").setInputFiles({ name: "hello.nro", mimeType: "application/octet-stream", buffer: demo });
+  for (let saved = 1; saved <= 5; saved++) {
+    await expect(page.getByTestId("state-clear-older")).toHaveCount(saved > 4 ? 1 : 0);
+    await page.getByTestId("state-save").click();
+    await expect(page.getByTestId("state-entry")).toHaveCount(saved, { timeout: 30_000 });
+  }
+  await expect(page.getByTestId("state-clear-older")).toContainText("Delete 2 older");
+  const newest = await page.getByTestId("state-entry").locator(".voland-state-meta").allTextContents();
+
+  page.once("dialog", (dialog) => void dialog.dismiss());
+  await page.getByTestId("state-clear-older").click();
+  await expect(page.getByTestId("state-entry")).toHaveCount(5);
+
+  page.once("dialog", (dialog) => void dialog.accept());
+  await page.getByTestId("state-clear-older").click();
+  await expect(page.getByTestId("state-entry")).toHaveCount(3);
+  expect(await page.getByTestId("state-entry").locator(".voland-state-meta").allTextContents()).toEqual(newest.slice(0, 3));
+  await expect(page.getByTestId("state-clear-older")).toHaveCount(0);
+
+  /* And in the storage, not only in the list. */
+  await expect.poll(() => page.evaluate(async () => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle("savestates");
+    let files = 0;
+    for await (const [name] of dir.entries()) if (name.endsWith(".vstate")) files++;
+    return files;
+  }), { timeout: 20_000 }).toBe(3);
+});
+
 test("a state whose save never finished is removed when the page opens", async ({ page }) => {
   await page.goto("/");
   await expect(page.getByTestId("load-panel")).toBeVisible({ timeout: 20_000 });

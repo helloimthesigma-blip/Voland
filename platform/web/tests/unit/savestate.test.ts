@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  CHUNK_BYTES, type ChunkCodec, PLAN_BYTES, STORED_PLAN_END, buildMismatch, coreBuildKey, isWholeState, newStateId, parsePlan, parseStoredPlan,
+  CHUNK_BYTES, type ChunkCodec, PLAN_BYTES, STORED_PLAN_END, buildMismatch, coreBuildKey, isWholeState, listStates, newStateId, parsePlan, parseStoredPlan,
   planMismatch, readState, readStoredPlan, withBuildKey, writeState,
 } from "../../workers/savestate.ts";
 
@@ -238,4 +238,56 @@ test("a state file's head holds its plan", () => {
   assert.equal(parseStoredPlan(head)?.programId, 7n);
   assert.equal(parseStoredPlan(head.subarray(0, STORED_PLAN_END - 1)), null);
   assert.equal(parseStoredPlan(new Uint8Array(STORED_PLAN_END)), null);
+});
+
+/** A state directory whose every answer takes a turn of its own, as OPFS
+ * does under a running game; `turns` counts them. */
+function slowDirectory(files: ReadonlyMap<string, string>): { readonly root: unknown; readonly turns: () => number } {
+  let turns = 0, waiting: (() => void)[] = [];
+  const answer = <T>(value: T): Promise<T> => new Promise((resolve) => {
+    waiting.push(() => resolve(value));
+    if (waiting.length > 1) return;
+    setImmediate(() => {
+      turns++;
+      const ready = waiting;
+      waiting = [];
+      ready.forEach((fn) => fn());
+    });
+  });
+  const handle = (name: string): unknown => ({
+    kind: "file",
+    getFile: () => answer({
+      text: () => answer(files.get(name) ?? ""),
+      slice: () => ({ arrayBuffer: () => answer(new ArrayBuffer(0)) }),
+    }),
+  });
+  const directory = {
+    getFileHandle: (name: string) => answer(handle(name)),
+    async *entries() {
+      for (const name of files.keys()) yield [name, handle(name)];
+    },
+  };
+  return { root: { getDirectoryHandle: () => answer(directory) }, turns: () => turns };
+}
+
+test("fifty states are listed in a few turns, newest first, a damaged one left out", async () => {
+  const STATES = 50, FEW_TURNS = 10;
+  const files = new Map<string, string>([["torn.json", "{\"id\":"], ["other.txt", "no listing"]]);
+  for (let i = 0; i < STATES; i++) {
+    /* Not stored in the order of their age. */
+    const createdAt = (i * 7) % STATES;
+    files.set(`s${createdAt}.json`, JSON.stringify({ id: `s${createdAt}`, titleId: "1", createdAt, virtualSeconds: 1, bytes: 1 }));
+    files.set(`s${createdAt}.vstate`, "");
+  }
+  const { root, turns } = slowDirectory(files);
+  const before = Object.getOwnPropertyDescriptor(navigator, "storage");
+  Object.defineProperty(navigator, "storage", { configurable: true, value: { getDirectory: () => Promise.resolve(root) } });
+  try {
+    const states = await listStates(identity(1, 600000));
+    assert.deepEqual(states.map((s) => s.createdAt), Array.from({ length: STATES }, (_, i) => STATES - 1 - i));
+    assert.ok(turns() <= FEW_TURNS, `${turns()} turns`);
+  } finally {
+    if (before) Object.defineProperty(navigator, "storage", before);
+    else Reflect.deleteProperty(navigator, "storage");
+  }
 });

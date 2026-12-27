@@ -437,22 +437,29 @@ async function withLoadable(dir: FileSystemDirectoryHandle, info: SavestateInfo,
   }
 }
 
+/** The state a .json listing describes; null: a damaged one. */
+async function readListing(dir: FileSystemDirectoryHandle, listing: FileSystemFileHandle, identity: Plan | null): Promise<SavestateInfo | null> {
+  try {
+    const parsed: unknown = JSON.parse(await (await listing.getFile()).text());
+    return isInfo(parsed) ? await withLoadable(dir, parsed, identity) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Every stored state, newest first; with this build's `identity`, the
- * ones it cannot load are marked (SavestateInfo.loadable). */
+ * ones it cannot load are marked (SavestateInfo.loadable). All are read
+ * at once: a running game leaves this worker a turn only now and then,
+ * and one after the other 50 states took it ten seconds. */
 export async function listStates(identity: Plan | null = null): Promise<readonly SavestateInfo[]> {
   if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return [];
   const dir = await stateDirectory();
-  const states: SavestateInfo[] = [];
+  const listings: FileSystemFileHandle[] = [];
   for await (const [name, handle] of dir.entries()) {
-    if (handle.kind !== "file" || !name.endsWith(".json")) continue;
-    try {
-      const parsed: unknown = JSON.parse(await (await (handle as FileSystemFileHandle).getFile()).text());
-      if (isInfo(parsed)) states.push(await withLoadable(dir, parsed, identity));
-    } catch {
-      /* a damaged listing: skipped */
-    }
+    if (handle.kind === "file" && name.endsWith(".json")) listings.push(handle as FileSystemFileHandle);
   }
-  return states.sort((a, b) => b.createdAt - a.createdAt);
+  const states = await Promise.all(listings.map((listing) => readListing(dir, listing, identity)));
+  return states.filter((state) => state !== null).sort((a, b) => b.createdAt - a.createdAt);
 }
 
 export async function deleteState(id: string): Promise<void> {

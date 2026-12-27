@@ -83,3 +83,14 @@ export function listStates(): Promise<readonly SavestateInfo[]> {
 export function deleteState(id: string): Promise<void> {
   return request(pendingDeletes, { type: "delete-state", id }, undefined);
 }
+
+/** How many of the player's own newest states "delete the older ones"
+ * keeps; the button shows only when there are more. */
+export const KEPT_STATES = 3;
+
+/** The player's own states of this build past the newest `KEPT_STATES`:
+ * a big game's state is a gigabyte, and nothing else ever removes one.
+ * `states` come newest first. Pure. */
+export function olderStates(states: readonly SavestateInfo[]): readonly SavestateInfo[] {
+  return states.filter((s) => s.loadable !== false && !s.auto).slice(KEPT_STATES);
+}
