@@ -189,7 +189,12 @@ typedef struct Jit_Compiled {
   Jit_Code_Range ranges[JIT_MAX_REGION_PAGES];
   uint32_t range_count;
   uint32_t module_bytes;
+  uint32_t switch_targets; /* of the switch the region owns: those that are its blocks (0: it owns none) */
 } Jit_Compiled;
+
+/* Room for one region's module; the compiler makes a region smaller until
+ * it fits. */
+#define JIT_MODULE_BYTES (512u * 1024u)
 
 /* Where the compiler reads guest code, and guest memory for predictions
  * (the GOT slot behind a PLT stub's indirect branch; a prediction is

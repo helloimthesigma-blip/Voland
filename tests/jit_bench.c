@@ -5,9 +5,12 @@
  * CPU_BACKEND_JIT's run(). Reports nanoseconds per guest instruction.
  * Only meaningful under Emscripten (natively nothing is compiled).
  *
- *   jit_bench [iterations]   (JIT_BENCH_ONLY=SUBSTRING: only the loops so named)
+ *   jit_bench [NAME=VALUE]... [iterations]
+ *
+ * NAME=VALUE goes into the environment (a browser has none): JIT_SWITCH=1,
+ * JIT_BENCH_ONLY=SUBSTRING (only the loops so named).
  */
-#define _POSIX_C_SOURCE 199309L /* clock_gettime */
+#define _POSIX_C_SOURCE 200809L /* clock_gettime, setenv */
 #define CHECK_NAME "jit_bench"
 #include "check.h"
 
@@ -34,6 +37,8 @@ static double now_seconds(void) {
 }
 
 #define BENCH_REPEATS 5
+#define SWITCH_HANDLERS 100u
+#define SWITCH_WORDS 6u /* a handler */
 
 /* Runs from CODE_GVA + entry until the SVC; returns ns per instruction. */
 static double bench_once(VMM_Context *vmm, const uint32_t *code, uint32_t words, uint64_t x0, uint64_t *count) {
@@ -81,7 +86,16 @@ static double bench(VMM_Context *vmm, const char *name, const uint32_t *code, ui
 }
 
 int main(int argc, char **argv) {
-  const uint64_t n = argc > 1 ? strtoull(argv[1], NULL, 0) : 5000000ull;
+  uint64_t n = 5000000ull;
+  for (int i = 1; i < argc; i++) {
+    char *value = strchr(argv[i], '=');
+    if (value) {
+      *value++ = '\0';
+      CHECK(setenv(argv[i], value, 1) == 0);
+    } else {
+      n = strtoull(argv[i], NULL, 0);
+    }
+  }
   CHECK_OK(layout_create());
   VMM_Context *vmm = vmm_create();
   CHECK(vmm != NULL);
@@ -217,6 +231,48 @@ int main(int argc, char **argv) {
   CHECK_OK(vmm_write_physical(vmm, DATA_PA + 0x330u, &flag_gva, sizeof(flag_gva)));
   CHECK_OK(vmm_write_physical(vmm, DATA_PA + 0x400u, &flag, sizeof(flag)));
   bench(vmm, "array length helper", helper, VMM_PAGE_SIZE / 4, n / 8u);
+
+  /* 6. A bytecode interpreter's main loop: fetch, bound check, a table
+   *    jump to one of SWITCH_HANDLERS handlers of six instructions, back
+   *    (Kirby's script interpreter; docs/JIT.md "Switches"). */
+  static uint32_t loop[VMM_PAGE_SIZE / 4];
+  const uint32_t loop_at = 2u, head = loop_at + 8u, first = head + 4u, table = first + SWITCH_HANDLERS * SWITCH_WORDS;
+  for (uint32_t i = 0; i < VMM_PAGE_SIZE / 4; i++) loop[i] = 0xD4000001u;
+  loop[0] = 0x10000019u | (table << 5);            /* adr x25, table */
+  loop[1] = 0xD2800015u;                           /* mov x21, #0 */
+  loop[2] = 0x924026A9u;                           /* and x9, x21, #0x3ff */
+  loop[3] = 0xB8697A28u;                           /* ldr w8, [x17, x9, lsl #2] */
+  loop[4] = 0x910006B5u;                           /* add x21, x21, #1 */
+  loop[5] = 0xF1000400u;                           /* subs x0, x0, #1 */
+  loop[6] = 0x54000000u | ((first + SWITCH_HANDLERS * SWITCH_WORDS + SWITCH_HANDLERS / 2u - 6u) << 5); /* b.eq out */
+  loop[7] = 0x92401D09u;                           /* and x9, x8, #0xff */
+  loop[8] = 0x7100013Fu | ((SWITCH_HANDLERS - 1u) << 10); /* cmp w9, #99 */
+  loop[9] = 0x54000008u | (((loop_at - 9u) & 0x7FFFFu) << 5); /* b.hi loop */
+  loop[head] = 0x1000008Au;                        /* adr x10, first handler */
+  loop[head + 1u] = 0x78697B2Bu;                   /* ldrh w11, [x25, x9, lsl #1] */
+  loop[head + 2u] = 0x8B0B094Au;                   /* add x10, x10, x11, lsl #2 */
+  loop[head + 3u] = 0xD61F0140u;                   /* br x10 */
+  static uint16_t offsets[SWITCH_HANDLERS];
+  for (uint32_t h = 0; h < SWITCH_HANDLERS; h++) {
+    uint32_t *at = &loop[first + h * SWITCH_WORDS];
+    const uint32_t slot = (h % 8u) << 10;
+    at[0] = 0x91000021u | (h << 10);               /* add x1, x1, #h */
+    at[1] = 0xCA010042u;                           /* eor x2, x2, x1 */
+    at[2] = 0xF9400203u | slot;                    /* ldr x3, [x16, #8 * (h % 8)] */
+    at[3] = 0x8B020063u;                           /* add x3, x3, x2 */
+    at[4] = 0xF9000203u | slot;                    /* str x3, [x16, ...] */
+    at[5] = 0x14000000u | ((loop_at - (first + h * SWITCH_WORDS + 5u)) & 0x3FFFFFFu); /* b loop */
+    offsets[h] = (uint16_t)(h * SWITCH_WORDS);
+  }
+  memcpy(&loop[table], offsets, sizeof(offsets));
+  static uint32_t bytecode[VMM_PAGE_SIZE / 4];
+  uint32_t random = 0x9E3779B9u;
+  for (uint32_t i = 0; i < VMM_PAGE_SIZE / 4; i++) {
+    random = random * 1664525u + 1013904223u;
+    bytecode[i] = (random >> 16) % SWITCH_HANDLERS;
+  }
+  CHECK_OK(vmm_write_physical(vmm, DATA_PA + VMM_PAGE_SIZE, bytecode, sizeof(bytecode)));
+  bench(vmm, "bytecode interpreter", loop, VMM_PAGE_SIZE / 4, n);
 
   const Jit_Stats *stats = jit_stats();
   printf("[jit_bench] %llu regions compiled, %llu dispatcher entries, %llu interpreted blocks\n",

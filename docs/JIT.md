@@ -557,8 +557,9 @@ What joins a region:
   is read from the GOT at compile time. The prediction is guarded, so a
   stale GOT only costs an exit, never correctness.
 
-Limits: 64 blocks per region (the environment variable
-`JIT_MAX_REGION_BLOCKS` sets 1-128 for A/B runs), 128 instructions per block
+Limits: 64 blocks per region, 240 for one that owns a switch (the
+environment variable `JIT_MAX_REGION_BLOCKS` sets 1-240 for both, for A/B
+runs and bisecting), 128 instructions per block
 (`JIT_MAX_BLOCK_INSNS`), and four code pages (`JIT_MAX_REGION_PAGES`),
 each validated by its own range hash.
 `voland-cli --jit-no-calls` turns call spanning off.
@@ -582,6 +583,50 @@ Before a branch to another region block, the code checks that the
 target block's instructions still fit the budget. If they do not, the
 region exits and the dispatcher interprets the block, which keeps budget
 boundaries exact.
+
+### Switches
+
+A bytecode interpreter's main loop - fetch, `CMP; B.HI default`, a table
+jump, a handler, back to the fetch - used to leave its region at every
+`BR`: spill, probe the cache, tail call, reload. In Kirby and the
+Forgotten Land the script interpreter (115 opcodes) held a quarter of all
+compiled time in one flight that way. Since 0.6.16 such a loop is one
+region (`switch_at`, `emit_switch` in `jit_compile.c`):
+
+- **The head.** The instruction after a `B.HI` whose straight-line code
+  ends in a `BR` through a table of 8-256 code offsets, a quarter of whose
+  targets (at least four) come back without a call. The compiler reads the
+  bound from the `CMP`, the table's and the offsets' base from the nearest
+  `ADR`/`ADRP` before them, and the table itself.
+- **One owner.** The region that starts at the head takes every target in
+  as a block; every other region ends before the head and exits to it. So
+  a handler is compiled once, not once per handler that can follow another.
+  Whether an address is a head depends on the guest's code and table only,
+  so all regions agree; if a table changes, regions compiled before and
+  after may disagree, which costs exits and nothing else.
+- **The dispatch.** Block 0 keeps the table index in a local before the
+  load may overwrite it. At the `BR` a `br_table` on that index picks an
+  arm, and the arm compares the target the guest *computed* with its block
+  before it goes there. A rewritten table, an index past the bound or a
+  target that is not in the region fail the comparison and take the
+  ordinary indirect exit: what the compiler read can make code slow, never
+  wrong.
+- **Limits.** An owner may have 240 blocks and stops adding them after
+  2048 instructions. One target's way back to the head is added before the
+  targets, because an owner without its own loop costs two transitions per
+  bytecode instead of one. An owner whose module does not fit is compiled
+  again with half the blocks; the arms that fall out then do cost two.
+
+Only the loops of compilers that emit one shared table jump are found.
+Threaded interpreters (a table jump at the end of every handler, as in
+Pokemon Scarlet's Lua: 61 `BR`s through one table of absolute addresses)
+would need regions with several entries.
+
+`JIT_SWITCH=0` or `1` in the environment turns this off or on, and the
+`[parallel] jit:` line counts the owners compiled. `tests/jit_switch_test.c`
+runs random interpreters - every table form, rewritten tables, entries at
+the head with any index - against the interpreter, and fixed loops that
+must stay inside.
 
 ## Region transitions
 
@@ -1040,6 +1085,10 @@ the same period), not specification guarantees.
 
 ## Testing
 
+- **`tests/jit_switch_test.c`** does the same for bytecode interpreters
+  ("Switches"), and counts region exits in fixed loops: a table form the
+  compiler stops recognizing still computes the right values, so only the
+  count shows it.
 - **`tests/jit_diff_test.c`** runs random A64 instruction streams through
   the interpreter's `run()` and the JIT's `run()` with a hot threshold of
   1, so every block is compiled on first sight, with the same sequence of
@@ -1492,6 +1541,16 @@ shows it next to the backend name.
   boots, two of them with a scheduler experiment since dropped, and two;
   one window of the old build stood out at 30.0, and without it that is
   26.9), every window lower than any of the old build's.
+- **0.6.16** (2026-12-27) - A bytecode interpreter's table jump stays
+  inside its region ("Switches"). `tests/jit_bench.c`'s interpreter of 100
+  handlers in Chromium: 0.6-0.7 ns per guest instruction against 4.8-6.3.
+  Kirby and the Forgotten Land at the start of a stage, one build, off and
+  on (`VOLAND_JIT_ENTRIES=1`): 25.5 region exits per 1000 guest
+  instructions against 33.3, and in four boots 4% fewer host instructions
+  per guest instruction. Animal Crossing, whose switches mostly do not fit
+  a region whole, keeps its rate (8.8 indirect exits per 1000 both ways),
+  and so does Breath of the Wild's time per instruction. Frame rates were
+  not compared: other programs were using the machine.
 
 ## What a region costs on V8
 

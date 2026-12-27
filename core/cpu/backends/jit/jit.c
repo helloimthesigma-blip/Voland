@@ -72,7 +72,6 @@ _Static_assert(JIT_MAX_BLOCK_INSNS <= JIT_SLOT_LENGTH_MASK, "a block's length fi
  * frame rate sank from ~10 to ~5 fps; 40960 trimmed none and held 9-10.7
  * fps for +1.2 GB in the tab (49152: +2.2 GB, no faster). */
 #define JIT_MAX_LIVE_REGIONS 40960u
-#define JIT_MODULE_BYTES (512u * 1024u)
 #define JIT_RECENT_BLOCKS 64u
 
 #define CODE_HASH_OFFSET 0xCBF29CE484222325ull /* FNV-1a 64 */
@@ -1260,6 +1259,8 @@ static void install_entry(Jit_Thread *t, Jit_Entry *e, uint64_t pc, uint64_t gen
   hot_note(pc);
   note_region_blocks(t, pc, compiled);
   t->stats.region_blocks += compiled->blocks;
+  t->stats.switch_regions += compiled->switch_targets != 0;
+  t->stats.switch_targets += compiled->switch_targets;
   t->stats.module_bytes += compiled->module_bytes;
   trim_live(t);
 }
@@ -1580,6 +1581,9 @@ static void read_jit_environment(void) {
   /* VOLAND_JIT_ENTRIES=1 (diagnostics): count region entries and
    * translation-cache misses per guest thread (the [threads] dump). */
   if (getenv("VOLAND_JIT_ENTRIES")) jit_set_hot_profile(true);
+  /* JIT_SWITCH=0 or 1: looping switches as regions of their own. */
+  const char *switches = getenv("JIT_SWITCH");
+  if (switches) jit_set_switch_regions(strcmp(switches, "0") != 0);
   apply_fused_madd();
 }
 

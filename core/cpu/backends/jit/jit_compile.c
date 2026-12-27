@@ -198,12 +198,12 @@ _Static_assert(OFF_SP == OFF_X(31), "spill/reload move x30 and SP as one pair");
 
 /* Regions: the entry block plus blocks in the same page it reaches by
  * direct branches, in one function (docs/JIT.md). */
-#define JIT_MAX_REGION_BLOCKS 128u
-#define REGION_BLOCKS_DEFAULT 64u /* region_blocks_max(); docs/JIT.md "Limits" */
+#define JIT_MAX_REGION_BLOCKS 240u /* below NO_BLOCK; only a region that owns a switch may have so many */
+#define REGION_BLOCKS_DEFAULT 64u  /* the others: region_blocks_max(); docs/JIT.md "Limits" */
 
 #define BLOCK_SET_WORD_BITS 64u
 typedef struct Block_Set {
-  uint64_t word[JIT_MAX_REGION_BLOCKS / BLOCK_SET_WORD_BITS];
+  uint64_t word[(JIT_MAX_REGION_BLOCKS + BLOCK_SET_WORD_BITS - 1u) / BLOCK_SET_WORD_BITS];
 } Block_Set;
 
 typedef struct Region_Block {
@@ -220,6 +220,7 @@ typedef struct Region_Block {
 /* A call the region follows: from a block into `callee`, back at `back`
  * (NO_BLOCK: the return site is not in the region). */
 #define NO_BLOCK UINT8_MAX
+_Static_assert(JIT_MAX_REGION_BLOCKS < NO_BLOCK, "a region block's index fits in a byte");
 typedef struct Region_Call {
   uint8_t from, callee, back;
 } Region_Call;
@@ -235,6 +236,30 @@ typedef struct Region_Page {
   uint64_t base;
   const uint32_t *code;
 } Region_Page;
+
+/* A looping switch whose table jump stays inside its region (docs/JIT.md
+ * "Switches"): a bytecode interpreter's main loop, a state machine. */
+#define SWITCH_REGION_INSNS 2048u /* no further blocks past so many instructions (Kirby's script interpreter: 1387) */
+#define SWITCH_ENTRIES_MAX 256u   /* table entries; a target's number fits in a byte */
+#define SWITCH_TARGETS_MIN 8u     /* distinct ones: smaller switches are compiled as compares' worth of exits */
+#define SWITCH_LOOP_MIN 4u        /* so many targets, and one in SWITCH_LOOP_PART, come back without a call */
+#define SWITCH_LOOP_PART 4u
+#define SWITCH_LOOP_BLOCKS 32u    /* blocks looked at per target to find that out */
+#define SWITCH_HEAD_INSNS 16u     /* from the instruction after B.HI to the BR */
+#define SWITCH_BOUND_INSNS 8u     /* from the B.HI back to its CMP */
+#define SWITCH_BASE_INSNS 512u    /* back to the ADRP/ADR of a base */
+#define SWITCH_BASE_DEPTH 3u      /* ADRP, ADD, MOV */
+#define SWITCH_NO_ARM UINT32_MAX
+typedef struct Switch {
+  uint64_t load_pc, br_pc;
+  uint32_t entries; /* 0: the region owns no switch */
+  uint32_t targets; /* distinct */
+  uint8_t index_reg;
+  uint32_t path_length;
+  uint64_t path[SWITCH_LOOP_BLOCKS];   /* one target's way back to the head, the blocks after it */
+  uint8_t entry[SWITCH_ENTRIES_MAX];   /* table entry -> its target's number */
+  uint64_t target[SWITCH_ENTRIES_MAX]; /* in the table's order */
+} Switch;
 
 typedef enum Carry { CARRY_ZERO, CARRY_ONE, CARRY_FLAG } Carry;
 
@@ -263,13 +288,13 @@ typedef enum Flag_Event { FLAG_EVENT_NONE, FLAG_EVENT_READ, FLAG_EVENT_WRITE } F
 #define FP_CACHE_NONE 0u
 #define FP_CACHE_F32 1u
 #define FP_CACHE_F64 2u
-#define FP_CACHE_DEPTHS 128u /* deeper constructs forget everything at their end */
+#define FP_CACHE_NESTING 16u /* $leave, $exit, $dispatch, $helper and one instruction's own constructs */
+#define FP_CACHE_DEPTHS (JIT_MAX_REGION_BLOCKS + FP_CACHE_NESTING) /* deeper ones (emit_switch's arms) forget everything at their end */
 #define FP_CACHE_REGS 32u
 typedef struct Fp_Cache {
   uint8_t kind[FP_CACHE_REGS];
   uint32_t stamp[FP_CACHE_REGS];
   uint32_t clock;
-  uint32_t opened[FP_CACHE_DEPTHS]; /* clock when the construct at that depth opened */
 } Fp_Cache;
 
 typedef struct Ctx {
@@ -327,7 +352,12 @@ typedef struct Ctx {
   bool a32;               /* the code is A32 (jit_compile_a32.inc) */
   bool fz;                /* compiled under FPCR = FZ only: FZ-safe fast paths guard on that */
   Fp_Cache fp;            /* scalars of V registers held in locals (fp_cache_*) */
+  uint32_t fp_opened[FP_CACHE_DEPTHS]; /* fp.clock when the construct at that depth opened */
   bool uses_fp_env;       /* L_FPENV is read (the analysis pass's): refresh_fp_env */
+  Switch sw;              /* the switch at the end of block 0, if the region owns one */
+  bool switches;          /* look for them (A64, jit_set_switch_regions) */
+  uint32_t found_insns;   /* the analysis pass's: instructions compiled so far */
+  Region_Page peek;       /* the page code_word read last */
 } Ctx;
 
 /* ------------------------------------------------------------------ */
@@ -377,10 +407,10 @@ static void fp_cache_define(Ctx *c, uint32_t n, uint8_t kind) {
 static uint32_t fp_cache_local(uint32_t n, bool dbl) { return (dbl ? L_VD0 : L_VS0) + n; }
 /* Entering a construct at the current depth / leaving one of its arms. */
 static void fp_cache_open(Ctx *c) {
-  if (c->depth < FP_CACHE_DEPTHS) c->fp.opened[c->depth] = c->fp.clock;
+  if (c->depth < FP_CACHE_DEPTHS) c->fp_opened[c->depth] = c->fp.clock;
 }
 static void fp_cache_close(Ctx *c) {
-  const uint32_t opened = c->depth < FP_CACHE_DEPTHS ? c->fp.opened[c->depth] : 0u;
+  const uint32_t opened = c->depth < FP_CACHE_DEPTHS ? c->fp_opened[c->depth] : 0u;
   for (uint32_t n = 0; n < FP_CACHE_REGS; n++) {
     if (c->fp.kind[n] != FP_CACHE_NONE && c->fp.stamp[n] > opened) fp_cache_forget(c, n);
   }
@@ -810,12 +840,282 @@ static bool small_function(const Ctx *c, uint64_t target, bool calls_allowed) {
 
 static bool small_callee(const Ctx *c, uint64_t target) { return small_function(c, target, true); }
 
+/* ------------------------------------------------------------------ */
+/* Switches: a table jump that stays in its region.                    */
+/* ------------------------------------------------------------------ */
+
+static bool g_switch_regions = SWITCH_REGIONS_DEFAULT;
+void jit_set_switch_regions(bool enabled) { __atomic_store_n(&g_switch_regions, enabled, __ATOMIC_RELAXED); }
+
+#define A64_BR_MASK 0xFFFFFC1Fu
+#define A64_COND_MASK 0xFF00001Fu
+#define A64_B_HI 0x54000008u
+#define A64_CMP_IMM_MASK 0x7FC0001Fu /* CMP Rn, #imm12 (no shift), either size */
+#define A64_CMP_IMM 0x7100001Fu
+#define A64_ADD_MASK 0xFFE00000u
+#define A64_ADD_LSL 0x8B000000u      /* ADD Xd, Xn, Xm, LSL #imm6 */
+#define A64_ADD_EXTENDED 0x8B200000u /* ADD Xd, Xn, Rm, extend #imm3 */
+#define A64_LOAD_INDEX_MASK 0x3F200C00u /* LDR* Rt, [Xn, Rm, extend] */
+#define A64_LOAD_INDEX 0x38200800u
+#define A64_ADR_MASK 0x9F000000u
+#define A64_ADR 0x10000000u
+#define A64_ADRP 0x90000000u
+#define A64_ADD_IMM_MASK 0xFF800000u
+#define A64_ADD_IMM 0x91000000u
+#define A64_MOV_MASK 0xFFE0FFE0u
+#define A64_MOV 0xAA0003E0u
+
+/* The instruction at `pc`, if it may be compiled. Through page_code, not
+ * region_page: looking must not use up one of the region's pages. */
+static bool code_word(Ctx *c, uint64_t pc, uint32_t *word) {
+  const uint64_t page = pc & ~(uint64_t)VMM_PAGE_OFFSET_MASK;
+  if (!c->peek.code || c->peek.base != page) {
+    c->peek.base = page;
+    c->peek.code = c->source->page_code(c->source->context, page);
+    if (!c->peek.code) return false;
+  }
+  *word = c->peek.code[(pc - page) / INSN_BYTES];
+  return true;
+}
+
+/* Branches and exceptions: straight-line code ends there. */
+static bool ends_run(uint32_t w) {
+  return bits(w, 30, 26) == 0x05 || bits(w, 30, 25) == 0x1A || bits(w, 30, 25) == 0x1B || bits(w, 31, 24) == 0x54 ||
+         bits(w, 31, 25) == 0x6B || bits(w, 31, 24) == 0xD4;
+}
+
+/* May `w` write Xr? A guess is enough: compiled code compares the target
+ * it computed with the one it goes to. */
+static bool may_write(uint32_t w, uint32_t r) {
+  switch (bits(w, 28, 25)) {
+  case 0x5: case 0x8: case 0x9: case 0xD: return bits(w, 4, 0) == r; /* data processing */
+  case 0x4: case 0x6: case 0xC: case 0xE: break;                     /* loads and stores */
+  default: return false;
+  }
+  const uint32_t form = bits(w, 29, 27);
+  const bool pair = form == 5u, single = form == 7u;
+  const bool writeback = (pair && bit(w, 23)) || (single && !bit(w, 24) && !bit(w, 21) && bit(w, 10));
+  if (writeback && bits(w, 9, 5) == r) return true;
+  if (bit(w, 26)) return false; /* SIMD&FP data */
+  if (pair) return bit(w, 22) && (bits(w, 4, 0) == r || bits(w, 14, 10) == r);
+  if (single && bits(w, 23, 22) == 0) return false; /* a store */
+  return bits(w, 4, 0) == r;
+}
+
+/* The constant in Xr before `pc`, from its nearest earlier writer by
+ * address: that finds a base set before the loop, which known_mask (one
+ * block's) cannot. */
+static bool switch_base(Ctx *c, uint32_t r, uint64_t pc, uint32_t depth, uint64_t *value) {
+  for (uint32_t i = 0; i < SWITCH_BASE_INSNS; i++) {
+    uint32_t w;
+    pc -= INSN_BYTES;
+    if (!code_word(c, pc, &w)) return false;
+    if (ends_run(w) || !may_write(w, r)) continue;
+    const uint64_t offset = (uint64_t)sign_extend(((uint64_t)bits(w, 23, 5) << 2) | bits(w, 30, 29), 21);
+    if ((w & A64_ADR_MASK) == A64_ADR) {
+      *value = pc + offset;
+      return true;
+    }
+    if ((w & A64_ADR_MASK) == A64_ADRP) {
+      *value = (pc & ~(uint64_t)VMM_PAGE_OFFSET_MASK) + (offset << VMM_PAGE_BITS);
+      return true;
+    }
+    if (depth == 0) return false;
+    if ((w & A64_ADD_IMM_MASK) == A64_ADD_IMM) {
+      if (!switch_base(c, bits(w, 9, 5), pc, depth - 1u, value)) return false;
+      *value += (uint64_t)bits(w, 21, 10) << (bit(w, 22) ? 12u : 0u);
+      return true;
+    }
+    if ((w & A64_MOV_MASK) == A64_MOV) return switch_base(c, bits(w, 20, 16), pc, depth - 1u, value);
+    return false;
+  }
+  return false;
+}
+
+/* Does control get from `target` back to `head` by direct branches,
+ * without a call? The first such way is kept in `sw`. */
+static bool switch_returns(Ctx *c, uint64_t target, uint64_t head, Switch *sw) {
+  uint64_t seen[SWITCH_LOOP_BLOCKS], work[SWITCH_LOOP_BLOCKS + 2u];
+  uint32_t from[SWITCH_LOOP_BLOCKS], work_from[SWITCH_LOOP_BLOCKS + 2u]; /* the seen block that goes there */
+  uint32_t count = 0, depth = 0;
+  work_from[depth] = 0;
+  work[depth++] = target;
+  while (depth) {
+    uint64_t pc = work[--depth];
+    const uint32_t parent = work_from[depth];
+    if (pc == head) {
+      if (sw->path_length == 0)
+        for (uint32_t i = parent; i != 0; i = from[i]) sw->path[sw->path_length++] = seen[i];
+      return true;
+    }
+    bool known = false;
+    for (uint32_t i = 0; i < count; i++) known |= seen[i] == pc;
+    if (known) continue;
+    if (count == SWITCH_LOOP_BLOCKS) return false;
+    const uint32_t self = count++;
+    seen[self] = pc;
+    from[self] = parent;
+    uint32_t w = 0, n = 0;
+    while (n < JIT_MAX_BLOCK_INSNS && code_word(c, pc, &w) && !ends_run(w)) {
+      n++;
+      pc += INSN_BYTES;
+    }
+    if (n == JIT_MAX_BLOCK_INSNS || !ends_run(w)) continue; /* too long, or not code */
+    uint64_t to;
+    bool falls = true;
+    if (bits(w, 30, 26) == 0x05) { /* B, BL */
+      if (bit(w, 31)) continue;
+      to = pc + (uint64_t)sign_extend((uint64_t)bits(w, 25, 0) << 2, 28);
+      falls = false;
+    } else if (bits(w, 30, 25) == 0x1B) { /* TBZ, TBNZ */
+      to = pc + (uint64_t)sign_extend((uint64_t)bits(w, 18, 5) << 2, 16);
+    } else if (bits(w, 30, 25) == 0x1A || bits(w, 31, 24) == 0x54) { /* CBZ, CBNZ, B.cond */
+      to = pc + (uint64_t)sign_extend((uint64_t)bits(w, 23, 5) << 2, 21);
+    } else { /* BR, BLR, RET, SVC */
+      continue;
+    }
+    if (depth + 2u > sizeof(work) / sizeof(work[0])) return false;
+    work_from[depth] = self;
+    work[depth++] = to;
+    if (falls) {
+      work_from[depth] = self;
+      work[depth++] = pc + INSN_BYTES;
+    }
+  }
+  return false;
+}
+
+/* The nearest instruction writing Xr in [head, pc), or false. */
+static bool switch_writer(Ctx *c, uint32_t r, uint64_t head, uint64_t pc, uint64_t *at, uint32_t *word) {
+  while (pc > head) {
+    pc -= INSN_BYTES;
+    if (!code_word(c, pc, word)) return false;
+    if (may_write(*word, r)) {
+      *at = pc;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool switch_load(uint32_t w) {
+  const uint32_t size = bits(w, 31, 30), opc = bits(w, 23, 22), option = bits(w, 15, 13);
+  if ((w & A64_LOAD_INDEX_MASK) != A64_LOAD_INDEX || opc == 0) return false;
+  if ((size == 3u && opc != 1u) || (size == 2u && opc == 3u)) return false; /* PRFM, undefined */
+  return (option == 2u || option == 3u || option == 6u) && (size == 0 || bit(w, 12)); /* scaled by its size */
+}
+
+/* A table entry as the load leaves it in its register. */
+static uint64_t switch_entry(uint64_t raw, uint32_t load) {
+  const uint32_t width = 8u << bits(load, 31, 30), opc = bits(load, 23, 22);
+  const uint64_t value = width == 64u ? raw : raw & (((uint64_t)1 << width) - 1u);
+  if (opc == 1u) return value;
+  const uint64_t extended = (uint64_t)sign_extend(value, width);
+  return opc == 2u ? extended : extended & MASK32;
+}
+
+/* The second operand of the ADD (shifted or extended register). */
+static uint64_t switch_operand(uint64_t value, uint32_t add) {
+  if ((add & A64_ADD_MASK) == A64_ADD_LSL) return value << bits(add, 15, 10);
+  const uint32_t option = bits(add, 15, 13), width = 8u << (option & 3u);
+  if (width < 64u) {
+    value &= ((uint64_t)1 << width) - 1u;
+    if (option & 4u) value = (uint64_t)sign_extend(value, width);
+  }
+  return value << bits(add, 12, 10);
+}
+
+/* Is `head` the instruction after `CMP Rn, #n; ... B.HI default`, going on
+ * straight to a BR through a table of n + 1 code offsets, most of them
+ * parts of a loop round `head`? Describes it in `out` (NULL: only asks).
+ *
+ * The answer depends on the guest's code and its table alone, never on the
+ * region being compiled: the region that starts at `head` takes the
+ * switch's targets in, and every other region ends before `head`
+ * (add_block), so all of them have to agree. */
+static bool switch_at(Ctx *c, uint64_t head, Switch *out) {
+  static Switch scratch; /* compiles are serialized */
+  Switch *sw = out ? out : &scratch;
+  uint32_t w, cmp = 0;
+  sw->entries = sw->targets = sw->path_length = 0;
+  if (!c->switches || (head & (INSN_BYTES - 1u))) return false;
+  if (!code_word(c, head - INSN_BYTES, &w) || (w & A64_COND_MASK) != A64_B_HI) return false;
+
+  /* Block 0 holds everything up to the BR only within one page. */
+  uint64_t br = head;
+  for (uint32_t i = 0;; i++, br += INSN_BYTES) {
+    if (i == SWITCH_HEAD_INSNS || ((br ^ head) & ~(uint64_t)VMM_PAGE_OFFSET_MASK)) return false;
+    if (!code_word(c, br, &w)) return false;
+    if ((w & A64_BR_MASK) == BR_ENCODING) break;
+    if (ends_run(w)) return false;
+  }
+  const uint32_t target_reg = bits(w, 9, 5);
+
+  for (uint32_t i = 2;; i++) { /* the bound */
+    if (i > SWITCH_BOUND_INSNS + 1u || !code_word(c, head - i * INSN_BYTES, &cmp) || ends_run(cmp)) return false;
+    if ((cmp & A64_CMP_IMM_MASK) == A64_CMP_IMM) break;
+  }
+  const uint32_t entries = bits(cmp, 21, 10) + 1u;
+  if (entries < SWITCH_TARGETS_MIN || entries > SWITCH_ENTRIES_MAX) return false;
+
+  uint64_t add_pc, load_pc;
+  uint32_t add, load;
+  if (!switch_writer(c, target_reg, head, br, &add_pc, &add)) return false;
+  if ((add & A64_ADD_MASK) != A64_ADD_LSL && (add & A64_ADD_MASK) != A64_ADD_EXTENDED) return false;
+  uint32_t base_reg = bits(add, 9, 5);
+  if (!switch_writer(c, bits(add, 20, 16), head, add_pc, &load_pc, &load) || !switch_load(load)) {
+    if ((add & A64_ADD_MASK) != A64_ADD_LSL || bits(add, 15, 10) != 0) return false;
+    base_reg = bits(add, 20, 16); /* the operands the other way round */
+    if (!switch_writer(c, bits(add, 9, 5), head, add_pc, &load_pc, &load) || !switch_load(load)) return false;
+  }
+  uint64_t table, base;
+  if (!switch_base(c, bits(load, 9, 5), load_pc, SWITCH_BASE_DEPTH, &table)) return false;
+  if (!switch_base(c, base_reg, add_pc, SWITCH_BASE_DEPTH, &base)) return false;
+
+  const uint32_t size = 1u << bits(load, 31, 30);
+  if (table & (size - 1u)) return false;
+  uint64_t pages[JIT_MAX_REGION_PAGES] = {head & ~(uint64_t)VMM_PAGE_OFFSET_MASK};
+  uint32_t page_count = 1;
+  for (uint32_t k = 0; k < entries; k++) {
+    const uint64_t at = table + (uint64_t)k * size;
+    uint64_t raw;
+    if (!c->source->peek64 || !c->source->peek64(c->source->context, at & ~(uint64_t)7u, &raw)) return false;
+    const uint64_t to = base + switch_operand(switch_entry(raw >> ((at & 7u) * 8u), load), add);
+    uint32_t t = 0;
+    while (t < sw->targets && sw->target[t] != to) t++;
+    if (t == sw->targets) {
+      const uint64_t page = to & ~(uint64_t)VMM_PAGE_OFFSET_MASK;
+      uint32_t p = 0;
+      if ((to & (INSN_BYTES - 1u)) || !code_word(c, to, &w)) return false;
+      while (p < page_count && pages[p] != page) p++;
+      if (p == page_count) {
+        if (page_count == JIT_MAX_REGION_PAGES) return false;
+        pages[page_count++] = page;
+      }
+      sw->target[sw->targets++] = to;
+    }
+    sw->entry[k] = (uint8_t)t;
+  }
+  if (sw->targets < SWITCH_TARGETS_MIN) return false;
+  const uint32_t part = sw->targets / SWITCH_LOOP_PART, wanted = part > SWITCH_LOOP_MIN ? part : SWITCH_LOOP_MIN;
+  uint32_t loops = 0;
+  for (uint32_t t = 0; t < sw->targets && loops < wanted; t++) loops += switch_returns(c, sw->target[t], head, sw);
+  if (loops < wanted) return false;
+  sw->load_pc = load_pc;
+  sw->br_pc = br;
+  sw->index_reg = (uint8_t)bits(load, 20, 16);
+  sw->entries = entries;
+  return true;
+}
+
 /* Adds `pc` as a region block if it can be one; true if it is one. */
 static bool add_block(Ctx *c, uint64_t pc) {
   if (pc & 3u) return false;
   if (find_block(c, pc) >= 0) return true;
   if (jit_skipped(pc)) return false;
   if (c->block_count >= c->max_blocks) return false;
+  if (c->sw.entries && c->found_insns >= SWITCH_REGION_INSNS) return false;
+  if (switch_at(c, pc, NULL)) return false; /* the region that starts there owns the switch */
   if (region_page(c, pc & ~(uint64_t)VMM_PAGE_OFFSET_MASK) < 0) return false;
   Region_Block *block = &c->blocks[c->block_count++];
   memset(block, 0, sizeof(*block)); /* a decoder that gave up may have left one here */
@@ -944,6 +1244,40 @@ static void go_to(Ctx *c, uint64_t target) {
     lset(c, L_IDX);
   }
   br(c, LEVEL_DISPATCH);
+}
+
+/* The BR of the region's own switch (block 0): the entry its index named
+ * picks an arm, and the arm goes on in the region if the target the guest
+ * computed is that block. Otherwise - the table was written, the index was
+ * another one, the block is not here - on after this, to the exit. */
+static void emit_switch(Ctx *c) {
+  const Switch *sw = &c->sw;
+  uint32_t arm[SWITCH_ENTRIES_MAX], arms = 0;
+  for (uint32_t t = 0; t < sw->targets; t++) arm[t] = find_block(c, sw->target[t]) >= 0 ? arms++ : SWITCH_NO_ARM;
+  if (!arms) return;
+  if (c->flag_kind != FLAGS_LIVE) materialize(c); /* once, not in every arm */
+  open_block(c); /* $out */
+  const uint32_t out = c->depth;
+  for (uint32_t i = 0; i < arms; i++) open_block(c); /* arm 0 innermost */
+  lget(c, L_IDX);
+  op(c, WASM_OP_BR_TABLE);
+  wasm_uleb(c->b, sw->entries);
+  for (uint32_t k = 0; k < sw->entries; k++) {
+    const uint32_t a = arm[sw->entry[k]];
+    wasm_uleb(c->b, a == SWITCH_NO_ARM ? arms : a);
+  }
+  wasm_uleb(c->b, arms); /* any other index: $out */
+  for (uint32_t t = 0; t < sw->targets; t++) {
+    if (arm[t] == SWITCH_NO_ARM) continue;
+    end_(c);
+    lget(c, L_NPC);
+    i64c(c, sw->target[t]);
+    op(c, WASM_OP_I64_NE);
+    hint(c, false);
+    br_if(c, out);
+    go_to(c, sw->target[t]);
+  }
+  end_(c); /* $out */
 }
 
 /* A direct branch to `target`, which may become a region block. */
@@ -7084,6 +7418,17 @@ static Outcome c_branch_system(Ctx *c, uint32_t insn) {
       go_to(c, c->blocks[i].pc);
       end_(c);
     }
+    if (opc == 0 && c->sw.entries && c->current_block == 0 && c->pc == c->sw.br_pc) {
+      if (c->discover) {
+        /* The way back first: without it, past one of the region's limits,
+         * no arm would come round to the head inside it. */
+        for (uint32_t i = 0; i < c->sw.path_length; i++) (void)add_block(c, c->sw.path[i]);
+        for (uint32_t t = 0; t < c->sw.targets; t++)
+          if (add_block(c, c->sw.target[t])) note_next(c, c->sw.target[t]);
+      } else {
+        emit_switch(c);
+      }
+    }
     lget(c, L_NPC);
     exit_to_stack(c, opc == 2 ? JIT_EXIT_RETURN : JIT_EXIT_INDIRECT);
     return OUTCOME_END;
@@ -7265,6 +7610,11 @@ static uint32_t compile_block_code(Ctx *c, uint32_t b) {
     const uint32_t depth = c->depth, blocks = c->block_count, calls = c->call_count;
     const Region_Block block = c->blocks[b];
     const Fp_Cache fp = c->fp;
+    if (b == 0 && c->sw.entries && c->pc == c->sw.load_pc) { /* the load may overwrite its index */
+      get_x(c, c->sw.index_reg);
+      op(c, WASM_OP_I32_WRAP_I64);
+      lset(c, L_IDX);
+    }
     Outcome outcome = c->a32 ? OUTCOME_NEXT : helper_forced(c->insn);
     if (outcome == OUTCOME_NEXT) outcome = compile_instruction(c, c->insn);
     if (outcome == OUTCOME_HELPER || outcome == OUTCOME_END_HELPER) {
@@ -7548,7 +7898,8 @@ static void choose_local_registers(Ctx *c, const Ctx *analysis) {
  * table's indirect jump (hard to predict in a region seldom entered) -
  * only in regions that never come back to $dispatch for another block
  * (a loop, $helper): there the test ran on every round and lost
- * Breath of the Wild 2-4% (2026-12-17/18).
+ * Breath of the Wild 2-4% (2026-12-17/18) - and in a region that owns a
+ * switch, whose loop comes back to block 0 nearly every time.
  * JIT_ENTRY_TABLE=1 in the environment: through the table, as before. */
 static bool entry_tested(void) {
   static int tested = -1;
@@ -7741,7 +8092,7 @@ static void emit_function(Ctx *c) {
   const uint32_t targets = c->discover ? 1u : c->block_count + (helper ? 1u : 0u);
   if (targets > 1u) {
     for (uint32_t i = 0; i < targets; i++) open_block(c);
-    if (entry_tested() && !helper && !c->loops_back) { /* label 0: block 0 */
+    if (entry_tested() && ((!helper && !c->loops_back) || c->sw.entries)) { /* label 0: block 0 */
       lget(c, L_IDX);
       op(c, WASM_OP_I32_EQZ);
       hint(c, true);
@@ -7763,6 +8114,7 @@ static void emit_function(Ctx *c) {
       end_block_use(c, b);
       c->blocks[b].length = length;
       c->blocks[b].needs_flags = c->flag_event != FLAG_EVENT_WRITE;
+      c->found_insns += length;
     }
   }
   if (helper) {
@@ -7983,20 +8335,21 @@ static bool emit_branch_hints(Wasm_Buf *b, const Ctx *c, uint32_t code_section) 
   return true;
 }
 
-/* Regions of at most REGION_BLOCKS_DEFAULT blocks; JIT_MAX_REGION_BLOCKS=N
- * in the environment sets another limit up to JIT_MAX_REGION_BLOCKS (A/B
- * runs). */
-static uint32_t region_blocks_max(void) {
-  static int max = -1;
+/* Regions of at most REGION_BLOCKS_DEFAULT blocks, one that owns a switch
+ * of JIT_MAX_REGION_BLOCKS; JIT_MAX_REGION_BLOCKS=N in the environment sets
+ * another limit up to that for both (A/B runs, bisecting). */
+static uint32_t region_blocks_max(bool owner) {
+  static int max = -1; /* 0: not set */
   if (max < 0) {
     const char *v = getenv("JIT_MAX_REGION_BLOCKS");
-    max = v && atoi(v) > 0 && (uint32_t)atoi(v) <= JIT_MAX_REGION_BLOCKS ? atoi(v) : (int)REGION_BLOCKS_DEFAULT;
+    max = v && atoi(v) > 0 && (uint32_t)atoi(v) <= JIT_MAX_REGION_BLOCKS ? atoi(v) : 0;
   }
-  return (uint32_t)max;
+  if (max) return (uint32_t)max;
+  return owner ? JIT_MAX_REGION_BLOCKS : REGION_BLOCKS_DEFAULT;
 }
 
 /* Analysis output is discarded; it only needs room. */
-#define JIT_ANALYSIS_BYTES (256u * 1024u)
+#define JIT_ANALYSIS_BYTES JIT_MODULE_BYTES
 static uint8_t g_analysis[JIT_ANALYSIS_BYTES];
 
 bool jit_compile_block(uint64_t pc, const Jit_Code_Source *source, uint64_t memory_pages, const Jit_Link *link,
@@ -8008,7 +8361,7 @@ bool jit_compile_block(uint64_t pc, const Jit_Code_Source *source, uint64_t memo
     g_size_every = every ? strtoull(every, NULL, 0) : 0;
     size_env_read = true;
   }
-  uint32_t max_blocks = region_blocks_max(), max_block_insns = JIT_MAX_BLOCK_INSNS;
+  uint32_t max_blocks = 0, max_block_insns = JIT_MAX_BLOCK_INSNS; /* 0: not chosen yet */
   for (;;) {
     /* Pass 1: the region's blocks and pages, and which registers they touch. */
     Wasm_Buf scratch = wasm_buf(g_analysis, JIT_ANALYSIS_BYTES);
@@ -8022,6 +8375,9 @@ bool jit_compile_block(uint64_t pc, const Jit_Code_Source *source, uint64_t memo
       __atomic_store_n(&g_fz_seen, true, __ATOMIC_RELAXED);
     analysis.fz = fz_mode || __atomic_load_n(&g_fz_seen, __ATOMIC_RELAXED);
     analysis.source = source;
+    analysis.switches = !link->aarch32 && __atomic_load_n(&g_switch_regions, __ATOMIC_RELAXED);
+    const bool owner = switch_at(&analysis, pc, &analysis.sw);
+    if (max_blocks == 0) max_blocks = region_blocks_max(owner);
     analysis.max_blocks = max_blocks;
     analysis.max_block_insns = max_block_insns;
     if (region_page(&analysis, pc & ~(uint64_t)VMM_PAGE_OFFSET_MASK) < 0) return false;
@@ -8051,6 +8407,7 @@ bool jit_compile_block(uint64_t pc, const Jit_Code_Source *source, uint64_t memo
     c.max_block_insns = max_block_insns;
     memcpy(c.blocks, analysis.blocks, sizeof(c.blocks));
     c.block_count = analysis.block_count;
+    c.sw = analysis.sw;
     c.uses_helper = analysis.uses_helper;
     c.loops_back = analysis.loops_back;
     c.uses_fp_env = analysis.uses_fp_env;
@@ -8088,12 +8445,17 @@ bool jit_compile_block(uint64_t pc, const Jit_Code_Source *source, uint64_t memo
       }
       result->instructions = c.blocks[0].length;
       result->blocks = c.block_count;
+      result->switch_targets = 0;
+      if (c.sw.entries)
+        for (uint32_t t = 0; t < c.sw.targets; t++) result->switch_targets += find_block(&c, c.sw.target[t]) >= 0;
       for (uint32_t k = 0; k < c.block_count && k < JIT_REGION_BLOCK_PCS; k++) result->block_pc[k] = c.blocks[k].pc;
       result->module_bytes = b.length;
       size_region_done(b.length);
       return true;
     }
-    /* Too big: a smaller region, then shorter blocks. */
+    /* Too big: a smaller region (than this one was, not than it might have
+     * been), then shorter blocks. */
+    if (c.block_count < max_blocks) max_blocks = c.block_count;
     if (max_blocks > 1u) max_blocks /= 2u;
     else if (max_block_insns > 1u) max_block_insns /= 2u;
     else return false;

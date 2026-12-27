@@ -206,6 +206,10 @@ add_executable(jit_region_test jit_region_test.c)
 target_link_libraries(jit_region_test PRIVATE switch_core)
 add_test(NAME jit_region_test COMMAND jit_region_test)
 
+add_executable(jit_switch_test jit_switch_test.c)
+target_link_libraries(jit_switch_test PRIVATE switch_core)
+add_test(NAME jit_switch_test COMMAND jit_switch_test)
+
 # request_stop from another host thread ends a loop inside one region (jit_compile.c loop_stop).
 add_executable(jit_loop_stop_test jit_loop_stop_test.c)
 target_link_libraries(jit_loop_stop_test PRIVATE switch_core)

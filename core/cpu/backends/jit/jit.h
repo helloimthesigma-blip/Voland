@@ -51,6 +51,8 @@ typedef struct Jit_Stats {
   uint64_t sync_install_ns;    /* ...and the host time that took (cores always; async is the CPU worker's) */
   uint64_t trimmed;            /* regions removed to stay under the live cap (also in evictions) */
   uint64_t inner_entries;      /* regions compiled for a PC that starts a block inside another compiled region */
+  uint64_t switch_regions;     /* regions that own a looping switch (jit_set_switch_regions) */
+  uint64_t switch_targets;     /* ...and how many of its targets are blocks of theirs */
   uint64_t recompiles;         /* regions compiled for an entry PC compiled before (any thread; lossy, diagnostics) */
 } Jit_Stats;
 const Jit_Stats *jit_stats(void);
@@ -60,7 +62,7 @@ void jit_set_span_calls(bool enabled);
 
 /* The JIT's version, shared by CPU_BACKEND_JIT (A64) and
  * CPU_BACKEND_A32_JIT (the UI shows it; docs/JIT.md "Versions"). */
-#define JIT_VERSION "0.6.15"
+#define JIT_VERSION "0.6.16"
 
 /* The guest process ended (its threads run no more): each host thread
  * removes the regions it compiled for it before it runs the next, and the
@@ -78,6 +80,13 @@ void jit_set_max_live_regions(uint32_t regions);
  * from now on (0: the default, 8; docs/JIT.md "Guest registers").
  * JIT_LOCAL_REGS in the environment overrides it. */
 void jit_set_local_regs(uint32_t count);
+
+/* Whether a looping switch (a bytecode interpreter's main loop) is one
+ * region whose table jump stays inside it, for regions compiled from now
+ * on (docs/JIT.md "Switches"). JIT_SWITCH=0 or 1 in the environment
+ * overrides it. */
+#define SWITCH_REGIONS_DEFAULT true
+void jit_set_switch_regions(bool enabled);
 
 /* Whether the host's relaxed SIMD multiply-adds round once, for regions
  * compiled from now on: fused operations then use them. jit.c asks the

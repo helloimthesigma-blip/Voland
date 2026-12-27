@@ -1700,11 +1700,13 @@ static void report_jit(void) {
   static Jit_Stats last;
   const Jit_Stats now = *jit_stats();
   const double ms = 1e6;
-  log_info("[parallel] jit: %llu regions compiled (%llu again, %llu inside others, %llu failed), %llu evicted, %llu interpreted / %llu compiled block runs; "
+  const uint64_t switches = now.switch_regions - last.switch_regions;
+  log_info("[parallel] jit: %llu regions compiled (%llu again, %llu inside others, %llu with a switch of %.0f targets, %llu failed), %llu evicted, %llu interpreted / %llu compiled block runs; "
            "codegen %.0f ms, compile-lock wait %.0f ms, %llu sync installs %.0f ms; "
            "%llu direct SIMD&FP calls (%llu with FPCR != 0, %llu with IXC clear), last FPCR %llx",
            (unsigned long long)(now.blocks_compiled - last.blocks_compiled),
            (unsigned long long)(now.recompiles - last.recompiles), (unsigned long long)(now.inner_entries - last.inner_entries),
+           (unsigned long long)switches, switches ? (double)(now.switch_targets - last.switch_targets) / (double)switches : 0.0,
            (unsigned long long)(now.compile_failures - last.compile_failures), (unsigned long long)(now.evictions - last.evictions),
            (unsigned long long)(now.interpreted_blocks - last.interpreted_blocks),
            (unsigned long long)(now.block_entries - last.block_entries), (double)(now.codegen_ns - last.codegen_ns) / ms,

@@ -5,7 +5,7 @@
  * in the emulator: Node bounds-checks every memory64 access and Chromium
  * does not, so Node's ns per instruction are not the browser's.
  *
- *   node tools/jit-bench.mjs [--build-dir DIR] [iterations]
+ *   node tools/jit-bench.mjs [--build-dir DIR] [NAME=VALUE]... [iterations]
  *
  * DIR defaults to ../../build/web; build the worker first with
  * `cmake --build build/web --target jit_bench_web`. The page is served
@@ -30,19 +30,19 @@ const TYPES = { ".js": "text/javascript", ".wasm": "application/wasm", ".html": 
 
 function parseArgs(argv) {
   let buildDir = resolve(HERE, "../../../build/web");
-  let iterations = null;
+  const args = [];
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--build-dir") buildDir = resolve(argv[++i] ?? "");
-    else if (/^\d+$/.test(argv[i])) iterations = argv[i];
+    else if (/^(\d+|\w+=.*)$/.test(argv[i])) args.push(argv[i]);
     else throw new Error(`unknown argument ${argv[i]}`);
   }
-  return { dir: join(buildDir, "tests/jit_wasm"), iterations };
+  return { dir: join(buildDir, "tests/jit_wasm"), args };
 }
 
-/* The worker: the benchmark's prints go to the page, which logs them. */
-function workerSource(iterations) {
-  const args = iterations ? JSON.stringify([iterations]) : "[]";
-  return `self.Module = { arguments: ${args}, print: (t) => postMessage(String(t)), printErr: (t) => postMessage(String(t)),
+/* The worker: the benchmark's prints go to the page, which logs them. The
+ * core's EXPORT_NAME (CMakeLists.txt) also names the settings object. */
+function workerSource(args) {
+  return `self.createVolandCoreModule = { arguments: ${JSON.stringify(args)}, print: (t) => postMessage(String(t)), printErr: (t) => postMessage(String(t)),
     onExit: (code) => postMessage("__exit " + code), quit: (code) => postMessage("__exit " + code) };
 importScripts("jit_bench_web.js");`;
 }
@@ -54,7 +54,7 @@ w.onerror = (e) => console.log("__error " + e.message);
 </script>`;
 
 async function main() {
-  const { dir, iterations } = parseArgs(process.argv.slice(2));
+  const { dir, args } = parseArgs(process.argv.slice(2));
   const server = createServer(async (req, res) => {
     const path = new URL(req.url ?? "/", "http://localhost").pathname;
     const headers = { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp" };
@@ -62,7 +62,7 @@ async function main() {
       if (path === "/" || path === "/index.html") {
         res.writeHead(200, { ...headers, "Content-Type": TYPES[".html"] }).end(PAGE);
       } else if (path === "/run.js") {
-        res.writeHead(200, { ...headers, "Content-Type": TYPES[".js"] }).end(workerSource(iterations));
+        res.writeHead(200, { ...headers, "Content-Type": TYPES[".js"] }).end(workerSource(args));
       } else {
         const name = path.slice(1);
         if (!/^jit_bench_web\.(js|wasm)$/.test(name)) throw new Error("not served");
