@@ -8329,6 +8329,7 @@ static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, const Raster3d_D
   memset(g->varying_index, 0xff, sizeof(g->varying_index));
   for (uint32_t i = 0; i < rs->varyings.count; i++) g->varying_index[rs->varyings.word[i]] = (uint8_t)i;
   program_desc(r, ctx->ps, &ctx->env[1], &g->desc);
+  g->desc.subgroups = (r->gpu_compression & GPU_DEVICE_SUBGROUPS) != 0;
   for (uint32_t v = 0; v < SM_ATTR_GENERIC_COUNT; v++) {
     const uint8_t loc = g->desc.varying_location[v];
     if (loc != 0xffu && loc < WGSL_MAX_VARYINGS) g->location_vector[loc] = (uint8_t)v;

@@ -66,9 +66,15 @@ await page.goto("file:///");
 const results = await page.evaluate(
   async ({ vectors, k }) => {
     const adapter = await navigator.gpu.requestAdapter();
-    const device = await adapter.requestDevice();
+    /* As the GPU worker: warps of 32 (a quad's lanes are in the ballot's first word). */
+    const subgroups = adapter.features.has("subgroups") && adapter.info.subgroupMaxSize <= 32;
+    const device = await adapter.requestDevice({ requiredFeatures: subgroups ? ["subgroups"] : [] });
     const out = [];
     for (const v of vectors) {
+      if (v.quad && !subgroups) {
+        out.push({ name: v.name, skipped: "no subgroups here" });
+        continue;
+      }
       device.pushErrorScope("validation");
       const data = new Uint32Array(k.CONSTANT_WORDS + v.cbuf.length);
       data[0] = new Uint32Array(new Float32Array([1]).buffer)[0];
@@ -105,7 +111,7 @@ const results = await page.evaluate(
         [v.texture.width, v.texture.height, v.texture.layers ?? 1],
       );
       const target = device.createTexture({
-        size: [1, 1],
+        size: v.quad ? [2, 2] : [1, 1],
         format: "rgba32uint",
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
       });
@@ -119,7 +125,13 @@ const results = await page.evaluate(
         f[1] = pos[i][1];
         f[2] = 0.25;
         f[3] = new Float32Array(new Uint32Array([v.inv_w]).buffer)[0];
-        for (let j = 0; j < nv; j++) new Uint32Array(verts, i * stride + 16 + 16 * j, 4).set(v.varyings[j]);
+        for (let j = 0; j < nv; j++) {
+          new Uint32Array(verts, i * stride + 16 + 16 * j, 4).set(v.varyings[j]);
+          /* A quad: the corners are -0.5 and 3.5 pixels from the first one's centre (rows count down). */
+          const step = v.quad ? [(i === 1 ? 3.5 : -0.5) - v.pixel[0], (i === 2 ? -2.5 : 1.5) - v.pixel[1]] : [0, 0];
+          const values = new Float32Array(verts, i * stride + 16 + 16 * j, 4);
+          for (let c = 0; v.quad && c < 4; c++) values[c] += step[0] * v.quad[0][4 * j + c] + step[1] * v.quad[1][4 * j + c];
+        }
       }
       const vbuf = device.createBuffer({ size: verts.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
       device.queue.writeBuffer(vbuf, 0, verts);
@@ -176,7 +188,7 @@ const results = await page.evaluate(
       pass.setVertexBuffer(0, vbuf);
       pass.draw(3);
       pass.end();
-      enc.copyTextureToBuffer({ texture: target }, { buffer: readback, bytesPerRow: 256 }, [1, 1]);
+      enc.copyTextureToBuffer({ texture: target, origin: v.pixel ?? [0, 0] }, { buffer: readback, bytesPerRow: 256 }, [1, 1]);
       device.queue.submit([enc.finish()]);
       await readback.mapAsync(GPUMapMode.READ);
       const got = Array.from(new Uint32Array(readback.getMappedRange().slice(0, 16)));
@@ -194,6 +206,10 @@ const asFloat = (u) => new Float32Array(new Uint32Array([u]).buffer)[0];
 let failures = 0;
 for (const r of results) {
   const v = vectors.find((x) => x.name === r.name);
+  if (r.skipped) {
+    console.log(`skip ${r.name}: ${r.skipped}`);
+    continue;
+  }
   let ok = !r.error;
   if (ok && v.expected === "killed") ok = r.got.every((x) => x === KILLED_MARK);
   else if (ok) {

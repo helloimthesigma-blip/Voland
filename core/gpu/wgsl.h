@@ -342,7 +342,9 @@ typedef struct Wgsl_Program_Desc {
   uint8_t image_of[WGSL_CS_MAX_IMAGE_STORES];
   /* Compute: the device runs 32-lane subgroups (WebGPU "subgroups"), so
    * warp shuffles and votes translate - in programs whose control flow
-   * never diverges, where a subgroup is one warp at every instruction. */
+   * never diverges, where a subgroup is one warp at every instruction.
+   * Pixel: ... so an automatic texture level inside a branch leaves out
+   * the quad's lanes that went another way. */
   bool subgroups;
   /* Draws: the program's global memory (wgsl_find_globals' buffers) is GPU
    * mirrors bound at WGSL_VS_ / WGSL_PS_WINDOW_BINDING_BASE + k, not copies

@@ -287,6 +287,13 @@ static uint32_t g_hw_cube_mask, g_cube_array_mask; /* ... of them the cube maps 
 static bool g_mip_vector;
 static uint32_t g_mip_texel;          /* ... which of level 1's */
 static const uint32_t *g_level_want; /* ... or these registers (a query's answer) */
+/* The next vector is drawn as a quad of 2x2 pixels on a device with
+ * subgroups: each varying's change from one pixel to the next, across and
+ * down. The expected output is that of the pixel g_quad_pixel, which has the
+ * varyings as given. */
+static bool g_quad_vector;
+static uint32_t g_quad_pixel[2];
+static float g_quad_step[2][2][4];
 
 /* wgsl_default_desc_from (per-program defaults, as draws use them) gives
  * wgsl_default_desc's descriptor, over a binding table another program
@@ -314,6 +321,7 @@ static void finish(const Builder *b, const char *name, bool float_compare) {
   desc.hw_cube_mask = g_hw_cube_mask;
   desc.cube_array_mask = g_cube_array_mask;
   g_hw_sample_mask = g_hw_cube_mask = g_cube_array_mask = 0;
+  desc.subgroups = g_quad_vector;
   desc.planar_mask = g_vector_3d ? 0u : ~0u; /* as a draw's: only a 3D texture's samples blend slices */
   /* Jump tables from the constant buffer, as program_desc reads them for a draw. */
   Wgsl_Brx_Tables tables;
@@ -374,6 +382,16 @@ static void finish(const Builder *b, const char *name, bool float_compare) {
     if (g_level_want) memcpy(out, g_level_want, sizeof(out));
   }
   fprintf(f, "},");
+  if (g_quad_vector) {
+    fprintf(f, "\"quad\":[");
+    for (uint32_t d = 0; d < 2; d++) {
+      fprintf(f, "%s[", d ? "," : "");
+      for (uint32_t i = 0; i < 4u * desc.varying_count; i++)
+        fprintf(f, "%s%g", i ? "," : "", (double)g_quad_step[d][i / 4u][i % 4u]);
+      fprintf(f, "]");
+    }
+    fprintf(f, "],\"pixel\":[%u,%u],", g_quad_pixel[0], g_quad_pixel[1]);
+  }
   if (g_tolerance > 0.0f) fprintf(f, "\"tolerance\":%g,", (double)g_tolerance);
   if (alive) fprintf(f, "\"expected\":[%u,%u,%u,%u]}\n", out[0], out[1], out[2], out[3]);
   else fprintf(f, "\"expected\":\"killed\"}\n");
@@ -867,6 +885,95 @@ static void vector_branch_texture(void) {
   patch(&b, bra, BRA(offset_to(bra, skip), 0, true));
   finish(&b, "branch_texture", true);
   CHECK(strstr(g_text, "switch (pc)") == NULL && strstr(g_text, "t0_lod(") != NULL);
+}
+
+/* An automatic level inside a branch one pixel of the quad did not take:
+ * its coordinates are only computed in there, so the level must come from
+ * the pixels that did (`across` or down is the way to the other pixel;
+ * neither: the whole quad takes the branch, and its coordinates are 30 texels
+ * apart - level 1). */
+#define QUAD_FAR 30.0f
+static void vector_quad_parts(bool across, bool down, uint32_t x, uint32_t y, const char *name) {
+  Builder b;
+  begin(&b);
+  b.bytes[0x18] = b.bytes[0x19] = 0xff; /* generics 0 and 1: screen-linear, not flat */
+  put_varying(0, QUAD_FAR, QUAD_FAR, 0.0f, 0.0f); /* far from the 0 the other pixel's registers hold */
+  put_varying(1, -1.0f, 0.0f, 0.0f, 0.0f);
+  emit(&b, IPA(7, SM_ATTR_GENERIC + 16u, 0, (uint32_t)RZ));
+  emit(&b, FSETP_R(0, 7, RZ, 4)); /* p0 = the second varying > 0 */
+  for (uint32_t k = 0; k < 6u; k++) emit(&b, MOV32I(k, 0));
+  const uint32_t ssy = next_index(&b);
+  emit(&b, SSY(0));
+  const uint32_t bra = next_index(&b);
+  emit(&b, BRA(0, 0, false));
+  emit(&b, IPA(4, SM_ATTR_GENERIC, 0, (uint32_t)RZ));
+  emit(&b, IPA(5, SM_ATTR_GENERIC + 4u, 0, (uint32_t)RZ));
+  emit(&b, TEXS(0, 2, 4, 5, 1, 4, 0)); /* automatic LOD */
+  emit(&b, SYNC());
+  const uint32_t skip = next_index(&b);
+  emit(&b, SYNC());
+  const uint32_t end = next_index(&b);
+  emit(&b, EXIT());
+  patch(&b, ssy, SSY(offset_to(ssy, end)));
+  patch(&b, bra, BRA(offset_to(bra, skip), 0, false));
+  const bool parts = across || down;
+  memset(g_quad_step, 0, sizeof(g_quad_step));
+  g_quad_pixel[0] = x;
+  g_quad_pixel[1] = y;
+  if (across) g_quad_step[0][1][0] = x ? -2.0f : 2.0f; /* + for the pixel beside: it skips the sample */
+  if (down) g_quad_step[1][1][0] = y ? -2.0f : 2.0f;
+  if (!parts) g_quad_step[0][0][0] = QUAD_FAR / (float)TEX_W;
+  uint32_t level0[4];
+  g_quad_vector = true;
+  sm_program_decode(b.bytes, SM_SPH_BYTES + 8u * b.words, 0, &g_prog);
+  CHECK(reference(level0)); /* level 0's texel, where the quad parts */
+  if (parts) g_level_want = level0;
+  finish_level(&b, name, true);
+  g_quad_vector = false;
+  CHECK(strstr(g_text, "enable subgroups;") != NULL && strstr(g_text, "let ql = qlive(") != NULL);
+  /* The lane number takes the place of a varying: with all of them in use, no subgroups. */
+  static Wgsl_Program_Desc full;
+  wgsl_default_desc(&g_prog, &full, WGSL_MAX_VARYINGS);
+  const uint64_t hash = wgsl_desc_hash(&full, &g_prog);
+  full.subgroups = true;
+  CHECK(wgsl_desc_hash(&full, &g_prog) != hash);
+  full.varying_count = WGSL_MAX_VARYINGS - 1u;
+  CHECK(wgsl_translate(&g_prog, &full, g_text, sizeof(g_text)).ok && strstr(g_text, "qlive(") != NULL);
+  full.varying_count = WGSL_MAX_VARYINGS;
+  CHECK(wgsl_translate(&g_prog, &full, g_text, sizeof(g_text)).ok && strstr(g_text, "subgroup") == NULL);
+  /* Without subgroups the text is the plain one. */
+  finish(&b, "quad_plain", true);
+  CHECK(strstr(g_text, "subgroup") == NULL && strstr(g_text, "let r = max(dot(dx, dx), dot(dy, dy));") != NULL);
+}
+
+/* A sample every pixel takes, in a program with a branch before it: the
+ * lanes are together again, and the text asks for no subgroups. */
+static void vector_quad_whole(void) {
+  Builder b;
+  begin(&b);
+  put_varying(0, 0.3f, 0.6f, 0.0f, 0.0f);
+  emit(&b, IPA(4, SM_ATTR_GENERIC, 0, (uint32_t)RZ));
+  emit(&b, IPA(5, SM_ATTR_GENERIC + 4u, 0, (uint32_t)RZ));
+  emit(&b, FSETP_R(0, 4, RZ, 4));
+  const uint32_t ssy = next_index(&b);
+  emit(&b, SSY(0));
+  const uint32_t bra = next_index(&b);
+  emit(&b, BRA(0, 0, true));
+  emit(&b, MOV32I(6, 1));
+  emit(&b, SYNC());
+  const uint32_t skip = next_index(&b);
+  emit(&b, SYNC());
+  const uint32_t join = next_index(&b);
+  emit(&b, TEXS(0, 2, 4, 5, 1, 4, 0)); /* automatic LOD */
+  emit(&b, EXIT());
+  patch(&b, ssy, SSY(offset_to(ssy, join)));
+  patch(&b, bra, BRA(offset_to(bra, skip), 0, true));
+  memset(g_quad_step, 0, sizeof(g_quad_step));
+  g_quad_pixel[0] = g_quad_pixel[1] = 0;
+  g_quad_vector = true;
+  finish(&b, "quad_whole", true);
+  g_quad_vector = false;
+  CHECK(strstr(g_text, "switch (pc)") == NULL && strstr(g_text, "t0_lod(tc") != NULL && strstr(g_text, "subgroup") == NULL);
 }
 
 /* A PBK/BRK loop inside another; with `two_level`, the inner loop also
@@ -2122,6 +2229,13 @@ int main(int argc, char **argv) {
   vector_kill_in_if();
   vector_layer_input();
   vector_branch_texture();
+  vector_quad_parts(true, false, 0, 0, "quad_across");
+  vector_quad_parts(false, true, 0, 0, "quad_down");
+  vector_quad_parts(true, false, 1, 1, "quad_across_back");
+  vector_quad_parts(false, true, 1, 1, "quad_down_back");
+  vector_quad_parts(true, true, 1, 0, "quad_both");
+  vector_quad_parts(false, false, 0, 1, "quad_together");
+  vector_quad_whole();
   nested_loops(false);
   nested_loops(true);
   printf("[wgsl_test] passed (%u vectors%s%s)\n", g_vectors, g_dir ? " written to " : "", g_dir ? g_dir : "");

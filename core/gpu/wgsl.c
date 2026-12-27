@@ -100,6 +100,7 @@ typedef struct Tr {
   bool shared_atomics; /* compute: ATOMS - the shared memory is atomic<u32> (set before the body) */
   bool uses_shared_loop; /* ... with operations WGSL has no atomic for: satomic */
   bool uses_subgroups; /* compute: SHFL/VOTE through WGSL subgroups (desc->subgroups) */
+  bool quad_live;      /* pixel: an automatic level where part of the quad may have branched away (lod_expr) */
   bool lone_lanes;     /* compute: SHFL/VOTE as a warp of one lane each (elects_lanes) */
   uint32_t cbt;       /* the draw-constant word of this stage's constant-buffer table */
   Wgsl_Globals globals; /* a vertex program's storage buffers (LDG) */
@@ -709,9 +710,32 @@ typedef struct Tex_Extra {
   bool gather_offsets; /* TLD4 PTP */
   bool grad;           /* TXD */
   bool dims_level;     /* TXQ of a level */
+  bool quad_live;      /* its automatic level asks which lanes of the quad still run (k_quad_live) */
 } Tex_Extra;
 
 static void emit_texture_extras(Out *o, uint32_t i, bool planar, const Tex_Extra *extra);
+
+/* The automatic level where a quad's lanes may have parted. WGSL's
+ * derivatives read the neighbour's value whether or not that lane still
+ * runs, and one that branched away has none: Kirby and the Forgotten
+ * Land's ground decals skip their texture for pixels outside a box, and the
+ * pixels along its edges took the smallest mip, a dotted dark line. So such
+ * a lane is left out: a direction without a running neighbour adds nothing
+ * to the level (neither: the finest). qnx / qny: the bits of the lane beside
+ * and the one above or below, in a warp of 32 (GPU_DEVICE_SUBGROUPS). qhl:
+ * the lanes the ballot did not count as the program began, helpers on
+ * devices that leave them out; they always count as running. */
+static const char k_quad_live[] =
+    "var<private> qnx: u32; var<private> qny: u32; var<private> qhl: u32;\n"
+    "fn qlive(r: vec2<f32>) -> vec2<f32> {\n"
+    "  let b = subgroupBallot(true).x | qhl;\n"
+    "  return select(vec2<f32>(0.0), r, vec2<bool>((b & qnx) != 0u, (b & qny) != 0u));\n}\n";
+
+/* The longer of a level's two squared derivatives. */
+static const char *lod_longest(const Tex_Extra *extra) {
+  return extra->quad_live ? "let ql = qlive(vec2<f32>(dot(dx, dx), dot(dy, dy))); let r = max(ql.x, ql.y);"
+                          : "let r = max(dot(dx, dx), dot(dy, dy));";
+}
 
 static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool hw, bool planar, bool shadowed,
                                  const Tex_Extra *extra) {
@@ -782,10 +806,10 @@ static void emit_texture_helpers(Out *o, uint32_t i, uint8_t sample_type, bool h
   out_add(o,
           "fn t%u_lod(c: vec3<f32>, layer: f32) -> f32 {\n"
           "  let q = t%u_coords(c, layer).xy; let dx = dpdxFine(q); let dy = dpdyFine(q);\n"
-          "  let r = max(dot(dx, dx), dot(dy, dy)); if (!(r > 0.0)) { return -32.0; }\n"
+          "  %s if (!(r > 0.0)) { return -32.0; }\n"
           "  return 0.5 * log2(r) + F(D[%uu]);\n"
           "}\n",
-          i, i, pw + WGSL_TEXP_LOD_BIAS);
+          i, i, lod_longest(extra), pw + WGSL_TEXP_LOD_BIAS);
   if (hw && !shadowed) {
     char uv[256];
     if (extra->offset)
@@ -958,10 +982,10 @@ static void emit_cube_helpers(Out *o, uint32_t i, bool array, const Tex_Extra *e
           "    vec3<f32>(1.0, 0.0, 0.0), a.x >= a.y && a.x >= a.z);\n"
           "  let sc = 0.5 * f32(t%u_size(0u).x) / m;\n"
           "  let dx = (gx - p * dot(gx, s)) * sc; let dy = (gy - p * dot(gy, s)) * sc;\n"
-          "  let r = max(dot(dx, dx), dot(dy, dy)); if (!(r > 0.0)) { return -32.0; }\n"
+          "  %s if (!(r > 0.0)) { return -32.0; }\n"
           "  return 0.5 * log2(r) + F(D[%uu]);\n"
           "}\n",
-          i, i, pw + WGSL_TEXP_LOD_BIAS);
+          i, i, lod_longest(extra), pw + WGSL_TEXP_LOD_BIAS);
   out_add(o,
           "fn t%u_sample(c: vec3<f32>, layer: f32, dref: f32, shadow: bool, off: vec2<i32>, lod: f32) -> vec4<u32> {\n"
           "  let nl = textureNumLevels(T%u); var lf = 0.0;\n"
@@ -1131,11 +1155,26 @@ static bool has_derivatives(const Tr *t) {
   return !t->vertex && !t->compute && (t->uniform_flow || t->structured) && !t->guarded;
 }
 
+/* Whether lanes of a quad may have parted before the next instruction of a
+ * structured pixel program: inside a branch's arm or a loop, or after an
+ * arm that ends the program. */
+static bool quad_may_part(const Tr *t);
+
+/* Before an automatic level. The lane number is one more fragment input,
+ * which WebGPU counts with the varyings: a program that has them all keeps
+ * the plain derivatives. */
+static void need_quad_live(Tr *t) {
+  const Wgsl_Program_Desc *d = t->d;
+  const uint32_t inputs = d->varying_count + (d->clip_varyings ? WGSL_CLIP_VECTORS(d->clip_planes) : 0u);
+  if (d->subgroups && inputs < WGSL_MAX_VARYINGS && quad_may_part(t)) t->quad_live = true;
+}
+
 static Ex lod_expr(Tr *t, uint32_t b, Lod_Mode mode, Ex value, Ex c, Ex layer) {
   if (mode == LOD_EXPLICIT) return ex("F(%s)", value.s);
   if (t->vertex || t->compute) /* no derivatives: level 0 */
     return mode == LOD_BIAS ? ex("F(%s)", value.s) : ex("0.0");
   if (mode == LOD_ZERO || !has_derivatives(t)) return ex("0.0");
+  need_quad_live(t);
   if (mode == LOD_BIAS) return ex("(t%u_lod(%s, %s) + F(%s))", b, c.s, layer.s, value.s);
   return ex("t%u_lod(%s, %s)", b, c.s, layer.s);
 }
@@ -1274,6 +1313,7 @@ static void emit_tmml(Tr *t, uint64_t w, uint32_t b, uint32_t dims, bool array) 
   const uint32_t pw = WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEX_PARAM_WORDS * b, first = array ? 1u : 0u;
   Ex a[8];
   tex_args_vec(t, w, first + dims, first + dims, a, 0u);
+  need_quad_live(t);
   EMIT("let lr = t%u_lod(vec3<f32>(F(%s), F(%s), F(%s)), 0.0); ", b, a[first].s, a[first + 1u].s, a[first + 2u].s);
   EMIT("let la = clamp(clamp(lr, F(D[%uu]), F(D[%uu])), 0.0, f32(D[%uu]) - 1.0); ", pw + WGSL_TEXP_MIN_LOD,
        pw + WGSL_TEXP_MAX_LOD, pw + WGSL_TEXP_LEVELS);
@@ -3070,6 +3110,8 @@ typedef struct Sc {
   uint16_t back_from[SC_MAX_BACK_EDGES], back_to[SC_MAX_BACK_EDGES];
   uint32_t back_count;
   uint32_t dup, depth, loop_depth;
+  uint32_t arms; /* the branch arms open around what is emitted now */
+  bool left;     /* some lanes may be past the program's end by now */
   const char *why; /* the reason a program keeps the dispatch loop */
 } Sc;
 
@@ -3502,7 +3544,12 @@ static bool sc_regions(Tr *t) {
   return true;
 }
 
+static bool quad_may_part(const Tr *t) {
+  return t->structured && (t->sc->arms > 0 || t->sc->loop_depth > 0 || t->sc->left);
+}
+
 static void sc_emit_end(Tr *t, uint32_t kind) {
+  if (kind == SC_TO_EXIT || kind == SC_TO_KILL || kind == SC_TO_FAULT) t->sc->left = true;
   const char *leave = t->sc->loop_depth > 0 ? "xd = true; break;" : "break;";
   switch (kind) {
   case SC_TO_EXIT: EMIT("%s ", leave); break;
@@ -3536,7 +3583,11 @@ static bool sc_emit_arm(Tr *t, uint16_t ctx, uint32_t kind, uint16_t node, uint1
     sc_emit_end(t, kind);
     return true;
   }
-  return node == merge || sc_emit_seq(t, ctx, node, merge);
+  if (node == merge) return true;
+  t->sc->arms++;
+  const bool ok = sc_emit_seq(t, ctx, node, merge);
+  t->sc->arms--;
+  return ok;
 }
 
 /* A BRX with known targets: its target word (as emit_control computes it;
@@ -3625,7 +3676,8 @@ static bool sc_emit_seq(Tr *t, uint16_t ctx, uint16_t id, uint16_t stop) {
 
 static bool sc_emit(Tr *t) {
   Sc *s = t->sc;
-  s->dup = s->depth = s->loop_depth = 0;
+  s->dup = s->depth = s->loop_depth = s->arms = 0;
+  s->left = false;
   const uint16_t entry = sc_block_at(t, norm_pc(1u));
   uint16_t first = entry;
   if (s->blocks[entry].loop != SC_NONE) {
@@ -4907,6 +4959,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
     if (!t->structured) { /* what it emitted goes: the dispatch loop instead */
       t->body.len = 0;
       t->body.overflow = false;
+      t->quad_live = false;
     }
   }
   for (uint32_t pc = 0; pc < program->word_count && t->ok && !t->structured && (!t->straight || t->straight_live); pc++)
@@ -4929,7 +4982,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
   /* Directives first: subgroup operations, which run where every lane
    * follows the same path (the compute check) - beyond what WGSL's
    * uniformity analysis can see through the dispatch loop. */
-  if (t->uses_subgroups) out_add(&head, "enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n");
+  if (t->uses_subgroups || t->quad_live) out_add(&head, "enable subgroups;\ndiagnostic(off, subgroup_uniformity);\n");
   if (desc->dual_source) out_add(&head, "enable dual_source_blending;\n");
   if (t->vertex && desc->clip_planes && !desc->clip_varyings) out_add(&head, "enable clip_distances;\n");
   for (size_t i = 0; i < sizeof(k_prelude) / sizeof(k_prelude[0]); i++)
@@ -4944,6 +4997,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
     if ((t->images_used >> k) & 1u)
       out_add(&head, "@group(0) @binding(%u) var image%u: texture_storage_2d_array<%s, write>;\n", WGSL_CS_IMAGE_BINDING_BASE + k, k,
               wgsl_storage_format(desc->image_format[k], true));
+  if (t->quad_live) out_add(&head, "%s", k_quad_live);
   bool cubes = false;
   for (uint32_t i = 0; i < desc->texture_count && i < WGSL_MAX_TEXTURES; i++)
     cubes |= ((t->textures_used >> i) & 1u) && hw_cube(desc, i);
@@ -4952,7 +5006,7 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
     if (!((t->textures_used >> i) & 1u)) continue;
     const Tex_Extra extra = {(desc->folded_mask >> i) & 1u, (t->textures_offset >> i) & 1u,
                              (t->textures_gather_offsets >> i) & 1u, (t->textures_grad >> i) & 1u,
-                             (t->textures_dims_level >> i) & 1u};
+                             (t->textures_dims_level >> i) & 1u, t->quad_live};
     if (hw_cube(desc, i)) {
       emit_cube_helpers(&head, i, (desc->cube_array_mask >> i) & 1u, &extra);
       continue;
@@ -5010,7 +5064,9 @@ Wgsl_Result wgsl_translate(const Sm_Program *program, const Wgsl_Program_Desc *d
     const bool depth = program->header.omap_depth && !desc->drop_depth;
     emit_io(&head, desc, depth);
     const bool has_out = desc->target_count || depth;
-    out_add(&head, "@fragment fn fs(fin: VOut, @builtin(front_facing) ff: bool)%s {\n", has_out ? " -> FOut" : "");
+    out_add(&head, "@fragment fn fs(fin: VOut, @builtin(front_facing) ff: bool%s)%s {\n",
+            t->quad_live ? ", @builtin(subgroup_invocation_id) sgl: u32" : "", has_out ? " -> FOut" : "");
+    if (t->quad_live) out_add(&head, "  qnx = 1u << quadSwapX(sgl); qny = 1u << quadSwapY(sgl); qhl = ~subgroupBallot(true).x;\n");
     for (uint32_t k = 0; desc->clip_varyings && k < WGSL_CLIP_VECTORS(desc->clip_planes); k++)
       out_add(&head, "  if (any(fin.cd%u < vec4<f32>(0.0))) { discard; }\n", k); /* behind a user clip plane */
     out_add(&head, "  let ql = (u32(fin.pos.x) & 1u) | ((u32(fin.pos.y) & 1u) << 1u);\n");
@@ -5372,6 +5428,7 @@ uint64_t wgsl_desc_hash(const Wgsl_Program_Desc *desc, const Sm_Program *program
       MIX(desc->window_shares, sizeof(desc->window_shares));
       break;
     }
+  if (desc->stage == SM_STAGE_PIXEL && desc->subgroups) MIX(&desc->subgroups, sizeof(desc->subgroups));
   if (desc->image_store) MIX(&desc->image_store, sizeof(desc->image_store));
   if (desc->brx_known) {
     MIX(&desc->brx_count, sizeof(desc->brx_count));
