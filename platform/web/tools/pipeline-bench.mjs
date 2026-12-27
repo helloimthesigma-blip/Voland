@@ -127,6 +127,7 @@ async function benchInPage({ last, skip, only, replace, salt, parallel, stubText
       maxTextureDimension2D: adapter.limits.maxTextureDimension2D,
       maxInterStageShaderVariables: adapter.limits.maxInterStageShaderVariables, /* pipelines with up to 27 varyings */
       maxVertexAttributes: adapter.limits.maxVertexAttributes,
+      maxSampledTexturesPerShaderStage: adapter.limits.maxSampledTexturesPerShaderStage, /* draws with up to 32 */
     },
   });
   const describe = (spec, module, vsModule) => {

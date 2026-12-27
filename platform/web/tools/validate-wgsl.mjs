@@ -41,7 +41,10 @@ const results = await page.evaluate(async (mods) => {
   if (!adapter) return [{ name: "(adapter)", errors: ["no WebGPU adapter"] }];
   /* What translated programs may enable (gpu/wgsl.c's directives). */
   const optional = ["subgroups", "clip-distances", "dual-source-blending"].filter((f) => adapter.features.has(f));
-  const device = await adapter.requestDevice({ requiredFeatures: optional });
+  const device = await adapter.requestDevice({
+    requiredFeatures: optional,
+    requiredLimits: { maxSampledTexturesPerShaderStage: adapter.limits.maxSampledTexturesPerShaderStage }, /* programs with up to 32 */
+  });
   const out = [];
   for (const m of mods) {
     const errors = [];
