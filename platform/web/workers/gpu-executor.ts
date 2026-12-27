@@ -26,6 +26,7 @@
 import type { GpuReadbackSurface } from "@bindings/protocol";
 import type { PassTimer } from "./gpu-pass-timer";
 import { type CacheContents, type PipelineSpec, type ShaderCacheStore, roundBiasSlope, specKey, wgslHash } from "./shader-cache";
+import { attachmentPlan } from "./attachment-sizes";
 import { lruVictims } from "./pipeline-lru";
 import { SKIP_HISTORY_MASK, skipAllowed } from "./skip-building";
 import { FILTER_KEYS, type Filter, filterOf, gammaSteps, hwFiltered, siblingFormat, textureLayout } from "./texture-binding";
@@ -392,15 +393,19 @@ interface DepthProxy {
   dirty: boolean; /* a draw wrote depth into it since it was filled */
 }
 
-/* A depth-stencil buffer larger than the colour targets, with the stencil
- * test on: stencil cannot be drawn into a depth proxy, so the colour
- * targets get proxies of the depth buffer's size instead. Each is a copy
- * of its target when its pass begins (in its top-left corner), and the
- * corner is copied back when the pass ends. Pokemon Scarlet draws its
+/* A depth-stencil buffer of another size than the colour targets, with the
+ * stencil test on: stencil cannot be drawn into a depth proxy, so the
+ * colour targets get proxies of the depth buffer's size instead. Each is
+ * a copy of its target when its pass begins (the top-left corner both
+ * hold), and the corner is copied back when the pass ends. Pokemon Scarlet draws its
  * characters into a 1280x840 target against the 1920x1080 depth buffer,
  * writing stencil (a value for each body part); without depth, the back
- * of the hair covered the face. Ids from COLOR_PROXY_ID_BASE up. */
+ * of the hair covered the face. Kirby and the Forgotten Land draws its
+ * menu figures the other way round, a 1920x1080 target against a 1280x720
+ * depth buffer: the viewport then is larger than the pass, which not every
+ * browser takes (wideViewports). Ids from COLOR_PROXY_ID_BASE up. */
 const COLOR_PROXY_ID_BASE = 0x7e000000;
+const WIDE_VIEWPORT_PROBE = 2; /* the test viewport's sides, over a 1x1 attachment */
 
 interface ColorProxy {
   readonly id: number;
@@ -715,6 +720,9 @@ export class GpuExecutor {
    * buffer cannot be written and read in one pass (one usage scope). */
   private readonly passBuffers = new Map<GPUBuffer, boolean>();
   private passSize: readonly [number, number] = [0, 0];
+  private wideViewports = false; /* a viewport may be larger than the pass (findWideViewports) */
+  /** Settles once the device's answers are in (draws before it take the careful way). */
+  readonly ready: Promise<void>;
   private pendingDestroy: GPUTexture[] = [];
   private readonly mipsStale = new Set<GPUTexture>(); /* level 0 written since the chain was built */
   /* Deferred full clears by texture id: colour value, or depth / stencil. */
@@ -826,6 +834,22 @@ export class GpuExecutor {
     this.linearSampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
     this.pool = device.createBuffer({ size: POOL_BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
     this.writeStaging = device.createBuffer({ size: WRITE_STAGING_BYTES, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    this.ready = this.findWideViewports();
+  }
+
+  /** Asks the device whether a viewport may be larger than its pass's
+   * attachments (Chrome since 135): encodes one, never submitted. */
+  private async findWideViewports(): Promise<void> {
+    const texture = this.device.createTexture({ size: [1, 1], format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    this.device.pushErrorScope("validation");
+    const encoder = this.device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: texture.createView(), loadOp: "clear", storeOp: "store" }] });
+    pass.setViewport(0, 0, WIDE_VIEWPORT_PROBE, WIDE_VIEWPORT_PROBE, 0, 1);
+    pass.end();
+    encoder.finish();
+    const refused = await this.device.popErrorScope().catch(() => true);
+    texture.destroy();
+    this.wideViewports = !refused;
   }
 
   /** queue.writeBuffer, counted (diagnostics: each call is a trip to the GPU process). */
@@ -2381,13 +2405,16 @@ export class GpuExecutor {
     /* A depth buffer smaller than the targets: the console draws only where both are (scissor()). */
     if (proxySource) this.passSize = [Math.min(this.passSize[0], proxySource.width), Math.min(this.passSize[1], proxySource.height)];
     /* Colour proxies: the pass draws only over their targets (scissor()),
-     * and clip space spans the targets, not the larger proxy (the draws'
-     * NDC are the targets'). */
+     * and clip space spans the targets, not the proxies (the draws' NDC
+     * are the targets'). */
+    let target: Tex | undefined;
     for (const p of colorProxies) {
       const source = this.textures.get(p.source);
-      if (source) this.passSize = [Math.min(this.passSize[0], source.width), Math.min(this.passSize[1], source.height)];
+      if (!source) continue;
+      this.passSize = [Math.min(this.passSize[0], source.width), Math.min(this.passSize[1], source.height)];
+      target ??= source;
     }
-    if (colorProxies.length) pass.setViewport(0, 0, this.passSize[0], this.passSize[1], 0, 1);
+    if (target) pass.setViewport(0, 0, target.width, target.height, 0, 1);
     this.passColorProxies = colorProxies;
     this.passColorIds = colorIds.slice();
     this.passDepthId = depthId;
@@ -3035,8 +3062,9 @@ export class GpuExecutor {
     let depthId = depthTex?.renderView ? d.depthId : 0;
     /* A depth buffer of another size than the colour targets: a proxy their size. */
     if (depthId && depthTex && colorSize && (depthTex.width !== colorSize.width || depthTex.height !== colorSize.height)) {
-      const proxy = d.stencil ? null : this.depthProxyFor(depthId, colorSize.width, colorSize.height, depthTex.format);
-      if (proxy) {
+      const plan = attachmentPlan(colorSize, depthTex, d.stencil, colorIds.every((id) => !id || this.textures.get(id)?.layers === 1), this.wideViewports);
+      if (plan === "depth-proxy") {
+        const proxy = this.depthProxyFor(depthId, colorSize.width, colorSize.height, depthTex.format);
         /* A clear of the depth buffer still pending lands before the proxy copies it. */
         if (this.pendingDepth.has(depthId)) {
           this.endPass("depth-proxy");
@@ -3048,8 +3076,7 @@ export class GpuExecutor {
         }
         depthTex = proxy.tex;
         depthId = proxy.id;
-      } else if (depthTex.width >= colorSize.width && depthTex.height >= colorSize.height &&
-                 colorIds.every((id) => !id || this.textures.get(id)?.layers === 1)) {
+      } else if (plan === "colour-proxy") {
         for (let i = 0; i < colorIds.length; i++) {
           const id = colorIds[i] as number;
           const t = id ? this.textures.get(id) : undefined;

@@ -344,6 +344,7 @@ const result = await page.evaluate(async ({ every, at, dumpTargets }) => {
   };
   let lastAlive = -1, dead = false;
   const ex = new window.GpuExecutor(device, host);
+  await ex.ready;
   if (globalThis.TRACE_FRAME) { ex.traceFrame = true; ex.traceFramePresents = 1e9; }
   if (globalThis.PASS_TIMES && device.features.has("timestamp-query")) {
     globalThis.PASS_TIMER_ON = new window.PassTimer(device);
