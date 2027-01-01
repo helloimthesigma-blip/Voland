@@ -666,7 +666,7 @@ target's layout (`write_surface_texels`, the save states' writeback) and
 the copy proceeds. A consumer that does not set feature bit 1 is never
 asked: a native run writing the stream to a file has none.
 
-A copy into part of a drawn block-linear target (copy engine, 2D engine on the CPU, inline upload) reads that target back too (`raster3d_gpu_read_back_target`), as the block rows it touches are uploaded again from guest memory. Copies of whole block rows, and into targets guest memory already holds, do not wait. A block-linear source of a 2D copy done on the CPU is read back like the DMA engine's.
+A copy into part of a drawn block-linear target (copy engine, 2D engine on the CPU, inline upload) reads that target back too (`raster3d_gpu_read_back_target`), as the block rows it touches are uploaded again from guest memory. Copies of whole block rows, and into targets guest memory already holds, do not wait. Plain (pitch) bytes copied or uploaded into pages of a block-linear kind (DESIGN.md, "Page kinds in the copy engine") name no layout: the colour target drawn last of those that begin where the bytes do is read back (`raster3d_gpu_read_back_piece`), unless they cover all of it; one that begins elsewhere is left alone. A block-linear source of a 2D copy done on the CPU is read back like the DMA engine's.
 
 A compute program that runs on the CPU (its first profiling runs, or one
 that cannot run on the GPU) samples textures from guest memory too. Each

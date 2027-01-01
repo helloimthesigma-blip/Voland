@@ -16,6 +16,7 @@
  *      data the host stored since.
  *   6. The session's settings (frame skip, cheats) stay, the page's movie
  *      decoder is set up anew, and every texture is looked at again.
+ *   7. GPU memory given another page kind keeps it.
  */
 #define CHECK_NAME "savestate_test"
 #include "check.h"
@@ -24,6 +25,7 @@
 #include "guest/atomics.inc"
 #include "guest/mutexes.inc"
 #include "guest/threads.inc"
+#include "gpu/page_kind.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -294,12 +296,38 @@ static void test_settings_and_decoder(void) {
   printf("[savestate_test] frame skip and cheats stay the session's, the movie decoder starts anew\n");
 }
 
+/* 7. A part of a GPU mapping that was given a page kind of its own keeps it. */
+static void test_page_kinds_come_back(void) {
+  guest_boot(&g_run, &CPU_BACKEND_INTERPRETER, k_guest_threads, sizeof(k_guest_threads));
+  Nvdrv_State *nv = &g_run.emu.nvdrv;
+  const uint64_t part = 0x2000u;
+  nv->mappings[0] = (Gpu_Mapping){.in_use = true, .size = 1u << NVDRV_GRANULE_SHIFT, .seq = 1u, .kind = PAGE_KIND_GENERIC_16BX2, .kind_parts = true};
+  nv->mapping_end = 1;
+  nv->pt_l1[0] = 1;
+  nv->pt_l2_used = 1;
+  nv->pt_l2[0][0] = 1;
+  nv->kind_parts[0] = (Gpu_Kind_Part){.mapping_seq = 1u, .gpu_va = part, .size = part, .order = 1u, .kind = PAGE_KIND_PITCH};
+  nv->kind_part_end = 1;
+  save_state();
+  nv->mappings[0].kind = PAGE_KIND_PITCH;
+  nv->kind_parts[0].mapping_seq = 0;
+  load_state();
+  uint32_t kind = 0;
+  uint64_t bytes = 0;
+  CHECK(nvdrv_gpu_page_kind(nv, 0, &kind, &bytes) && kind == PAGE_KIND_GENERIC_16BX2 && bytes == part);
+  CHECK(nvdrv_gpu_page_kind(nv, part, &kind, &bytes) && kind == PAGE_KIND_PITCH && bytes == part);
+  guest_shutdown(&g_run);
+  drop_state();
+  printf("[savestate_test] page kinds come back with a state\n");
+}
+
 int main(void) {
   test_latency_ring_from_another_session();
   test_identity_matches_a_plan();
   test_rumble_stops_with_a_load();
   test_state_of_yesterday();
   test_settings_and_decoder();
+  test_page_kinds_come_back();
   for (uint32_t cores = 0; cores <= MAX_CORES; cores += MAX_CORES) {
     for (uint32_t free_running = 0; free_running <= (cores ? 1u : 0u); free_running++) {
       test_saves_and_loads("atomics", k_guest_atomics, sizeof(k_guest_atomics), "counters 150000 ok", cores, free_running != 0u);

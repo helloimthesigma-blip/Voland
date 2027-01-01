@@ -6,6 +6,7 @@
 
 #include "common/log.h"
 #include "common/timeline.h"
+#include "gpu/page_kind.h"
 #include "hle/hle.h"
 #include "hle/kernel/scheduler.h"
 #include "hle/services/service_util.h"
@@ -388,6 +389,27 @@ static void pt_unmap(Nvdrv_State *s, uint32_t slot);
 #define AS_REMAP_ENTRY_BYTES 0x14u
 #define AS_REMAP_PAGE_SHIFT 16u /* Remap counts in 64KB big pages */
 
+static bool mapping_covers(const Gpu_Mapping *m, uint64_t gpu_va) {
+  return m->in_use && gpu_va >= m->gpu_va && gpu_va - m->gpu_va < m->size;
+}
+
+/* A mapping of [gpu_va, gpu_va + size) is about to lie over older ones:
+ * nvdrv_gpu_page_kind has to look for where it begins in them. */
+static void mappings_overlaid(Nvdrv_State *s, uint64_t gpu_va, uint64_t size) {
+  for (uint32_t i = 0; i < s->mapping_end; i++) {
+    Gpu_Mapping *m = &s->mappings[i];
+    if (m->in_use && (mapping_covers(m, gpu_va) || (m->gpu_va >= gpu_va && m->gpu_va - gpu_va < size)))
+      __atomic_store_n(&m->overlaid, true, __ATOMIC_RELEASE);
+  }
+}
+
+/* Mapping `m` goes: the parts of it that had a kind of their own too. */
+static void kind_parts_drop(Nvdrv_State *s, const Gpu_Mapping *m) {
+  if (!m->kind_parts) return;
+  for (uint32_t i = 0; i < s->kind_part_end; i++)
+    if (s->kind_parts[i].mapping_seq == m->seq) __atomic_store_n(&s->kind_parts[i].mapping_seq, 0u, __ATOMIC_RELEASE);
+}
+
 /* REMAP: entries {u16 flags, u16 kind, u32 nvmap handle, u32 buffer
  * offset, u32 GPU offset, u32 pages}, all in big pages, as many as the
  * buffer holds - sparse resources point VA ranges at memory (handle) or
@@ -406,6 +428,7 @@ static uint32_t as_remap(Nvdrv_State *s, uint8_t *d, uint32_t bytes) {
       Gpu_Mapping *m = &s->mappings[i];
       if (m->in_use && m->gpu_va == gpu_va) {
         pt_unmap(s, i);
+        kind_parts_drop(s, m);
         m->in_use = false;
       }
     }
@@ -415,8 +438,9 @@ static uint32_t as_remap(Nvdrv_State *s, uint8_t *d, uint32_t bytes) {
     uint32_t i = 0;
     while (i < NVDRV_MAX_GPU_MAPPINGS && s->mappings[i].in_use) i++;
     if (i == NVDRV_MAX_GPU_MAPPINGS) return mappings_full();
+    mappings_overlaid(s, gpu_va, size);
     s->mappings[i] = (Gpu_Mapping){true, gpu_va, size, handle, buffer_offset, h->allocated ? h->address : 0u,
-                                   ++s->mapping_seq, 0u, 0u}; /* the guest chose the VA */
+                                   ++s->mapping_seq, 0u, (uint32_t)(e[2] | e[3] << 8), false, false}; /* the guest chose the VA */
     if (i + 1u > s->mapping_end) s->mapping_end = i + 1u;
     pt_map(s, i);
   }
@@ -444,6 +468,45 @@ static uint64_t va_reuse(Nvdrv_State *s, uint64_t guest, uint64_t size, uint32_t
 static void va_free(Nvdrv_State *s, const Gpu_Mapping *m) {
   if (!m->va_bytes || !m->guest_base || s->va_freed_count == NVDRV_MAX_VA_FREED) return;
   s->va_freed[s->va_freed_count++] = (Gpu_Va_Freed){m->guest_base + m->buffer_offset, m->size, m->gpu_va, m->va_bytes, m->kind};
+}
+
+/* `kind`, or the one nvmap handle `handle` was allocated with where the
+ * game leaves it to that. */
+static uint32_t kind_resolve(const Nvdrv_State *s, uint32_t handle, uint32_t kind) {
+  if (kind != PAGE_KIND_DEFAULT) return kind;
+  return handle && handle <= NVMAP_MAX_HANDLES ? s->handles[handle - 1u].kind : PAGE_KIND_PITCH;
+}
+
+/* MAP_BUFFER_EX with the modify flag: [va, va + size) of mapping `m` has
+ * `kind` from now on. The GPU thread may be reading the table: a part's
+ * mapping number goes in last and out first. */
+static void kind_part_set(Nvdrv_State *s, Gpu_Mapping *m, uint64_t va, uint64_t size, uint32_t kind) {
+  if (!size) return;
+  uint32_t free_slot = UINT32_MAX;
+  for (uint32_t i = 0; i < s->kind_part_end; i++) {
+    if (!s->kind_parts[i].mapping_seq) {
+      free_slot = i;
+      break;
+    }
+  }
+  if (free_slot == UINT32_MAX && s->kind_part_end < NVDRV_MAX_KIND_PARTS) free_slot = s->kind_part_end;
+  if (free_slot == UINT32_MAX) {
+    log_limit(LOG_LIMIT_GPU_MEMORY, "%u parts of GPU mappings have a kind of their own: the next keeps its mapping's", NVDRV_MAX_KIND_PARTS);
+    return;
+  }
+  Gpu_Kind_Part *part = &s->kind_parts[free_slot];
+  part->gpu_va = va;
+  part->size = size;
+  part->kind = kind;
+  part->order = ++s->kind_part_order;
+  __atomic_store_n(&part->mapping_seq, m->seq, __ATOMIC_RELEASE);
+  if (free_slot == s->kind_part_end) __atomic_store_n(&s->kind_part_end, free_slot + 1u, __ATOMIC_RELEASE);
+  __atomic_store_n(&m->kind_parts, true, __ATOMIC_RELEASE);
+  for (uint32_t i = 0; i < s->kind_part_end; i++) { /* what the new part hides whole */
+    Gpu_Kind_Part *p = &s->kind_parts[i];
+    if (i != free_slot && p->mapping_seq == m->seq && p->gpu_va >= va && p->gpu_va + p->size <= va + size)
+      __atomic_store_n(&p->mapping_seq, 0u, __ATOMIC_RELEASE);
+  }
 }
 
 static uint32_t as_gpu_ioctl(Nvdrv_State *s, uint32_t nr, uint8_t *d) {
@@ -476,6 +539,7 @@ static uint32_t as_gpu_ioctl(Nvdrv_State *s, uint32_t nr, uint8_t *d) {
       if (s->mappings[i].in_use && s->mappings[i].gpu_va == rd64(d)) {
         pt_unmap(s, i);
         va_free(s, &s->mappings[i]);
+        kind_parts_drop(s, &s->mappings[i]);
         s->mappings[i].in_use = false;
         return NV_SUCCESS;
       }
@@ -487,21 +551,34 @@ static uint32_t as_gpu_ioctl(Nvdrv_State *s, uint32_t nr, uint8_t *d) {
     Nvmap_Handle *h = nvmap_of(s, handle);
     if (flags & MAP_FLAG_MODIFY) {
       /* Modify (flag 0x100, no handle): re-kind part of an existing mapping
-       * - e.g. deko3d marking image memory compressible. Kinds do not
-       * change how memory reads here, so the range just has to exist. */
-      const uint64_t va = rd64(d + 32), size = rd64(d + 24);
+       * - e.g. deko3d marking image memory compressible. The copy engine
+       * goes by it (gpu/page_kind.h). `offset` names the mapping and
+       * `buffer_offset` where the part begins from there, as libnx's
+       * nvAddressSpaceModify fills them in. */
+      const uint64_t base = rd64(d + 32), into = rd64(d + 16), size = rd64(d + 24);
+      Gpu_Mapping *newest = NULL; /* where mappings overlap it is the one in effect */
       for (uint32_t i = 0; i < s->mapping_end; i++) {
-        const Gpu_Mapping *m = &s->mappings[i];
-        if (m->in_use && va >= m->gpu_va && va - m->gpu_va + size <= m->size) return NV_SUCCESS;
+        Gpu_Mapping *m = &s->mappings[i];
+        if (!mapping_covers(m, base)) continue;
+        const uint64_t room = m->size - (base - m->gpu_va);
+        if (into <= room && size <= room - into && (!newest || m->seq > newest->seq)) newest = m;
       }
-      return NV_BAD_VALUE;
+      if (!newest) {
+        log_warn("[as] MAP_BUFFER_EX: no mapping at 0x%llx has the part 0x%llx+0x%llx to give kind 0x%x: refused",
+                 (unsigned long long)base, (unsigned long long)into, (unsigned long long)size, rd32(d + 4));
+        return NV_BAD_VALUE;
+      }
+      kind_part_set(s, newest, base + into, size, kind_resolve(s, newest->nvmap_handle, rd32(d + 4)));
+      return NV_SUCCESS;
     }
     if (!h) return NV_BAD_VALUE;
     uint64_t size = rd64(d + 24);
     if (size == 0) size = h->size;
     uint32_t page_size = rd32(d + 12);
     if (page_size == 0) page_size = GPU_SMALL_PAGE_SIZE;
-    const uint32_t kind = rd32(d + 4);
+    /* Now, while the handle is there (it may be freed and its number used
+     * again); one with no memory yet is looked up when it is asked for. */
+    const uint32_t kind = h->allocated ? kind_resolve(s, handle, rd32(d + 4)) : rd32(d + 4);
     const uint64_t buffer_offset = rd64(d + 16), guest_base = h->allocated ? h->address : 0u;
     uint64_t gpu_va = 0, va_bytes = 0;
     if (flags & 1u) {
@@ -517,7 +594,8 @@ static uint32_t as_gpu_ioctl(Nvdrv_State *s, uint32_t nr, uint8_t *d) {
     for (uint32_t i = 0; i < NVDRV_MAX_GPU_MAPPINGS; i++) {
       Gpu_Mapping *m = &s->mappings[i];
       if (m->in_use) continue;
-      *m = (Gpu_Mapping){true, gpu_va, size, handle, buffer_offset, guest_base, ++s->mapping_seq, va_bytes, kind};
+      mappings_overlaid(s, gpu_va, size);
+      *m = (Gpu_Mapping){true, gpu_va, size, handle, buffer_offset, guest_base, ++s->mapping_seq, va_bytes, kind, false, false};
       if (i + 1u > s->mapping_end) s->mapping_end = i + 1u;
       pt_map(s, i);
       log_debug("[as] MAP_BUFFER_EX flags 0x%x kind 0x%x handle %u page 0x%x buf_off 0x%llx size 0x%llx -> va 0x%llx",
@@ -572,10 +650,6 @@ static uint16_t *pt_entry(Nvdrv_State *s, uint64_t g, bool make) {
     s->pt_l1[l1] = (uint16_t)(++s->pt_l2_used);
   }
   return &s->pt_l2[s->pt_l1[l1] - 1u][g & (NVDRV_PT_L2_ENTRIES - 1u)];
-}
-
-static bool mapping_covers(const Gpu_Mapping *m, uint64_t gpu_va) {
-  return m->in_use && gpu_va >= m->gpu_va && gpu_va - m->gpu_va < m->size;
 }
 
 /* A slot may own a granule's entry alone when it covers all of it, or
@@ -633,14 +707,14 @@ static void pt_unmap(Nvdrv_State *s, uint32_t slot) {
  * effect, as page table entries written over older ones would be (slots
  * are reused, so slot order says nothing). A stale older mapping there
  * fed ACNH's pushbuffer another buffer's float constants. */
-bool nvdrv_gpu_translate(const Nvdrv_State *s, uint64_t gpu_va, uint64_t *guest_va, uint64_t *contiguous) {
+static const Gpu_Mapping *mapping_at(const Nvdrv_State *s, uint64_t gpu_va) {
   uint32_t found = UINT32_MAX;
   const uint64_t g = gpu_va >> NVDRV_GRANULE_SHIFT, l1 = g >> NVDRV_PT_L2_BITS;
-  if (l1 >= NVDRV_PT_L1_ENTRIES) return false;
+  if (l1 >= NVDRV_PT_L1_ENTRIES) return NULL;
   const bool exact = s->pt_l1[l1] || s->pt_l2_used < NVDRV_PT_L2_TABLES; /* no table and room left: nothing mapped */
   const uint32_t e = s->pt_l1[l1] ? s->pt_l2[s->pt_l1[l1] - 1u][g & (NVDRV_PT_L2_ENTRIES - 1u)] : 0u;
   if (exact && e != NVDRV_PT_MIXED) {
-    if (!e || !mapping_covers(&s->mappings[e - 1u], gpu_va)) return false;
+    if (!e || !mapping_covers(&s->mappings[e - 1u], gpu_va)) return NULL;
     found = e - 1u;
   }
   for (uint32_t i = 0; found == UINT32_MAX && i < s->mapping_end; i++) {
@@ -650,8 +724,12 @@ bool nvdrv_gpu_translate(const Nvdrv_State *s, uint64_t gpu_va, uint64_t *guest_
       if (mapping_covers(&s->mappings[j], gpu_va) && s->mappings[j].seq > s->mappings[newest].seq) newest = j;
     found = newest;
   }
-  if (found == UINT32_MAX) return false;
-  const Gpu_Mapping *m = &s->mappings[found];
+  return found == UINT32_MAX ? NULL : &s->mappings[found];
+}
+
+bool nvdrv_gpu_translate(const Nvdrv_State *s, uint64_t gpu_va, uint64_t *guest_va, uint64_t *contiguous) {
+  const Gpu_Mapping *m = mapping_at(s, gpu_va);
+  if (!m) return false;
   /* A mapping pins the memory it was made over: NVN frees nvmap handles
    * it still has mapped, and a later allocation that reuses the handle
    * number must not redirect the old mapping (ACNH's command memory and
@@ -660,6 +738,37 @@ bool nvdrv_gpu_translate(const Nvdrv_State *s, uint64_t gpu_va, uint64_t *guest_
   if (!base && !nvdrv_nvmap_lookup(s, m->nvmap_handle, &base, &size)) return false;
   *guest_va = base + m->buffer_offset + (gpu_va - m->gpu_va);
   *contiguous = m->size - (gpu_va - m->gpu_va);
+  return true;
+}
+
+bool nvdrv_gpu_page_kind(const Nvdrv_State *s, uint64_t gpu_va, uint32_t *kind, uint64_t *bytes) {
+  const Gpu_Mapping *m = mapping_at(s, gpu_va);
+  if (!m) return false;
+  *kind = m->kind;
+  *bytes = m->size - (gpu_va - m->gpu_va);
+  if (__atomic_load_n(&m->overlaid, __ATOMIC_ACQUIRE)) { /* up to where a newer one takes over */
+    for (uint32_t i = 0; i < s->mapping_end; i++) {
+      const Gpu_Mapping *over = &s->mappings[i];
+      if (over->in_use && over->size && over->seq > m->seq && over->gpu_va > gpu_va && over->gpu_va - gpu_va < *bytes)
+        *bytes = over->gpu_va - gpu_va;
+    }
+  }
+  if (__atomic_load_n(&m->kind_parts, __ATOMIC_ACQUIRE)) {
+    const uint32_t end = __atomic_load_n(&s->kind_part_end, __ATOMIC_ACQUIRE);
+    uint64_t newest = 0;
+    for (uint32_t i = 0; i < end; i++) {
+      const Gpu_Kind_Part *p = &s->kind_parts[i];
+      if (__atomic_load_n(&p->mapping_seq, __ATOMIC_ACQUIRE) != m->seq) continue;
+      const bool inside = gpu_va >= p->gpu_va && gpu_va - p->gpu_va < p->size;
+      const uint64_t edge = inside ? p->gpu_va + p->size : p->gpu_va;
+      if (edge > gpu_va && edge - gpu_va < *bytes) *bytes = edge - gpu_va;
+      if (inside && p->order > newest) {
+        newest = p->order;
+        *kind = p->kind;
+      }
+    }
+  }
+  *kind = kind_resolve(s, m->nvmap_handle, *kind);
   return true;
 }
 
@@ -692,6 +801,10 @@ static uint64_t gpu_extent(void *user, uint64_t gpu_va) {
 static bool gpu_translate(void *user, uint64_t gpu_va, uint64_t *guest_va) {
   uint64_t contiguous = 0;
   return nvdrv_gpu_translate((const Nvdrv_State *)user, gpu_va, guest_va, &contiguous);
+}
+
+static bool gpu_page_kind(void *user, uint64_t gpu_va, uint32_t *kind, uint64_t *bytes) {
+  return nvdrv_gpu_page_kind((const Nvdrv_State *)user, gpu_va, kind, bytes);
 }
 
 static bool gpu_hash(void *user, uint64_t gpu_va, uint64_t size, Page_Hash *hash) {
@@ -736,7 +849,8 @@ static void gpu_syncpoint_increment(void *user, uint32_t id) {
 }
 
 Gpu_Memory nvdrv_gpu_memory(Nvdrv_State *s) {
-  return (Gpu_Memory){s, gpu_read, gpu_write, gpu_syncpoint_increment, s->renderer, gpu_translate, gpu_extent, gpu_hash};
+  return (Gpu_Memory){s,          gpu_read,      gpu_write,  gpu_syncpoint_increment, s->renderer,
+                      gpu_translate, gpu_extent, gpu_hash, gpu_page_kind};
 }
 
 
@@ -787,7 +901,7 @@ static void gpfifo_run(void *user, const void *payload, uint32_t bytes) {
   uint64_t entries[GPFIFO_CHUNK_ENTRIES];
   memcpy(entries, (const uint8_t *)payload + sizeof(call), (size_t)call.count * 8u);
   Nvdrv_State *s = call.s;
-  const Gpu_Memory memory = {s, gpu_read, gpu_write, gpu_syncpoint_increment, s->renderer, gpu_translate, gpu_extent, gpu_hash};
+  const Gpu_Memory memory = nvdrv_gpu_memory(s);
   t_submit_syncpoint = call.syncpoint;
   t_submit_fence = call.fence;
   t_submit_promised = call.promised;
@@ -855,7 +969,7 @@ static void queue_gpfifo(Nvdrv_State *s, Gpfifo_Call call, const uint64_t *chunk
     if (capture && bytes <= GPU_THREAD_MAX_PAYLOAD) {
       const uint32_t room = (GPU_THREAD_MAX_PAYLOAD - bytes) / 4u;
       memcpy(capture, payload, bytes);
-      const Gpu_Memory memory = {s, gpu_read, gpu_write, gpu_syncpoint_increment, s->renderer, gpu_translate, gpu_extent, gpu_hash};
+      const Gpu_Memory memory = nvdrv_gpu_memory(s);
       const uint64_t *entries = (const uint64_t *)(const void *)(capture + sizeof(call));
       uint32_t words = 0;
       for (uint32_t i = 0; i < call.count; i++) words += gpu_channel_entry_words(entries[i]);
@@ -982,7 +1096,7 @@ typedef struct Mm_Written_Range {
 
 static void mm_written_run(void *user, const void *payload, uint32_t bytes) {
   Nvdrv_State *s = (Nvdrv_State *)user;
-  const Gpu_Memory memory = {s, gpu_read, gpu_write, gpu_syncpoint_increment, s->renderer, gpu_translate, gpu_extent, gpu_hash};
+  const Gpu_Memory memory = nvdrv_gpu_memory(s);
   const Mm_Written_Range *ranges = (const Mm_Written_Range *)payload;
   for (uint32_t i = 0; i < bytes / sizeof(Mm_Written_Range); i++)
     raster3d_sync_range(s->renderer, &memory, ranges[i].gpu_va, ranges[i].bytes, true);

@@ -1004,3 +1004,21 @@ CPU after the vertex program, as stream output does, or as a compute pass
 into a vertex buffer. Needed: input attributes by vertex number (ALD's
 second register), OUT's emit and cut, the vertices' storage by primitive
 kind, runs per primitive, and a draw from the result.
+
+## 10. Plain bytes over memory a drawn target left (2026-12-29, open)
+
+A pitch copy or inline upload into pages of a block-linear kind (DESIGN.md
+section 13, "Page kinds in the copy engine") first reads back the target that
+begins exactly where the bytes go, if they are only a piece of it, so that
+what was drawn beside them is kept. When the CPU has filled that memory with
+something else since, nothing tells: the old picture goes over the CPU's
+bytes. No game is known to make such writes; the first one is said in the log
+("gap: plain bytes into image memory"). Two ways to close it:
+
+- **A hash of the guest bytes when a target is bound**, as the small targets
+  have (`small_target_bound`), checked before the read-back. Exact, but it
+  reads every target's memory at each bind; targets on such pages are nearly
+  all of them.
+- **No read-back for these writes.** Costs nothing and never harms the CPU's
+  bytes, but a real piece then takes the block rows it touches back to what
+  guest memory held before the target was drawn.

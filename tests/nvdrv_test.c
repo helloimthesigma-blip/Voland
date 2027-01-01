@@ -234,6 +234,89 @@ int main(void) {
     CHECK(ioctl(as, IOWR(0x41u, 0x05u, 8), d) == 0);
   }
 
+  /* Page kinds: a mapping's own, a part given another one by a second
+   * MAP_BUFFER_EX (flag 0x100), the handle's where the game leaves it to
+   * that, a REMAP entry's; a part goes with its mapping. */
+  {
+    const uint64_t at = 0x18000000ull, sparse = 0x18100000ull;
+    const Nvdrv_State *const nv = &g_emu.nvdrv;
+    /* A part: the mapping's VA in `offset`, where it begins from there in
+     * `buffer_offset` (libnx's nvAddressSpaceModify). */
+    const struct { uint32_t flags, kind; uint64_t into, size, base; uint32_t result; } maps[9] = {
+        {1u, 0xFEu, 0, 0x10000, 0, 0},                       /* the buffer, generic block-linear */
+        {0x100u, 0xDBu, 0x2000, 0x3000, 0, 0},               /* a part, compressed colour */
+        {0x100u, 0x00u, 0x1000, 0x1000, 0x2000, 0},          /* a part of that part, plain; named from inside the mapping */
+        {0x100u, 0x00u, 0xF000, 0x2000, 0, NV_BAD_VALUE},    /* past its end */
+        {0x100u, 0x00u, 0x11000, 0x1000, 0, NV_BAD_VALUE},   /* behind it */
+        {0x100u, 0x00u, ~0xFFFull, 0x2000, 0x8000, NV_BAD_VALUE}, /* sums that wrap round into it */
+        {0x100u, 0x00u, 0x1000, ~0ull, 0, NV_BAD_VALUE},
+        {0x100u, 0x00u, 0, 0x1000, 0x10000, NV_BAD_VALUE},   /* no mapping there */
+        {0x100u, 0xFFFFFFFFu, 0x8000, 0x1000, 0, 0}};        /* the handle's kind */
+    for (uint32_t i = 0; i < 9u; i++) {
+      memset(d, 0, sizeof(d));
+      wr32(d, maps[i].flags); wr32(d + 4, maps[i].kind); wr32(d + 8, maps[i].flags == 1u ? handle : 0u);
+      wr64(d + 16, maps[i].into); wr64(d + 24, maps[i].size); wr64(d + 32, at + maps[i].base);
+      CHECK(ioctl(as, IOWR(0x41u, 0x06u, 40), d) == maps[i].result);
+    }
+    const struct { uint64_t offset; uint32_t kind; uint64_t bytes; } want[7] = {
+        {0x10, 0xFEu, 0x1FF0}, {0x2000, 0xDBu, 0x1000}, {0x3800, 0x00u, 0x800},  {0x4000, 0xDBu, 0x1000},
+        {0x5000, 0xFEu, 0x3000}, {0x8000, 0x00u, 0x1000}, {0x9000, 0xFEu, 0x7000}};
+    uint32_t kind = 0;
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < 7u; i++) {
+      CHECK(nvdrv_gpu_page_kind(nv, at + want[i].offset, &kind, &bytes));
+      CHECK(kind == want[i].kind && bytes == want[i].bytes);
+    }
+    CHECK(!nvdrv_gpu_page_kind(nv, at + 0x10000, &kind, &bytes));
+    const Gpu_Memory memory = nvdrv_gpu_memory(&g_emu.nvdrv);
+    CHECK(memory.page_kind && memory.page_kind(memory.user, at + 0x2000, &kind, &bytes) && kind == 0xDBu);
+    /* Unmapped, and mapped there again: none of the parts is left. */
+    for (uint32_t i = 0; i < 2u; i++) {
+      memset(d, 0, sizeof(d));
+      wr64(d, at);
+      CHECK(ioctl(as, IOWR(0x41u, 0x05u, 8), d) == 0);
+      if (i) break;
+      memset(d, 0, sizeof(d));
+      wr32(d, 1u); wr32(d + 4, 0xFFFFFFFFu); wr32(d + 8, handle); wr64(d + 24, 0x10000); wr64(d + 32, at);
+      CHECK(ioctl(as, IOWR(0x41u, 0x06u, 40), d) == 0);
+      CHECK(nvdrv_gpu_page_kind(nv, at + 0x2000, &kind, &bytes) && kind == 0 && bytes == 0xE000);
+    }
+    for (uint32_t i = 0; i < nv->kind_part_end; i++) CHECK(nv->kind_parts[i].mapping_seq == 0);
+    for (uint32_t i = 0; i < 2u; i++) { /* REMAP one 64 KB page there, then nothing */
+      memset(d, 0, sizeof(d));
+      d[2] = 0xFEu;
+      wr32(d + 4, i ? 0u : handle); wr32(d + 12, (uint32_t)(sparse >> 16)); wr32(d + 16, 1);
+      CHECK(ioctl(as, IOWR(0x41u, 0x14u, 20), d) == 0);
+      CHECK(nvdrv_gpu_page_kind(nv, sparse, &kind, &bytes) == !i);
+      if (!i) CHECK(kind == 0xFEu && bytes == 0x10000);
+    }
+    /* A newer mapping over the middle of an older one, made by REMAP, then
+     * by MAP_BUFFER_EX: a kind is said to reach only up to it. */
+    for (uint32_t by_map = 0; by_map < 2u; by_map++) {
+      const uint64_t over = sparse + (by_map ? 0x42000u : 0x40000u), size = by_map ? 0x1000u : 0x10000u, all = 0x100000u;
+      memset(d, 0, sizeof(d));
+      d[2] = 0xFEu;
+      wr32(d + 4, handle); wr32(d + 12, (uint32_t)(sparse >> 16)); wr32(d + 16, 16u);
+      CHECK(ioctl(as, IOWR(0x41u, 0x14u, 20), d) == 0);
+      memset(d, 0, sizeof(d));
+      if (by_map) {
+        wr32(d, 1u); wr32(d + 8, handle); wr64(d + 24, size); wr64(d + 32, over);
+        CHECK(ioctl(as, IOWR(0x41u, 0x06u, 40), d) == 0);
+      } else {
+        wr32(d + 4, handle); wr32(d + 12, (uint32_t)(over >> 16)); wr32(d + 16, 1u);
+        CHECK(ioctl(as, IOWR(0x41u, 0x14u, 20), d) == 0);
+      }
+      CHECK(nvdrv_gpu_page_kind(nv, sparse + 0x100, &kind, &bytes) && kind == 0xFEu && bytes == over - sparse - 0x100u);
+      CHECK(nvdrv_gpu_page_kind(nv, over, &kind, &bytes) && kind == 0 && bytes == size);
+      CHECK(nvdrv_gpu_page_kind(nv, over + size, &kind, &bytes) && kind == 0xFEu && bytes == sparse + all - over - size);
+      for (uint32_t i = 0; i < 2u; i++) {
+        memset(d, 0, sizeof(d));
+        wr64(d, i ? over : sparse);
+        CHECK(ioctl(as, IOWR(0x41u, 0x05u, 8), d) == 0);
+      }
+    }
+  }
+
   /* The GPU page table (nvdrv.h): fixed-VA maps (flag 1) of the buffer.
    * A whole granule; two mappings sharing one; a newer mapping over an
    * older one wins, and unmapping it brings the older one back. */

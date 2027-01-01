@@ -57,6 +57,7 @@
  * each twice, a plain and a compressible-kind view). */
 #define NVMAP_MAX_HANDLES 8192u
 #define NVDRV_MAX_GPU_MAPPINGS 16384u
+#define NVDRV_MAX_KIND_PARTS 4096u /* parts of mappings re-kinded by MAP_BUFFER_EX */
 /* GPU VA freed by UNMAP_BUFFER that the same memory may take again
  * (Nvdrv_State.va_freed); past this many, freed VA is not reused. */
 #define NVDRV_MAX_VA_FREED 4096u
@@ -143,8 +144,20 @@ typedef struct Gpu_Mapping {
   uint64_t guest_base; /* the handle's memory when mapped: the mapping keeps it after FREE (0: look it up) */
   uint64_t seq;        /* map order: where mappings overlap, the newest is the one in effect */
   uint64_t va_bytes;   /* VA the allocator gave it (size to page end), handed back at UNMAP; 0: the guest chose the VA */
-  uint32_t kind;       /* MAP_BUFFER_EX kind: part of what a freed VA is kept for */
+  uint32_t kind;       /* page kind (gpu/page_kind.h): how the copy engine reads the pages, and part of what a freed VA is kept for */
+  bool kind_parts;     /* some of it may have a kind of its own (Gpu_Kind_Part) */
+  bool overlaid;       /* a newer mapping was made over some of it */
 } Gpu_Mapping;
+
+/* A part of a mapping that MAP_BUFFER_EX gave another kind; where parts
+ * overlap the newest counts. */
+typedef struct Gpu_Kind_Part {
+  uint64_t mapping_seq; /* Gpu_Mapping.seq; 0: free */
+  uint64_t gpu_va;
+  uint64_t size;
+  uint64_t order;
+  uint32_t kind;
+} Gpu_Kind_Part;
 
 /* A GPU VA range an allocator-placed mapping held until UNMAP_BUFFER:
  * the same memory (guest address and size) mapped again with the same
@@ -174,6 +187,9 @@ typedef struct Nvdrv_State {
   Gpu_Mapping mappings[NVDRV_MAX_GPU_MAPPINGS];
   uint32_t mapping_end;    /* one past the highest slot ever used: scans stop here */
   uint64_t mapping_seq;    /* the last Gpu_Mapping.seq handed out */
+  Gpu_Kind_Part kind_parts[NVDRV_MAX_KIND_PARTS];
+  uint32_t kind_part_end;  /* one past the highest slot ever used */
+  uint64_t kind_part_order;
   /* Then the GPU page table: compute and vertex fetch alternate between
    * buffers, and a scan of every mapping costs thousands of compares. */
   uint16_t pt_l1[NVDRV_PT_L1_ENTRIES];                      /* L2 table + 1, 0 = none */
@@ -237,6 +253,8 @@ void nvdrv_init(Nvdrv_State *state, Gpu_Channel *channels);
 /* GPU VA -> guest VA through the address space's mappings: the guest
  * address and how many bytes from there stay inside the mapping. */
 bool nvdrv_gpu_translate(const Nvdrv_State *state, uint64_t gpu_va, uint64_t *guest_va, uint64_t *contiguous);
+/* The page kind at `gpu_va` and the bytes from there on that have it. */
+bool nvdrv_gpu_page_kind(const Nvdrv_State *state, uint64_t gpu_va, uint32_t *kind, uint64_t *bytes);
 
 /* GPU memory as the channels see it (the renderer's reads and writes). */
 Gpu_Memory nvdrv_gpu_memory(Nvdrv_State *state);

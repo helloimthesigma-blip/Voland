@@ -6,6 +6,7 @@
 
 #include "common/log.h"
 #include "gpu/block_linear.h"
+#include "gpu/page_kind.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -293,7 +294,87 @@ typedef struct Dma_Surface {
   uint32_t block_depth_log2;
   uint32_t origin_x;     /* bytes */
   uint32_t origin_y;
+  Pitch_Order order;     /* pitch layout: how its pages hold the bytes */
 } Dma_Surface;
+
+/* The guest memory `lines` lines of `bytes` each span in pitch layout. */
+static uint64_t pitch_span(const Dma_Surface *s, uint32_t lines, uint64_t bytes) {
+  return (uint64_t)s->pitch * (lines - 1u) + bytes;
+}
+
+/* Whether the page at `va` holds GOBs; a kind nothing names is said once
+ * and taken as plain. */
+static bool page_holds_gobs(const Gpu_Memory *mem, uint64_t va, uint64_t *bytes, bool *mapped) {
+  uint32_t kind = PAGE_KIND_PITCH;
+  *mapped = mem->page_kind(mem->user, va, &kind, bytes) && *bytes;
+  if (!*mapped) return false;
+  const Page_Order order = page_kind_order(kind);
+  if (order == PAGE_ORDER_UNKNOWN) log_gap(LOG_GAP_PAGE_KIND, "0x%x, copied as plain bytes", kind);
+  return order == PAGE_ORDER_GOB;
+}
+
+/* How the pages under `lines` lines of `bytes` each hold a pitch surface:
+ * one look at each mapping they are in, so one for nearly every copy.
+ * Memory that is not mapped ends the copy where a line reaches it; between
+ * two lines it does not, and the next line's is looked at. */
+static Pitch_Order pitch_order(const Gpu_Memory *mem, const Dma_Surface *s, uint32_t lines, uint64_t bytes) {
+  if (!s->pitch_linear || !mem->page_kind || !lines || !bytes) return PITCH_PLAIN;
+  const uint64_t span = pitch_span(s, lines, bytes);
+  bool plain = false, gobs = false;
+  for (uint64_t at = 0, run = 0; at < span && !(plain && gobs); at += run) {
+    bool mapped = false;
+    if (page_holds_gobs(mem, s->base + at, &run, &mapped)) gobs = true;
+    else if (mapped) plain = true;
+    if (mapped) continue;
+    const uint64_t line = s->pitch ? at / s->pitch : 0u;
+    if (at - line * s->pitch < bytes) break;
+    run = (line + 1u) * s->pitch - at;
+  }
+  return !gobs ? PITCH_PLAIN : plain ? PITCH_MIXED : PITCH_GOBS;
+}
+
+/* Where byte `at` of a GOB's 512 lies when they are counted row by row. */
+static uint32_t gob_row_order(uint32_t at) {
+  return (uint32_t)block_linear_offset(at % BLOCK_LINEAR_GOB_WIDTH, at / BLOCK_LINEAR_GOB_WIDTH, BLOCK_LINEAR_GOB_WIDTH, 0u);
+}
+
+static bool memory_move(const Gpu_Memory *mem, uint64_t va, uint8_t *buffer, uint32_t bytes, bool write) {
+  return write ? mem->write(mem->user, va, buffer, bytes) : mem->read(mem->user, va, buffer, bytes);
+}
+
+/* Moves plain bytes to or from pages of a block-linear kind: a GOB that is
+ * covered whole at once, the rest in the runs of 16 bytes that lie
+ * together - nothing beside them is read and written back, the CPU may be
+ * writing there. */
+static bool gob_pages_move(const Gpu_Memory *mem, Pitch_Order order, uint64_t va, uint8_t *buffer, uint32_t bytes, bool write) {
+  for (uint32_t done = 0, n; done < bytes; done += n) {
+    const uint32_t at = (uint32_t)((va + done) % BLOCK_LINEAR_GOB_BYTES);
+    const uint64_t gob = va + done - at;
+    n = BLOCK_LINEAR_GOB_BYTES - at < bytes - done ? BLOCK_LINEAR_GOB_BYTES - at : bytes - done;
+    uint64_t run = 0;
+    bool mapped = true;
+    if (order == PITCH_MIXED && !page_holds_gobs(mem, gob, &run, &mapped)) {
+      if (!memory_move(mem, va + done, buffer + done, n, write)) return false;
+      continue;
+    }
+    if (write) log_gap(LOG_GAP_PAGE_KIND_WRITE, "%u bytes at 0x%llx, stored in GOB order", bytes, (unsigned long long)va);
+    if (n == BLOCK_LINEAR_GOB_BYTES) {
+      uint8_t whole[BLOCK_LINEAR_GOB_BYTES];
+      if (!write && !mem->read(mem->user, gob, whole, sizeof(whole))) return false;
+      for (uint32_t i = 0; i < BLOCK_LINEAR_GOB_BYTES; i += GOB_RUN) {
+        if (write) memcpy(whole + gob_row_order(i), buffer + done + i, GOB_RUN);
+        else memcpy(buffer + done + i, whole + gob_row_order(i), GOB_RUN);
+      }
+      if (write && !mem->write(mem->user, gob, whole, sizeof(whole))) return false;
+      continue;
+    }
+    for (uint32_t i = 0, piece; i < n; i += piece) {
+      piece = GOB_RUN - (at + i) % GOB_RUN < n - i ? GOB_RUN - (at + i) % GOB_RUN : n - i;
+      if (!memory_move(mem, gob + gob_row_order(at + i), buffer + done + i, piece, write)) return false;
+    }
+  }
+  return true;
+}
 
 /* Moves `bytes` of line `y` of `s` from/to `buffer`. Block-linear lines
  * go in runs that stay inside one 16-byte GOB span. */
@@ -301,7 +382,8 @@ static bool surface_line(Gpu_Channel *ch, const Gpu_Memory *mem, const Dma_Surfa
                          uint32_t bytes, bool write) {
   if (s->pitch_linear) {
     const uint64_t va = s->base + (uint64_t)y * s->pitch;
-    return write ? mem->write(mem->user, va, buffer, bytes) : mem->read(mem->user, va, buffer, bytes);
+    return s->order == PITCH_PLAIN ? memory_move(mem, va, buffer, bytes, write)
+                                   : gob_pages_move(mem, s->order, va, buffer, bytes, write);
   }
   (void)ch;
   for (uint32_t done = 0; done < bytes;) {
@@ -333,11 +415,18 @@ static void surface_advance(Dma_Surface *s, uint32_t bytes) {
 }
 
 /* The guest memory `lines` lines of `bytes` each take in `s`, from `*first`
- * on: whole blocks of a block-linear one. */
+ * on: whole blocks of a block-linear one, whole GOBs of a pitch one on
+ * pages that hold them. */
 static uint64_t surface_range(const Dma_Surface *s, uint32_t lines, uint64_t bytes, uint64_t *first) {
   *first = s->base;
   if (!lines || !bytes) return 0;
-  if (s->pitch_linear) return (uint64_t)s->pitch * (lines - 1u) + bytes;
+  if (s->pitch_linear) {
+    const uint64_t span = pitch_span(s, lines, bytes);
+    if (s->order == PITCH_PLAIN) return span;
+    const uint64_t before = s->base % BLOCK_LINEAR_GOB_BYTES;
+    *first -= before;
+    return (before + span + BLOCK_LINEAR_GOB_BYTES - 1u) / BLOCK_LINEAR_GOB_BYTES * BLOCK_LINEAR_GOB_BYTES;
+  }
   const uint64_t block = (uint64_t)BLOCK_LINEAR_GOB_BYTES << s->block_height_log2;
   const uint32_t x1 = s->origin_x + (uint32_t)bytes - 1u, y1 = s->origin_y + lines - 1u;
   const uint64_t lo = block_linear_offset_d(s->origin_x, s->origin_y, s->width_bytes, s->block_height_log2, s->block_depth_log2) / block;
@@ -350,8 +439,16 @@ static uint64_t surface_range(const Dma_Surface *s, uint32_t lines, uint64_t byt
  * GPU may have drawn into: a target takes back every block row the copy
  * touches (raster3d_sync_range), so what was drawn beside the copy in
  * those rows has to be in guest memory first. A copy of whole block rows
- * leaves nothing beside it, and waits for nothing. */
+ * leaves nothing beside it, and waits for nothing. Plain bytes into pages
+ * of a block-linear kind name no layout: they count as a piece of the
+ * target that begins where they do and is larger. */
 static void surface_keep_drawn(const Gpu_Memory *mem, const Dma_Surface *s, uint32_t lines, uint64_t bytes) {
+  if (mem->renderer && s->pitch_linear && s->order != PITCH_PLAIN) {
+    uint64_t first = 0;
+    const uint64_t span = surface_range(s, lines, bytes, &first);
+    raster3d_gpu_read_back_piece(mem->renderer, mem, first, span);
+    return;
+  }
   if (!mem->renderer || s->pitch_linear || !lines || !bytes) return;
   const uint32_t rows = BLOCK_LINEAR_GOB_HEIGHT << s->block_height_log2, end = s->origin_y + lines;
   const bool whole = !s->origin_x && bytes >= s->width_bytes && s->origin_y % rows == 0u && (end % rows == 0u || end >= s->height);
@@ -464,6 +561,11 @@ static void dma_semaphore(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t launc
     semaphore_fault(ch, "DMA", va, ch->dma[DMA_SEMAPHORE_PAYLOAD]);
 }
 
+/* A surface's layout in log lines. */
+static const char *surface_name(const Dma_Surface *s) {
+  return !s->pitch_linear ? "block" : s->order == PITCH_PLAIN ? "pitch" : "pitch on block-linear pages";
+}
+
 #define DMA_FAULT_LOG_LIMIT 8u
 
 /* A copy that stopped part way: the first few are logged (a texture left
@@ -490,12 +592,14 @@ static void dma_elements(const Gpu_Channel *ch, uint32_t launch, uint32_t *src_e
   *dst_elem = remap ? comp * (((rc >> 24) & 3u) + 1u) : 1u;
 }
 
-uint64_t gpu_channel_dma_dst_span(const Gpu_Channel *ch, uint32_t launch, uint64_t *first) {
+uint64_t gpu_channel_dma_dst_span(const Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t launch, uint64_t *first) {
   uint32_t src_elem, dst_elem;
   dma_elements(ch, launch, &src_elem, &dst_elem);
-  const Dma_Surface dst = surface_of(ch, false, launch, dst_elem);
-  return surface_range(&dst, (launch & LAUNCH_MULTI_LINE) ? ch->dma[DMA_LINE_COUNT] : 1u,
-                       (uint64_t)ch->dma[DMA_LINE_LENGTH_IN] * dst_elem, first);
+  const uint32_t lines = (launch & LAUNCH_MULTI_LINE) ? ch->dma[DMA_LINE_COUNT] : 1u;
+  const uint64_t bytes = (uint64_t)ch->dma[DMA_LINE_LENGTH_IN] * dst_elem;
+  Dma_Surface dst = surface_of(ch, false, launch, dst_elem);
+  dst.order = pitch_order(mem, &dst, lines, bytes);
+  return surface_range(&dst, lines, bytes, first);
 }
 
 static void dma_launch(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t launch) {
@@ -514,9 +618,10 @@ static void dma_launch(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t launch) 
     const uint32_t lines = (launch & LAUNCH_MULTI_LINE) ? ch->dma[DMA_LINE_COUNT] : 1u;
     Dma_Surface src = surface_of(ch, true, launch, src_elem);
     Dma_Surface dst = surface_of(ch, false, launch, dst_elem);
-    log_debug("[gpu] dma: %llx (%s) -> %llx (%s) %u x %u lines%s", (unsigned long long)src.base,
-              src.pitch_linear ? "pitch" : "block", (unsigned long long)dst.base, dst.pitch_linear ? "pitch" : "block",
-              length, lines, remap ? " remap" : "");
+    if (reads) src.order = pitch_order(mem, &src, lines, (uint64_t)length * src_elem);
+    dst.order = pitch_order(mem, &dst, lines, (uint64_t)length * dst_elem);
+    log_debug("[gpu] dma: %llx (%s) -> %llx (%s) %u x %u lines%s", (unsigned long long)src.base, surface_name(&src),
+              (unsigned long long)dst.base, surface_name(&dst), length, lines, remap ? " remap" : "");
     if (mem->renderer) {
       uint64_t first = 0;
       if (reads) {
@@ -527,7 +632,7 @@ static void dma_launch(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t launch) 
       }
       surface_keep_drawn(mem, &dst, lines, (uint64_t)length * dst_elem);
       /* Decoded textures over the destination re-validate. */
-      const uint64_t span = gpu_channel_dma_dst_span(ch, launch, &first);
+      const uint64_t span = surface_range(&dst, lines, (uint64_t)length * dst_elem, &first);
       raster3d_sync_range(mem->renderer, mem, first, span, true);
     }
     /* A line may exceed the staging one (a buffer copied or cleared is one
@@ -1230,6 +1335,7 @@ static Dma_Surface i2m_surface(const Gpu_Channel *ch) {
   s.base = addr40(ch->i2m[I2M_OFFSET_UPPER], ch->i2m[I2M_OFFSET]);
   s.pitch_linear = (ch->i2m[I2M_LAUNCH] & I2M_LAYOUT_PITCH) != 0;
   s.pitch = ch->i2m[I2M_PITCH];
+  s.order = ch->i2m_order;
   s.width_bytes = ch->i2m[I2M_WIDTH];
   s.height = ch->i2m[I2M_HEIGHT];
   s.block_height_log2 = BLOCK_HEIGHT_LOG2(ch->i2m[I2M_BLOCK_SIZE]);
@@ -1276,14 +1382,15 @@ static void i2m_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t index, u
   }
   ch->i2m[index] = data;
   if (index == I2M_LAUNCH) {
-    log_debug("[gpu] i2m: -> %llx (%s) %u x %u lines", (unsigned long long)addr40(ch->i2m[I2M_OFFSET_UPPER], ch->i2m[I2M_OFFSET]),
-              (data & I2M_LAYOUT_PITCH) ? "pitch" : "block", ch->i2m[I2M_LINE_LENGTH], ch->i2m[I2M_LINE_COUNT]);
+    const uint32_t lines = ch->i2m[I2M_LINE_COUNT], line_length = ch->i2m[I2M_LINE_LENGTH];
     ch->i2m_active = true;
     ch->i2m_received = 0;
     ch->i2m_line_fill = 0;
-    if (data & I2M_LAYOUT_PITCH) return;
-    const Dma_Surface dst = i2m_surface(ch);
-    surface_keep_drawn(mem, &dst, ch->i2m[I2M_LINE_COUNT], ch->i2m[I2M_LINE_LENGTH]);
+    ch->i2m_order = PITCH_PLAIN;
+    Dma_Surface dst = i2m_surface(ch);
+    dst.order = ch->i2m_order = pitch_order(mem, &dst, lines, line_length);
+    log_debug("[gpu] i2m: -> %llx (%s) %u x %u lines", (unsigned long long)dst.base, surface_name(&dst), line_length, lines);
+    surface_keep_drawn(mem, &dst, lines, line_length);
   }
 }
 

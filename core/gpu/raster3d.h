@@ -703,6 +703,13 @@ void raster3d_gpu_read_back(Raster3d *r, const struct Gpu_Memory *mem, uint64_t 
 void raster3d_gpu_read_back_target(Raster3d *r, const struct Gpu_Memory *mem, uint64_t address, uint32_t width_bytes,
                                    uint32_t block_height_log2, uint32_t block_depth_log2);
 
+/* The same before plain bytes go to [address, address + bytes) in pages of
+ * a block-linear kind. They name no layout, so it is the block-linear
+ * colour target drawn last of those that begin at `address`, and only when
+ * it is larger: one written whole needs nothing back, and one that begins
+ * elsewhere may be long gone from memory the CPU has filled again. */
+void raster3d_gpu_read_back_piece(Raster3d *r, const struct Gpu_Memory *mem, uint64_t address, uint64_t bytes);
+
 /* GPU mode, after a submission's commands and before its fence is
  * reached: asks for the texels of the small colour targets it drew, waits
  * for those of pitch-linear ones and writes the answers that are there

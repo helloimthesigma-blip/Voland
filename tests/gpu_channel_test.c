@@ -12,6 +12,7 @@
 #include "gpu/block_linear.h"
 #include "common/log.h"
 #include "gpu/gpu_channel.h"
+#include "gpu/page_kind.h"
 
 #include <string.h>
 
@@ -39,7 +40,23 @@ static void fake_syncpoint(void *user, uint32_t id) {
   (void)user;
   if (id < 8) g_syncpoint_increments[id]++;
 }
-static const Gpu_Memory k_mem = {NULL, fake_read, fake_write, fake_syncpoint, NULL, NULL, NULL, NULL};
+/* The page kind of each 4 KB of g_mem, and how often it was asked for. */
+#define KIND_PAGE 0x1000u
+#define KIND_NOT_MAPPED 0xDEADu
+static uint32_t g_kinds[MEM_BYTES / KIND_PAGE];
+static uint32_t g_kind_asks;
+static bool fake_page_kind(void *user, uint64_t va, uint32_t *kind, uint64_t *bytes) {
+  (void)user;
+  g_kind_asks++;
+  if (va < MEM_BASE || va - MEM_BASE >= MEM_BYTES) return false;
+  uint32_t page = (uint32_t)((va - MEM_BASE) / KIND_PAGE);
+  *kind = g_kinds[page];
+  if (*kind == KIND_NOT_MAPPED) return false;
+  while (page + 1u < MEM_BYTES / KIND_PAGE && g_kinds[page + 1u] == *kind) page++;
+  *bytes = MEM_BASE + (uint64_t)(page + 1u) * KIND_PAGE - va;
+  return true;
+}
+static const Gpu_Memory k_mem = {NULL, fake_read, fake_write, fake_syncpoint, NULL, NULL, NULL, NULL, fake_page_kind};
 
 /* Pushbuffer builder. */
 static uint32_t g_pb[0x400];
@@ -389,9 +406,9 @@ static void test_dma_dst_span(void) {
   ch.dma[R(0x41C)] = 4;     /* lines */
   const uint32_t pitch = 2u | (1u << 7) | (1u << 8) | (1u << 9);
   uint64_t first = 0;
-  CHECK(gpu_channel_dma_dst_span(&ch, pitch, &first) == 0x400u * 3u + 0x100u && first == 0);
+  CHECK(gpu_channel_dma_dst_span(&ch, &k_mem, pitch, &first) == 0x400u * 3u + 0x100u && first == 0);
   ch.dma[R(0x708)] = (1u << 16) | (1u << 20) | (2u << 24); /* 2-byte components, 2 in, 3 out */
-  CHECK(gpu_channel_dma_dst_span(&ch, pitch | (1u << 10), &first) == 0x400u * 3u + 0x100u * 6u);
+  CHECK(gpu_channel_dma_dst_span(&ch, &k_mem, pitch | (1u << 10), &first) == 0x400u * 3u + 0x100u * 6u);
   /* Block-linear destination: the blocks the lines touch - here rows 16 to
    * 19 of a surface four blocks wide, in its third row of one-GOB blocks,
    * from the second block on. */
@@ -401,12 +418,221 @@ static void test_dma_dst_span(void) {
   ch.dma[R(0x70C)] = 0;
   ch.dma[R(0x418)] = 128;
   ch.dma[R(0x720)] = 64u | (16u << 16);
-  CHECK(gpu_channel_dma_dst_span(&ch, block, &first) == 2u * BLOCK_LINEAR_GOB_BYTES && first == 9u * BLOCK_LINEAR_GOB_BYTES);
+  CHECK(gpu_channel_dma_dst_span(&ch, &k_mem, block, &first) == 2u * BLOCK_LINEAR_GOB_BYTES && first == 9u * BLOCK_LINEAR_GOB_BYTES);
   /* All of it. */
   ch.dma[R(0x418)] = 256;
   ch.dma[R(0x41C)] = 64;
   ch.dma[R(0x720)] = 0;
-  CHECK(gpu_channel_dma_dst_span(&ch, block, &first) == block_linear_size(256u, 64u, 0u) && first == 0);
+  CHECK(gpu_channel_dma_dst_span(&ch, &k_mem, block, &first) == block_linear_size(256u, 64u, 0u) && first == 0);
+}
+
+/* ---- Page kinds (gpu/page_kind.h) ---- */
+
+#define KIND_IMAGE 0x4000u  /* pages of a block-linear kind */
+#define KIND_PLAIN 0x8000u  /* kind 0 */
+#define KIND_IMAGE_PAGES 2u /* then kind 0 again */
+#define PLAIN_LAUNCH 0x18Eu /* what the console's OpenGL driver sends: one line, both sides pitch, four-word release */
+
+/* Where byte `at` of plain memory lies on pages of GOBs, the long way. */
+static uint32_t in_gobs(uint32_t at) {
+  const uint32_t x = at % 64u, y = at / 64u % 8u;
+  return at / 512u * 512u + x / 32u * 256u + y / 2u * 64u + x % 32u / 16u * 32u + y % 2u * 16u + x % 16u;
+}
+
+static void kinds_begin(uint32_t kind) {
+  gpu_channel_init(&g_channel);
+  memset(g_kinds, 0, sizeof(g_kinds));
+  for (uint32_t i = 0; i < KIND_IMAGE_PAGES; i++) g_kinds[KIND_IMAGE / KIND_PAGE + i] = kind;
+  for (uint32_t i = 0; i < 0x3000u; i++) {
+    g_mem[KIND_IMAGE + i] = (uint8_t)(i * 7u + (i >> 8));
+    g_mem[KIND_PLAIN + i] = (uint8_t)(i * 11u + (i >> 8) + 3u);
+  }
+  one(1, 0, 0xB0B5);
+  const uint32_t sem[3] = {0, (uint32_t)(MEM_BASE + 0x200), 0x55};
+  inc(1, R(0x240), sem, 3);
+}
+
+static void plain_copy(uint32_t from, uint32_t to, uint32_t pitch_in, uint32_t pitch_out, uint32_t bytes, uint32_t lines) {
+  set_offsets(MEM_BASE + from, MEM_BASE + to);
+  const uint32_t shape[4] = {pitch_in, pitch_out, bytes, lines};
+  inc(1, R(0x410), shape, 4);
+  one(1, LAUNCH, PLAIN_LAUNCH | (lines > 1u ? 1u << 9 : 0u));
+  submit();
+}
+
+/* An 8x8 white texture as the OpenGL driver of Cassette Beasts makes it:
+ * uploaded inline into a block-linear image, then read back as plain bytes,
+ * 256 at a time, and used as rows of 64. Rows 4 to 7 came back empty. */
+static void test_kind_read_back(void) {
+  kinds_begin(PAGE_KIND_GENERIC_16BX2);
+  memset(g_mem + KIND_IMAGE, 0, 0x200);
+  memset(g_mem + KIND_PLAIN, 0xEE, 0x200);
+  one(3, 0, 0xA140);
+  const uint64_t image = MEM_BASE + KIND_IMAGE;
+  const uint32_t setup[7] = {32, 8, (uint32_t)(image >> 32), (uint32_t)image, 0, 0, 32};
+  inc(3, 0x60, setup, 7);
+  one(3, 0x6C, 0);
+  uint32_t texels[64];
+  for (uint32_t i = 0; i < 64u; i++) texels[i] = 0xFF000000u | (i + 1u);
+  port(3, 0x6D, texels, 64);
+  submit();
+  plain_copy(KIND_IMAGE, KIND_PLAIN, 0, 0, 256, 1);
+  plain_copy(KIND_IMAGE + 256u, KIND_PLAIN + 256u, 0, 0, 256, 1);
+  uint32_t wrong = 0;
+  for (uint32_t y = 0; y < 8u; y++) wrong += memcmp(g_mem + KIND_PLAIN + y * 64u, &texels[y * 8u], 32) != 0;
+  CHECK(wrong == 0 && g_channel.faults == 0);
+}
+
+/* Reads and writes of any start and length, one line and several, against
+ * the order counted byte by byte; nothing beside them changes. */
+static void test_kind_pieces(void) {
+  static const struct {
+    uint32_t image, plain, bytes, lines, pitch;
+  } k_cases[] = {
+      {0, 0, 0x200, 1, 0},      {0, 0, 0x1000, 1, 0},    {0x35, 3, 1, 1, 0},       {0x35, 0, 100, 1, 0},
+      {0x1F0, 0, 0x20, 1, 0},   {0x1FF, 5, 0x402, 1, 0}, {0x200, 0x40, 64, 8, 64}, {0x10, 0, 48, 20, 0x90},
+      {0x1F00, 0, 0x300, 1, 0}, /* off the image's last page onto a plain one */
+  };
+  for (uint32_t c = 0; c < sizeof(k_cases) / sizeof(k_cases[0]); c++) {
+    for (uint32_t write = 0; write < 2u; write++) {
+      static uint8_t before[MEM_BYTES], want[MEM_BYTES];
+      kinds_begin(PAGE_KIND_GENERIC_16BX2);
+      const uint32_t image = k_cases[c].image, plain = k_cases[c].plain, bytes = k_cases[c].bytes, pitch = k_cases[c].pitch;
+      memcpy(before, g_mem, sizeof(before));
+      memcpy(want, g_mem, sizeof(want));
+      for (uint32_t y = 0; y < k_cases[c].lines; y++) {
+        for (uint32_t x = 0; x < bytes; x++) {
+          const uint32_t at = image + y * pitch + x, p = KIND_PLAIN + plain + y * pitch + x;
+          const uint32_t i = KIND_IMAGE + (at < KIND_IMAGE_PAGES * KIND_PAGE ? in_gobs(at) : at);
+          if (write) want[i] = before[p];
+          else want[p] = before[i];
+        }
+      }
+      if (write) plain_copy(KIND_PLAIN + plain, KIND_IMAGE + image, pitch, pitch, bytes, k_cases[c].lines);
+      else plain_copy(KIND_IMAGE + image, KIND_PLAIN + plain, pitch, pitch, bytes, k_cases[c].lines);
+      const bool same = memcmp(g_mem + KIND_IMAGE, want + KIND_IMAGE, KIND_PLAIN + 0x3000u - KIND_IMAGE) == 0;
+      if (!same) printf("[gpu_channel_test] page kinds: case %u, %s\n", c, write ? "write" : "read");
+      CHECK(same && g_channel.faults == 0);
+    }
+  }
+}
+
+/* Plain pages: bytes as they lie, and one look at the kind for each side
+ * of a copy however many lines it has. A kind no list names is plain too. */
+static void test_kind_plain(void) {
+  static const uint32_t k_plain[3] = {PAGE_KIND_PITCH, PAGE_KIND_PITCH_NO_SWIZZLE, 0xCAu};
+  for (uint32_t i = 0; i < 3u; i++) {
+    kinds_begin(k_plain[i]);
+    const uint32_t gaps = log_gap_hits(LOG_GAP_PAGE_KIND);
+    g_kind_asks = 0;
+    plain_copy(KIND_IMAGE, KIND_PLAIN, 64, 64, 64, 32);
+    CHECK(memcmp(g_mem + KIND_IMAGE, g_mem + KIND_PLAIN, 64u * 32u) == 0);
+    CHECK(g_kind_asks == 2u);
+    CHECK((log_gap_hits(LOG_GAP_PAGE_KIND) != gaps) == (k_plain[i] == 0xCAu));
+  }
+}
+
+/* A copy between block-linear layouts says itself where the bytes lie: the
+ * kind of the pages changes nothing. */
+static void test_kind_block_to_block(void) {
+  kinds_begin(PAGE_KIND_GENERIC_16BX2);
+  uint8_t want[0x400];
+  memcpy(want, g_mem + KIND_IMAGE, sizeof(want));
+  g_kinds[KIND_PLAIN / KIND_PAGE] = 0xDBu; /* C32_2CRA */
+  const uint32_t surface[5] = {1u << 4, 64, 16, 1, 0};
+  inc(1, R(0x70C), surface, 5);
+  inc(1, R(0x728), surface, 5);
+  one(1, R(0x720), 0);
+  one(1, R(0x73C), 0);
+  set_offsets(MEM_BASE + KIND_IMAGE, MEM_BASE + KIND_PLAIN);
+  const uint32_t shape[4] = {0, 0, 64, 16};
+  inc(1, R(0x410), shape, 4);
+  g_kind_asks = 0;
+  one(1, LAUNCH, 2u | (1u << 9));
+  submit();
+  CHECK(memcmp(g_mem + KIND_PLAIN, want, sizeof(want)) == 0 && g_channel.faults == 0 && g_kind_asks == 0);
+}
+
+/* An inline upload of plain bytes, lines cut by a GOB's end among them. */
+static void test_kind_inline(void) {
+  static uint8_t want[MEM_BYTES];
+  kinds_begin(PAGE_KIND_GENERIC_16BX2);
+  memcpy(want, g_mem, sizeof(want));
+  const uint32_t at = 0x1E8u, bytes = 40u, lines = 3u, pitch = 0x50u;
+  uint32_t words[30];
+  for (uint32_t i = 0; i < 30u; i++) words[i] = 0xA1B2C300u + i * 0x01010101u;
+  for (uint32_t i = 0; i < bytes * lines; i++)
+    want[KIND_IMAGE + in_gobs(at + i / bytes * pitch + i % bytes)] = (uint8_t)(words[i / 4u] >> (8u * (i % 4u)));
+  one(3, 0, 0xA140);
+  const uint64_t to = MEM_BASE + KIND_IMAGE + at;
+  const uint32_t setup[5] = {bytes, lines, (uint32_t)(to >> 32), (uint32_t)to, pitch};
+  inc(3, 0x60, setup, 5);
+  one(3, 0x6C, 1);
+  port(3, 0x6D, words, 30);
+  submit();
+  CHECK(memcmp(g_mem + KIND_IMAGE, want + KIND_IMAGE, 0x2000) == 0 && g_channel.faults == 0);
+}
+
+/* What a copy may have changed: whole GOBs on such pages. */
+static void test_kind_span(void) {
+  kinds_begin(PAGE_KIND_GENERIC_16BX2);
+  static Gpu_Channel ch;
+  memset(&ch, 0, sizeof(ch));
+  const uint64_t to = MEM_BASE + KIND_IMAGE + 0x3F8u;
+  ch.dma[R(0x408)] = (uint32_t)(to >> 32);
+  ch.dma[R(0x40C)] = (uint32_t)to;
+  ch.dma[R(0x418)] = 0x10;
+  uint64_t first = 0;
+  CHECK(gpu_channel_dma_dst_span(&ch, &k_mem, PLAIN_LAUNCH, &first) == 0x400u && first == MEM_BASE + KIND_IMAGE + 0x200u);
+  g_pb_len = 0;
+}
+
+/* Lines on both sides of memory that is not mapped: each goes by its own
+ * page. Plain bytes that such pages take are said, and only those. */
+static void test_kind_gap(void) {
+  for (uint32_t flipped = 0; flipped < 2u; flipped++) {
+    for (uint32_t write = 0; write < 2u; write++) {
+      kinds_begin(PAGE_KIND_PITCH);
+      g_kinds[KIND_IMAGE / KIND_PAGE] = flipped ? PAGE_KIND_GENERIC_16BX2 : PAGE_KIND_PITCH;
+      g_kinds[KIND_IMAGE / KIND_PAGE + 1u] = KIND_NOT_MAPPED;
+      g_kinds[KIND_IMAGE / KIND_PAGE + 2u] = flipped ? PAGE_KIND_PITCH : PAGE_KIND_GENERIC_16BX2;
+      static uint8_t before[MEM_BYTES];
+      memcpy(before, g_mem, sizeof(before));
+      const uint32_t said = log_gap_hits(LOG_GAP_PAGE_KIND_WRITE), pitch = 2u * KIND_PAGE;
+      if (write) plain_copy(KIND_PLAIN, KIND_IMAGE, pitch, pitch, 256, 2);
+      else plain_copy(KIND_IMAGE, KIND_PLAIN, pitch, pitch, 256, 2);
+      uint32_t right = 0;
+      for (uint32_t y = 0; y < 2u; y++)
+        for (uint32_t x = 0; x < 256u; x++) {
+          const uint32_t image = KIND_IMAGE + y * pitch + (y != flipped ? in_gobs(x) : x), plain = KIND_PLAIN + y * pitch + x;
+          right += write ? g_mem[image] == before[plain] : g_mem[plain] == before[image];
+        }
+      CHECK(right == 512u && g_channel.faults == 0);
+      CHECK((log_gap_hits(LOG_GAP_PAGE_KIND_WRITE) != said) == (write != 0));
+    }
+  }
+}
+
+static void test_page_kinds(void) {
+  uint32_t block = 0, unknown = 0;
+  for (uint32_t kind = 0; kind < 0x100u; kind++) {
+    block += page_kind_order(kind) == PAGE_ORDER_GOB;
+    unknown += page_kind_order(kind) == PAGE_ORDER_UNKNOWN;
+  }
+  CHECK(block == 228u && unknown == 26u);
+  /* Those Cassette Beasts maps, and what surrounds the lists. */
+  CHECK(page_kind_order(0x01u) == PAGE_ORDER_GOB && page_kind_order(0x51u) == PAGE_ORDER_GOB && page_kind_order(0xDBu) == PAGE_ORDER_GOB);
+  CHECK(page_kind_order(0xE9u) == PAGE_ORDER_GOB && page_kind_order(0xFEu) == PAGE_ORDER_GOB);
+  CHECK(page_kind_order(0xCBu) == PAGE_ORDER_UNKNOWN && page_kind_order(0xFFu) == PAGE_ORDER_UNKNOWN);
+  CHECK(page_kind_order(0x100u) == PAGE_ORDER_UNKNOWN && page_kind_order(PAGE_KIND_DEFAULT) == PAGE_ORDER_UNKNOWN);
+  test_kind_read_back();
+  test_kind_pieces();
+  test_kind_plain();
+  test_kind_block_to_block();
+  test_kind_inline();
+  test_kind_span();
+  test_kind_gap();
+  memset(g_kinds, 0, sizeof(g_kinds));
 }
 
 #define FRAME_REPORTS 1000u    /* occlusion queries and fences in a busy frame */
@@ -1179,5 +1405,6 @@ int main(void) {
   test_macro_calls_itself();
   test_method_runs();
   printf("[gpu_channel_test] passed\n");
+  test_page_kinds(); /* starts the channel over */
   return 0;
 }

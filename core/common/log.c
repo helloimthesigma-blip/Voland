@@ -339,6 +339,8 @@ static const char *const k_gap_names[] = {
     [LOG_GAP_TILE_WIDTH] = "texture padding",
     [LOG_GAP_RECTANGLE] = "textured rectangle",
     [LOG_GAP_RECTANGLE_STATE] = "textured rectangle's state",
+    [LOG_GAP_PAGE_KIND] = "memory kind",
+    [LOG_GAP_PAGE_KIND_WRITE] = "plain bytes into image memory",
 };
 _Static_assert(sizeof(k_gap_names) / sizeof(k_gap_names[0]) == LOG_GAP_COUNT, "every gap has a name");
 static uint32_t g_gap_hits[LOG_GAP_COUNT];

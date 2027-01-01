@@ -124,6 +124,8 @@ typedef enum Log_Gap {
   LOG_GAP_TILE_WIDTH,     /* a texture padded to a tile width in a shape no game showed */
   LOG_GAP_RECTANGLE,      /* the 3D engine's textured rectangle, not drawn */
   LOG_GAP_RECTANGLE_STATE,/* ...drawn without something the game set for it */
+  LOG_GAP_PAGE_KIND,      /* GPU memory mapped with a page kind no public list names */
+  LOG_GAP_PAGE_KIND_WRITE,/* plain bytes copied into pages of a block-linear kind, which no game showed */
   LOG_GAP_COUNT,
 } Log_Gap;
 void log_gap(Log_Gap kind, const char *format, ...) SWITCH_PRINTF_FORMAT(2, 3);

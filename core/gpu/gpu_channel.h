@@ -94,7 +94,17 @@ typedef struct Gpu_Memory {
    * cannot (unmapped, or pieces that are no whole blocks - read it), and
    * `hash` holds nothing of use. May be NULL. */
   bool (*hash)(void *user, uint64_t gpu_va, uint64_t size, Page_Hash *hash);
+  /* The page kind (gpu/page_kind.h) at `gpu_va`, and the bytes from there on
+   * that have it. False: unmapped. May be NULL: every page is plain. */
+  bool (*page_kind)(void *user, uint64_t gpu_va, uint32_t *kind, uint64_t *bytes);
 } Gpu_Memory;
+
+/* How a copy's or upload's plain (pitch) side goes over its pages. */
+typedef enum Pitch_Order {
+  PITCH_PLAIN, /* bytes as they lie */
+  PITCH_GOBS,  /* pages of a block-linear kind: the bytes of each GOB row by row */
+  PITCH_MIXED, /* some of each: asked GOB by GOB */
+} Pitch_Order;
 
 /* Where the pushbuffer decoder is: a method whose header was read and that
  * still lacks `remaining` data words. */
@@ -136,6 +146,7 @@ typedef struct Gpu_Channel {
   bool i2m_active;
   uint64_t i2m_received;                     /* bytes so far */
   uint32_t i2m_line_fill;
+  Pitch_Order i2m_order;                     /* of a pitch destination's pages, from LAUNCH_DMA */
   uint64_t i2m_uploads;
   uint64_t mme_runs;
   uint64_t mme_faults;                       /* runaway, out-of-range or endlessly nested macros */
@@ -176,9 +187,10 @@ uint32_t gpu_channel_entry_words(uint64_t entry);
 
 /* The bytes from `*first` on that a copy-engine LAUNCH with these registers
  * can write: lines and lengths in elements of the remapped size (1 byte
- * without remapping), the blocks of a block-linear destination it touches.
+ * without remapping), the blocks of a block-linear destination it touches,
+ * the GOBs of a pitch one whose pages have a block-linear kind.
  * What re-validates cached surfaces and textures over the destination. */
-uint64_t gpu_channel_dma_dst_span(const Gpu_Channel *channel, uint32_t launch, uint64_t *first);
+uint64_t gpu_channel_dma_dst_span(const Gpu_Channel *channel, const Gpu_Memory *memory, uint32_t launch, uint64_t *first);
 bool gpu_channel_capture(const Gpu_Memory *memory, const uint64_t *entries, uint32_t count, uint32_t *out,
                          uint32_t capacity);
 

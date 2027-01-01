@@ -7185,6 +7185,13 @@ static Raster3d_Gpu_Surface *gpu_level_surface(Raster3d *r, const Tex_Header *h,
   return gpu_rows_target(r, h, address, l->width, l->height, l->row_bytes);
 }
 
+/* What was drawn into `s` to guest memory, before a copy writes part of it. */
+static void target_keep_drawn(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_Memory *mem) {
+  gpu_surface_refresh(r, s, mem); /* the rows an earlier copy wrote are the guest's */
+  if (gpu_surface_writes_back(s)) surface_read_back(r, mem, s, s->address, s->guest_bytes);
+  else log_readback_skip(s, s->address, s->guest_bytes, "format not written back");
+}
+
 void raster3d_gpu_read_back_target(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint32_t width_bytes,
                                    uint32_t block_height_log2, uint32_t block_depth_log2) {
   if (!r || !r->gpu || !gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK)) return;
@@ -7196,9 +7203,13 @@ void raster3d_gpu_read_back_target(Raster3d *r, const Gpu_Memory *mem, uint64_t 
   if ((s->width * s->bytes_per_pixel + BLOCK_LINEAR_GOB_WIDTH - 1u) / BLOCK_LINEAR_GOB_WIDTH !=
       (width_bytes + BLOCK_LINEAR_GOB_WIDTH - 1u) / BLOCK_LINEAR_GOB_WIDTH)
     return;
-  gpu_surface_refresh(r, s, mem); /* the rows an earlier copy wrote are the guest's */
-  if (gpu_surface_writes_back(s)) surface_read_back(r, mem, s, address, s->guest_bytes);
-  else log_readback_skip(s, address, s->guest_bytes, "format not written back");
+  target_keep_drawn(r, s, mem);
+}
+
+void raster3d_gpu_read_back_piece(Raster3d *r, const Gpu_Memory *mem, uint64_t address, uint64_t bytes) {
+  if (!r || !r->gpu || !bytes || !gpu_stream_consumer_has(r->gpu, GPU_CONSUMER_READBACK)) return;
+  Raster3d_Gpu_Surface *s = gpu_surface_at(r, address, 0);
+  if (s && !s->depth && s->block_linear && bytes < s->guest_bytes && !gpu_surface_guest_holds(s)) target_keep_drawn(r, s, mem);
 }
 
 /* The surface of a colour target a draw only attaches, every channel

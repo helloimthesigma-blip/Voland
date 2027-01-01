@@ -18,6 +18,7 @@
 #include "gpu/gpu_mirror.h"
 #include "gpu/gpu_records.h"
 #include "gpu/gpu_stream.h"
+#include "gpu/page_kind.h"
 #include "gpu/raster3d.h"
 #include "gpu/wgsl.h"
 
@@ -454,7 +455,7 @@ static bool rgba_is(const uint8_t *p, uint8_t r, uint8_t g, uint8_t b, uint8_t a
          abs(p[3] - a) <= tolerance;
 }
 
-static Gpu_Memory k_mem = {NULL, mem_read, mem_write, NULL, NULL, NULL, NULL, mem_hash}; /* extent: per test */
+static Gpu_Memory k_mem = {NULL, mem_read, mem_write, NULL, NULL, NULL, NULL, mem_hash, NULL}; /* extent: per test */
 
 static void clear_to(Raster3d *r, float red, float green, float blue, float alpha) {
   memcpy(&g_regs[0x360], &red, 4);
@@ -3015,9 +3016,18 @@ static void test_gpu_read_back(Raster3d *r) {
 #define KEEP_BLOCK_ROWS 16u
 #define KEEP_WRITTEN 0xc7u
 static Gpu_Channel g_copy_channel;
+static bool g_copy_kinds; /* the target at RT_BL + KEEP_RT_OFFSET lies in pages of a block-linear kind */
+static bool copy_page_kind(void *user, uint64_t va, uint32_t *kind, uint64_t *bytes) {
+  (void)user;
+  const uint64_t at = RT_BL + KEEP_RT_OFFSET, end = at + RT_SIZE * RT_SIZE * 4u;
+  *kind = va >= at && va < end ? PAGE_KIND_GENERIC_16BX2 : PAGE_KIND_PITCH;
+  *bytes = va < at ? at - va : va < end ? end - va : GPU_BYTES;
+  return true;
+}
 static void copy_method(Raster3d *r, uint32_t subchannel, uint32_t byte_offset, const uint32_t *data, uint32_t n) {
   Gpu_Memory mem = k_mem;
   mem.renderer = r;
+  if (g_copy_kinds) mem.page_kind = copy_page_kind;
   for (uint32_t i = 0; i < n; i++) gpu_channel_method(&g_copy_channel, &mem, subchannel, byte_offset / 4u + i, data[i]);
 }
 
@@ -3127,6 +3137,76 @@ static void test_gpu_copies_into_target(Raster3d *r) {
   g_gpu_rt_offset = 0;
   memcpy(g_gpu + (KEEP_SRC - GPU_BASE), saved_src, sizeof(saved_src));
   memcpy(g_gpu + (KEEP_OUT - GPU_BASE), saved_out, sizeof(saved_out));
+}
+
+/* `bytes` plain ones of KEEP_SRC to `to`, by the copy engine or inline. */
+static void plain_into(Raster3d *r, uint64_t to, uint32_t bytes, bool inline_data) {
+  if (inline_data) {
+    const uint32_t setup[13] = {bytes, 1, (uint32_t)(to >> 32), (uint32_t)to, 0, 0, 0, 0, 0, 0, 0, 0, 1u};
+    const uint32_t word = KEEP_WRITTEN * 0x01010101u;
+    copy_method(r, 0, 0x180, setup, 13);
+    for (uint32_t i = 0; i < bytes / 4u; i++) copy_method(r, 0, 0x1b4, &word, 1);
+    return;
+  }
+  const uint32_t lines[8] = {(uint32_t)(KEEP_SRC >> 32), (uint32_t)KEEP_SRC, (uint32_t)(to >> 32), (uint32_t)to, 0, 0, bytes, 1};
+  const uint32_t launch = 2u | (1u << 7) | (1u << 8);
+  copy_method(r, 1, 0x400, lines, 8);
+  copy_method(r, 1, 0x300, &launch, 1);
+}
+
+/* GPU mode: plain bytes into a drawn target's memory, in pages of a
+ * block-linear kind. A piece from its start on is a piece of the target:
+ * what was drawn beside it is kept. All of it, or a piece that begins
+ * elsewhere: nothing is waited for, and no old picture goes over bytes the
+ * CPU may have put there since. */
+static void test_gpu_plain_bytes_into_target(Raster3d *r) {
+  const uint64_t at = RT_BL + KEEP_RT_OFFSET;
+  const uint32_t whole = RT_SIZE * RT_SIZE * 4u, piece = 256u, features = GPU_CONSUMER_READBACK;
+  static uint8_t saved_src[RT_SIZE * RT_SIZE * 4u];
+  static Gpu_Stream stream;
+  memcpy(saved_src, g_gpu + (KEEP_SRC - GPU_BASE), sizeof(saved_src));
+  memset(g_gpu + (KEEP_SRC - GPU_BASE), KEEP_WRITTEN, sizeof(saved_src));
+  for (uint32_t inline_data = 0; inline_data < 2u; inline_data++) {
+    g_gpu_rt_bl = true;
+    g_gpu_rt_offset = KEEP_RT_OFFSET;
+    (void)gpu_draw_once(r, FRONT_CW_REG);
+    memset(g_gpu + (at - GPU_BASE), 0x11, whole);
+    gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, readback_consumer, NULL);
+    memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+    raster3d_set_gpu(r, &stream);
+    g_readbacks = 0;
+    g_copy_kinds = true;
+    Raster3d_Gpu_Surface *s = NULL;
+    for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++)
+      if (r->gpu_surfaces[i].in_use && r->gpu_surfaces[i].address == at && !r->gpu_surfaces[i].depth) s = &r->gpu_surfaces[i];
+    CHECK(s != NULL, "plain bytes into a target: it is a GPU surface");
+    if (!s) break;
+    uint32_t kept = 0;
+    plain_into(r, at + 0x1000u, piece, inline_data);
+    for (uint32_t i = 0; i < whole; i++) kept += g_gpu[at - GPU_BASE + i] == 0x11;
+    CHECK(g_readbacks == 0 && kept == whole - piece, "a piece from elsewhere on: no old picture over it (%u, %u bytes, inline %u)",
+          g_readbacks, kept, inline_data);
+    s->stale = false;
+    plain_into(r, at, whole, inline_data);
+    CHECK(g_readbacks == 0, "all of the target: nothing to wait for (%u, inline %u)", g_readbacks, inline_data);
+    s->stale = false;
+    for (uint32_t n = 1; n <= 2u; n++) { /* two pieces of 4 rows of the first GOB */
+      plain_into(r, at + (n - 1u) * piece, piece, inline_data);
+      uint32_t right = 0;
+      for (uint32_t y = 0; y < RT_SIZE; y++)
+        for (uint32_t x = 0; x < RT_SIZE; x++) {
+          const uint8_t *g = pixel(at, true, x, y);
+          right += x < 16u && y < 4u * n ? g[0] == KEEP_WRITTEN && g[3] == KEEP_WRITTEN : g[0] == x && g[1] == y && g[2] == 0x5a;
+        }
+      CHECK(g_readbacks == 1u && right == RT_SIZE * RT_SIZE, "piece %u and what was drawn around it: %u texels, %u read back (inline %u)", n,
+            right, g_readbacks, inline_data);
+    }
+    g_copy_kinds = false;
+    raster3d_set_gpu(r, NULL);
+  }
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+  memcpy(g_gpu + (KEEP_SRC - GPU_BASE), saved_src, sizeof(saved_src));
 }
 
 /* GPU mode: a Z16 target whose bytes the guest wrote over, then the
@@ -5049,7 +5129,7 @@ static void qmd_set(uint32_t *qmd, uint32_t lo, uint32_t width, uint32_t value) 
 #define CBUF_BOUND_BYTES 0x10000u
 
 static void test_cbuf_past_mapping(Raster3d *r) {
-  const Gpu_Memory mem = {NULL, mem_read, mem_write, NULL, NULL, NULL, mem_extent, NULL};
+  const Gpu_Memory mem = {NULL, mem_read, mem_write, NULL, NULL, NULL, mem_extent, NULL, NULL};
   base_state(RT, false, PS_LDC_OFFSET);
   const float colour[4] = {0.0f, 1.0f, 0.0f, 1.0f};
   memcpy(g_gpu + (CBUF_TAIL - GPU_BASE), colour, sizeof(colour));
@@ -10820,6 +10900,7 @@ int main(void) {
   test_gpu_read_back(&r);
   test_gpu_read_back_aliases(&r);
   test_gpu_copies_into_target(&r);
+  test_gpu_plain_bytes_into_target(&r);
   test_gpu_huge_target(&r);
   test_gpu_read_back_large(&r);
   test_gpu_rows_target_full(&r);
