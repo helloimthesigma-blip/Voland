@@ -124,6 +124,7 @@ enum { VIEWPORT_SCALE_X, VIEWPORT_SCALE_Y, VIEWPORT_SCALE_Z, VIEWPORT_OFFSET_X, 
 #define REG_ZT_SELECT 0x54eu
 #define REG_ALPHA_CONTROL 0x54fu    /* SET_ANTI_ALIAS_ALPHA_CONTROL: bit 0 alpha to coverage */
 #define REG_SAMPLER_POOL 0x557u
+#define TIC_INDEX_MASK 0xfffffu /* a texture handle's header index; the sampler sits above */
 #define REG_TEX_HEADER_POOL 0x55du
 #define REG_POINT_SPRITE_SELECT 0x581u
 #define POINT_SPRITE_ORIGIN_TOP (1u << 2) /* t is 0 at the top (else the bottom) */
@@ -11758,6 +11759,230 @@ void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *b
   }
 }
 
+/* ---- the textured rectangle --------------------------------------- */
+
+/* Its words (RASTER_REG_RECTANGLE). The destination and the source's start
+ * are signed, in 1/4096 of a pixel or texel; the steps are signed 32.32,
+ * texels to a pixel, the low word first. The header names none of them:
+ * this is how Cassette Beasts' values read (DESIGN.md 13). */
+#define RECT_X 0u
+#define RECT_Y 1u
+#define RECT_WIDTH 2u
+#define RECT_HEIGHT 3u
+#define RECT_DU 4u
+#define RECT_DV 6u
+#define RECT_SAMPLER 8u
+#define RECT_TEXTURE 9u
+#define RECT_U 10u
+#define RECT_V 11u
+#define RECT_ONE 4096
+#define RECT_STEP_ONE 4294967296.0
+#define RECT_EXACT (1.0 / 256.0) /* how far from whole texels a source may lie */
+#define RECT_REACH 1048576.0     /* how far from a texture's corner: past any texture, and safe as int32 */
+#define COLOR_MASK_RGB 0x0111u   /* SET_CT_WRITE's bits for red, green and blue */
+#define COLOR_MASK_ALPHA 0x1000u
+
+/* The first pixel whose centre lies at or after `edge`. */
+static int32_t rect_pixel(int64_t edge) { return (int32_t)((edge + RECT_ONE / 2 - 1) >> 12); }
+
+typedef struct Rectangle {
+  Rect clip;             /* the pixels it covers, from the target's top left */
+  double x, y;           /* its own corner there, clipped or not */
+  double u, v, du, dv;   /* the texel at that corner, and texels to a pixel */
+  double from[2], to[2]; /* the texels its clipped pixels start and end at: x, y */
+} Rectangle;
+
+/* False: it covers no pixel. */
+static bool rectangle_parse(const uint32_t *regs, const Surface_Desc *d, Rectangle *out) {
+  const uint32_t *w = regs + RASTER_REG_RECTANGLE;
+  int64_t x = (int32_t)w[RECT_X], y = (int32_t)w[RECT_Y];
+  const int32_t rows = window_rows(regs, (int32_t)d->height);
+  /* A lower-left window origin: Y is the rectangle's upper edge, counted
+   * from the bottom. The first row is still the one that samples V. */
+  if (regs[REG_WINDOW_ORIGIN] & WINDOW_ORIGIN_LOWER_LEFT) y = (int64_t)rows * RECT_ONE - y;
+  out->x = (double)x / RECT_ONE;
+  out->y = (double)y / RECT_ONE;
+  out->u = (double)(int32_t)w[RECT_U] / RECT_ONE;
+  out->v = (double)(int32_t)w[RECT_V] / RECT_ONE;
+  out->du = (double)(int64_t)((uint64_t)w[RECT_DU + 1u] << 32 | w[RECT_DU]) / RECT_STEP_ONE;
+  out->dv = (double)(int64_t)((uint64_t)w[RECT_DV + 1u] << 32 | w[RECT_DV]) / RECT_STEP_ONE;
+  out->clip = (Rect){0, 0, (int32_t)d->width, (int32_t)d->height};
+  rect_intersect(&out->clip, rect_pixel(x), rect_pixel(y), rect_pixel(x + (int32_t)w[RECT_WIDTH]),
+                 rect_pixel(y + (int32_t)w[RECT_HEIGHT]));
+  rect_scissor(&out->clip, regs, rows);
+  const uint32_t h = regs[REG_SURFACE_CLIP_H], v = regs[REG_SURFACE_CLIP_V];
+  if (h >> 16 && v >> 16)
+    rect_intersect(&out->clip, (int32_t)(h & 0xffffu), (int32_t)(v & 0xffffu), (int32_t)(h & 0xffffu) + (int32_t)(h >> 16),
+                   (int32_t)(v & 0xffffu) + (int32_t)(v >> 16));
+  out->from[0] = out->u + (out->clip.x0 - out->x) * out->du;
+  out->to[0] = out->u + (out->clip.x1 - out->x) * out->du;
+  out->from[1] = out->v + (out->clip.y0 - out->y) * out->dv;
+  out->to[1] = out->v + (out->clip.y1 - out->y) * out->dv;
+  return out->clip.x0 < out->clip.x1 && out->clip.y0 < out->clip.y1;
+}
+
+/* What a GPU texture made from a header holds: false when its texels were
+ * decoded to linear numbers on the way (gpu_decoded_format), so that the
+ * header's sRGB bit no longer tells how to read them. */
+static bool gpu_texture_keeps_curve(const Raster3d_Texture *t) {
+  return t->native || (t->gpu_format != GPU_FMT_RGBA32_FLOAT && t->gpu_format != GPU_FMT_RGBA16_FLOAT);
+}
+
+/* GPU mode: a copy of the texture's texels, scaled and turned over as the
+ * rectangle says. False: it cannot be one (logged). */
+static bool gpu_draw_rectangle(Raster3d *r, const uint32_t tic[8], Tex_Header *h, const Tex_Sampler *s, const Rectangle *rect,
+                               const Surface_Desc *d, const Color_Format *f, const Gpu_Memory *mem) {
+  Raster3d_Gpu_Surface *from = gpu_image_target(r, h, h->address);
+  uint32_t id = 0, gpu_format = 0;
+  bool srgb = h->srgb, larger = false; /* the GPU texture goes on past the image */
+  if (from) {
+    gpu_surface_refresh(r, from, mem);
+    swizzle_of_target(from->format, h->swizzle);
+    id = from->id;
+    gpu_format = from->gpu_format;
+    larger = from->width != h->width || from->height != h->height;
+  } else {
+    Raster3d_Texture *t = texture_load(r, tic, mem, false);
+    if (t) {
+      id = gpu_texture(r, t);
+      gpu_format = t->gpu_format;
+      srgb = srgb && gpu_texture_keeps_curve(t);
+      larger = t->native && t->gpu_padded;
+    }
+  }
+  bool is_signed = false, direct = false;
+  if (!id || (from && from->depth) || gpu_format_is_int(gpu_format, &is_signed) ||
+      gpu_format_is_int(gpu_color_format(d->format, &direct), &is_signed)) {
+    log_gap(LOG_GAP_RECTANGLE, "a %ux%u texture of format 0x%02x into a target of format 0x%02x is not drawn", h->width, h->height,
+            h->format, d->format);
+    return false;
+  }
+  if (h->swizzle[0] != TEX_SOURCE_R || h->swizzle[1] != TEX_SOURCE_G || h->swizzle[2] != TEX_SOURCE_B || h->swizzle[3] != TEX_SOURCE_A)
+    log_gap(LOG_GAP_RECTANGLE_STATE, "a texture of format 0x%02x with its channels in another order (%u %u %u %u)", h->format,
+            h->swizzle[0], h->swizzle[1], h->swizzle[2], h->swizzle[3]);
+  const double u0 = rect->from[0], u1 = rect->to[0], v0 = rect->from[1], v1 = rect->to[1];
+  const bool linear = s->mag_filter == TEX_FILTER_LINEAR;
+  const bool scaled = fabs(rect->du) != 1.0 || fabs(rect->dv) != 1.0; /* else each pixel is one texel, at its middle */
+  if (linear && larger && scaled && (fmax(u0, u1) > h->width - 0.5 || fmax(v0, v1) > h->height - 0.5))
+    log_gap(LOG_GAP_RECTANGLE_STATE, "a filtered %ux%u texture in a larger target: its last row and column take texels from beyond it",
+            h->width, h->height);
+  if (fabs(u0 - rint(u0)) > RECT_EXACT || fabs(u1 - rint(u1)) > RECT_EXACT || fabs(v0 - rint(v0)) > RECT_EXACT ||
+      fabs(v1 - rint(v1)) > RECT_EXACT)
+    log_gap(LOG_GAP_RECTANGLE_STATE, "a source from %.3f,%.3f to %.3f,%.3f is taken to whole texels", u0, v0, u1, v1);
+  const bool whole = rect->clip.x0 == 0 && rect->clip.y0 == 0 && rect->clip.x1 == (int32_t)d->width && rect->clip.y1 == (int32_t)d->height;
+  Raster3d_Gpu_Surface *to = gpu_surface_get(r, d, mem, !whole || h->address == d->address);
+  /* The source again: the target may be that very memory described anew,
+   * whose old texture is gone now, or have taken its place in the table. */
+  if (from) {
+    const Raster3d_Gpu_Surface *now = gpu_image_target(r, h, h->address);
+    if (now == to || !now || now->id != id) {
+      log_gap(LOG_GAP_RECTANGLE, "%s", now == to ? "a target into itself is not drawn" : "its texture went when the target was made");
+      return false;
+    }
+  }
+  Gpu_Rec_Copy c;
+  memset(&c, 0, sizeof(c));
+  c.src_id = id;
+  c.dst_id = to->id;
+  c.src_rect[0] = (int32_t)rint(u0);
+  c.src_rect[1] = (int32_t)rint(v0);
+  c.src_rect[2] = (int32_t)rint(u1) - c.src_rect[0];
+  c.src_rect[3] = (int32_t)rint(v1) - c.src_rect[1];
+  c.dst_rect[0] = rect->clip.x0;
+  c.dst_rect[1] = rect->clip.y0;
+  c.dst_rect[2] = rect->clip.x1 - rect->clip.x0;
+  c.dst_rect[3] = rect->clip.y1 - rect->clip.y0;
+  c.filter = linear ? 1u : 0u;
+  /* Sampled and written as a draw does: an sRGB texture's colours are
+   * linear once read, an sRGB target encodes what it is given. */
+  if (srgb != (f->kind == KIND_SRGB)) c.convert = srgb ? GPU_COPY_TO_LINEAR : GPU_COPY_TO_SRGB;
+  gpu_stream_write(r->gpu, GPU_REC_COPY, &c, sizeof(c));
+  r->gpu_stats.copies++;
+  return true;
+}
+
+void raster3d_draw_rectangle(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem) {
+  if (!r || !r->ready || frame_skips(r, frame_target(regs, 0))) return;
+  const uint32_t *w = regs + RASTER_REG_RECTANGLE;
+  const uint32_t select = regs[REG_CT_SELECT], target = (select >> 4u) & 7u;
+  Surface_Desc d;
+  const Color_Format *f = NULL;
+  if (!(select & 0xfu) || !color_target_desc(r, regs, target, &d) || !(f = color_format(d.format))) {
+    log_gap(LOG_GAP_RECTANGLE, "no colour target to draw it into");
+    return;
+  }
+  /* The layer the registers name, from the target's first: as a draw's. */
+  const uint32_t *rt = regs + REG_RT + target * REG_RT_STRIDE, fixed = regs[REG_RT_LAYER];
+  const uint32_t layer = fixed & RT_LAYER_FROM_PROGRAM ? 0u : fixed & RT_LAYER_COUNT_MASK;
+  if (!color_layer(regs, target, drawn_layer(layer, rt[RT_WORD_BASE_LAYER], rt[RT_WORD_LAYERS]), &d)) {
+    log_gap(LOG_GAP_RECTANGLE, "the target does not have its layer %u", rt[RT_WORD_BASE_LAYER] & RT_LAYER_COUNT_MASK);
+    return;
+  }
+  Rectangle rect;
+  if (!rectangle_parse(regs, &d, &rect)) return;
+  if (fabs(rect.from[0]) > RECT_REACH || fabs(rect.to[0]) > RECT_REACH || fabs(rect.from[1]) > RECT_REACH ||
+      fabs(rect.to[1]) > RECT_REACH) {
+    log_gap(LOG_GAP_RECTANGLE, "a source from %.0f,%.0f to %.0f,%.0f, past any texture", rect.from[0], rect.from[1], rect.to[0], rect.to[1]);
+    return;
+  }
+  const uint64_t tic_pool = addr40(regs[REG_TEX_HEADER_POOL], regs[REG_TEX_HEADER_POOL + 1u]);
+  const uint64_t tsc_pool = addr40(regs[REG_SAMPLER_POOL], regs[REG_SAMPLER_POOL + 1u]);
+  uint32_t tic[8], tsc[8];
+  if (!tic_pool || !mem->read(mem->user, tic_pool + (uint64_t)(w[RECT_TEXTURE] & TIC_INDEX_MASK) * TEX_HEADER_BYTES, tic, sizeof(tic))) {
+    log_gap(LOG_GAP_RECTANGLE, "texture %u has no header", w[RECT_TEXTURE]);
+    return;
+  }
+  Tex_Header h;
+  tex_header_parse(tic, &h);
+  if (!h.address || (h.type != TEX_TYPE_2D && h.type != TEX_TYPE_2D_NO_MIPMAP)) {
+    log_gap(LOG_GAP_RECTANGLE, "texture %u is of type %u, not a 2D one", w[RECT_TEXTURE], (unsigned)h.type);
+    return;
+  }
+  Tex_Sampler s;
+  memset(&s, 0, sizeof(s));
+  s.mag_filter = 1;
+  if (tsc_pool && mem->read(mem->user, tsc_pool + (uint64_t)w[RECT_SAMPLER] * TEX_SAMPLER_BYTES, tsc, sizeof(tsc)))
+    tex_sampler_parse(tsc, &s);
+  const uint32_t mask = regs[REG_CT_WRITE]; /* the first target's, with one mask for all or one each */
+  if (!(mask & (COLOR_MASK_RGB | COLOR_MASK_ALPHA))) return;
+  if ((mask & COLOR_MASK_RGB) != COLOR_MASK_RGB) {
+    log_gap(LOG_GAP_RECTANGLE, "not drawn under the colour mask 0x%x", mask);
+    return;
+  }
+  if (!(mask & COLOR_MASK_ALPHA)) log_gap(LOG_GAP_RECTANGLE_STATE, "its alpha is written though the colour mask leaves it out");
+  if (regs[REG_BLEND_ENABLE] & 1u) log_gap(LOG_GAP_RECTANGLE_STATE, "blending is on: drawn without it");
+  if ((select & 0xfu) > 1u) log_gap(LOG_GAP_RECTANGLE_STATE, "%u colour targets: drawn into the first", select & 0xfu);
+  if (r->gpu) {
+    (void)gpu_draw_rectangle(r, tic, &h, &s, &rect, &d, f, mem);
+    return;
+  }
+  /* The target first: it may take the place of the surface used longest
+   * ago, and a texture that is a target reads that one's pixels. */
+  Raster3d_Surface *to = surface_get(r, &d, mem, true);
+  Raster3d_Texture *t = texture_load(r, tic, mem, true);
+  if (t && t->image.texels == to->pixels) {
+    log_gap(LOG_GAP_RECTANGLE, "a target into itself is not drawn");
+    return;
+  }
+  if (!t || f->kind == KIND_UINT || f->kind == KIND_SINT || h.data_type[0] == TEX_DATA_UINT || h.data_type[0] == TEX_DATA_SINT) {
+    log_gap(LOG_GAP_RECTANGLE, "a %ux%u texture of format 0x%02x into a target of format 0x%02x is not drawn", h.width, h.height,
+            h.format, d.format);
+    return;
+  }
+  const double su = h.normalized ? 1.0 / h.width : 1.0, sv = h.normalized ? 1.0 / h.height : 1.0;
+  for (int32_t y = rect.clip.y0; y < rect.clip.y1; y++) {
+    uint8_t *line = to->pixels + (uint64_t)y * to->width * to->bytes_per_pixel;
+    const float v = (float)((rect.v + (y + 0.5 - rect.y) * rect.dv) * sv);
+    for (int32_t x = rect.clip.x0; x < rect.clip.x1; x++) {
+      const float at[3] = {(float)((rect.u + (x + 0.5 - rect.x) * rect.du) * su), v, 0.0f};
+      uint32_t color[4];
+      tex_sample(&t->image, &s, at, 0.0f, 0.0f, false, NULL, color);
+      encode_color(f, color, line + (uint64_t)x * to->bytes_per_pixel);
+    }
+  }
+  to->dirty = true;
+}
+
 /* ---- compute ------------------------------------------------------ */
 
 #define COMPUTE_GROUPS (COMPUTE_MAX_BLOCK_THREADS / SM_LANES)
@@ -12337,7 +12562,6 @@ static void compute_task(void *user, uint32_t index, uint32_t count) {
 #define COMPUTE_UBO_DESC 0x210u /* the uniform buffers' descriptors, the same form, up to the storage buffers' */
 #define COMPUTE_UNSIZED_BYTES (1u << 20) /* a storage buffer left unsized: up to this much of its mapping */
 
-#define TIC_INDEX_MASK 0xfffffu /* a texture handle's header index; the sampler sits above */
 typedef struct Compute_Profile {
   uint64_t address;
   uint32_t hash, bytes;

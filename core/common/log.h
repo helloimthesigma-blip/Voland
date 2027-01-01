@@ -122,6 +122,8 @@ typedef enum Log_Gap {
   LOG_GAP_LAUNCH_DATA,    /* data for the game's next start, dropped */
   LOG_GAP_INFRARED,       /* the right Joy-Con's infrared camera, never connected */
   LOG_GAP_TILE_WIDTH,     /* a texture padded to a tile width in a shape no game showed */
+  LOG_GAP_RECTANGLE,      /* the 3D engine's textured rectangle, not drawn */
+  LOG_GAP_RECTANGLE_STATE,/* ...drawn without something the game set for it */
   LOG_GAP_COUNT,
 } Log_Gap;
 void log_gap(Log_Gap kind, const char *format, ...) SWITCH_PRINTF_FORMAT(2, 3);

@@ -406,6 +406,10 @@ shows it as linear colour; with the bytes kept it was one sRGB curve too
 bright. The CPU path (`t2d_blit`) converts likewise. Version 30 copies have
 no such word, and parse as 0.
 
+A COPY's source rectangle may have a negative width or height: it is read
+from its far edge back, so the picture comes out turned over. The 3D
+engine's textured rectangle (docs/DESIGN.md) sends such copies.
+
 ### Cube maps from targets (version 12)
 
 COPY carries the destination's mip level too. Super Mario Odyssey renders

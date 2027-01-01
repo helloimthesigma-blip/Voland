@@ -639,6 +639,14 @@ void raster3d_clear(Raster3d *r, const uint32_t *regs, const struct Gpu_Memory *
  * `mem`. `regs` is the compute class's register file (program region,
  * texture pools, bindless slot). */
 void raster3d_compute(Raster3d *r, const Compute_Launch *launch, const uint32_t *regs, const struct Gpu_Memory *mem);
+/* The twelve registers of the 3D engine's textured rectangle, which NVIDIA's
+ * header leaves without names (docs/DESIGN.md 13). */
+#define RASTER_REG_RECTANGLE 0x420u
+#define RASTER_RECTANGLE_WORDS 12u
+/* Draws that rectangle as the registers have it, without any program: the
+ * last of its words was written. OpenGL games show their finished picture
+ * so (glBlitFramebuffer into the window: Cassette Beasts). */
+void raster3d_draw_rectangle(Raster3d *r, const uint32_t *regs, const struct Gpu_Memory *mem);
 void raster3d_draw(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings,
                    const struct Gpu_Memory *mem, const Raster3d_Draw *draw);
 /* A copy engine is about to read (write = false) or overwrite (write =

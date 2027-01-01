@@ -955,6 +955,208 @@ static void padded_header(uint32_t tic[8]) {
   tic[4] = (PADDED_WIDTH - 1u) | (1u << 23);
   tic[5] = (RT_SIZE - 1u) | (1u << 31);
 }
+/* The textured rectangle (0x1080 to 0x10ac): the texture's texels, red and
+ * green over blue and white, over some of the target. */
+#define RECTANGLE_REG 0x420u
+#define RECTANGLE_ONE 4096
+typedef struct Rectangle_Case {
+  const char *name;
+  uint32_t origin;       /* 1: the window's lower left */
+  int32_t x, y, w, h;    /* its destination, pixels */
+  float u, v, du, dv;    /* its first texel, and texels to a pixel */
+  int32_t top;           /* its first row in the target, from the top */
+} Rectangle_Case;
+static const Rectangle_Case k_rectangles[] = {
+    {"the whole texture, 32 times as large", 0, 0, 0, 64, 64, 0.0f, 0.0f, 1.0f / 32, 1.0f / 32, 0},
+    {"turned over", 0, 0, 0, 64, 64, 0.0f, 2.0f, 1.0f / 32, -1.0f / 32, 0},
+    {"turned over both ways, in the middle", 0, 16, 8, 32, 16, 2.0f, 2.0f, -1.0f / 16, -1.0f / 8, 8},
+    {"its right half only", 0, 0, 0, 64, 64, 1.0f, 0.0f, 1.0f / 64, 1.0f / 32, 0},
+    {"its size kept", 0, 5, 7, 2, 2, 0.0f, 0.0f, 1.0f, 1.0f, 7},
+    {"past the target's edges", 0, -32, -32, 128, 128, 0.0f, 0.0f, 1.0f / 64, 1.0f / 64, -32},
+    {"from the lower left, the whole target", 1, 0, 64, 64, 64, 0.0f, 0.0f, 1.0f / 32, 1.0f / 32, 0},
+    /* Cassette Beasts': 1280x720 in a window of 1920x1080, Y 720. */
+    {"from the lower left, turned over", 1, 0, 40, 32, 40, 0.0f, 2.0f, 1.0f / 16, -1.0f / 20, 24},
+};
+static void rectangle_state(const Rectangle_Case *c) {
+  base_state(RT, false, PS_OFFSET);
+  texture_state();
+  g_regs[0x4eb] = c->origin;
+  uint32_t *w = &g_regs[RECTANGLE_REG];
+  w[0] = (uint32_t)(c->x * RECTANGLE_ONE);
+  w[1] = (uint32_t)(c->y * RECTANGLE_ONE);
+  w[2] = (uint32_t)(c->w * RECTANGLE_ONE);
+  w[3] = (uint32_t)(c->h * RECTANGLE_ONE);
+  const uint64_t du = (uint64_t)(int64_t)((double)c->du * 4294967296.0), dv = (uint64_t)(int64_t)((double)c->dv * 4294967296.0);
+  w[4] = (uint32_t)du;
+  w[5] = (uint32_t)(du >> 32);
+  w[6] = (uint32_t)dv;
+  w[7] = (uint32_t)(dv >> 32);
+  w[8] = w[9] = 0; /* sampler, texture */
+  w[10] = (uint32_t)(int32_t)(c->u * RECTANGLE_ONE);
+  w[11] = (uint32_t)(int32_t)(c->v * RECTANGLE_ONE);
+}
+/* The target's pixels that are not what `c` makes them, over black. */
+static uint32_t rectangle_wrong(const Rectangle_Case *c, uint32_t scissor_x1) {
+  static const uint8_t k_texel[2][2][3] = {{{255, 0, 0}, {0, 255, 0}}, {{0, 0, 255}, {255, 255, 255}}};
+  uint32_t wrong = 0;
+  for (int32_t y = 0; y < (int32_t)RT_SIZE; y++)
+    for (int32_t x = 0; x < (int32_t)RT_SIZE; x++) {
+      const bool in = x >= c->x && x < c->x + c->w && y >= c->top && y < c->top + c->h && (uint32_t)x < scissor_x1;
+      const float u = c->u + ((float)(x - c->x) + 0.5f) * c->du, v = c->v + ((float)(y - c->top) + 0.5f) * c->dv;
+      const uint8_t *t = k_texel[v >= 1.0f][u >= 1.0f];
+      wrong += !rgba_is(pixel(RT, false, (uint32_t)x, (uint32_t)y), in ? t[0] : 0, in ? t[1] : 0, in ? t[2] : 0, 255);
+    }
+  return wrong;
+}
+static void rectangle_draw(Raster3d *r) {
+  raster3d_begin_submission(r);
+  clear_to(r, 0.0f, 0.0f, 0.0f, 1.0f);
+  raster3d_draw_rectangle(r, g_regs, &k_mem);
+  raster3d_flush(r, &k_mem);
+}
+/* A gradual target of 16x16 for the tests below, at `rt`, cleared to a colour. */
+#define SMALL_TARGET 16u
+#define SMALL_TARGETS_VA (GPU_BASE + 0x210000u)
+#define SMALL_TARGET_STRIDE 0x1000u
+static void small_target(Raster3d *r, uint64_t rt, float red, float blue) {
+  g_rt_width = g_rt_height = SMALL_TARGET;
+  base_state(rt, false, PS_OFFSET);
+  g_rt_width = g_rt_height = RT_SIZE;
+  clear_to(r, red, 0.0f, blue, 1.0f);
+}
+/* The rectangle where a target is involved twice over: its layers, one the
+ * texture also is, one whose place in the table the texture's pixels had,
+ * and one whose rows are shorter than the texture's. */
+static void test_rectangle_targets(Raster3d *r) {
+  const Rectangle_Case *whole = &k_rectangles[0];
+  /* A layer of an array: the target's first one, and the draw's. */
+  for (uint32_t base = 0; base < 2u; base++) {
+    memset(g_gpu + (RT - GPU_BASE), 0, 2u * RT_SIZE * RT_SIZE * 4u);
+    rectangle_state(whole);
+    g_regs[0x206] = 2u;                    /* layers */
+    g_regs[0x207] = RT_SIZE * RT_SIZE * 4u >> 2; /* from one to the next */
+    g_regs[0x208] = base;
+    g_regs[0x573] = 1u - base; /* SET_RT_LAYER */
+    raster3d_begin_submission(r);
+    raster3d_draw_rectangle(r, g_regs, &k_mem);
+    raster3d_flush(r, &k_mem);
+    const uint64_t second = RT + RT_SIZE * RT_SIZE * 4u;
+    CHECK(rgba_is(pixel(RT, false, 5, 5), 0, 0, 0, 0) && rgba_is(pixel(second, false, 5, 5), 255, 0, 0, 255),
+          "a rectangle into layer 1 (first layer %u, the draw's %u)", base, 1u - base);
+  }
+  const uint32_t missed = log_gap_hits(LOG_GAP_RECTANGLE);
+  rectangle_state(whole);
+  g_regs[0x206] = 2u;
+  g_regs[0x208] = 2u; /* one there is not */
+  rectangle_draw(r);
+  CHECK(log_gap_hits(LOG_GAP_RECTANGLE) == missed + 1u, "a rectangle into a layer the target does not have");
+  /* A target into itself. */
+  uint32_t tic[8];
+  rectangle_state(whole);
+  memcpy(tic, g_gpu + (TIC_POOL - GPU_BASE), sizeof(tic));
+  tic[1] = (uint32_t)RT;
+  tic[3] = RT_SIZE * 4u >> 5;
+  tic[4] = (RT_SIZE - 1u) | (1u << 23);
+  tic[5] = (RT_SIZE - 1u) | (1u << 31);
+  g_tic_override = tic;
+  Rectangle_Case itself = {"itself, turned over", 0, 0, 0, RT_SIZE, RT_SIZE, 0.0f, (float)RT_SIZE, 1.0f, -1.0f, 0};
+  rectangle_state(&itself);
+  rectangle_draw(r);
+  CHECK(log_gap_hits(LOG_GAP_RECTANGLE) == missed + 2u, "a target into itself is said");
+  /* The oldest target of a full table as the texture, into one not in it. */
+  for (uint32_t i = 0; i < SMALL_TARGET * SMALL_TARGET; i++) put32(RT + i * 4u, 0xffff0000u); /* blue */
+  tic[1] = (uint32_t)SMALL_TARGETS_VA;
+  tic[2] = (uint32_t)(SMALL_TARGETS_VA >> 32) | (2u << 21);
+  tic[3] = SMALL_TARGET * 4u >> 5;
+  tic[4] = (SMALL_TARGET - 1u) | (1u << 23);
+  tic[5] = (SMALL_TARGET - 1u) | (1u << 31);
+  raster3d_begin_submission(r);
+  for (uint32_t i = 0; i < RASTER_SURFACES; i++)
+    small_target(r, SMALL_TARGETS_VA + i * SMALL_TARGET_STRIDE, i ? 0.0f : 1.0f, i ? 1.0f : 0.0f);
+  const Rectangle_Case from_oldest = {"the oldest target", 0, 0, 0, SMALL_TARGET, SMALL_TARGET, 0.0f, 0.0f, 1.0f, 1.0f, 0};
+  rectangle_state(&from_oldest);
+  raster3d_draw_rectangle(r, g_regs, &k_mem);
+  raster3d_flush(r, &k_mem);
+  uint32_t wrong = 0;
+  for (uint32_t y = 0; y < SMALL_TARGET; y++)
+    for (uint32_t x = 0; x < SMALL_TARGET; x++) wrong += !rgba_is(pixel(RT, false, x, y), 255, 0, 0, 255);
+  CHECK(!wrong, "a rectangle from the oldest target: %u pixels wrong", wrong);
+  /* A padded texture at a target as wide as it, whose rows are shorter:
+   * read from guest memory. Its last blocks lie past the target. */
+  for (uint32_t at = 0; at < PADDED_ROW * RT_SIZE * 4u; at += 4u) put32(RT_BL + at, 0xffff0000u);
+  g_tic_override = NULL;
+  raster3d_begin_submission(r);
+  g_rt_width = PADDED_WIDTH;
+  base_state(RT_BL, true, PS_OFFSET);
+  g_rt_width = RT_SIZE;
+  clear_to(r, 1.0f, 0.0f, 0.0f, 1.0f);
+  padded_header(tic);
+  g_tic_override = tic;
+  const Rectangle_Case from_padded = {"a padded texture", 0, 0, 0, PADDED_WIDTH, RT_SIZE, 0.0f, 0.0f, 1.0f, 1.0f, 0};
+  rectangle_state(&from_padded);
+  raster3d_draw_rectangle(r, g_regs, &k_mem);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT, false, 5, 5), 255, 0, 0, 255) && rgba_is(pixel(RT, false, 5, RT_SIZE - 1u), 0, 0, 255, 255),
+        "a padded texture is not a target of shorter rows");
+  g_tic_override = NULL;
+  g_regs[0x206] = g_regs[0x207] = g_regs[0x208] = g_regs[0x573] = 0;
+  r->stats.texture_misses = 0;
+}
+static void test_rectangle(Raster3d *r) {
+  const uint32_t gaps = log_gap_hits(LOG_GAP_RECTANGLE) + log_gap_hits(LOG_GAP_RECTANGLE_STATE);
+  for (uint32_t i = 0; i < sizeof(k_rectangles) / sizeof(k_rectangles[0]); i++) {
+    const Rectangle_Case *c = &k_rectangles[i];
+    rectangle_state(c);
+    rectangle_draw(r);
+    const uint32_t wrong = rectangle_wrong(c, RT_SIZE);
+    CHECK(!wrong, "textured rectangle, %s: %u pixels wrong", c->name, wrong);
+  }
+  /* The scissor cuts it; no colour written leaves the target as it was. */
+  rectangle_state(&k_rectangles[1]);
+  g_regs[0x380] = 1u;
+  g_regs[0x381] = 24u << 16;
+  g_regs[0x382] = RT_SIZE << 16;
+  rectangle_draw(r);
+  CHECK(!rectangle_wrong(&k_rectangles[1], 24u), "a textured rectangle under a scissor");
+  g_regs[0x380] = 0;
+  g_regs[0x680] = 0;
+  rectangle_draw(r);
+  CHECK(!rectangle_wrong(&k_rectangles[1], 0u), "a textured rectangle under an empty colour mask");
+  CHECK(log_gap_hits(LOG_GAP_RECTANGLE) + log_gap_hits(LOG_GAP_RECTANGLE_STATE) == gaps, "nothing was left out");
+  /* What is not carried out is said: no target, no texture header, one of
+   * no 2D kind, a format there is not; blending is left out of the drawing. */
+  const uint32_t missed = log_gap_hits(LOG_GAP_RECTANGLE), state = log_gap_hits(LOG_GAP_RECTANGLE_STATE);
+  rectangle_state(&k_rectangles[0]);
+  g_regs[0x487] = 0;
+  raster3d_draw_rectangle(r, g_regs, &k_mem);
+  CHECK(log_gap_hits(LOG_GAP_RECTANGLE) == missed + 1u, "a rectangle without a target");
+  rectangle_state(&k_rectangles[0]);
+  g_regs[0x55d] = g_regs[0x55e] = 0;
+  rectangle_draw(r);
+  CHECK(log_gap_hits(LOG_GAP_RECTANGLE) == missed + 2u && !rectangle_wrong(&k_rectangles[0], 0u), "a rectangle without a texture");
+  rectangle_state(&k_rectangles[0]);
+  uint32_t tic[8];
+  memcpy(tic, g_gpu + (TIC_POOL - GPU_BASE), sizeof(tic));
+  tic[4] = (tic[4] & ~(15u << 23)) | (2u << 23); /* 3D */
+  memcpy(g_gpu + (TIC_POOL - GPU_BASE), tic, sizeof(tic));
+  rectangle_draw(r);
+  CHECK(log_gap_hits(LOG_GAP_RECTANGLE) == missed + 3u && !rectangle_wrong(&k_rectangles[0], 0u), "a rectangle of a 3D texture");
+  rectangle_state(&k_rectangles[0]);
+  memcpy(tic, g_gpu + (TIC_POOL - GPU_BASE), sizeof(tic));
+  tic[0] |= 0x7fu; /* no format */
+  memcpy(g_gpu + (TIC_POOL - GPU_BASE), tic, sizeof(tic));
+  rectangle_draw(r);
+  CHECK(log_gap_hits(LOG_GAP_RECTANGLE) == missed + 4u && !rectangle_wrong(&k_rectangles[0], 0u), "a rectangle of an unknown format");
+  CHECK(log_gap_hits(LOG_GAP_RECTANGLE_STATE) == state, "no state was left out of those");
+  rectangle_state(&k_rectangles[0]);
+  g_regs[0x4d8] = 1u; /* SET_BLEND(0) */
+  rectangle_draw(r);
+  CHECK(log_gap_hits(LOG_GAP_RECTANGLE_STATE) == state + 1u && !rectangle_wrong(&k_rectangles[0], RT_SIZE), "a rectangle with blending on");
+  g_regs[0x4d8] = 0;
+  g_regs[0x4eb] = 0;
+  r->stats.texture_misses = 0; /* the unknown format's: later tests count theirs from none */
+}
+
 static void test_window_origin(Raster3d *r) {
   for (uint32_t origin = 0; origin < 2u; origin++) {
     const uint32_t top = origin ? RT_SIZE - ORIGIN_VIEW_TEST : 0u;
@@ -2267,6 +2469,138 @@ static void test_gpu_copy_converts(Raster3d *r) {
           k_cases[i].from, k_cases[i].to, taken, seen.copies, seen.last_copy.convert);
   }
   raster3d_set_gpu(r, NULL);
+}
+
+/* GPU mode: the textured rectangle is a copy, its source's height negative
+ * when it is turned over, cut where the target ends. */
+static void gpu_rectangle(Raster3d *r, Gpu_Stream *stream, Seen_Draw *seen) {
+  gpu_stream_init(stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, seen);
+  raster3d_set_gpu(r, stream);
+  raster3d_begin_submission(r);
+  memset(seen, 0, sizeof(*seen));
+  raster3d_draw_rectangle(r, g_regs, &k_mem);
+  gpu_stream_publish(stream);
+  stream_drain(seen);
+}
+static void test_gpu_rectangle(Raster3d *r) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  static const struct {
+    uint32_t rectangle, target; /* of k_rectangles; the target's format */
+    bool srgb, linear;
+    int32_t src[4], dst[4];
+    uint32_t convert;
+  } k_cases[] = {
+      {0, PLAIN_RGBA8, false, false, {0, 0, 2, 2}, {0, 0, 64, 64}, GPU_COPY_AS_IT_IS},
+      {1, PLAIN_RGBA8, false, true, {0, 2, 2, -2}, {0, 0, 64, 64}, GPU_COPY_AS_IT_IS},
+      {2, PLAIN_RGBA8, false, false, {2, 2, -2, -2}, {16, 8, 32, 16}, GPU_COPY_AS_IT_IS},
+      {3, PLAIN_RGBA8, true, false, {1, 0, 1, 2}, {0, 0, 64, 64}, GPU_COPY_TO_LINEAR},
+      {6, SRGB_RGBA8, false, false, {0, 0, 2, 2}, {0, 0, 64, 64}, GPU_COPY_TO_SRGB},
+      {7, SRGB_RGBA8, true, false, {0, 2, 2, -2}, {0, 24, 32, 40}, GPU_COPY_AS_IT_IS},
+  };
+  for (uint32_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    rectangle_state(&k_rectangles[k_cases[i].rectangle]);
+    g_regs[0x204] = k_cases[i].target;
+    uint32_t tic[8], tsc[8];
+    memcpy(tic, g_gpu + (TIC_POOL - GPU_BASE), sizeof(tic));
+    if (k_cases[i].srgb) tic[4] |= 1u << 22;
+    memcpy(g_gpu + (TIC_POOL - GPU_BASE), tic, sizeof(tic));
+    memcpy(tsc, g_gpu + (TSC_POOL - GPU_BASE), sizeof(tsc));
+    if (k_cases[i].linear) tsc[1] = 2u;
+    memcpy(g_gpu + (TSC_POOL - GPU_BASE), tsc, sizeof(tsc));
+    raster3d_begin_submission(r);
+    memset(&seen, 0, sizeof(seen));
+    raster3d_draw_rectangle(r, g_regs, &k_mem);
+    gpu_stream_publish(&stream);
+    stream_drain(&seen);
+    const Gpu_Rec_Copy *c = &seen.last_copy;
+    CHECK(seen.copies == 1u && !memcmp(c->src_rect, k_cases[i].src, sizeof(c->src_rect)) &&
+              !memcmp(c->dst_rect, k_cases[i].dst, sizeof(c->dst_rect)) && c->convert == k_cases[i].convert &&
+              c->filter == (k_cases[i].linear ? 1u : 0u) && c->src_id && c->dst_id && c->src_id != c->dst_id,
+          "GPU rectangle, %s: %u copies, %d,%d %dx%d to %d,%d %dx%d, conversion %u, filter %u",
+          k_rectangles[k_cases[i].rectangle].name, seen.copies, c->src_rect[0], c->src_rect[1], c->src_rect[2], c->src_rect[3],
+          c->dst_rect[0], c->dst_rect[1], c->dst_rect[2], c->dst_rect[3], c->convert, c->filter);
+  }
+  /* Into a layer: another texture than the first's. */
+  const uint32_t first = seen.last_copy.dst_id;
+  rectangle_state(&k_rectangles[0]);
+  g_regs[0x204] = SRGB_RGBA8;
+  g_regs[0x206] = 2u;
+  g_regs[0x207] = RT_SIZE * RT_SIZE * 4u >> 2;
+  g_regs[0x208] = 1u;
+  gpu_rectangle(r, &stream, &seen);
+  CHECK(seen.copies == 1u && seen.last_copy.dst_id && seen.last_copy.dst_id != first, "GPU rectangle into layer 1: texture %u, layer 0's %u",
+        seen.last_copy.dst_id, first);
+  g_regs[0x206] = g_regs[0x207] = g_regs[0x208] = 0;
+  /* Steps no texture has. */
+  const uint32_t missed = log_gap_hits(LOG_GAP_RECTANGLE);
+  for (uint32_t k = 0; k < 2u; k++) {
+    rectangle_state(&k_rectangles[0]);
+    g_regs[RECTANGLE_REG + 5u + 2u * k] = INT32_MAX;
+    g_regs[RECTANGLE_REG + 10u + k] = 5u * RECTANGLE_ONE;
+    gpu_rectangle(r, &stream, &seen);
+    CHECK(!seen.copies && log_gap_hits(LOG_GAP_RECTANGLE) == missed + k + 1u, "GPU rectangle, a step past any texture: %u copies", seen.copies);
+  }
+  /* An sRGB texture decoded to linear numbers here (X8B8G8R8's bytes). */
+  uint32_t tic[8];
+  rectangle_state(&k_rectangles[0]);
+  memcpy(tic, g_gpu + (TIC_POOL - GPU_BASE), sizeof(tic));
+  tic[0] = (tic[0] & ~0x7fu) | 0x07u;
+  tic[4] |= 1u << 22;
+  g_tic_override = tic;
+  for (uint32_t k = 0; k < 2u; k++) {
+    rectangle_state(&k_rectangles[0]);
+    g_regs[0x204] = k ? SRGB_RGBA8 : PLAIN_RGBA8;
+    gpu_rectangle(r, &stream, &seen);
+    CHECK(seen.copies == 1u && seen.last_texture_format == (k ? seen.last_texture_format : GPU_FMT_RGBA32_FLOAT) &&
+              seen.last_copy.convert == (k ? GPU_COPY_TO_SRGB : GPU_COPY_AS_IT_IS),
+          "GPU rectangle, linear numbers into target %u: format %u, conversion %u", k, seen.last_texture_format, seen.last_copy.convert);
+  }
+  /* Within one texture, seen as the target in another format: its texels
+   * go to a new texture, and the old one is no source any more. */
+  g_tic_override = NULL;
+  rectangle_state(&k_rectangles[0]);
+  g_regs[0x201] = (uint32_t)SMALL_TARGETS_VA;
+  gpu_rectangle(r, &stream, &seen);
+  CHECK(seen.copies == 1u, "GPU rectangle into a new target: %u copies", seen.copies);
+  rectangle_state(&k_rectangles[4]);
+  memcpy(tic, g_gpu + (TIC_POOL - GPU_BASE), sizeof(tic));
+  tic[1] = (uint32_t)SMALL_TARGETS_VA;
+  tic[3] = RT_SIZE * 4u >> 5;
+  tic[4] = (RT_SIZE - 1u) | (1u << 23);
+  tic[5] = (RT_SIZE - 1u) | (1u << 31);
+  g_tic_override = tic;
+  rectangle_state(&k_rectangles[4]);
+  g_regs[0x201] = (uint32_t)SMALL_TARGETS_VA;
+  g_regs[0x204] = SRGB_RGBA8;
+  const uint32_t itself = log_gap_hits(LOG_GAP_RECTANGLE);
+  gpu_rectangle(r, &stream, &seen);
+  CHECK(!seen.copies && seen.reinterprets == 1u && log_gap_hits(LOG_GAP_RECTANGLE) == itself + 1u,
+        "GPU rectangle within one texture: %u copies, %u carried over", seen.copies, seen.reinterprets);
+  /* Filtered at the edge of a texture in a larger target: said. */
+  g_tic_override = NULL;
+  raster3d_set_gpu(r, NULL);
+  g_gpu_rt_bl = true;
+  Seen_Draw drawn = gpu_draw_once(r, FRONT_CW_REG);
+  g_gpu_rt_bl = false;
+  g_tic_rt_bl_width = RT_SIZE - 4u;
+  for (uint32_t k = 0; k < 2u; k++) {
+    const uint32_t state = log_gap_hits(LOG_GAP_RECTANGLE_STATE);
+    Rectangle_Case edge = {"to the edge", 0, 0, 0, 30, 32, 30.0f, 0.0f, 0.5f, 1.0f, 0};
+    if (!k) edge.du = 1.0f; /* its size kept: each pixel is one texel */
+    else edge.w = 64, edge.u = (float)(RT_SIZE - 4u - 32u);
+    rectangle_state(&edge);
+    put32(TSC_POOL + 4u, 2u); /* linear */
+    gpu_rectangle(r, &stream, &seen);
+    CHECK(seen.copies == 1u && seen.last_copy.src_id == drawn.last.targets[0].id && log_gap_hits(LOG_GAP_RECTANGLE_STATE) == state + k,
+          "GPU rectangle, filtered to the edge of a part of a target (%u): %u gaps", k, log_gap_hits(LOG_GAP_RECTANGLE_STATE) - state);
+  }
+  g_tic_rt_bl_width = 0;
+  raster3d_set_gpu(r, NULL);
+  g_regs[0x4eb] = 0;
 }
 
 /* GPU mode: render targets past the byte budget evict the least recently
@@ -10434,6 +10768,8 @@ int main(void) {
   test_window_origin_scissor(&r);
   test_window_origin_heights(&r);
   test_window_origin_scissor_heights(&r);
+  test_rectangle(&r);
+  test_rectangle_targets(&r);
   test_texture(&r);
   test_render_to_texture(&r);
   test_texture_change(&r);
@@ -10547,6 +10883,7 @@ int main(void) {
   test_gpu_mirror_fuzz();
   test_gpu_mirror_shared_page();
   test_buffer_texture(&r);
+  test_gpu_rectangle(&r);
   CHECK(r.stats.shader_faults == 0, "no shader faults");
   raster3d_shutdown(&r);
   free(storage);

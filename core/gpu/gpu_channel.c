@@ -137,6 +137,7 @@
 #define M3D_DRAW_INDEX8_SUBSEQUENT 0x5FEu
 #define M3D_CLEAR_SURFACE 0x674u
 #define M3D_RASTER_ENABLE 0xdfu                   /* 0: primitives go no further than stream output */
+#define M3D_RECTANGLE_DRAW (RASTER_REG_RECTANGLE + RASTER_RECTANGLE_WORDS - 1u) /* its last word draws the textured rectangle */
 #define M3D_RENDER_ENABLE_A 0x554u                /* address of the condition's semaphores, high bits */
 #define M3D_RENDER_ENABLE_B 0x555u                /* low bits */
 #define M3D_RENDER_ENABLE_C 0x556u                /* mode */
@@ -1432,6 +1433,11 @@ static bool draw_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t method,
     if (!render_enabled(ch, mem)) ch->conditional_skips++;
     else if (mem->renderer) raster3d_clear(mem->renderer, ch->engine3d, mem, data);
     return true;
+  case M3D_RECTANGLE_DRAW:
+    ch->draws++;
+    if (!render_enabled(ch, mem)) ch->conditional_skips++;
+    else if (mem->renderer) raster3d_draw_rectangle(mem->renderer, ch->engine3d, mem);
+    return true;
   default:
     break;
   }
@@ -1466,6 +1472,7 @@ static bool method_acts(uint32_t method) {
   case M3D_SET_FALCON04:
   case M3D_DRAW_INLINE_INDEX:
   case M3D_DRAW_INLINE_INDEX2X16:
+  case M3D_RECTANGLE_DRAW:
   case M3D_CLEAR_SURFACE: return true;
   default: return false;
   }

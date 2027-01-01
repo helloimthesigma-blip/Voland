@@ -527,6 +527,27 @@ static void test_conditional_render(void) {
   CHECK(g_channel.conditional_skips == skips + 3); /* FALSE drops, TRUE runs */
 }
 
+/* The textured rectangle: its last word draws it, the eleven before are
+ * only stored, and conditional rendering drops it as it does a draw. */
+static void test_rectangle_method(void) {
+  uint32_t words[12];
+  for (uint32_t i = 0; i < 12u; i++) words[i] = 0x100u + i;
+  const uint64_t draws = g_channel.draws, skips = g_channel.conditional_skips;
+  one(2, 0x556, 1u); /* RENDER_ENABLE: TRUE */
+  inc(2, 0x420, words, 11);
+  submit();
+  CHECK(g_channel.draws == draws);
+  one(2, 0x42b, words[11]);
+  submit();
+  CHECK(g_channel.draws == draws + 1u && g_channel.conditional_skips == skips);
+  CHECK(g_channel.engine3d[0x420] == words[0] && g_channel.engine3d[0x42b] == words[11]);
+  one(2, 0x556, 0u); /* FALSE */
+  inc(2, 0x420, words, 12);
+  one(2, 0x556, 1u);
+  submit();
+  CHECK(g_channel.conditional_skips == skips + 1u);
+}
+
 /* MME instruction encoders (Fermi macro ISA field layout). */
 static uint32_t mme_alu(uint32_t assign, uint32_t dst, uint32_t a, uint32_t b, uint32_t alu, bool end) {
   return 0u | (assign << 4) | ((uint32_t)end << 7) | (dst << 8) | (a << 11) | (b << 14) | (alu << 17);
@@ -1145,6 +1166,7 @@ int main(void) {
   test_3d_sync();
   test_release_timestamps();
   test_conditional_render();
+  test_rectangle_method();
   test_mme();
   test_inline_to_memory();
   test_inline_long_lines();
