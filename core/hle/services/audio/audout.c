@@ -11,12 +11,13 @@
 #define PCM_SCALE (1.0f / 32768.0f)
 
 static Audout_State *state_of(Service_Object *self) { return (Audout_State *)self->interface->service_state; }
+static Audout_Session *session_of(Service_Object *self) { return &state_of(self)->sessions[self->state]; }
 
 /* ------------------------------------------------------------------ */
 /* Playback.                                                           */
 /* ------------------------------------------------------------------ */
 
-static void release_head(Audout_State *s, HLE_Context *c) {
+static void release_head(Audout_Session *s, HLE_Context *c) {
   const Audout_Buffer *b = &s->queue[s->queue_head];
   if (s->released_count < AUDOUT_MAX_BUFFERS) s->released[s->released_count++] = b->tag;
   s->queue_head = (s->queue_head + 1u) % AUDOUT_MAX_BUFFERS;
@@ -30,65 +31,96 @@ static void release_head(Audout_State *s, HLE_Context *c) {
  * full scale. */
 #define DOWNMIX_GAIN 0.7071f
 enum { SURROUND_FRONT_LEFT, SURROUND_FRONT_RIGHT, SURROUND_CENTRE, SURROUND_LOW, SURROUND_BACK_LEFT, SURROUND_BACK_RIGHT };
-static void mix_down(Audout_State *s, uint64_t frames) {
+static void add_surround(Audout_State *state, float volume, float *out, uint64_t frames) {
   for (uint64_t i = 0; i < frames; i++) {
-    const int16_t *in = s->pcm + i * AUDOUT_SURROUND_CHANNELS;
+    const int16_t *in = state->pcm + i * AUDOUT_SURROUND_CHANNELS;
     const float centre = (float)in[SURROUND_CENTRE] * DOWNMIX_GAIN;
     const float left = (float)in[SURROUND_FRONT_LEFT] + centre + (float)in[SURROUND_BACK_LEFT] * DOWNMIX_GAIN;
     const float right = (float)in[SURROUND_FRONT_RIGHT] + centre + (float)in[SURROUND_BACK_RIGHT] * DOWNMIX_GAIN;
-    s->frames[i * 2u] = left * PCM_SCALE * s->volume;
-    s->frames[i * 2u + 1u] = right * PCM_SCALE * s->volume;
+    out[i * 2u] += left * PCM_SCALE * volume;
+    out[i * 2u + 1u] += right * PCM_SCALE * volume;
   }
-  for (uint64_t i = 0; i < frames * AUDOUT_SURROUND_CHANNELS && !s->surround_heard; i++) {
-    if (!s->pcm[i]) continue;
-    s->surround_heard = true;
+  for (uint64_t i = 0; i < frames * AUDOUT_SURROUND_CHANNELS && !state->surround_heard; i++) {
+    if (!state->pcm[i]) continue;
+    state->surround_heard = true;
     log_info("[audout] the first sound on six channels (channel %llu)", (unsigned long long)(i % AUDOUT_SURROUND_CHANNELS));
   }
 }
 
-/* Plays `frames` frames of the queue (or of silence once it runs dry). */
-static void play(Audout_State *s, HLE_Context *c, uint64_t frames) {
+/* Adds the output's next `frames` frames (at most AUDOUT_CHUNK_FRAMES) to
+ * `out`; nothing once its queue runs dry: silence. */
+static void add_session(Audout_State *state, Audout_Session *s, HLE_Context *c, float *out, uint64_t frames) {
+  const uint64_t late = s->late_frames < frames ? s->late_frames : frames;
+  s->late_frames -= late;
+  frames -= late;
+  out += late * AUDOUT_STEREO_CHANNELS;
+  const uint32_t frame_bytes = s->channels * (uint32_t)sizeof(int16_t);
   while (frames > 0 && s->queue_count > 0) {
     Audout_Buffer *b = &s->queue[s->queue_head];
-    const uint32_t frame_bytes = b->channels * (uint32_t)sizeof(int16_t);
     const uint64_t left = (b->size - b->consumed) / frame_bytes;
     if (left == 0) {
       release_head(s, c);
       continue;
     }
-    uint64_t n = frames < left ? frames : left;
-    if (n > AUDOUT_CHUNK_FRAMES) n = AUDOUT_CHUNK_FRAMES;
-    if (!error_is_ok(vmm_read_block(c->vmm, b->data + b->consumed, s->pcm, n * frame_bytes))) {
+    const uint64_t n = frames < left ? frames : left;
+    if (!error_is_ok(vmm_read_block(c->vmm, b->data + b->consumed, state->pcm, n * frame_bytes))) {
       release_head(s, c); /* an unreadable buffer is returned, not retried */
       continue;
     }
-    if (b->channels == AUDOUT_SURROUND_CHANNELS) {
-      mix_down(s, n);
+    if (s->channels == AUDOUT_SURROUND_CHANNELS) {
+      add_surround(state, s->volume, out, n);
     } else {
-      for (uint64_t i = 0; i < n * AUDOUT_STEREO_CHANNELS; i++) s->frames[i] = (float)s->pcm[i] * PCM_SCALE * s->volume;
+      for (uint64_t i = 0; i < n * AUDOUT_STEREO_CHANNELS; i++) out[i] += (float)state->pcm[i] * PCM_SCALE * s->volume;
     }
-    audio_ring_mix(AUDIO_RING_STREAM_AUDOUT, s->frames, (uint32_t)n);
     b->consumed += n * frame_bytes;
     s->played_frames += n;
     frames -= n;
+    out += n * AUDOUT_STEREO_CHANNELS;
     if (b->consumed + frame_bytes > b->size) release_head(s, c);
   }
-  /* Out of buffers: the session plays silence, keeping its stream in
-   * step with the renderer's (audio_ring_mix). */
-  if (frames > 0) audio_ring_mix(AUDIO_RING_STREAM_AUDOUT, NULL, (uint32_t)frames);
 }
 
-void audout_update(Audout_State *s, HLE_Context *c, uint64_t now_ticks) {
-  if (!s->started) {
-    s->last_ticks = now_ticks;
+/* What closing an output leaves to do. As at Stop, a thread that waits on
+ * its event wakes; the event stays signalled in the game's hands, and the
+ * next output in this place gets one of its own. */
+static void finish_closed(Audout_State *state, HLE_Context *c) {
+  for (uint32_t i = 0; i < AUDOUT_SESSIONS; i++) {
+    Audout_Session *s = &state->sessions[i];
+    if (!s->closing) continue;
+    if (s->buffer_event) {
+      hle_signal_event(c, s->buffer_event);
+      event_release(s->buffer_event);
+    }
+    memset(s, 0, sizeof(*s));
+  }
+}
+
+bool audout_live(const Audout_State *state) {
+  for (uint32_t i = 0; i < AUDOUT_SESSIONS; i++)
+    if (state->sessions[i].started) return true;
+  return false;
+}
+
+void audout_update(Audout_State *state, HLE_Context *c, uint64_t now_ticks) {
+  finish_closed(state, c);
+  if (!audout_live(state)) {
+    state->last_ticks = now_ticks;
     return;
   }
-  const uint64_t elapsed = now_ticks - s->last_ticks + s->tick_remainder;
-  s->last_ticks = now_ticks;
+  const uint64_t elapsed = now_ticks - state->last_ticks + state->tick_remainder;
+  state->last_ticks = now_ticks;
   uint64_t frames = elapsed / AUDOUT_TICKS_PER_FRAME;
-  s->tick_remainder = elapsed % AUDOUT_TICKS_PER_FRAME;
+  state->tick_remainder = elapsed % AUDOUT_TICKS_PER_FRAME;
   if (frames > AUDOUT_MAX_FRAMES_PER_UPDATE) frames = AUDOUT_MAX_FRAMES_PER_UPDATE;
-  if (frames) play(s, c, frames);
+  while (frames > 0) {
+    const uint64_t n = frames < AUDOUT_CHUNK_FRAMES ? frames : AUDOUT_CHUNK_FRAMES;
+    memset(state->frames, 0, n * AUDOUT_STEREO_CHANNELS * sizeof(state->frames[0]));
+    for (uint32_t i = 0; i < AUDOUT_SESSIONS; i++)
+      if (state->sessions[i].started) add_session(state, &state->sessions[i], c, state->frames, n);
+    /* Silence too: the stream keeps in step with the renderer's (audio_ring_mix). */
+    audio_ring_mix(AUDIO_RING_STREAM_AUDOUT, state->frames, (uint32_t)n);
+    frames -= n;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -111,7 +143,7 @@ static HLE_ServiceResult cmd_list(HLE_Context *c, Service_Object *self, const IP
  * so; with six for 6; any other count is refused. That is what other
  * emulators do; nobody has looked on a console. */
 static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
-  Audout_State *s = state_of(self);
+  Audout_State *state = state_of(self);
   uint32_t rate = 0, channel_word = 0;
   (void)ipc_request_read_u32(req, 0, &rate);
   (void)ipc_request_read_u32(req, 4, &channel_word);
@@ -121,14 +153,16 @@ static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IP
     log_gap(LOG_GAP_AUDIO_OUT, "the game asked for %u channels of audio output: refused", count);
     return AUDOUT_RESULT_INVALID_CHANNEL_COUNT;
   }
-  if (s->open_count > 0)
-    log_gap(LOG_GAP_AUDIO_OUT, "the game opened a second audio output: it takes the place of the first");
+  finish_closed(state, c);
+  uint32_t index = 0;
+  while (index < AUDOUT_SESSIONS && state->sessions[index].open) index++;
+  if (index == AUDOUT_SESSIONS) {
+    log_gap(LOG_GAP_AUDIO_OUT, "the game asked for more than %u audio outputs at once: refused", AUDOUT_SESSIONS);
+    return AUDOUT_RESULT_OUT_OF_SESSIONS;
+  }
   const uint32_t channels = count == AUDOUT_SURROUND_CHANNELS ? AUDOUT_SURROUND_CHANNELS : AUDOUT_STEREO_CHANNELS;
-  s->surround_sent = s->surround_heard = false;
-  s->open = true;
-  s->open_count++;
-  s->started = false;
-  s->queue_count = s->released_count = 0;
+  Audout_Session *s = &state->sessions[index];
+  *s = (Audout_Session){.open = true, .sessions = 1u, .channels = channels, .volume = 1.0f};
   char name[AUDOUT_NAME_BYTES];
   memset(name, 0, sizeof(name));
   memcpy(name, AUDOUT_DEVICE_NAME, sizeof(AUDOUT_DEVICE_NAME));
@@ -137,7 +171,7 @@ static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IP
   (void)ipc_response_push_u32(res, channels);
   (void)ipc_response_push_u32(res, AUDOUT_PCM_INT16);
   (void)ipc_response_push_u32(res, AUDOUT_STATE_STOPPED);
-  (void)ipc_response_push_object(res, &s->audio_out, channels);
+  (void)ipc_response_push_object(res, &state->audio_out, index);
   return HLE_RESULT_SUCCESS;
 }
 
@@ -148,19 +182,24 @@ static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IP
 static HLE_ServiceResult cmd_get_state(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)c;
   (void)req;
-  (void)ipc_response_push_u32(res, state_of(self)->started ? AUDOUT_STATE_STARTED : AUDOUT_STATE_STOPPED);
+  (void)ipc_response_push_u32(res, session_of(self)->started ? AUDOUT_STATE_STARTED : AUDOUT_STATE_STOPPED);
   return HLE_RESULT_SUCCESS;
 }
 
 static HLE_ServiceResult cmd_start(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)req;
   (void)res;
-  Audout_State *s = state_of(self);
+  Audout_Session *s = session_of(self);
   if (!s->started) {
+    Audout_State *state = state_of(self);
+    const uint64_t now = c->scheduler ? c->scheduler->ticks : 0;
+    if (!audout_live(state)) { /* the clock starts with the first one */
+      state->last_ticks = now;
+      state->tick_remainder = 0;
+    }
+    s->late_frames = (now - state->last_ticks + state->tick_remainder) / AUDOUT_TICKS_PER_FRAME;
     s->started = true;
-    s->last_ticks = c->scheduler ? c->scheduler->ticks : 0;
-    s->tick_remainder = 0;
-    log_info("[audout] started: %u channel(s)", (uint32_t)self->state);
+    log_info("[audout] output %u started: %u channel(s)", (uint32_t)self->state, s->channels);
   }
   return HLE_RESULT_SUCCESS;
 }
@@ -171,7 +210,7 @@ static HLE_ServiceResult cmd_start(HLE_Context *c, Service_Object *self, const I
 static HLE_ServiceResult cmd_stop(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)req;
   (void)res;
-  Audout_State *s = state_of(self);
+  Audout_Session *s = session_of(self);
   s->started = false;
   while (s->queue_count > 0) release_head(s, c);
   if (s->buffer_event) hle_signal_event(c, s->buffer_event);
@@ -180,7 +219,7 @@ static HLE_ServiceResult cmd_stop(HLE_Context *c, Service_Object *self, const IP
 
 static HLE_ServiceResult cmd_append(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)res;
-  Audout_State *s = state_of(self);
+  Audout_Session *s = session_of(self);
   uint64_t tag = 0;
   if (!error_is_ok(ipc_request_read_u64(req, 0, &tag))) return IPC_RESULT_SF_INVALID_IN_HEADER;
   uint64_t desc[AUDOUT_BUFFER_STRUCT_BYTES / 8u];
@@ -190,10 +229,11 @@ static HLE_ServiceResult cmd_append(HLE_Context *c, Service_Object *self, const 
   /* {next, buffer, buffer_size, data_size, data_offset} */
   const uint64_t data_size = desc[3] < desc[2] ? desc[3] : desc[2];
   Audout_Buffer *b = &s->queue[(s->queue_head + s->queue_count) % AUDOUT_MAX_BUFFERS];
-  *b = (Audout_Buffer){tag, desc[1] + desc[4], data_size, 0, (uint32_t)self->state};
+  *b = (Audout_Buffer){tag, desc[1] + desc[4], data_size, 0};
   s->queue_count++;
-  if (b->channels == AUDOUT_SURROUND_CHANNELS && !s->surround_sent) {
-    s->surround_sent = true;
+  Audout_State *state = state_of(self);
+  if (s->channels == AUDOUT_SURROUND_CHANNELS && !state->surround_sent) {
+    state->surround_sent = true;
     log_info("[audout] the first buffer of six channels: %llu bytes", (unsigned long long)data_size);
   }
   return HLE_RESULT_SUCCESS;
@@ -201,12 +241,12 @@ static HLE_ServiceResult cmd_append(HLE_Context *c, Service_Object *self, const 
 
 static HLE_ServiceResult cmd_buffer_event(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)req;
-  return service_push_event(c, res, &state_of(self)->buffer_event);
+  return service_push_event(c, res, &session_of(self)->buffer_event);
 }
 
 /* Released tags into the output buffer (u64 each), oldest first. */
 static HLE_ServiceResult cmd_get_released(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
-  Audout_State *s = state_of(self);
+  Audout_Session *s = session_of(self);
   const IPC_Buffer *buf = service_out_buffer(req, 0);
   const uint32_t capacity = buf ? (uint32_t)(buf->size / sizeof(uint64_t)) : 0u;
   const uint32_t n = capacity < s->released_count ? capacity : s->released_count;
@@ -231,7 +271,7 @@ static HLE_ServiceResult cmd_get_released(HLE_Context *c, Service_Object *self, 
 
 static HLE_ServiceResult cmd_contains(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)c;
-  const Audout_State *s = state_of(self);
+  const Audout_Session *s = session_of(self);
   uint64_t tag = 0;
   (void)ipc_request_read_u64(req, 0, &tag);
   uint32_t found = 0;
@@ -243,21 +283,21 @@ static HLE_ServiceResult cmd_contains(HLE_Context *c, Service_Object *self, cons
 static HLE_ServiceResult cmd_buffer_count(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)c;
   (void)req;
-  (void)ipc_response_push_u32(res, state_of(self)->queue_count);
+  (void)ipc_response_push_u32(res, session_of(self)->queue_count);
   return HLE_RESULT_SUCCESS;
 }
 
 static HLE_ServiceResult cmd_played(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)c;
   (void)req;
-  (void)ipc_response_push_u64(res, state_of(self)->played_frames);
+  (void)ipc_response_push_u64(res, session_of(self)->played_frames);
   return HLE_RESULT_SUCCESS;
 }
 
 /* Every queued buffer is released unplayed. */
 static HLE_ServiceResult cmd_flush(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)req;
-  Audout_State *s = state_of(self);
+  Audout_Session *s = session_of(self);
   const bool any = s->queue_count > 0;
   while (s->queue_count) release_head(s, c);
   (void)ipc_response_push_u32(res, any ? 1u : 0u);
@@ -268,7 +308,7 @@ static HLE_ServiceResult cmd_set_volume(HLE_Context *c, Service_Object *self, co
   (void)c;
   (void)res;
   uint32_t bits = 0;
-  if (error_is_ok(ipc_request_read_u32(req, 0, &bits))) memcpy(&state_of(self)->volume, &bits, sizeof(bits));
+  if (error_is_ok(ipc_request_read_u32(req, 0, &bits))) memcpy(&session_of(self)->volume, &bits, sizeof(bits));
   return HLE_RESULT_SUCCESS;
 }
 
@@ -276,7 +316,7 @@ static HLE_ServiceResult cmd_get_volume(HLE_Context *c, Service_Object *self, co
   (void)c;
   (void)req;
   uint32_t bits = 0;
-  memcpy(&bits, &state_of(self)->volume, sizeof(bits));
+  memcpy(&bits, &session_of(self)->volume, sizeof(bits));
   (void)ipc_response_push_u32(res, bits);
   return HLE_RESULT_SUCCESS;
 }
@@ -306,16 +346,22 @@ static const Service_Command k_audio_out_commands[] = {
 };
 
 static void audio_out_closed(void *service_state, uint64_t object_state) {
-  (void)object_state;
-  ((Audout_State *)service_state)->open_count--;
+  Audout_Session *s = &((Audout_State *)service_state)->sessions[object_state];
+  if (!s->open || --s->sessions) return;
+  s->open = s->started = false;
+  s->closing = true; /* (nothing can be woken from here) */
+}
+
+static void audio_out_cloned(void *service_state, uint64_t object_state) {
+  ((Audout_State *)service_state)->sessions[object_state].sessions++;
 }
 
 void audout_init(Audout_State *s) {
   memset(s, 0, sizeof(*s));
-  s->volume = 1.0f;
   s->manager = SERVICE_INTERFACE("audout:u", k_manager_commands, 0, s);
   s->audio_out = SERVICE_INTERFACE("IAudioOut", k_audio_out_commands, 0, s);
   s->audio_out.on_close = audio_out_closed;
+  s->audio_out.on_clone = audio_out_cloned;
 }
 
 Error audout_register(Audout_State *s, SM_Registry *registry) { return sm_registry_add(registry, "audout:u", &s->manager); }

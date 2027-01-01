@@ -959,32 +959,49 @@ reached (`log_limit`).
   pool of instructions the programs share, which costs nothing for short
   ones but changes how the cache evicts.
 
-## 8. Service gaps left for later (survey 2026-12-28, not started)
+## 8. Service gaps left for later (survey 2026-12-28, some done 2026-12-29)
 
 Each is worked out from the code; no game we have is known to fail on one.
-They warn once when a game gets there ("gap: ...", `log_gap`).
+They warn once when a game gets there ("gap: ...", `log_gap`). Several audio
+outputs, the size of a save and starting a program again are done.
 
 - **Sockets while offline.** Creating a socket fails outside wireless play.
   On a console without a network it can still be created and bound; only
-  sending and connecting fail. A null or numeric host name in a lookup
-  belongs here too.
+  sending and connecting fail (FreeBSD, whose code the console's is based on:
+  ENETUNREACH without a route). Left because no game asked for one so far,
+  and because it can do harm: a game may then wait in a receive or an accept
+  that blocks. Nothing blocks here, so its thread would ask again without
+  end, where now it is told no and gives up. Needed first: a service call
+  that puts the thread to sleep until its timeout. A null or numeric host
+  name in a lookup belongs here too.
 - **File dates.** Every file has none, so a list of saves sorts wrongly.
+  Which of the console's file systems answer is not known (Atmosphere's
+  default is "not implemented"). Needs dates in the file store, in the
+  browser's saved copy and in save states.
 - **System font.** No Chinese, Japanese or Korean, and few signs beyond the
   buttons. A free font has to be chosen (size, license).
-- **Several audio outputs at once.** A second one takes the first one's place.
-- **Save sizes and a next start.** Making a save larger, and starting a
-  program again with data, are accepted or missing.
-- **USB keyboard and mouse.** Never connected.
+- **Data for the next start.** What a game leaves for its next start is
+  dropped, and so is the size it gave its save. The start after
+  `ExecuteProgram` or a restart would have to be given both by the host; a
+  game that restarts itself until it sees them is stopped at the fourth time. GetCacheStorageMax is missing: no public source for
+  its reply was at hand.
+- **A cloned session of an audio renderer.** Closing the clone closes the
+  renderer (`renderer_closed`, audren.c). Audio outputs count their sessions
+  (`on_clone`); no game is known to clone either.
+- **USB keyboard and mouse.** Never connected; Undertale, Katana ZERO and
+  Balatro ask and play without.
 
 ## 9. Geometry stages (2026-12-29, design, not started)
 
 A draw with a geometry stage is drawn without it. One game is known to have
 one: Octopath Traveler, in the draws just before and after its first
-picture. What that program does is not known yet; the log names it now
-("geometry program ..."), and `VOLAND_DUMP_SHADERS` writes its words.
+picture. Read on 2026-12-29: 32 instances of a rectangle (topology 5, four
+vertices), and a stage that puts out one triangle strip of three vertices,
+each a copy of its input vertex, whose layer is a word the vertex program
+wrote (a[0x90]). So it fills the 32 slices of a volume, one an instance.
 
-**The case worth doing first**, if the log confirms it: the stage passes
-each triangle through and only chooses the layer. Engines use it to fill
+**The case worth doing first** is that one: the stage passes each triangle
+through and only chooses the layer. Engines use it to fill
 the slices of a volume (colour grading, light) on hardware whose vertex
 stage cannot name a layer. WebGPU has no geometry stage and needs none here:
 
@@ -1007,9 +1024,3 @@ CPU after the vertex program, as stream output does, or as a compute pass
 into a vertex buffer. Needed: input attributes by vertex number (ALD's
 second register), OUT's emit and cut, the vertices' storage by primitive
 kind, runs per primitive, and a draw from the result.
-
-**A program near the end of its memory** (found on the way, not fixed):
-`program_get` doubles what it reads until it sees the program's end. If the
-larger read crosses the end of the mapping it fails, and the program is cut
-at what was read before, silently. Limiting the read to `Gpu_Memory.extent`
-would do.

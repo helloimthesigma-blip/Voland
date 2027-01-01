@@ -20,7 +20,7 @@
 
 /* An interface over a command table, with no close hook. */
 #define SERVICE_INTERFACE(name, table, pointer_buffer_size, state) \
-  ((Service_Interface){(name), (table), SERVICE_COMMAND_COUNT(table), (pointer_buffer_size), (state), NULL})
+  ((Service_Interface){(name), (table), SERVICE_COMMAND_COUNT(table), (pointer_buffer_size), (state), NULL, NULL})
 
 /* Success, no output. */
 static inline HLE_ServiceResult service_cmd_ok(HLE_Context *c, Service_Object *self, const IPC_Request *req,

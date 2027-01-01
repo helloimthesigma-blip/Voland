@@ -649,7 +649,10 @@ static void dispatch_control(HLE_Context *context, IPC_Session *session,
       clone->owner = owner;
       clone->is_domain = true;
       owner->table_refs++;
-    } /* a plain session's clone is an independent session on the same object */
+    } else { /* a plain session's clone is an independent session on the same object */
+      const Service_Interface *interface = owner->objects[0].interface;
+      if (interface->on_clone) interface->on_clone(interface->service_state, owner->objects[0].state);
+    }
     (void)ipc_response_push_move_handle(response, handle);
     return;
   }

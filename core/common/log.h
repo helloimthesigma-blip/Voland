@@ -111,14 +111,14 @@ typedef enum Log_Gap {
   LOG_GAP_SOCKET,         /* a network socket refused: the console is offline */
   LOG_GAP_NAME_LOOKUP,    /* a host name answered with "not found" */
   LOG_GAP_MICROPHONE,     /* a microphone could not be opened */
-  LOG_GAP_AUDIO_OUT,      /* a second audio output, or a number of channels there is not */
+  LOG_GAP_AUDIO_OUT,      /* more audio outputs than there are, or a number of channels there is not */
   LOG_GAP_AUDIO_RATE,     /* an audio renderer's rate and frame the console does not have */
   LOG_GAP_FILE_DATE,      /* a file's dates, answered as not known */
   LOG_GAP_INLINE_KEYBOARD,/* the keyboard shown inside the game's own picture */
   LOG_GAP_FONT,           /* the system font of buttons and other signs: only the buttons are there */
   LOG_GAP_MOUSE_KEYBOARD, /* a USB mouse or keyboard, never connected */
   LOG_GAP_GESTURE,        /* touch gestures, never reported */
-  LOG_GAP_SAVE_SIZE,      /* a save made larger: its size reads as before */
+  LOG_GAP_SAVE_SIZE,      /* a save made larger than there is room for */
   LOG_GAP_LAUNCH_DATA,    /* data for the game's next start, dropped */
   LOG_GAP_INFRARED,       /* the right Joy-Con's infrared camera, never connected */
   LOG_GAP_COUNT,

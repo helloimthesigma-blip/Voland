@@ -475,6 +475,8 @@ int main(void) {
     static const char k_name[] = "Fixture Quest";
     static const char k_icon[] = "\xFF\xD8jpeg-icon";
     memcpy(nacp + 2 * EMULATOR_NACP_TITLE_BYTES, k_name, sizeof(k_name)); /* languages 0, 1 empty */
+    static const uint64_t k_save_max[2] = {0x1234000, 0x56000}; /* UserAccountSaveDataSizeMax, ...JournalSizeMax */
+    memcpy(nacp + 0x3148, k_save_max, sizeof(k_save_max));
     const Fixture_RomFS_Entry control_entries[] = {
         {"/control.nacp", false, (const char *)nacp, sizeof(nacp)},
         {"/icon_Japanese.dat", false, k_icon, sizeof(k_icon) - 1}, /* no AmericanEnglish: any icon */
@@ -496,6 +498,7 @@ int main(void) {
     CHECK_OK(emulator_mods_add(&emu, "nca/(game folder)/control.nca", control_image.size, 1));
     CHECK_OK(emulator_load_program(&emu, &file, 0));
     CHECK(emu.has_control);
+    CHECK(emu.hle.save_size_max == k_save_max[0] && emu.hle.save_journal_max == k_save_max[1]);
     CHECK(strcmp(emu.title_name, k_name) == 0);
     CHECK(emu.control_icon_size == sizeof(k_icon) - 1);
     CHECK(memcmp(emu.control_icon, k_icon, sizeof(k_icon) - 1) == 0);
@@ -507,6 +510,7 @@ int main(void) {
     emulator_mods_clear(&emu);
     CHECK_OK(emulator_load_program(&emu, &file, 0));
     CHECK(!emu.has_control && emu.title_name[0] == '\0' && !emu.ns.has_title);
+    CHECK(emu.hle.save_size_max == 0 && emu.hle.save_journal_max == 0);
     /* A save state loads with or without them: the game reads neither. DLC it does. */
     CHECK(content_key(&emu) == key_with_control);
     emulator_unload_program(&emu);

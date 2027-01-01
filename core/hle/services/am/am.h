@@ -70,6 +70,11 @@
 #define AM_STORAGE_MAX_BYTES 0x8000u /* software keyboard configs are the largest common storage */
 #define AM_SAVE_DATA_SIZE ((uint64_t)64 * 1024 * 1024)    /* GetSaveDataSize: capacity reported */
 #define AM_SAVE_JOURNAL_SIZE ((uint64_t)64 * 1024 * 1024)
+#define AM_SAVE_ROOM ((uint64_t)128 * 1024 * 1024)        /* what all saves together may hold (EMULATOR_RAMFS_BYTES) */
+#define AM_SAVE_KINDS 6u                                  /* SaveDataType: 1 a user's, 3 the console's, 5 a cache */
+#define AM_SAVE_KIND_USER 1u
+#define AM_EXECUTE_PROGRAM_INDEX 0u                       /* ExecuteProgram's kind: a program of this title, by its number */
+#define AM_EXECUTE_RESTART 2u                             /* ... this one again */
 #define AM_APPLET_CAPACITY 8u
 
 #define AM_STORAGE_POOL_BYTES ((uint64_t)AM_STORAGE_CAPACITY * AM_STORAGE_MAX_BYTES)
@@ -183,6 +188,7 @@ typedef struct Am_State {
   uint32_t screenshot_permission; /* SetScreenShotPermission */
   bool capture_message_wanted;    /* SetRequiresCaptureButtonShortPressedMessage */
   bool album_taken_wanted;        /* SetAlbumImageTakenNotificationEnabled */
+  uint64_t save_size[AM_SAVE_KINDS], save_journal[AM_SAVE_KINDS]; /* asked for with ExtendSaveData (0: never) */
   bool relaunch_wanted;           /* the title asked to be started again (am_relaunch_wanted) */
   bool preselected_user_popped; /* PopLaunchParameter(PreselectedUser) is one-shot */
 

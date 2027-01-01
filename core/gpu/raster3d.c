@@ -1238,6 +1238,8 @@ static Raster3d_Program *program_known(Raster3d *r, uint64_t address, bool compu
      * where it was. One read and a fast hash. (A compute program's bytes
      * follow a zeroed header.) */
     const uint32_t head = compute ? SM_SPH_BYTES : 0u;
+    uint8_t next;
+    if (place->cut && mem->read(mem->user, address + place->byte_size - head, &next, sizeof(next))) return NULL;
     memset(r->program_bytes, 0, head);
     if (place->byte_size <= head || !mem->read(mem->user, address, r->program_bytes + head, place->byte_size - head) ||
         bytes_content_hash(r->program_bytes, place->byte_size) != place->content_hash)
@@ -1250,8 +1252,9 @@ static Raster3d_Program *program_known(Raster3d *r, uint64_t address, bool compu
 
 /* The slot for the `bytes` bytes at r->program_bytes, read from `address`:
  * the one that holds them decoded, else a free one or the one used longest
- * ago, they to be decoded into it (`*decoded` false). Noted in `place`. */
-static Raster3d_Program *program_slot(Raster3d *r, uint64_t address, uint32_t bytes, bool compute,
+ * ago, they to be decoded into it (`*decoded` false). Noted in `place`;
+ * `cut` with no end in them, because what follows could not be read. */
+static Raster3d_Program *program_slot(Raster3d *r, uint64_t address, uint32_t bytes, bool cut, bool compute,
                                       Raster3d_Program_Place *place, bool *decoded) {
   const uint64_t content_hash = bytes_content_hash(r->program_bytes, bytes);
   Raster3d_Program *slot = NULL;
@@ -1273,7 +1276,7 @@ static Raster3d_Program *program_slot(Raster3d *r, uint64_t address, uint32_t by
   slot->content_hash = r->program_contents[index] = content_hash;
   slot->last_used = r->tick;
   *place = (Raster3d_Program_Place){.key = place->key, .content_hash = content_hash, .byte_size = bytes,
-                                    .validated = r->submission, .last_used = r->tick, .slot = index};
+                                    .validated = r->submission, .last_used = r->tick, .slot = index, .cut = cut};
   return slot;
 }
 
@@ -1296,27 +1299,54 @@ static bool program_too_long(const Sm_Program *p, uint32_t extent, uint32_t got)
   return true;
 }
 
+static uint32_t read_prefix(const Gpu_Memory *mem, uint64_t va, uint8_t *dst, uint32_t bytes);
+
+/* Reads the program at `address` to bytes + head, more at a time until its
+ * end shows; `*extent` is head and program together. Returns how much was
+ * read, `head` included. A program may lie at the end of its memory, closer
+ * than the next read reaches: what is there is read then. Failing the whole
+ * read left a program out if it lay within the first 2 KiB of the end, and
+ * cut a longer one where the read before had ended. */
+static uint32_t program_read(const Gpu_Memory *mem, uint64_t address, uint8_t *bytes, uint32_t head, uint32_t *extent) {
+  uint32_t got = head;
+  *extent = 0;
+  for (uint32_t want = PROGRAM_FIRST_READ; want; want = program_next_read(want)) {
+    const uint32_t n = read_prefix(mem, address + (got - head), bytes + got, want - got);
+    if (!n) break;
+    got += n;
+    *extent = sm_program_extent(bytes, got);
+    if (*extent < got || got < want) break;
+  }
+  return got;
+}
+
+/* Whether the read stopped at memory that is not there with no end seen. */
+static bool program_cut(uint32_t extent, uint32_t got) { return extent >= got && got < RASTER_PROGRAM_READ_BYTES; }
+
+/* A program that runs on into memory that cannot be read (said once). */
+static void warn_program_cut(const Sm_Program *p, uint32_t extent, uint32_t got) {
+  static bool logged;
+  if (logged || !program_cut(extent, got) || !sm_program_runs_past(p)) return;
+  logged = true;
+  log_warn("[gpu] program %llx runs on into memory that cannot be read: cut off after %u words", (unsigned long long)p->address,
+           p->word_count);
+}
+
 static const Sm_Program *program_get(Raster3d *r, uint64_t address, const Gpu_Memory *mem) {
   r->tick++;
   Raster3d_Program_Place *place;
   Raster3d_Program *slot = program_known(r, address, false, mem, &place);
   if (slot) return slot->too_long ? NULL : &slot->program;
-  /* (Re)read: grow the read until the end marker or the limit. */
-  uint32_t got = 0;
-  uint32_t extent = 0;
-  for (uint32_t want = PROGRAM_FIRST_READ; want; want = program_next_read(want)) {
-    if (want > got && !mem->read(mem->user, address + got, r->program_bytes + got, want - got)) break;
-    got = want;
-    extent = sm_program_extent(r->program_bytes, got);
-    if (extent < got) break;
-  }
-  if (!got) return NULL;
-  if (!extent) extent = got;
+  /* (Re)read, up to the end marker or the limit. */
+  uint32_t extent;
+  const uint32_t got = program_read(mem, address, r->program_bytes, 0, &extent);
+  if (got <= SM_SPH_BYTES) return NULL;
   bool decoded;
-  slot = program_slot(r, address, extent, false, place, &decoded);
+  slot = program_slot(r, address, extent, program_cut(extent, got), false, place, &decoded);
   if (decoded) return slot->too_long ? NULL : &slot->program;
   sm_program_decode(r->program_bytes, extent, address, &slot->program);
   slot->too_long = program_too_long(&slot->program, extent, got);
+  warn_program_cut(&slot->program, extent, got);
   slot->globals_state = RASTER_GLOBALS_UNKNOWN;
   slot->handles_state = RASTER_HANDLES_UNKNOWN;
   slot->image_state = RASTER_IMAGE_UNKNOWN;
@@ -11627,20 +11657,15 @@ static const Sm_Program *compute_program_get(Raster3d *r, uint64_t address, cons
   if (slot) return slot->too_long ? NULL : &slot->program;
   uint8_t *bytes = r->program_bytes;
   memset(bytes, 0, SM_SPH_BYTES);
-  uint32_t got = SM_SPH_BYTES, extent = 0;
-  for (uint32_t want = PROGRAM_FIRST_READ; want; want = program_next_read(want)) {
-    if (want > got && !mem->read(mem->user, address + (got - SM_SPH_BYTES), bytes + got, want - got)) break;
-    got = want;
-    extent = sm_program_extent(bytes, got);
-    if (extent < got) break;
-  }
+  uint32_t extent;
+  const uint32_t got = program_read(mem, address, bytes, SM_SPH_BYTES, &extent);
   if (got <= SM_SPH_BYTES) return NULL;
-  if (!extent) extent = got;
   bool decoded;
-  slot = program_slot(r, address, extent, true, place, &decoded);
+  slot = program_slot(r, address, extent, program_cut(extent, got), true, place, &decoded);
   if (decoded) return slot->too_long ? NULL : &slot->program;
   sm_program_decode(bytes, extent, address, &slot->program);
   slot->too_long = program_too_long(&slot->program, extent, got);
+  warn_program_cut(&slot->program, extent, got);
   slot->program.header.stage = SM_STAGE_COMPUTE;
   if (r->on_program_decoded) r->on_program_decoded(r->on_program_user, &slot->program);
   slot->valid = true;

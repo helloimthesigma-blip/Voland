@@ -71,7 +71,9 @@ int main(int argc, char **argv) {
   CHECK_OK(emulator_create_with_backend(&g_emu, &CPU_BACKEND_INTERPRETER));
   emulator_set_debug_output(&g_emu, capture, NULL);
   const Byte_Source source = byte_source_from_memory(nro, size);
+  g_emu.hle.save_size_max = g_emu.hle.save_journal_max = 1u << 30; /* a game's, loaded before */
   CHECK_OK(emulator_load_nro(&g_emu, &source, 0x1234));
+  CHECK(g_emu.hle.save_size_max == 0 && g_emu.hle.save_journal_max == 0);
   CHECK(g_emu.process.npdm.program_id == EMULATOR_HOMEBREW_PROGRAM_ID);
   CHECK_CODE(emulator_load_nro(&g_emu, &source, 0), RESULT_INVALID_ARGUMENT); /* one at a time */
 

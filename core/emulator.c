@@ -778,6 +778,7 @@ static Error finish_load(Emulator* emulator, const Byte_Source* source, bool is_
     emulator->addon_count = 0;
     emulator->has_control = false;
     emulator->hle.supported_languages = 0; /* no list: the console's language */
+    emulator->hle.save_size_max = emulator->hle.save_journal_max = 0;
     emulator->title_name[0] = '\0';
     ns_set_loaded_title(&emulator->ns, 0, NULL, NULL, 0);
   }
@@ -871,6 +872,9 @@ static void find_addons(Emulator* emulator, uint64_t program_id) {
 #define CONTROL_ROMFS_ARENA_BYTES ((size_t)256 * 1024)
 #define CONTROL_NACP_PATH "/control.nacp"
 #define EMULATOR_NACP_SUPPORTED_LANGUAGES 0x302Cu /* u32 SupportedLanguageFlag */
+#define EMULATOR_NACP_SAVE_SIZE_MAX 0x3148u        /* u64 UserAccountSaveDataSizeMax */
+#define EMULATOR_NACP_SAVE_JOURNAL_MAX 0x3150u     /* u64 UserAccountSaveDataJournalSizeMax */
+_Static_assert(AM_SAVE_ROOM == EMULATOR_RAMFS_BYTES, "what a save may grow to is what there is for all of them");
 #define CONTROL_ICON_PREFIX "icon_"
 #define CONTROL_ICON_PREFERRED "/icon_AmericanEnglish.dat"
 
@@ -947,7 +951,10 @@ static void find_control(Emulator* emulator, uint64_t program_id) {
     if (id != program_id) break;
   }
   emulator->hle.supported_languages = 0;
+  emulator->hle.save_size_max = emulator->hle.save_journal_max = 0;
   if (emulator->has_control) {
+    memcpy(&emulator->hle.save_size_max, emulator->control_nacp + EMULATOR_NACP_SAVE_SIZE_MAX, sizeof(uint64_t));
+    memcpy(&emulator->hle.save_journal_max, emulator->control_nacp + EMULATOR_NACP_SAVE_JOURNAL_MAX, sizeof(uint64_t));
     memcpy(&emulator->hle.supported_languages, emulator->control_nacp + EMULATOR_NACP_SUPPORTED_LANGUAGES,
            sizeof(emulator->hle.supported_languages));
     ns_set_loaded_title(&emulator->ns, program_id, emulator->control_nacp,
@@ -1228,7 +1235,7 @@ static void update_devices(Emulator* emulator) {
   audout_update(&emulator->audout, &emulator->hle, emulator->scheduler.ticks);
   if (emulator->audren) audren_update(emulator->audren, &emulator->hle, emulator->scheduler.ticks);
   /* Both play at once: summed, not one after the other (§14). */
-  audio_ring_mix_flush((emulator->audout.open && emulator->audout.started ? AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_AUDOUT) : 0u) |
+  audio_ring_mix_flush((audout_live(&emulator->audout) ? AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_AUDOUT) : 0u) |
                        (emulator->audren && audren_live(emulator->audren) ? AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_RENDERER) : 0u));
   {
     const uint64_t vsync = vi_next_wake(&emulator->vi);

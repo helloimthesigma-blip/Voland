@@ -381,17 +381,41 @@ static HLE_ServiceResult cmd_get_pseudo_device_id(HLE_Context *c, Service_Object
   return HLE_RESULT_SUCCESS;
 }
 
-/* GetSaveDataSize (type, uid) -> u64 size, u64 journal size: what the
+/* GetSaveDataSize (u8 type, uid) -> u64 size, u64 journal size: what the
  * title's save data holds. Voland's saves grow as needed, so this reports
- * a generous capacity; titles that check it before saving (SSBU asks at
- * start-up) then save instead of seeing no room. */
+ * a generous capacity, or what the title made it with ExtendSaveData in
+ * this run; titles that check it before saving (SSBU asks at start-up)
+ * then save instead of seeing no room. */
+static void save_size_now(const Am_State *s, uint32_t kind, uint64_t *size, uint64_t *journal) {
+  const bool extended = kind < AM_SAVE_KINDS && s->save_size[kind];
+  *size = extended ? s->save_size[kind] : AM_SAVE_DATA_SIZE;
+  *journal = extended ? s->save_journal[kind] : AM_SAVE_JOURNAL_SIZE;
+}
+static uint32_t save_kind(const IPC_Request *req) {
+  uint32_t word = 0;
+  (void)ipc_request_read_u32(req, 0, &word);
+  return word & 0xFFu;
+}
 static HLE_ServiceResult cmd_get_save_data_size(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                                 IPC_Response *res) {
   (void)c;
-  (void)self;
+  uint64_t size, journal;
+  save_size_now(state_of(self), save_kind(req), &size, &journal);
+  (void)ipc_response_push_u64(res, size);
+  (void)ipc_response_push_u64(res, journal);
+  return HLE_RESULT_SUCCESS;
+}
+
+/* GetSaveDataSizeMax -> u64 size, u64 journal size: what the title's
+ * control data allows a user's save to become, and never less than it is.
+ * (What the console says for a title that names no maximum is not known.) */
+static HLE_ServiceResult cmd_get_save_data_size_max(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                    IPC_Response *res) {
   (void)req;
-  (void)ipc_response_push_u64(res, AM_SAVE_DATA_SIZE);
-  (void)ipc_response_push_u64(res, AM_SAVE_JOURNAL_SIZE);
+  uint64_t size, journal;
+  save_size_now(state_of(self), AM_SAVE_KIND_USER, &size, &journal);
+  (void)ipc_response_push_u64(res, c->save_size_max > size ? c->save_size_max : size);
+  (void)ipc_response_push_u64(res, c->save_journal_max > journal ? c->save_journal_max : journal);
   return HLE_RESULT_SUCCESS;
 }
 
@@ -1378,10 +1402,54 @@ static HLE_ServiceResult cmd_create_movie_maker(HLE_Context *c, Service_Object *
   return HLE_RESULT_SUCCESS;
 }
 
+/* ExtendSaveData (u8 type, uid, u64 size, u64 journal size) -> u64 required
+ * size (0: done). Remembered until the title ends: it asks again in its
+ * next run if it finds the size it had. */
+#define EXTEND_SIZE_OFFSET 24u
+#define EXTEND_JOURNAL_OFFSET 32u
 static HLE_ServiceResult cmd_extend_save_data(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                               IPC_Response *res) {
-  log_gap(LOG_GAP_SAVE_SIZE, "the game made its save larger: accepted, but the size it reads stays the same");
-  return service_cmd_out_zero128(c, self, req, res);
+  (void)c;
+  Am_State *s = state_of(self);
+  const uint32_t kind = save_kind(req);
+  uint64_t size = 0, journal = 0;
+  if (!error_is_ok(ipc_request_read_u64(req, EXTEND_SIZE_OFFSET, &size)) ||
+      !error_is_ok(ipc_request_read_u64(req, EXTEND_JOURNAL_OFFSET, &journal)))
+    return IPC_RESULT_SF_INVALID_IN_HEADER;
+  if (kind < AM_SAVE_KINDS) {
+    s->save_size[kind] = size;
+    s->save_journal[kind] = journal;
+  }
+  if (size > AM_SAVE_ROOM)
+    log_gap(LOG_GAP_SAVE_SIZE, "the game made its save %llu MiB large: there is room for %llu MiB",
+            (unsigned long long)(size >> 20), (unsigned long long)(AM_SAVE_ROOM >> 20));
+  (void)ipc_response_push_u64(res, 0);
+  return HLE_RESULT_SUCCESS;
+}
+
+/* ExecuteProgram (u32 kind, u64 value): the title ends and another of its
+ * programs starts - a collection's menu and its games. Voland loads one
+ * program from one file: the same one starts again, another is named. */
+#define EXECUTE_VALUE_OFFSET 8u
+#define PROGRAM_INDEX_MASK 0xFFu
+static HLE_ServiceResult cmd_execute_program(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)res;
+  uint32_t kind = 0;
+  uint64_t value = 0;
+  if (!error_is_ok(ipc_request_read_u32(req, 0, &kind)) || !error_is_ok(ipc_request_read_u64(req, EXECUTE_VALUE_OFFSET, &value)))
+    return IPC_RESULT_SF_INVALID_IN_HEADER;
+  const uint64_t own = c->process ? c->process->npdm.program_id & PROGRAM_INDEX_MASK : 0;
+  if (kind == AM_EXECUTE_RESTART || (kind == AM_EXECUTE_PROGRAM_INDEX && (value & PROGRAM_INDEX_MASK) == own)) {
+    log_notice("the game asked to be started again");
+    state_of(self)->relaunch_wanted = true;
+  } else if (kind == AM_EXECUTE_PROGRAM_INDEX) {
+    log_notice("the game asked for its program number %llu to be started: that is a file of its own, open it from the library",
+               (unsigned long long)(value & PROGRAM_INDEX_MASK));
+  } else {
+    log_notice("the game asked for another title (%016llx) to be started: open it from the library", (unsigned long long)value);
+  }
+  if (c->scheduler) c->scheduler->process_exited = true;
+  return HLE_RESULT_SUCCESS;
 }
 
 static HLE_ServiceResult cmd_unpop_to_user_channel(HLE_Context *c, Service_Object *self, const IPC_Request *req,
@@ -1401,6 +1469,7 @@ static const Service_Command k_application_functions_commands[] = {
     {25, cmd_extend_save_data, "ExtendSaveData"},
     {26, cmd_get_save_data_size, "GetSaveDataSize"},
     {27, cmd_create_cache_storage, "CreateCacheStorage"},
+    {28, cmd_get_save_data_size_max, "GetSaveDataSizeMax"},
     {30, service_cmd_ok, "BeginBlockingHomeButtonShortAndLongPressed_stub"},
     {31, service_cmd_ok, "EndBlockingHomeButtonShortAndLongPressed_stub"},
     {32, service_cmd_ok, "BeginBlockingHomeButton_stub"},
@@ -1417,6 +1486,7 @@ static const Service_Command k_application_functions_commands[] = {
     {102, service_cmd_ok, "SetApplicationCopyrightVisibility_stub"},
     {110, service_cmd_out_u8_false, "QueryApplicationPlayStatistics_stub"},
     {111, service_cmd_out_u8_false, "QueryApplicationPlayStatisticsByUid_stub"},
+    {120, cmd_execute_program, "ExecuteProgram"},
     {121, service_cmd_ok, "ClearUserChannel_stub"},
     {122, cmd_unpop_to_user_channel, "UnpopToUserChannel_stub"},
     {123, cmd_get_previous_program_index, "GetPreviousProgramIndex"},

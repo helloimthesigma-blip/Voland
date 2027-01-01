@@ -1493,6 +1493,17 @@ static void test_thread_reclaim(void) {
 
 /* Small services the Nintendo SDK opens at start-up: lm, ectx:aw, ldr:ro,
  * aoc:u and the vi:s / vi:m ports all answer. */
+/* The output behind an IAudioOut's handle; how many there are. */
+static const Audout_Session *audout_of(uint32_t handle) {
+  const IPC_Session *session = handle_table_get(&g_emu.process.handles, handle, KERNEL_OBJECT_SESSION);
+  return session ? &g_emu.audout.sessions[session->objects[0].state] : NULL;
+}
+static uint32_t audouts_open(void) {
+  uint32_t open = 0;
+  for (uint32_t i = 0; i < AUDOUT_SESSIONS; i++) open += g_emu.audout.sessions[i].open;
+  return open;
+}
+
 /* IAudioOut Stop releases every queued buffer and signals the buffer
  * event (a Unity title's audio thread wakes on it and exits). hid writes
  * the SDK's NpadCondition block. ILibraryAppletCreator 3 creates applets. */
@@ -1524,7 +1535,8 @@ static void test_sdk_behaviours(void) {
   CHECK(call(out, 3, &tag, sizeof(tag), &a).result == 0);
   ev->signaled = false;
   CHECK(call(out, 2, NULL, 0, NULL).result == 0); /* Stop */
-  CHECK(ev->signaled && g_emu.audout.queue_count == 0 && g_emu.audout.released_count >= 1);
+  CHECK(ev->signaled && audout_of(out)->queue_count == 0 && audout_of(out)->released_count == 1u);
+  close_handle(out);
 
   /* hid NpadCondition: hold type + initialized at 0x3E200. */
   const uint32_t hid = service("hid");
@@ -2371,6 +2383,58 @@ static void test_relaunch(void) {
   CHECK(am_relaunch_wanted(&g_emu.am) && g_emu.scheduler.process_exited);
   g_emu.scheduler.process_exited = false;
   g_emu.am.relaunch_wanted = false;
+}
+
+/* ExecuteProgram ends the title. The same program (by its number, or
+ * "restart") starts again; another one is only named: it is another file. */
+static void test_execute_program(void) {
+  const Applet_Session a = applet_session();
+  const uint64_t own = g_emu.hle.process->npdm.program_id & 0xFFu;
+  const struct {
+    uint64_t kind, value;
+    bool again;
+  } k_calls[] = {{AM_EXECUTE_PROGRAM_INDEX, own + 1u, false}, {1u, 0x0100000000001000ull, false},
+                 {AM_EXECUTE_PROGRAM_INDEX, own, true}, {AM_EXECUTE_RESTART, 0, true}};
+  for (size_t i = 0; i < sizeof(k_calls) / sizeof(k_calls[0]); i++) {
+    const uint64_t in[2] = {k_calls[i].kind, k_calls[i].value};
+    CHECK(dom(a.oe, a.functions, 120, in, sizeof(in), NULL, 0).result == 0);
+    CHECK(g_emu.scheduler.process_exited && am_relaunch_wanted(&g_emu.am) == k_calls[i].again);
+    g_emu.scheduler.process_exited = false;
+    g_emu.am.relaunch_wanted = false;
+  }
+}
+
+/* A save made larger reads as large as it was made, its own kind only; the
+ * largest it may become is the control data's, and never less than it is. */
+static void test_save_size(void) {
+  enum { USER = AM_SAVE_KIND_USER, CONSOLE = 3 };
+  const Applet_Session a = applet_session();
+  const uint32_t said = log_gap_hits(LOG_GAP_SAVE_SIZE);
+  const uint64_t max = g_emu.hle.save_size_max, journal_max = g_emu.hle.save_journal_max;
+  const uint64_t mib = 1024u * 1024u, larger = AM_SAVE_DATA_SIZE + 16u * mib, journal = 8u * mib;
+  const uint64_t user[3] = {USER, 1, 2}, console[3] = {CONSOLE, 0, 0};
+  uint64_t extend[5] = {USER, 1, 2, larger, journal};
+  uint64_t sizes[2];
+  g_emu.hle.save_size_max = g_emu.hle.save_journal_max = 0; /* the title names none */
+  Test_Ipc_Reply r = dom(a.oe, a.functions, 28, NULL, 0, NULL, sizeof(sizes));
+  memcpy(sizes, r.data, sizeof(sizes));
+  CHECK(r.result == 0 && sizes[0] == AM_SAVE_DATA_SIZE && sizes[1] == AM_SAVE_JOURNAL_SIZE);
+  r = dom(a.oe, a.functions, 25, extend, sizeof(extend), NULL, sizeof(uint64_t));
+  CHECK(r.result == 0 && test_le64(r.data) == 0); /* nothing more is needed */
+  memcpy(sizes, dom(a.oe, a.functions, 26, user, sizeof(user), NULL, sizeof(sizes)).data, sizeof(sizes));
+  CHECK(sizes[0] == larger && sizes[1] == journal);
+  memcpy(sizes, dom(a.oe, a.functions, 26, console, sizeof(console), NULL, sizeof(sizes)).data, sizeof(sizes));
+  CHECK(sizes[0] == AM_SAVE_DATA_SIZE && sizes[1] == AM_SAVE_JOURNAL_SIZE);
+  g_emu.hle.save_size_max = larger + mib;
+  g_emu.hle.save_journal_max = journal - mib;
+  memcpy(sizes, dom(a.oe, a.functions, 28, NULL, 0, NULL, sizeof(sizes)).data, sizeof(sizes));
+  CHECK(sizes[0] == larger + mib && sizes[1] == journal && log_gap_hits(LOG_GAP_SAVE_SIZE) == said);
+  extend[3] = AM_SAVE_ROOM + mib; /* more than there is: said */
+  CHECK(dom(a.oe, a.functions, 25, extend, sizeof(extend), NULL, sizeof(uint64_t)).result == 0);
+  CHECK(log_gap_hits(LOG_GAP_SAVE_SIZE) == said + 1u);
+  g_emu.am.save_size[USER] = g_emu.am.save_journal[USER] = 0;
+  g_emu.hle.save_size_max = max;
+  g_emu.hle.save_journal_max = journal_max;
 }
 
 /* Controller setup stays open until a controller is there for the title
@@ -3484,18 +3548,16 @@ static void test_audout_surround(void) {
   append.sends[0] = (Test_Ipc_Buffer){SCRATCH(0xA100), sizeof(buffer), 0};
   append.send_count = 1;
   const uint32_t manager = service("audout:u"), said = log_gap_hits(LOG_GAP_AUDIO_OUT);
-  const uint32_t still_open = g_emu.audout.open_count;
-  g_emu.audout.open_count = 0; /* (test_audout's) as if it had been closed */
   const uint32_t surround[4] = {48000, 0xCAFE0006u, 0, 0}, stereo[4] = {48000, 0xCAFE0002u, 0, 0};
   const Test_Ipc_Reply opened = call(manager, 1, surround, sizeof(surround), NULL);
   CHECK(opened.move_count == 1 && test_le32(opened.data + 4) == CHANNELS);
   const uint32_t out = opened.move_handles[0];
-  const uint64_t tag = 0xA0D51, before = g_emu.audout.played_frames;
+  const uint64_t tag = 0xA0D51;
   (void)call(out, 3, &tag, sizeof(tag), &append);
   audio_ring_reset();
   (void)call(out, 1, NULL, 0, NULL); /* Start */
   audout_update(&g_emu.audout, &g_emu.hle, g_emu.scheduler.ticks + (uint64_t)FRAMES * AUDOUT_TICKS_PER_FRAME);
-  CHECK(g_emu.audout.played_frames == before + FRAMES && g_emu.audout.queue_count == 0u);
+  CHECK(audout_of(out)->played_frames == FRAMES && audout_of(out)->queue_count == 0u);
   audio_ring_mix_flush(AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_AUDOUT));
   float ring[FRAMES * 2];
   CHECK(audio_ring_drain(ring, FRAMES) == FRAMES);
@@ -3503,29 +3565,116 @@ static void test_audout_surround(void) {
     CHECK(fabsf(ring[2u * i] - 0.5f * k_alone[i].left) < 1e-6f && fabsf(ring[2u * i + 1u] - 0.5f * k_alone[i].right) < 1e-6f);
   /* A second output with two channels: the first one's buffers keep their six. */
   const uint32_t two = object(manager, 1, stereo, sizeof(stereo));
-  const uint64_t played = g_emu.audout.played_frames;
   (void)call(out, 3, &tag, sizeof(tag), &append);
-  (void)call(out, 1, NULL, 0, NULL);
-  audout_update(&g_emu.audout, &g_emu.hle, g_emu.scheduler.ticks + (uint64_t)FRAMES * AUDOUT_TICKS_PER_FRAME);
-  CHECK(g_emu.audout.played_frames == played + FRAMES && g_emu.audout.queue_count == 0u);
+  audout_update(&g_emu.audout, &g_emu.hle, g_emu.scheduler.ticks + 2u * (uint64_t)FRAMES * AUDOUT_TICKS_PER_FRAME);
+  CHECK(audout_of(out)->played_frames == 2u * FRAMES && audout_of(out)->queue_count == 0u);
   close_handle(two);
   close_handle(out);
-  CHECK(g_emu.audout.open_count == 0u && log_gap_hits(LOG_GAP_AUDIO_OUT) == said + 1u); /* the second one was said */
+  CHECK(audouts_open() == 0 && log_gap_hits(LOG_GAP_AUDIO_OUT) == said);
   const Test_Ipc_Reply again = call(manager, 1, stereo, sizeof(stereo), NULL);
-  CHECK(test_le32(again.data + 4) == 2u && log_gap_hits(LOG_GAP_AUDIO_OUT) == said + 1u);
+  CHECK(test_le32(again.data + 4) == 2u && log_gap_hits(LOG_GAP_AUDIO_OUT) == said);
   close_handle(again.move_handles[0]);
-  g_emu.audout.open_count = still_open;
+}
+
+/* Two outputs at once are added up, each with its own buffers, volume and
+ * count: one of four frames, and one of two that starts three frames later
+ * at half volume. A second one took the first one's place. */
+static void test_audout_sessions(void) {
+  enum { FRAMES = 8, LATE = 3 };
+  static const int16_t k_first[4 * 2] = {8192, -8192, 8192, -8192, 8192, -8192, 8192, -8192}, k_second[2 * 2] = {4096, 4096, 4096, 4096};
+  static const float k_left[FRAMES] = {0.25f, 0.25f, 0.25f, 0.3125f, 0.0625f}, k_right[FRAMES] = {-0.25f, -0.25f, -0.25f, -0.1875f, 0.0625f};
+  const struct {
+    const int16_t *samples;
+    uint64_t bytes, at;
+  } k_buffers[2] = {{k_first, sizeof(k_first), SCRATCH(0xA000)}, {k_second, sizeof(k_second), SCRATCH(0xA080)}};
+  const uint32_t manager = service("audout:u"), said = log_gap_hits(LOG_GAP_AUDIO_OUT), open[4] = {48000, 2, 0, 0};
+  const uint64_t ticks = g_emu.scheduler.ticks, tags[2] = {0xA0D61, 0xA0D62};
+  uint32_t outs[AUDOUT_SESSIONS];
+  for (uint32_t i = 0; i < 2u; i++) {
+    outs[i] = object(manager, 1, open, sizeof(open));
+    const uint64_t buffer[5] = {0, k_buffers[i].at, k_buffers[i].bytes, k_buffers[i].bytes, 0};
+    CHECK_OK(vmm_write_block(g_emu.vmm, k_buffers[i].at, k_buffers[i].samples, k_buffers[i].bytes));
+    CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0xA100), buffer, sizeof(buffer)));
+    Test_Ipc_Message append;
+    memset(&append, 0, sizeof(append));
+    append.sends[0] = (Test_Ipc_Buffer){SCRATCH(0xA100), sizeof(buffer), 0};
+    append.send_count = 1;
+    (void)call(outs[i], 3, &tags[i], sizeof(tags[i]), &append);
+  }
+  const float half = 0.5f;
+  (void)call(outs[1], 12, &half, sizeof(half), NULL);
+  CHECK(audouts_open() == 2u && audout_of(outs[0])->queue_count == 1u && audout_of(outs[1])->queue_count == 1u);
+  audio_ring_reset();
+  (void)call(outs[0], 1, NULL, 0, NULL);
+  g_emu.scheduler.ticks = ticks + (uint64_t)LATE * AUDOUT_TICKS_PER_FRAME;
+  (void)call(outs[1], 1, NULL, 0, NULL);
+  audout_update(&g_emu.audout, &g_emu.hle, ticks + (uint64_t)FRAMES * AUDOUT_TICKS_PER_FRAME);
+  audio_ring_mix_flush(AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_AUDOUT));
+  float ring[FRAMES * 2];
+  CHECK(audio_ring_drain(ring, FRAMES) == FRAMES);
+  for (uint32_t i = 0; i < FRAMES; i++) CHECK(ring[2u * i] == k_left[i] && ring[2u * i + 1u] == k_right[i]);
+  CHECK(audout_of(outs[0])->played_frames == 4u && audout_of(outs[1])->played_frames == 2u);
+  for (uint32_t i = 0; i < 2u; i++) {
+    Test_Ipc_Message released;
+    memset(&released, 0, sizeof(released));
+    released.receives[0] = (Test_Ipc_Buffer){SCRATCH(0xA200), 8, 0};
+    released.receive_count = 1;
+    CHECK(test_le32(call(outs[i], 5, NULL, 0, &released).data) == 1u && rd64(SCRATCH(0xA200)) == tags[i]);
+  }
+  /* Stopping one, or closing it, leaves the other running. */
+  (void)call(outs[0], 2, NULL, 0, NULL);
+  CHECK(test_le32(call(outs[1], 0, NULL, 0, NULL).data) == AUDOUT_STATE_STARTED && audout_live(&g_emu.audout));
+  close_handle(outs[1]);
+  CHECK(!audout_live(&g_emu.audout) && audouts_open() == 1u && log_gap_hits(LOG_GAP_AUDIO_OUT) == said);
+  /* As many as there are; one more is refused. */
+  for (uint32_t i = 1; i < AUDOUT_SESSIONS; i++) outs[i] = object(manager, 1, open, sizeof(open));
+  CHECK(audouts_open() == AUDOUT_SESSIONS);
+  CHECK(call_ex(manager, 1, open, sizeof(open), NULL, AUDOUT_RESULT_OUT_OF_SESSIONS).move_count == 0);
+  CHECK(log_gap_hits(LOG_GAP_AUDIO_OUT) == said + 1u);
+  for (uint32_t i = 0; i < AUDOUT_SESSIONS; i++) close_handle(outs[i]);
+  CHECK(audouts_open() == 0);
+  g_emu.scheduler.ticks = ticks;
+}
+
+/* Closing an output wakes who waits on its event, as Stop does; the event
+ * stays signalled when another output opens in its place. A clone of the
+ * game's session keeps the output until it is closed too. */
+static void test_audout_close(void) {
+  static const uint32_t k_open[4] = {48000, 2, 0, 0};
+  const uint32_t manager = service("audout:u"), first = object(manager, 1, k_open, sizeof(k_open));
+  const Audout_Session *place = audout_of(first);
+  const uint32_t handle = call(first, 4, NULL, 0, NULL).copy_handles[0];
+  const Kernel_Event *event = handle_table_get(&g_emu.process.handles, handle, KERNEL_OBJECT_EVENT_READABLE);
+  (void)call(first, 1, NULL, 0, NULL);
+  Test_Ipc_Message clone;
+  memset(&clone, 0, sizeof(clone));
+  clone.framing = TEST_IPC_CONTROL;
+  clone.command_id = IPC_CONTROL_CLONE_CURRENT_OBJECT;
+  uint8_t raw[IPC_COMMAND_BUFFER_BYTES];
+  CHECK(ipc_fixture_send(&g_emu, first, &clone, raw) == HLE_RESULT_SUCCESS);
+  Test_Ipc_Reply reply;
+  test_ipc_parse_reply(raw, clone.framing, clone.domain, 0, &reply);
+  CHECK(reply.result == 0 && reply.move_count == 1);
+  close_handle(reply.move_handles[0]);
+  CHECK(audout_live(&g_emu.audout) && audouts_open() == 1u && !event->signaled); /* the output plays on */
+  close_handle(first);
+  CHECK(!audout_live(&g_emu.audout) && audouts_open() == 0);
+  audout_update(&g_emu.audout, &g_emu.hle, g_emu.scheduler.ticks);
+  CHECK(event->signaled);
+  const uint32_t second = object(manager, 1, k_open, sizeof(k_open));
+  CHECK(audout_of(second) == place && event->signaled);
+  const uint32_t other = call(second, 4, NULL, 0, NULL).copy_handles[0];
+  const Kernel_Event *own = handle_table_get(&g_emu.process.handles, other, KERNEL_OBJECT_EVENT_READABLE);
+  CHECK(own != event && !own->signaled);
+  close_handle(second);
+  close_handle(handle);
+  close_handle(other);
 }
 
 static void test_quiet_gaps(void) {
-  /* One output at a time is all there is. (The one that test_audout opened
-   * is still there.) */
   const uint32_t audout = service("audout:u"), said = log_gap_hits(LOG_GAP_AUDIO_OUT);
-  CHECK(g_emu.audout.open_count == 1u);
-  const uint32_t stereo[4] = {48000, 2, 0, 0}, quad[4] = {48000, 0xCAFE0004u, 0, 0};
-  close_handle(object(audout, 1, stereo, sizeof(stereo)));
-  CHECK(g_emu.audout.open_count == 1u && log_gap_hits(LOG_GAP_AUDIO_OUT) == said + 1u);
-  g_emu.audout.open_count = 0; /* as if it had been closed */
+  CHECK(audouts_open() == 0);
+  const uint32_t quad[4] = {48000, 0xCAFE0004u, 0, 0};
   /* One after the other, as the SDK asks (the count in the low half, 0xCAFE
    * above it) and as libnx does. For 0, 1 and 2 it is two channels, and four
    * samples are two frames: 1 opened a mono stream, at half speed for a game
@@ -3550,15 +3699,14 @@ static void test_quiet_gaps(void) {
     const uint32_t out = opened.move_handles[0];
     (void)call(out, 3, &tag, sizeof(tag), &append);
     (void)call(out, 1, NULL, 0, NULL); /* Start */
-    const uint64_t before = g_emu.audout.played_frames;
     audout_update(&g_emu.audout, &g_emu.hle, g_emu.scheduler.ticks + 2u * AUDOUT_TICKS_PER_FRAME);
-    CHECK(g_emu.audout.played_frames == before + 2u && test_le32(call(out, 5, NULL, 0, &released).data) == 1u);
+    CHECK(audout_of(out)->played_frames == 2u && test_le32(call(out, 5, NULL, 0, &released).data) == 1u);
     close_handle(out);
   }
-  CHECK(g_emu.audout.open_count == 0 && log_gap_hits(LOG_GAP_AUDIO_OUT) == said + 1u);
+  CHECK(audouts_open() == 0 && log_gap_hits(LOG_GAP_AUDIO_OUT) == said);
   /* A count the console does not have is refused, and nothing is opened. */
   CHECK(call_ex(audout, 1, quad, sizeof(quad), NULL, AUDOUT_RESULT_INVALID_CHANNEL_COUNT).move_count == 0);
-  CHECK(g_emu.audout.open_count == 0 && log_gap_hits(LOG_GAP_AUDIO_OUT) == said + 2u);
+  CHECK(audouts_open() == 0 && log_gap_hits(LOG_GAP_AUDIO_OUT) == said + 1u);
 
   /* Dates of a file that is there. */
   const uint32_t files = object(service("fsp-srv"), 18, NULL, 0); /* the SD card */
@@ -3588,9 +3736,8 @@ static void test_quiet_gaps(void) {
   CHECK(log_gap_hits(LOG_GAP_FONT) == 1u);
 
   const Applet_Session a = applet_session();
-  CHECK(dom(a.oe, a.functions, 25, NULL, 0, NULL, 0).result == 0);
   CHECK(dom(a.oe, a.functions, 122, NULL, 0, NULL, 0).result == 0);
-  CHECK(log_gap_hits(LOG_GAP_SAVE_SIZE) == 1u && log_gap_hits(LOG_GAP_LAUNCH_DATA) == 1u);
+  CHECK(log_gap_hits(LOG_GAP_LAUNCH_DATA) == 1u);
   static const uint8_t k_words[0x20];
   const void *const in[] = {k_words};
   const uint32_t bytes[] = {sizeof(k_words)};
@@ -3831,9 +3978,9 @@ static void test_audout(void) {
   (void)call(out, 1, NULL, 0, NULL); /* Start */
   const uint64_t t0 = g_emu.scheduler.ticks;
   audout_update(&g_emu.audout, &g_emu.hle, t0 + 240u * AUDOUT_TICKS_PER_FRAME);  /* half */
-  CHECK(!event->signaled && g_emu.audout.played_frames == 240);
+  CHECK(!event->signaled && audout_of(out)->played_frames == 240);
   audout_update(&g_emu.audout, &g_emu.hle, t0 + 480u * AUDOUT_TICKS_PER_FRAME + 399u); /* the rest, +399 ticks */
-  CHECK(event->signaled && g_emu.audout.played_frames == 480 && g_emu.audout.tick_remainder == 399);
+  CHECK(event->signaled && audout_of(out)->played_frames == 480 && g_emu.audout.tick_remainder == 399);
   audio_ring_mix_flush(AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_AUDOUT));
   static float ring[FRAMES * 2];
   CHECK(audio_ring_drain(ring, FRAMES) == FRAMES);
@@ -3853,6 +4000,7 @@ static void test_audout(void) {
   CHECK(test_le32(r.data) == 0 && rd64(SCRATCH(0xB300)) == 0);
   r = call(out, 10, NULL, 0, NULL);
   CHECK(test_le64(r.data) == 480);
+  close_handle(out);
 }
 
 static void test_acc(void) {
@@ -4074,6 +4222,8 @@ int main(void) {
   CHECK(log_gap_hits(LOG_GAP_AUDIO_RATE) == 2u); /* frames of 480 and 120 samples are not */
   test_audren_queue();
   test_audout_surround();
+  test_audout_sessions();
+  test_audout_close();
   test_quiet_gaps();
   test_sd_manifest();
   test_sd_leaves_room_for_saves();
@@ -4093,6 +4243,8 @@ int main(void) {
   test_controller_applet_players();
   test_error_applet();
   test_relaunch();
+  test_execute_program();
+  test_save_size();
   test_movie_maker();
   test_mii_random();
   test_cache_storages();

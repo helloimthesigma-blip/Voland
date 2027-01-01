@@ -116,9 +116,11 @@ static uint8_t *big_at(uint64_t va, uint64_t size) {
 }
 
 static uint64_t g_unreadable; /* a read that covers this address fails (0: none) */
+static uint64_t g_unreadable_from; /* one that reaches this address does (0: none) */
 static bool mem_read(void *user, uint64_t va, void *out, uint64_t size) {
   (void)user;
   if (g_unreadable && va <= g_unreadable && g_unreadable < va + size) return false;
+  if (g_unreadable_from && va + size > g_unreadable_from) return false;
   const uint8_t *big = big_at(va, size);
   if (big) {
     memcpy(out, big, size);
@@ -9283,6 +9285,126 @@ static void test_geometry_stage_logged(Raster3d *r) {
   g_regs[0x800 + 16u * 4u] = 0;
 }
 
+/* Programs that end just before memory that is not there. They are read a
+ * piece at a time, each larger than the one before: the piece that reaches
+ * past the end must still give what lies before it. */
+#define EDGE_FILLER_MAX 700u
+#define EDGE_BYTES 0x3000u     /* at the end of the test's memory: the largest, and room */
+#define EDGE_ALIGN 64u
+static uint32_t edge_program(const uint8_t *sph, const uint64_t *before, uint32_t before_count, uint32_t filler, const uint64_t *after,
+                             uint32_t after_count) {
+  static uint64_t code[EDGE_FILLER_MAX + 16u];
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < before_count; i++) code[n++] = before[i];
+  for (uint32_t i = 0; i < filler; i++) code[n++] = MOV32I(40, i);
+  for (uint32_t i = 0; i < after_count; i++) code[n++] = after[i];
+  const uint32_t words = n + (n + 2u) / 3u + 2u; /* a scheduling word for every three, and the end marker with its own */
+  const uint32_t bytes = SM_SPH_BYTES + 8u * words;
+  const uint32_t offset = (uint32_t)(GPU_BASE + GPU_BYTES - PROGRAM_REGION - bytes) & ~(EDGE_ALIGN - 1u);
+  write_program(offset, sph, code, n);
+  return offset;
+}
+static void test_program_at_the_end(Raster3d *r) {
+  static uint8_t saved[EDGE_BYTES];
+  uint8_t *tail = g_gpu + GPU_BYTES - EDGE_BYTES;
+  memcpy(saved, tail, sizeof(saved));
+  uint8_t vs_sph[SM_SPH_BYTES], ps_sph[SM_SPH_BYTES], no_sph[SM_SPH_BYTES];
+  memcpy(vs_sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + VS_OFFSET, sizeof(vs_sph));
+  memcpy(ps_sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + PS_OFFSET, sizeof(ps_sph));
+  memset(no_sph, 0, sizeof(no_sph));
+  const uint64_t position[] = {ALD(0, 0x80, 4), AST(0, 0x70, 4)}, colour[] = {ALD(4, 0x90, 4), AST(4, 0x80, 4), EXIT()};
+  const uint64_t green[] = {MOV32I(0, 0), MOV32I(1, 0x3f800000u), MOV32I(2, 0), MOV32I(3, 0x3f800000u), EXIT()};
+  const uint64_t store[] = {MOV32I(6, (uint32_t)COMPUTE_OUT), MOV32I(9, 1), RED_ADD_U32(9, 6), EXIT()};
+  /* Less than the first read, more than it, and more than the second. */
+  static const uint32_t k_filler[] = {1u, 300u, EDGE_FILLER_MAX};
+  for (uint32_t c = 0; c < 3u * sizeof(k_filler) / sizeof(k_filler[0]); c++) {
+    const uint32_t filler = k_filler[c / 3u], stage = c % 3u;
+    memset(tail, 0xee, EDGE_BYTES);
+    base_state(RT, false, PS_OFFSET);
+    raster3d_begin_submission(r);
+    if (stage == 2u) {
+      const uint32_t offset = edge_program(no_sph, NULL, 0, filler, store, 4);
+      Compute_Launch launch;
+      static uint32_t cregs[COMPUTE_REGISTER_WORDS];
+      compute_launch(&launch, 1u, 0u, cregs);
+      launch.program_offset = offset + SM_SPH_BYTES;
+      memset(g_gpu + (COMPUTE_OUT - GPU_BASE), 0, 4u);
+      const bool no_memo = r->no_compute_memo;
+      r->no_compute_memo = true;
+      raster3d_compute(r, &launch, cregs, &k_mem);
+      r->no_compute_memo = no_memo;
+      uint32_t total;
+      memcpy(&total, g_gpu + (COMPUTE_OUT - GPU_BASE), sizeof(total));
+      CHECK(total == COMPUTE_THREADS, "a compute program of %u words before the end runs (%u)", filler, total);
+      continue;
+    }
+    const uint32_t offset = stage ? edge_program(ps_sph, NULL, 0, filler, green, 5) : edge_program(vs_sph, position, 2, filler, colour, 3);
+    g_regs[0x801 + 16u * (stage ? 5u : 1u)] = offset;
+    clear_to(r, 0.0f, 0.0f, 0.0f, 1.0f);
+    vertex(0, -1.0f, -1.0f, 0, 1, 0, 1);
+    vertex(1, 3.0f, -1.0f, 0, 1, 0, 1);
+    vertex(2, -1.0f, 3.0f, 0, 1, 0, 1);
+    draw_arrays(r, 4, 3);
+    raster3d_flush(r, &k_mem);
+    CHECK(rgba_is(pixel(RT, false, 32, 32), 0, 255, 0, 255), "a %s program of %u words before the end draws (%08x)",
+          stage ? "pixel" : "vertex", filler, *(const uint32_t *)(const void *)pixel(RT, false, 32, 32));
+  }
+  /* One that has no end there is cut off, and that is said. (As a geometry
+   * program: decoded, not run.) */
+  static char events[LOG_EVENT_LINES * 512u];
+  (void)log_take_events(events, sizeof(events));
+  const uint32_t endless = GPU_BYTES - 0x1000u;
+  for (uint32_t w = 0; w < (0x1000u - SM_SPH_BYTES) / 8u; w++) {
+    const uint64_t word = w % 4u ? MOV32I(40, w) : 0x001f8000fc0007e0ull;
+    memcpy(g_gpu + endless + SM_SPH_BYTES + 8u * w, &word, sizeof(word));
+  }
+  memcpy(g_gpu + endless, vs_sph, SM_SPH_BYTES);
+  base_state(RT, false, PS_OFFSET);
+  g_regs[0x800 + 16u * 4u] = 1u | ((uint32_t)SM_STAGE_GEOMETRY << 4);
+  g_regs[0x801 + 16u * 4u] = (uint32_t)(GPU_BASE - PROGRAM_REGION) + endless;
+  raster3d_begin_submission(r);
+  draw_arrays(r, 4, 3);
+  (void)log_take_events(events, sizeof(events));
+  CHECK(strstr(events, "runs on into memory that cannot be read") != NULL, "a program without an end is said to be cut");
+  g_regs[0x800 + 16u * 4u] = 0;
+  memcpy(tail, saved, sizeof(saved));
+}
+
+/* A program that ran on into memory that was not there is read again once
+ * it is, though the bytes seen before are the same. */
+static void test_program_completed(Raster3d *r) {
+  static uint8_t saved[EDGE_BYTES];
+  uint8_t *tail = g_gpu + GPU_BYTES - EDGE_BYTES;
+  memcpy(saved, tail, sizeof(saved));
+  uint8_t sph[SM_SPH_BYTES];
+  memcpy(sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + PS_OFFSET, sizeof(sph));
+  static uint64_t code[EDGE_FILLER_MAX];
+  const uint64_t green[] = {MOV32I(0, 0), MOV32I(1, 0x3f800000u), MOV32I(2, 0), MOV32I(3, 0x3f800000u), EXIT()};
+  for (uint32_t i = 0; i < EDGE_FILLER_MAX - 105u; i++) code[i] = MOV32I(40, i);
+  memcpy(code + EDGE_FILLER_MAX - 105u, green, sizeof(green));
+  const uint64_t cut = GPU_BASE + GPU_BYTES - EDGE_BYTES + 0x1000u; /* a page's end */
+  const uint64_t faults = r->stats.shader_faults;
+  for (uint32_t c = 0; c < 2u; c++) { /* cut in the first 2 KiB, and after */
+    const uint32_t offset = (uint32_t)(cut - PROGRAM_REGION) - (c ? 0xc00u : 0x400u);
+    write_program(offset, sph, code, EDGE_FILLER_MAX - 100u);
+    for (uint32_t i = 0; i < 3u; i++) {
+      base_state(RT, false, PS_OFFSET);
+      g_regs[0x801 + 16u * 5u] = offset;
+      g_unreadable_from = i ? 0 : cut;
+      raster3d_begin_submission(r);
+      clear_to(r, 0.0f, 0.0f, 0.0f, 1.0f);
+      vertex(0, -1.0f, -1.0f, 1, 0, 0, 1);
+      vertex(1, 3.0f, -1.0f, 1, 0, 0, 1);
+      vertex(2, -1.0f, 3.0f, 1, 0, 0, 1);
+      draw_arrays(r, 4, 3);
+      raster3d_flush(r, &k_mem);
+      CHECK(rgba_is(pixel(RT, false, 32, 32), 0, 255, 0, 255) == (i > 0), "draw %u of a program that was cut (%u)", i, c);
+    }
+  }
+  memcpy(tail, saved, sizeof(saved));
+  r->stats.shader_faults = faults; /* the cut one ran off its end */
+}
+
 /* A clear is limited to the clear rectangle and to viewport 0's clip as the
  * register says, depth and stencil as well as colour. */
 #define CLEAR_CLIP_TEST 16u
@@ -9812,8 +9934,10 @@ int main(void) {
   test_gpu_compute(&r);
   test_gpu_compute_volume(&r);
   test_program_copies(&r);
-  test_geometry_stage_logged(&r);
   test_clear_limits(&r);
+  test_geometry_stage_logged(&r);
+  test_program_at_the_end(&r);
+  test_program_completed(&r);
   test_gpu_compute_uniforms(&r);
   test_gpu_compute_profile(&r);
   test_gpu_buffers_let_go(&r);

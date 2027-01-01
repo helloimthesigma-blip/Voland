@@ -252,6 +252,7 @@ typedef struct Raster3d_Program_Place {
   uint32_t validated;    /* submission counter when last compared */
   uint32_t last_used;
   uint32_t slot;         /* of Raster3d.programs, if that still holds it */
+  bool cut;              /* no end found up to memory that could not be read: looked at again when it can */
 } Raster3d_Program_Place;
 
 typedef struct Raster3d_Texture {

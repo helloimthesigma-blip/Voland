@@ -136,6 +136,7 @@ struct HLE_Context
   bool docked; /* operation mode: docked (1920x1080, Boost) or handheld (1280x720, Normal); emulator_set_docked, VOLAND_DOCKED=1 */
   uint32_t language;            /* the console's language (set.h SET_LANGUAGE_*): emulator_set_language */
   uint32_t supported_languages; /* the title's control.nacp SupportedLanguageFlag; 0 = not known */
+  uint64_t save_size_max, save_journal_max; /* ... UserAccountSaveData(Journal)SizeMax; 0 = not known, or not said */
 };
 
 static inline uint32_t hle_display_width(const HLE_Context *context) {

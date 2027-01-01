@@ -48,7 +48,7 @@ import { keyboardIsPlayer } from "./input/keyboard-player-setting";
 import { rumblePlays } from "./input/rumble-setting";
 import { effectiveLanguage, storedLanguageChoice } from "./console-language";
 import { appendLogLine, setStatus } from "./log";
-import { restartGame } from "./restart";
+import { OWN_RESTARTS, ownRestart, restartGame } from "./restart";
 import { createWirelessLink } from "./net/wireless.ts";
 import type { WirelessLink } from "./net/wireless.ts";
 import { readIceServers } from "./net/ice-servers.ts";
@@ -281,6 +281,7 @@ async function boot(): Promise<BootResult | null> {
   /* At most one load in flight: the worker answers each load-game with
    * exactly one game-loaded or load-failed, in order. */
   let pendingLoad: ((outcome: GameLoadOutcome) => void) | null = null;
+  let ownRestarts: readonly number[] = []; /* when a game asked to be started again (restart.ts) */
   const guestPause = new GuestPause();
   let loadingFileName = "";
   /* SD imports queue in order; the worker answers each with one sd-files-added. */
@@ -360,9 +361,16 @@ async function boot(): Promise<BootResult | null> {
         }
         if (msg.state === "exited" && msg.relaunch) {
           /* Super Smash Bros. Ultimate after a change of its language. */
-          void restartGame().then((started) => {
-            if (!started) appendLogLine("warn", "the game wants to be started again: open it once more");
-          });
+          const own = ownRestart(ownRestarts, performance.now());
+          ownRestarts = own.times;
+          if (own.allowed) {
+            void restartGame().then((started) => {
+              if (!started) appendLogLine("warn", "the game wants to be started again: open it once more");
+            });
+          } else {
+            appendLogLine("warn", `the game started itself again ${OWN_RESTARTS} times in a few minutes and wants to once more: stopped`);
+            showGameNote("The game keeps asking to be started again. Open it once more to go on.", 0);
+          }
         }
       } else if (handleSavesMessage(msg)) {
         /* game-save backup replies (src/saves.ts) */

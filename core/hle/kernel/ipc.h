@@ -321,6 +321,9 @@ struct Service_Interface {
   /* Called when an object of this interface dies (session closed, domain
    * object closed, or an out object rolled back). May be NULL. */
   void (*on_close)(void *service_state, uint64_t object_state);
+  /* Called when a plain (non-domain) session is cloned: one more session has
+   * the object, and on_close comes for each. May be NULL. */
+  void (*on_clone)(void *service_state, uint64_t object_state);
 };
 
 /* One live object: an interface plus one word of per-object state. */
