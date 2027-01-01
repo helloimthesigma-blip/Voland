@@ -40,6 +40,12 @@ struct Gpu_Stream;
 #define RASTER_BIND_GROUPS 5u
 #define RASTER_SURFACES 12u
 #define RASTER_MAX_SURFACE_BYTES ((size_t)2048 * 1280 * 4)
+/* In GPU mode the software surfaces stand idle, and their storage holds a
+ * target's guest bytes and its rows instead (Raster3d.staging, .gpu_rows):
+ * room for 4096x4096 at 4 bytes. Kirby and the Forgotten Land draws a menu
+ * board into a 2560x1376 RGBA8 target (14 MB); refused, it showed what its
+ * memory held before. */
+#define RASTER_MAX_GPU_TARGET_BYTES ((size_t)64 << 20)
 /* A render target read back for the guest's copies (raster3d_gpu_read_back)
  * is at most this big: 1280x720 RGBA8 fits; larger ones keep what guest
  * memory holds. */
@@ -427,7 +433,8 @@ typedef struct Raster3d {
   uint32_t submission;
   uint32_t tick;
   Raster3d_Surface surfaces[RASTER_SURFACES];
-  uint8_t *staging;         /* RASTER_MAX_SURFACE_BYTES, guest-layout copy */
+  uint8_t *staging;         /* RASTER_MAX_SURFACE_BYTES, guest-layout copy; GPU mode: RASTER_MAX_GPU_TARGET_BYTES */
+  uint8_t *gpu_rows;        /* GPU mode: RASTER_MAX_GPU_TARGET_BYTES, a target's rows on their way to the GPU */
   uint8_t *readback;        /* GPU_READBACK_PIXELS + RASTER_READBACK_BYTES: the consumer's answers */
   int32_t readback_sequence; /* the last GPU_REC_READBACK sent */
   uint8_t *small_texels;     /* RASTER_SMALL_READBACKS answers of GPU_READBACK_LATER */

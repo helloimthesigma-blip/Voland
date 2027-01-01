@@ -224,6 +224,8 @@ static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); 
 #define STAGING_OFFSET 0u
 #define SURFACE_OFFSET(i) (RASTER_MAX_SURFACE_BYTES * (1u + (i)))
 #define PROGRAMS_OFFSET (RASTER_MAX_SURFACE_BYTES * (1u + RASTER_SURFACES))
+#define GPU_ROWS_OFFSET (STAGING_OFFSET + RASTER_MAX_GPU_TARGET_BYTES) /* over the software surfaces */
+_Static_assert(GPU_ROWS_OFFSET + RASTER_MAX_GPU_TARGET_BYTES <= PROGRAMS_OFFSET, "GPU mode's target buffers outgrow the software surfaces");
 #define PROGRAM_BYTES_OFFSET (PROGRAMS_OFFSET + sizeof(Raster3d_Program) * RASTER_PROGRAMS)
 #define TEXTURE_POOL_OFFSET (PROGRAM_BYTES_OFFSET + RASTER_PROGRAM_READ_BYTES)
 #define TEXTURE_RAW_OFFSET (TEXTURE_POOL_OFFSET + RASTER_TEXTURE_POOL_BYTES)
@@ -304,6 +306,7 @@ void raster3d_init(Raster3d *r, uint8_t *storage, size_t bytes) {
   const uintptr_t base = ((uintptr_t)storage + 63u) & ~(uintptr_t)63u;
   uint8_t *s = (uint8_t *)base;
   r->staging = s + STAGING_OFFSET;
+  r->gpu_rows = s + GPU_ROWS_OFFSET;
   for (uint32_t i = 0; i < RASTER_SURFACES; i++) r->surfaces[i].pixels = s + SURFACE_OFFSET(i);
   r->programs = (Raster3d_Program *)(void *)(s + PROGRAMS_OFFSET);
   for (uint32_t i = 0; i < RASTER_PROGRAMS; i++) r->programs[i].valid = false;
@@ -715,7 +718,13 @@ static uint64_t surface_guest_bytes(const Surface_Desc *d) {
   return (uint64_t)d->pitch * d->height;
 }
 
-static bool color_target_desc(const uint32_t *regs, uint32_t target, Surface_Desc *out) {
+/* Whether a target's texels and its guest bytes fit the buffers they go through. */
+static bool surface_fits(const Raster3d *r, const Surface_Desc *d) {
+  const size_t limit = r->gpu ? RASTER_MAX_GPU_TARGET_BYTES : RASTER_MAX_SURFACE_BYTES;
+  return surface_guest_bytes(d) <= limit && (uint64_t)d->width * d->height * d->bytes_per_pixel <= limit;
+}
+
+static bool color_target_desc(const Raster3d *r, const uint32_t *regs, uint32_t target, Surface_Desc *out) {
   const uint32_t *rt = regs + REG_RT + target * REG_RT_STRIDE;
   memset(out, 0, sizeof(*out));
   out->address = addr40(rt[0], rt[1]);
@@ -738,8 +747,7 @@ static bool color_target_desc(const uint32_t *regs, uint32_t target, Surface_Des
   out->height = rt[3] & 0x1ffffu;
   if (out->block_height_log2 > 5u) out->block_height_log2 = 5u;
   if (!out->width || !out->height) return false;
-  return surface_guest_bytes(out) <= RASTER_MAX_SURFACE_BYTES &&
-         (uint64_t)out->width * out->height * out->bytes_per_pixel <= RASTER_MAX_SURFACE_BYTES;
+  return surface_fits(r, out);
 }
 
 /* Moves `d` (colour target `target`) to the layer `layer` past the
@@ -783,11 +791,11 @@ static bool color_layer(const uint32_t *regs, uint32_t target, uint32_t layer, S
  * kept every earlier frame's smoke, which came out cyan. */
 #define CLEAR_COMPONENTS_SHIFT 2u
 #define CLEAR_COMPONENTS_MASK 0xfu
-static bool clear_target_desc(const uint32_t *regs, uint32_t target, uint32_t clear, Surface_Desc *out) {
-  return color_target_desc(regs, target, out) && color_layer(regs, target, (clear >> CLEAR_LAYER_SHIFT) & CLEAR_LAYER_MASK, out);
+static bool clear_target_desc(const Raster3d *r, const uint32_t *regs, uint32_t target, uint32_t clear, Surface_Desc *out) {
+  return color_target_desc(r, regs, target, out) && color_layer(regs, target, (clear >> CLEAR_LAYER_SHIFT) & CLEAR_LAYER_MASK, out);
 }
 
-static bool zeta_desc(const uint32_t *regs, Surface_Desc *out) {
+static bool zeta_desc(const Raster3d *r, const uint32_t *regs, Surface_Desc *out) {
   memset(out, 0, sizeof(*out));
   if (!(regs[REG_ZT_SELECT] & 1u)) return false;
   out->address = addr40(regs[REG_ZT_A], regs[REG_ZT_B]);
@@ -800,8 +808,7 @@ static bool zeta_desc(const uint32_t *regs, Surface_Desc *out) {
   out->height = regs[REG_ZT_SIZE_B] & 0x1ffffu;
   out->depth = true;
   if (!out->address || !out->bytes_per_pixel || !out->width || !out->height) return false;
-  return surface_guest_bytes(out) <= RASTER_MAX_SURFACE_BYTES &&
-         (uint64_t)out->width * out->height * out->bytes_per_pixel <= RASTER_MAX_SURFACE_BYTES;
+  return surface_fits(r, out);
 }
 
 /* color_layer for the depth target. */
@@ -815,8 +822,8 @@ static bool zeta_layer(const uint32_t *regs, uint32_t layer, Surface_Desc *d) {
 }
 
 /* CLEAR_SURFACE's depth target (clear_target_desc). */
-static bool clear_zeta_desc(const uint32_t *regs, uint32_t clear, Surface_Desc *out) {
-  return zeta_desc(regs, out) && zeta_layer(regs, (clear >> CLEAR_LAYER_SHIFT) & CLEAR_LAYER_MASK, out);
+static bool clear_zeta_desc(const Raster3d *r, const uint32_t *regs, uint32_t clear, Surface_Desc *out) {
+  return zeta_desc(r, regs, out) && zeta_layer(regs, (clear >> CLEAR_LAYER_SHIFT) & CLEAR_LAYER_MASK, out);
 }
 
 static void surface_write_back(Raster3d *r, Raster3d_Surface *s, const Gpu_Memory *mem) {
@@ -1046,7 +1053,7 @@ void raster3d_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, ui
     const uint32_t target = mrt < 8u ? (select >> (4u + 3u * mrt)) & 7u : 0u;
     Surface_Desc d;
     const Color_Format *f;
-    if (clear_target_desc(regs, target, clear, &d) && (f = color_format(d.format)) != NULL) {
+    if (clear_target_desc(r, regs, target, clear, &d) && (f = color_format(d.format)) != NULL) {
       Rect rect = {0, 0, (int32_t)d.width, (int32_t)d.height};
       if (control & 0x100u) rect_scissor(&rect, regs);
       if (control & 0x10u) {
@@ -1098,7 +1105,7 @@ void raster3d_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, ui
   }
   if (depth || stencil) {
     Surface_Desc d;
-    if (clear_zeta_desc(regs, clear, &d)) {
+    if (clear_zeta_desc(r, regs, clear, &d)) {
       Rect rect = {0, 0, (int32_t)d.width, (int32_t)d.height};
       if (control & 0x100u) rect_scissor(&rect, regs);
       const uint32_t sbyte = stencil_byte(d.format);
@@ -3803,7 +3810,7 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs, uint32_t topology) 
     const uint32_t target = (select >> (4u + 3u * i)) & 7u;
     Surface_Desc d;
     Target *t = &rs->targets[i];
-    if (!color_target_desc(regs, target, &d)) continue;
+    if (!color_target_desc(r, regs, target, &d)) continue;
     if ((int32_t)d.width < masked_width) masked_width = (int32_t)d.width;
     if ((int32_t)d.height < masked_height) masked_height = (int32_t)d.height;
     if (!masked_count) masked_count = i + 1u;
@@ -3859,7 +3866,7 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs, uint32_t topology) 
     rs->target_count = i + 1u;
   }
   Surface_Desc zd;
-  if (zeta_desc(regs, &zd)) {
+  if (zeta_desc(r, regs, &zd)) {
     rs->depth_test = (regs[REG_DEPTH_TEST] & 1u) != 0;
     /* A disabled depth test writes no depth either (as GL's, and Vulkan's
      * depthTestEnable): MK8DX's linear-depth pass draws a quad with the
@@ -5592,7 +5599,8 @@ static bool gpu_surface_uploads(const Raster3d_Gpu_Surface *s, const Color_Forma
   (void)gpu_color_format(s->format, &direct);
   *norm16 = norm16_kept_as_half(s);
   const uint32_t texel = *norm16 ? HALF_TEXEL_BYTES : s->bytes_per_pixel;
-  return (direct || *norm16) && (uint64_t)s->width * s->height * texel <= RASTER_MAX_SURFACE_BYTES;
+  if (s->block_linear && s->guest_bytes > RASTER_MAX_GPU_TARGET_BYTES) return false; /* a copy's target is not checked before */
+  return (direct || *norm16) && (uint64_t)s->width * s->height * texel <= RASTER_MAX_GPU_TARGET_BYTES;
 }
 
 /* `rows` rows of guest texels in `pixels` to a layer of the GPU texture, from row y0. */
@@ -5615,7 +5623,7 @@ static void gpu_surface_upload_layer(Raster3d *r, const Raster3d_Gpu_Surface *s,
   const Color_Format *norm16;
   if (s->depth || !gpu_surface_uploads(s, &norm16)) return;
   const uint32_t row = s->width * s->bytes_per_pixel;
-  uint8_t *pixels = r->surfaces[0].pixels; /* software surfaces are unused in GPU mode */
+  uint8_t *pixels = r->gpu_rows;
   if (s->block_linear) {
     if (!mem->read(mem->user, s->address, r->staging, s->guest_bytes)) return;
     block_linear_to_pitch_d(r->staging, pixels, row, row, s->height, s->block_height_log2, s->block_depth_log2);
@@ -5641,7 +5649,7 @@ static void gpu_surface_upload_range(Raster3d *r, Raster3d_Gpu_Surface *s, const
   s->written = s->changed = ++r->tick;
   if (hi <= lo || !gpu_surface_uploads(s, &norm16)) return;
   const uint32_t row = s->width * s->bytes_per_pixel;
-  uint8_t *pixels = r->surfaces[0].pixels;
+  uint8_t *pixels = r->gpu_rows;
   uint32_t y0, y1;
   if (s->block_linear) {
     const uint32_t block_lines = BLOCK_LINEAR_GOB_HEIGHT << s->block_height_log2;
@@ -5697,7 +5705,7 @@ static bool gpu_surface_writes_back(const Raster3d_Gpu_Surface *s) {
   if (!s->in_use || s->stale || !s->cpu_address) return false;
   if (s->depth) direct = s->gpu_format == GPU_FMT_DEPTH16 || (g_readback_all > 0 && s->gpu_format == GPU_FMT_DEPTH32F);
   else (void)gpu_color_format(s->format, &direct);
-  return direct && (uint64_t)s->width * s->height * s->bytes_per_pixel <= RASTER_MAX_SURFACE_BYTES;
+  return direct && (uint64_t)s->width * s->height * s->bytes_per_pixel <= RASTER_MAX_GPU_TARGET_BYTES;
 }
 
 /* Save states: a 16-bit normalized colour target the GPU keeps as RGBA16F
@@ -5713,7 +5721,7 @@ static const Color_Format *writes_back_from_half(const Raster3d_Gpu_Surface *s) 
   if (!f) return NULL;
   /* The converted texels go through the readback buffer. */
   const uint64_t bytes = (uint64_t)s->width * s->height * f->bytes;
-  return bytes <= RASTER_READBACK_BYTES && bytes <= RASTER_MAX_SURFACE_BYTES ? f : NULL;
+  return bytes <= RASTER_READBACK_BYTES ? f : NULL;
 }
 
 /* `pixels` RGBA16F texels into `out` in format `f` (16-bit normalized). */
@@ -5744,7 +5752,7 @@ static void log_writeback_skip(const Raster3d_Gpu_Surface *s, uint32_t *logged) 
   const uint64_t bytes = (uint64_t)s->width * s->height * s->bytes_per_pixel;
   log_info("[gpu] save state leaves out %s target 0x%llx %ux%u format 0x%x (GPU format %u)%s", s->depth ? "depth" : "colour",
            (unsigned long long)s->cpu_address, s->width, s->height, s->format, s->gpu_format,
-           bytes > RASTER_MAX_SURFACE_BYTES ? ", over the size limit" : ", not stored byte for byte");
+           bytes > RASTER_MAX_GPU_TARGET_BYTES ? ", over the size limit" : ", not stored byte for byte");
 }
 
 /* Writeback order: least recently drawn first, by slot on a tie. */
@@ -5797,7 +5805,7 @@ static bool write_surface_texels(Raster3d *r, const Gpu_Memory *mem, const Raste
     return true;
   }
   /* The guest's own bytes first: block padding past the image keeps them. */
-  if (s->guest_bytes > RASTER_MAX_SURFACE_BYTES || !mem->read(mem->user, s->address, r->staging, s->guest_bytes))
+  if (s->guest_bytes > RASTER_MAX_GPU_TARGET_BYTES || !mem->read(mem->user, s->address, r->staging, s->guest_bytes))
     return false;
   pitch_to_block_linear_d(pixels, row, r->staging, row, s->height, s->block_height_log2, s->block_depth_log2);
   return mem->write(mem->user, s->address, r->staging, s->guest_bytes);
@@ -8276,7 +8284,7 @@ static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, const Raster3d_D
   for (uint32_t i = 0; i < rs->target_count; i++) {
     if (!rs->targets[i].surface && !rs->stores_only && !rs->targets[i].unexported_mask) continue;
     Surface_Desc d;
-    if (!color_target_desc(regs, (select >> (4u + 3u * i)) & 7u, &d)) continue;
+    if (!color_target_desc(r, regs, (select >> (4u + 3u * i)) & 7u, &d)) continue;
     if (rs->image_pass && d.address == rs->image.address) { /* one view would drop the other's texture */
       static bool logged;
       if (!logged) log_warn("[gpu] image pass %llx: its image at 0x%llx is also its colour target",
@@ -8304,7 +8312,7 @@ static bool gpu_draw_begin(Draw_Context *ctx, Raster_State *rs, const Raster3d_D
      * of the Wild's sun shafts 96x45 over 80x45. The draw keeps the colour
      * size; the consumer tests against the depth buffer's corner and draws
      * only where both are (gpu-executor.ts, depth proxies). */
-    if (zeta_desc(regs, &zd)) {
+    if (zeta_desc(r, regs, &zd)) {
       Raster3d_Gpu_Surface *s = gpu_surface_get(r, &zd, ctx->mem, true);
       if (!g->width) {
         g->width = zd.width;
@@ -8548,7 +8556,7 @@ static bool gpu_image_desc(const Draw_Context *ctx, const Raster3d_Program *p, c
     d->pitch = h->pitch;
     if (d->pitch < d->width * d->bytes_per_pixel) return false; /* rows would overlap when written back */
   }
-  if (surface_guest_bytes(d) > RASTER_MAX_SURFACE_BYTES) return false;
+  if (!surface_fits(ctx->r, d)) return false;
   if (p->image_reduces) return true;
   /* A plain store reaches guest memory from the CPU, where the guest and
    * views of other formats read it: on the GPU only where a SURED pass
@@ -9941,7 +9949,7 @@ static void gpu_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, 
     const uint32_t select = regs[REG_CT_SELECT];
     const uint32_t target = mrt < 8u ? (select >> (4u + 3u * mrt)) & 7u : 0u;
     Surface_Desc d;
-    if (clear_target_desc(regs, target, clear, &d)) {
+    if (clear_target_desc(r, regs, target, clear, &d)) {
       rect = (Rect){0, 0, (int32_t)d.width, (int32_t)d.height};
       if (control & 0x100u) rect_scissor(&rect, regs);
       if (control & 0x10u) {
@@ -9981,7 +9989,7 @@ static void gpu_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, 
   }
   if (depth || stencil) {
     Surface_Desc d;
-    if (clear_zeta_desc(regs, clear, &d)) {
+    if (clear_zeta_desc(r, regs, clear, &d)) {
       Rect zr = {0, 0, (int32_t)d.width, (int32_t)d.height};
       if (control & 0x100u) rect_scissor(&zr, regs);
       const uint32_t sbyte = stencil_byte(d.format);
@@ -10155,7 +10163,7 @@ bool raster3d_gpu_copy(Raster3d *r, const Gpu_Memory *mem, const Raster3d_Surfac
   d.block_depth_log2 = dst->block_depth_log2;
   d.pitch = dst->pitch;
   /* A slice's guest bytes go through the staging buffer with those between them. */
-  if (d.block_depth_log2 && surface_guest_bytes(&d) > RASTER_MAX_SURFACE_BYTES) return false;
+  if (d.block_depth_log2 && surface_guest_bytes(&d) > RASTER_MAX_GPU_TARGET_BYTES) return false;
   gpu_surface_refresh(r, from, mem);
   const bool full = dst_rect[0] == 0 && dst_rect[1] == 0 && dst_rect[2] == (int32_t)dst->width &&
                     dst_rect[3] == (int32_t)dst->height;
@@ -10850,7 +10858,7 @@ static uint32_t drawn_layer(uint32_t layer, uint32_t base, uint32_t count) {
  * the colour targets, and the depth target when the draw tests or writes
  * it (a shadow cascade rendered in one layered pass has no other). False
  * when a target has not even its base layer: the draw writes nothing. */
-static bool layer_targets(const uint32_t *regs, uint32_t layer, uint32_t *out) {
+static bool layer_targets(const Raster3d *r, const uint32_t *regs, uint32_t layer, uint32_t *out) {
   memcpy(out, regs, sizeof(uint32_t) * GPU_3D_REGISTER_WORDS);
   const uint32_t select = regs[REG_CT_SELECT];
   const uint32_t targets = (select & 0xfu) < MAX_TARGETS ? (select & 0xfu) : MAX_TARGETS;
@@ -10859,14 +10867,14 @@ static bool layer_targets(const uint32_t *regs, uint32_t layer, uint32_t *out) {
   for (uint32_t i = 0; i < targets; i++) {
     const uint32_t j = (select >> (4u + 3u * i)) & 7u; /* the RT slot output i writes */
     Surface_Desc d;
-    if (!color_target_desc(regs, j, &d)) continue;
+    if (!color_target_desc(r, regs, j, &d)) continue;
     const uint32_t *rt = regs + REG_RT + j * REG_RT_STRIDE;
     if (!color_layer(regs, j, drawn_layer(layer, rt[RT_WORD_BASE_LAYER], rt[RT_WORD_LAYERS]), &d)) return false;
     va[j] = d.address;
     moved[j] = true;
   }
   Surface_Desc zd;
-  if (((regs[REG_DEPTH_TEST] | regs[REG_STENCIL_ENABLE]) & 1u) && zeta_desc(regs, &zd)) {
+  if (((regs[REG_DEPTH_TEST] | regs[REG_STENCIL_ENABLE]) & 1u) && zeta_desc(r, regs, &zd)) {
     if (!zeta_layer(regs, drawn_layer(layer, regs[REG_ZT_LAYER], regs[REG_ZT_SIZE_C]), &zd)) {
       static uint32_t logged;
       if (!logged++) log_warn("[gpu] a draw to layer %u: the depth target has %u, nothing is drawn", layer, regs[REG_ZT_SIZE_C] & RT_LAYER_COUNT_MASK);
@@ -10983,7 +10991,7 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
     if (!(fixed & RT_LAYER_FROM_PROGRAM) && (fixed & RT_LAYER_COUNT_MASK)) layer = fixed & RT_LAYER_COUNT_MASK;
     static uint32_t layered[GPU_3D_REGISTER_WORDS];
     if (layer || targets_have_base(regs)) {
-      if (!layer_targets(regs, layer, layered)) return 1;
+      if (!layer_targets(r, regs, layer, layered)) return 1;
       regs = layered;
       g_draw_layer = layer;
     }
@@ -11078,7 +11086,7 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
     }
     if (!r->stats.skipped_draws) {
       Surface_Desc d;
-      const bool has_rt = color_target_desc(regs, 0, &d);
+      const bool has_rt = color_target_desc(r, regs, 0, &d);
       log_warn("[gpu] draw skipped: RT0 %s (fmt 0x%02x %ux%u @%llx), CT_SELECT 0x%x, CT_WRITE 0x%x, zeta %s, clip %d,%d-%d,%d",
                has_rt ? "ok" : "unusable", regs[REG_RT + 4], regs[REG_RT + 2], regs[REG_RT + 3],
                (unsigned long long)(((uint64_t)regs[REG_RT] << 32) | regs[REG_RT + 1]), regs[REG_CT_SELECT],
@@ -12250,7 +12258,7 @@ static const char *compute_image_bind(Raster3d *r, const uint32_t *regs, const G
   d.block_height_log2 = h.block_height_log2;
   d.block_depth_log2 = volume ? h.block_depth_log2 : 0u;
   /* What the CPU reads of it later has to fit the way back, and a slice's bytes (with those between them) the staging buffer. */
-  if ((uint64_t)d.width * d.height * d.bytes_per_pixel > RASTER_READBACK_BYTES || surface_guest_bytes(&d) > RASTER_MAX_SURFACE_BYTES)
+  if ((uint64_t)d.width * d.height * d.bytes_per_pixel > RASTER_READBACK_BYTES || surface_guest_bytes(&d) > RASTER_MAX_GPU_TARGET_BYTES)
     return "an image too large to read back";
   /* WebGPU takes a texture once, and a second format's view of the same bytes would take the first one's target away. */
   image->address = h.address;

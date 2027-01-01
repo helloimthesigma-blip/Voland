@@ -106,8 +106,21 @@ static struct {
   uint8_t value;
 } g_write_after_read;
 
+/* A second window for a target larger than the first (NULL: none). */
+#define BIG_BASE 0x10000000ull
+static uint8_t *g_big;
+static uint64_t g_big_bytes;
+static uint8_t *big_at(uint64_t va, uint64_t size) {
+  return g_big && va >= BIG_BASE && va + size <= BIG_BASE + g_big_bytes ? g_big + (va - BIG_BASE) : NULL;
+}
+
 static bool mem_read(void *user, uint64_t va, void *out, uint64_t size) {
   (void)user;
+  const uint8_t *big = big_at(va, size);
+  if (big) {
+    memcpy(out, big, size);
+    return true;
+  }
   if (va < GPU_BASE || va + size > GPU_BASE + GPU_BYTES) return false;
   memcpy(out, g_gpu + (va - GPU_BASE), size);
   if (g_write_after_read.size && va == g_write_after_read.va && size == g_write_after_read.size) {
@@ -141,6 +154,11 @@ static bool mem_hash(void *user, uint64_t va, uint64_t size, Page_Hash *hash) {
 
 static bool mem_write(void *user, uint64_t va, const void *src, uint64_t size) {
   (void)user;
+  uint8_t *big = big_at(va, size);
+  if (big) {
+    memcpy(big, src, size);
+    return true;
+  }
   if (va < GPU_BASE || va + size > GPU_BASE + GPU_BYTES) return false;
   memcpy(g_gpu + (va - GPU_BASE), src, size);
   return true;
@@ -1318,6 +1336,24 @@ static const uint32_t g_strip_restart_list[STRIP_RESTART_LIST] = {0, 1, 2, 1, 3,
 static _Alignas(64) uint8_t g_stream_header[GPU_STREAM_HEADER_BYTES]; /* atomics: an unaligned header faults on ARM64 */
 static uint64_t g_stream_ring[GPU_RING_BYTES / 8u];
 
+/* test_gpu_big_target: the uploaded rows against the pattern in guest memory. */
+#define BIG_WIDTH 2560u /* Kirby and the Forgotten Land's menu board */
+#define BIG_HEIGHT 1376u
+#define BIG_ROW (BIG_WIDTH * 4u)
+#define BIG_BLOCK_HEIGHT_LOG2 1u /* base_state's */
+static uint32_t g_big_rows, g_big_wrong;
+static uint32_t big_texel(uint32_t x, uint32_t y) { return 0xff000000u | (y << 12) | x; }
+static void big_check_rows(const Gpu_Rec_Texture_Write *w, const uint8_t *rows) {
+  if (w->width != BIG_WIDTH || w->bytes_per_row != BIG_ROW) return;
+  for (uint32_t y = 0; y < w->height; y++)
+    for (uint32_t x = 0; x < BIG_WIDTH; x++) {
+      uint32_t v;
+      memcpy(&v, rows + (size_t)y * BIG_ROW + x * 4u, sizeof(v));
+      g_big_wrong += v != big_texel(x, w->y + y);
+    }
+  g_big_rows += w->height;
+}
+
 typedef struct Seen_Draw {
   uint32_t count;
   Gpu_Rec_Draw last;
@@ -1455,6 +1491,7 @@ static void stream_drain(Seen_Draw *seen) {
       Gpu_Rec_Texture_Write w;
       memcpy(&w, rec.payload, sizeof(w));
       seen->last_write = w;
+      if (g_big) big_check_rows(&w, rec.payload + sizeof(w));
       seen->write_layers |= 1u << (w.layer & 31u);
     }
     if (rec.type == GPU_REC_TEXTURE_DESTROY) {
@@ -1932,6 +1969,77 @@ static void test_gpu_upload_keeps_bytes(Raster3d *r) {
   CHECK(seen.count == 1 && seen.texture_writes >= 1 && first == one && second == one,
         "R11G11B10 upload: %u draw(s), %u write(s), texels 0x%08x 0x%08x (0x%08x wanted)", seen.count, seen.texture_writes,
         first, second, one);
+}
+
+/* GPU mode: a target larger than the software renderer's surfaces is drawn
+ * into, its guest bytes go up whole and a save state's texels come back
+ * whole. Kirby and the Forgotten Land draws a menu board into a 2560x1376
+ * RGBA8 target; it was refused at 10 MiB and the board showed what its
+ * memory held before. */
+#define BIG_FILL 0x5au
+#define BIG_REFUSED_SIZE 4224u /* squared, at 4 bytes: past RASTER_MAX_GPU_TARGET_BYTES */
+static void test_gpu_big_target(Raster3d *r) {
+  const uint64_t bytes = block_linear_size(BIG_ROW, BIG_HEIGHT, BIG_BLOCK_HEIGHT_LOG2);
+  uint8_t *rows = (uint8_t *)malloc((size_t)BIG_ROW * BIG_HEIGHT);
+  g_big = (uint8_t *)malloc(bytes);
+  g_big_bytes = bytes;
+  CHECK(rows && g_big, "memory for the big target");
+  if (!rows || !g_big) {
+    free(rows);
+    free(g_big);
+    g_big = NULL;
+    return;
+  }
+  for (uint32_t y = 0; y < BIG_HEIGHT; y++)
+    for (uint32_t x = 0; x < BIG_WIDTH; x++) {
+      const uint32_t v = big_texel(x, y);
+      memcpy(rows + (size_t)y * BIG_ROW + x * 4u, &v, sizeof(v));
+    }
+  pitch_to_block_linear(rows, BIG_ROW, g_big, BIG_ROW, BIG_HEIGHT, BIG_BLOCK_HEIGHT_LOG2);
+  g_rt_width = BIG_WIDTH;
+  g_rt_height = BIG_HEIGHT;
+  g_gpu_rt_bl = true;
+  g_gpu_rt_offset = BIG_BASE - RT_BL;
+  const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.count == 1u, "a 2560x1376 target is drawn into (%u draws)", seen.count);
+  CHECK(g_big_rows == BIG_HEIGHT && !g_big_wrong, "its guest bytes go up (%u rows, %u wrong texels)", g_big_rows, g_big_wrong);
+
+  static Raster3d_Writeback list[RASTER_GPU_SURFACES];
+  const uint32_t count = raster3d_writeback_list(r, list, RASTER_GPU_SURFACES);
+  uint32_t id = 0;
+  for (uint32_t i = 0; i < count; i++)
+    if (list[i].width == BIG_WIDTH && list[i].height == BIG_HEIGHT) id = list[i].id;
+  CHECK(id != 0, "a save state asks for it");
+  memset(g_big, BIG_FILL, bytes);
+  CHECK(id && raster3d_writeback(r, &k_mem, id, rows, (uint64_t)BIG_ROW * BIG_HEIGHT), "its texels come back");
+  uint32_t wrong = 0;
+  for (uint32_t y = 0; y < BIG_HEIGHT; y++)
+    for (uint32_t x = 0; x < BIG_WIDTH; x++) {
+      uint32_t v;
+      memcpy(&v, g_big + block_linear_offset(x * 4u, y, BIG_ROW, BIG_BLOCK_HEIGHT_LOG2), sizeof(v));
+      wrong += v != big_texel(x, y);
+    }
+  CHECK(!wrong, "guest memory holds them (%u wrong)", wrong);
+
+  /* The software renderer has no room for it: nothing is drawn or written. */
+  memset(g_big, BIG_FILL, bytes);
+  base_state(BIG_BASE, true, PS_OFFSET);
+  raster3d_begin_submission(r);
+  draw_arrays(r, 4, 3);
+  raster3d_flush(r, &k_mem);
+  wrong = 0;
+  for (uint64_t i = 0; i < bytes; i++) wrong += g_big[i] != BIG_FILL;
+  CHECK(!wrong, "the software renderer leaves it alone (%u bytes changed)", wrong);
+
+  g_rt_width = g_rt_height = BIG_REFUSED_SIZE;
+  const Seen_Draw refused = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(refused.count == 0u, "a target past the limit is refused (%u draws)", refused.count);
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+  g_rt_width = g_rt_height = RT_SIZE;
+  free(g_big);
+  g_big = NULL;
+  free(rows);
 }
 
 /* GPU mode, save states: an R16_UNORM target (the GPU keeps it as
@@ -9098,6 +9206,7 @@ int main(void) {
   test_gpu_gathered_pyramid(&r);
   test_gpu_reinterpret(&r);
   test_gpu_upload_keeps_bytes(&r);
+  test_gpu_big_target(&r);
   test_gpu_writeback(&r);
   test_gpu_writeback_r16(&r);
   test_gpu_writeback_volume_slice(&r);

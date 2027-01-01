@@ -48,7 +48,6 @@
 #define INTERPRETERS 2u    /* the second calls the first */
 #define ENTRIES_MAX 256u
 #define SPARES 8u          /* offsets the guest may write over its table's */
-#define EXTRA_WORDS 6u
 #define CYCLE_LIMIT 4000u
 #define SHORT_BUDGET 12u
 #define LONG_BUDGET 900u
@@ -503,7 +502,7 @@ static void emit_loop(const Loop *l, uint32_t serial) {
   }
   CHECK(!l->far || g_at <= page);
   g_at = fetch;
-  /* X9 = (X20 * 5 + 1) % handlers, near enough: every handler's turn comes */
+  /* X9 = X20, which counts up and starts over: the handlers' turns come in order */
   emit(A64_ADD_IMM | (1u << 10) | (20u << 5) | 20u);
   emit(A64_CMP_W | (l->handlers << 10) | (20u << 5));
   emit(A64_B_NE | (2u << 5));

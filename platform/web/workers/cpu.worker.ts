@@ -1482,12 +1482,18 @@ async function writebackGpuSurfaces(c: SwitchCoreExports, memory: WebAssembly.Me
     self.postMessage(request);
   });
   let written = 0, bytes = 0;
-  const largest = pixels.reduce((m, p) => Math.max(m, p?.byteLength ?? 0), 0);
-  const scratch = largest > 0 ? c._malloc(largest) : 0;
+  /* The largest target may be 64 MiB: with no room for it, the smaller ones still go. */
+  const sizes = [...new Set(pixels.map((p) => p?.byteLength ?? 0))].filter((n) => n > 0).sort((a, b) => b - a);
+  let scratch = 0, room = 0;
+  for (const size of sizes) {
+    scratch = c._malloc(size);
+    if (scratch !== 0) { room = size; break; }
+    log("warn", `save state: no memory to write back a ${(size / 2 ** 20).toFixed(1)} MiB GPU surface`);
+  }
   if (scratch !== 0) {
     pixels.forEach((p, i) => {
       const s = surfaces[i];
-      if (!p || !s) return;
+      if (!p || !s || p.byteLength > room) return;
       new Uint8Array(memory.buffer, scratch, p.byteLength).set(new Uint8Array(p));
       if (c._emulator_gpu_writeback_ffi(s.id, BigInt(scratch), p.byteLength) === CoreResult.Ok) {
         written++;
