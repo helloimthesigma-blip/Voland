@@ -118,6 +118,7 @@ import { fileURLToPath } from "node:url";
 
 import { chromium } from "@playwright/test";
 
+import { countFrames, framesNow } from "./frame-count.mjs";
 import { launchGuarded, requireSentinel, watchPageForGpuFaults } from "./run-guard.mjs";
 
 /** The server port of runs with a persistent profile (see opts.port). */
@@ -798,7 +799,7 @@ async function main() {
                  jitAsyncFailed: globalThis.volandJitAsyncFailed ?? 0 };
       }),
       fps: await page.evaluate(() => window.__VOLAND_STATS__?.fps ?? 0),
-      presents: await page.evaluate(() => window.__VOLAND_STATS__?.presents ?? 0),
+      presents: (await framesNow(page)).frames,
     });
     /* The recipe clock (--clock): what --warmup-slices and --press count. */
     const progress = (s) => opts.clock === "ticks" ? s.perf.ticks : opts.clock === "presents" ? s.presents : s.perf.slices;
@@ -968,13 +969,13 @@ async function main() {
           await page.evaluate(() => window.__VOLAND_RESP__?.reset());
           await page.evaluate(() => globalThis.__volandDebug?.shownFrames?.(true));
           const startedAt = Date.now();
-          await sleep(Number(arg) * 1000);
+          const counted = await countFrames(page, Number(arg) * 1000, sleep);
           const after = await sample();
           const wall = (Date.now() - startedAt) / 1000;
           const virtual = (after.perf.ticks - before.perf.ticks) / TICKS_PER_SECOND;
           const gaps = await page.evaluate(() => window.__VOLAND_RESP__?.read() ?? null);
           const gpuRunMs = (after.perf.gpuRunMs ?? 0) - (before.perf.gpuRunMs ?? 0); /* 0: synchronous GPU, or an older core */
-          note = `fps ${((after.presents - before.presents) / wall).toFixed(2)} virtual ${(100 * virtual / wall).toFixed(1)}% of real time` +
+          note = `fps ${counted.fps.toFixed(2)} virtual ${(100 * virtual / wall).toFixed(1)}% of real time` +
                  (gpuRunMs > 0 ? ` | GPU thread busy ${(gpuRunMs / (10 * wall)).toFixed(0)}%` : "") +
                  (gaps ? ` | frame gaps > 50 ms: ${gaps.presentGapCount} (max ${gaps.presentGapMaxMs.toFixed(0)} ms)` +
                          ` | frame times <24/24-40/40-60/60-100/100-250/250+ ms: ${gaps.presentHistogram.join("/")}` : "");
@@ -998,7 +999,7 @@ async function main() {
           /* N more presented frames: game logic that steps once a frame (a
            * key held across "keydown" / "presents N" / "keyup" walks the
            * same distance at any host speed). */
-          const presented = () => page.evaluate(() => window.__VOLAND_STATS__?.presents ?? 0);
+          const presented = async () => (await framesNow(page)).frames;
           const until = (await presented()) + Number(arg);
           while ((await presented()) < until) await sleep(20);
         } else if (cmd === "select") {
