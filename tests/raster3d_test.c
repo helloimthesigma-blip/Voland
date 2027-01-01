@@ -36,7 +36,7 @@ static int g_failures;
 /* ---- synthetic GPU memory: one flat window at GPU_BASE ------------- */
 
 #define GPU_BASE 0x100000ull
-#define GPU_BYTES 0x281000u /* past 2 MiB: a vertex stream across a 1 MiB boundary; a triangle wider than a data window */
+#define GPU_BYTES 0x285000u /* past 2 MiB: a vertex stream across a 1 MiB boundary; a triangle wider than a data window; PS_SHARED_OFFSET, as far as it is read */
 #define PROGRAM_REGION GPU_BASE
 #define VS_OFFSET 0x0u
 #define PS_OFFSET 0x800u
@@ -115,8 +115,10 @@ static uint8_t *big_at(uint64_t va, uint64_t size) {
   return g_big && va >= BIG_BASE && va + size <= BIG_BASE + g_big_bytes ? g_big + (va - BIG_BASE) : NULL;
 }
 
+static uint64_t g_unreadable; /* a read that covers this address fails (0: none) */
 static bool mem_read(void *user, uint64_t va, void *out, uint64_t size) {
   (void)user;
+  if (g_unreadable && va <= g_unreadable && g_unreadable < va + size) return false;
   const uint8_t *big = big_at(va, size);
   if (big) {
     memcpy(out, big, size);
@@ -6894,6 +6896,8 @@ static void draw_instance(Raster3d *r, uint32_t instance) {
 #define PS_MANY_OFFSET 0x265000u     /* ... after 15, and 16, bound textures */
 #define PS_MANY_STRIDE 0x400u
 #define MANY_HANDLES_WORD 64u /* their handles in c[0] */
+#define PS_SHARED_OFFSET 0x281000u   /* many texture instructions that share one texture, and a last one with its own */
+#define SHARED_INSTRUCTIONS 1000u
 #define VS_INSTANCE_OFFSET 0x263000u /* generic 0 = the instance id */
 #define REG_BEGIN_TEST 0x586u
 #define REG_END_TEST 0x585u
@@ -7054,6 +7058,35 @@ static void test_instances_merged(Raster3d *r) {
           seen.sampler_slot);
   }
   raster3d_set_gpu_compression(r, 0);
+  /* Many instructions may share few textures: what counts is the textures.
+   * Past 64 instructions the others read 0 (Octopath Traveler), whatever
+   * was free. Only past what two programs' lists hold are they left out,
+   * and that is said. */
+  static const struct {
+    uint32_t shared, bound;
+  } k_shared[] = {{63u, 2u}, {64u, 2u}, {70u, 2u}, {255u, 2u}, {300u, 2u}, {SHARED_INSTRUCTIONS, 1u}};
+  for (uint32_t i = 0; i < 2u; i++) {
+    const uint32_t handle = (i + 1u) << 20;
+    memcpy(g_gpu + (CBUF - GPU_BASE) + 4u * (MANY_HANDLES_WORD + i), &handle, sizeof(handle));
+  }
+  for (uint32_t c = 0; c < sizeof(k_shared) / sizeof(k_shared[0]); c++) {
+    static uint64_t code[SHARED_INSTRUCTIONS + 4u];
+    uint32_t n = 0;
+    code[n++] = IPA(0, 0x80, 3);
+    code[n++] = IPA(1, 0x84, 3);
+    for (uint32_t i = 0; i < k_shared[c].shared; i++) code[n++] = TEXS_RGBA(4, 6, 0, 1) | ((uint64_t)MANY_HANDLES_WORD << 36);
+    code[n++] = TEXS_RGBA(0, 2, 0, 1) | ((uint64_t)(MANY_HANDLES_WORD + 1u) << 36);
+    code[n++] = EXIT();
+    write_program(PS_SHARED_OFFSET, ps_sph, code, n);
+    g_regs[0x801 + 16u * 5u] = PS_SHARED_OFFSET;
+    const uint32_t said = log_limit_hits(LOG_LIMIT_TEXTURE_BINDINGS);
+    draw_methods(0, 3);
+    seen = submit_methods(r, &stream);
+    CHECK(seen.count == 1u && seen.textures == k_shared[c].bound &&
+              (log_limit_hits(LOG_LIMIT_TEXTURE_BINDINGS) != said) == (k_shared[c].bound == 1u),
+          "%u instructions of one texture and one of another: %u draws, %u textures, limit said %u times", k_shared[c].shared,
+          seen.count, seen.textures, log_limit_hits(LOG_LIMIT_TEXTURE_BINDINGS) - said);
+  }
   g_regs[0x801 + 16u * 5u] = PS_OFFSET;
   /* The base instance is not part of the id: a program that wants it adds
    * it from the driver's constants. One instance is as before. */
@@ -9205,6 +9238,51 @@ static void write_copy(uint32_t i, uint32_t component) {
   write_program(PS_COPIES_OFFSET + i * PS_COPIES_STRIDE, sph, code, sizeof(code) / sizeof(code[0]));
 }
 
+/* A geometry stage is not run: the draw is as without it. It is decoded
+ * once, for the log and the shader dump - also when it could not be read at
+ * first, and when more of them than are described cannot be read at all. */
+#define GS_OFFSET 0x26e000u
+static Sm_Stage g_decoded_stage;
+static bool g_decoded_layer;
+static void note_decode(void *user, const Sm_Program *program) {
+  (void)user;
+  if (program->address != PROGRAM_REGION + GS_OFFSET) return;
+  g_decodes++;
+  g_decoded_stage = program->header.stage;
+  g_decoded_layer = program->writes_layer;
+}
+static void test_geometry_stage_logged(Raster3d *r) {
+  uint8_t sph[SM_SPH_BYTES];
+  memcpy(sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + VS_OFFSET, sizeof(sph));
+  uint32_t word0 = 0;
+  memcpy(&word0, sph, sizeof(word0));
+  word0 = (word0 & ~(0xfu << 10)) | ((uint32_t)SM_STAGE_GEOMETRY << 10);
+  memcpy(sph, &word0, sizeof(word0));
+  const uint64_t code[] = {MOV32I(0, 1u), AST(0, SM_ATTR_LAYER, 1), EXIT()};
+  write_program(GS_OFFSET, sph, code, 3);
+  r->on_program_decoded = note_decode;
+  g_decodes = 0;
+  for (uint32_t i = 0; i < 8u; i++) {
+    base_state(RT, false, PS_OFFSET);
+    g_regs[0x800 + 16u * 4u] = 1u | ((uint32_t)SM_STAGE_GEOMETRY << 4);
+    g_regs[0x801 + 16u * 4u] = i < 5u ? GPU_BYTES + 0x1000u * i : GS_OFFSET;
+    g_unreadable = i == 5u ? PROGRAM_REGION + GS_OFFSET : 0;
+    raster3d_begin_submission(r);
+    clear_to(r, 0.0f, 0.0f, 0.0f, 1.0f);
+    vertex(0, -1.0f, -1.0f, 1, 0, 0, 1);
+    vertex(1, 3.0f, -1.0f, 1, 0, 0, 1);
+    vertex(2, -1.0f, 3.0f, 1, 0, 0, 1);
+    draw_arrays(r, 4, 3);
+    raster3d_flush(r, &k_mem);
+    CHECK(rgba_is(pixel(RT, false, 32, 32), 255, 0, 0, 255), "draw %u is drawn without its geometry stage", i);
+    CHECK(g_decodes == (i > 5u), "draw %u: decoded %u times", i, g_decodes);
+  }
+  CHECK(g_decodes == 1u && g_decoded_stage == SM_STAGE_GEOMETRY && g_decoded_layer, "decoded %u times (stage %u, layer %d)", g_decodes,
+        (uint32_t)g_decoded_stage, g_decoded_layer);
+  r->on_program_decoded = NULL;
+  g_regs[0x800 + 16u * 4u] = 0;
+}
+
 /* A clear is limited to the clear rectangle and to viewport 0's clip as the
  * register says, depth and stencil as well as colour. */
 #define CLEAR_CLIP_TEST 16u
@@ -9734,6 +9812,7 @@ int main(void) {
   test_gpu_compute(&r);
   test_gpu_compute_volume(&r);
   test_program_copies(&r);
+  test_geometry_stage_logged(&r);
   test_clear_limits(&r);
   test_gpu_compute_uniforms(&r);
   test_gpu_compute_profile(&r);

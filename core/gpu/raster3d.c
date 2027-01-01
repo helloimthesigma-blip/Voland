@@ -1290,7 +1290,8 @@ static uint32_t program_next_read(uint32_t read) {
 static bool program_too_long(const Sm_Program *p, uint32_t extent, uint32_t got) {
   if (extent < got || got < RASTER_PROGRAM_READ_BYTES || !sm_program_runs_past(p)) return false;
   log_limit(LOG_LIMIT_SHADER, "%s program %llx is longer than %u words: not translated, what it draws or computes is left out",
-            p->header.stage == SM_STAGE_PIXEL ? "pixel" : p->header.stage == SM_STAGE_VERTEX ? "vertex" : "compute",
+            p->header.stage == SM_STAGE_PIXEL ? "pixel" : p->header.stage == SM_STAGE_VERTEX ? "vertex"
+            : p->header.stage == SM_STAGE_GEOMETRY ? "geometry" : "compute",
             (unsigned long long)p->address, SM_MAX_WORDS);
   return true;
 }
@@ -7495,7 +7496,12 @@ static uint32_t gpu_texture(Raster3d *r, Raster3d_Texture *t) {
 
 /* ---- the draw ---- */
 
-#define GPU_MAX_PROBE_TEXTURES 64u
+/* A draw's texture instructions with their handles: the pixel program's
+ * (those a shaded pixel reached can be listed twice, gpu_prepare) and the
+ * GPU vertex stage's, each as many as a program lists. Several may share a
+ * texture, so this is no limit on textures; a draw in Octopath Traveler has
+ * more than 64. Only the entries in use cost a draw anything. */
+#define GPU_MAX_PROBE_TEXTURES (3u * SM_MAX_TEXTURE_PCS)
 
 typedef struct Gpu_Probe {
   uint32_t count;
@@ -7515,6 +7521,14 @@ static void probe_add(Gpu_Probe *probe, uint32_t pc, uint32_t handle, bool verte
   probe->handle[probe->count] = handle;
   probe->vertex[probe->count] = vertex;
   probe->count++;
+}
+
+static void probe_copy(Gpu_Probe *out, const Gpu_Probe *from) {
+  out->count = from->count;
+  out->resolver = from->resolver;
+  memcpy(out->pc, from->pc, from->count * sizeof(from->pc[0]));
+  memcpy(out->handle, from->handle, from->count * sizeof(from->handle[0]));
+  memcpy(out->vertex, from->vertex, from->count * sizeof(from->vertex[0]));
 }
 
 /* A probe run reads global memory like the draw would, and drops its
@@ -9176,7 +9190,7 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
   Gpu_Draw *g = &g_gpu_draw;
   /* A GPU vertex stage's textures share the bindings (one table per draw). */
   static Gpu_Probe combined;
-  combined = *pixel_probe;
+  probe_copy(&combined, pixel_probe);
   const bool vs_textures = g->vs_mode && vs_samples_textures(ctx->vs);
   if (vs_textures) {
     wgsl_clear_bindings(&g->vs_desc, ctx->vs);
@@ -11212,6 +11226,56 @@ static void note_unhandled_state(const Raster3d *r, const uint32_t *regs, const 
   }
 }
 
+/* What a geometry stage that is not run would have done, once per program:
+ * its header's fields (NVIDIA's shader program header: common words 2, 3
+ * and 4), whether it names a layer or a viewport, and the target it draws
+ * into. It is decoded for that too, so VOLAND_DUMP_SHADERS has it. One
+ * that cannot be read is said too, and tried again at its next draws. */
+#define GEOMETRY_PROGRAMS_LOGGED 4u
+#define GEOMETRY_READS_FAILED_MAX 65536u
+#define SPH_GEOMETRY_THREADS(words) ((words)[2] >> 24)
+#define SPH_GEOMETRY_TOPOLOGY(words) (((words)[3] >> 24) & 0xfu)
+#define SPH_GEOMETRY_VERTICES(words) ((words)[4] & 0xfffu)
+#define GEOMETRY_POINT_LIST 1u
+#define GEOMETRY_LINE_STRIP 6u
+#define GEOMETRY_TRIANGLE_STRIP 7u
+static void log_geometry_stage(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, const Raster3d_Draw *draw, uint64_t address) {
+  static uint64_t seen[GEOMETRY_PROGRAMS_LOGGED], unread[GEOMETRY_PROGRAMS_LOGGED];
+  static uint32_t count, unread_count, failures;
+  for (uint32_t i = 0; i < count; i++)
+    if (seen[i] == address) return;
+  if (count == GEOMETRY_PROGRAMS_LOGGED || failures == GEOMETRY_READS_FAILED_MAX) return;
+  const Sm_Program *p = program_get(r, address, mem);
+  if (!p) {
+    failures++;
+    for (uint32_t i = 0; i < unread_count; i++)
+      if (unread[i] == address) return;
+    if (unread_count == GEOMETRY_PROGRAMS_LOGGED) return;
+    unread[unread_count++] = address;
+    log_warn("[gpu] geometry program %llx cannot be described: its memory cannot be read, or it is too long", (unsigned long long)address);
+    return;
+  }
+  seen[count++] = address;
+  const uint32_t *sph = p->header.words, out = SPH_GEOMETRY_TOPOLOGY(sph);
+  log_info("[gpu] geometry program %llx: %u words (%u undecoded); %s, at most %u vertices, run %u times a primitive; writes %s; "
+           "drawn with %u vertices of topology %u, %u instance(s)",
+           (unsigned long long)address, p->word_count, p->unknown_ops,
+           out == GEOMETRY_POINT_LIST       ? "points"
+           : out == GEOMETRY_LINE_STRIP     ? "line strips"
+           : out == GEOMETRY_TRIANGLE_STRIP ? "triangle strips"
+                                            : "an unknown topology",
+           SPH_GEOMETRY_VERTICES(sph), SPH_GEOMETRY_THREADS(sph),
+           p->writes_layer ? (p->writes_viewport_index ? "layer and viewport" : "the layer")
+                           : (p->writes_viewport_index ? "the viewport" : "no layer"),
+           draw->count, draw->topology, draw->instances > 1u ? draw->instances : 1u);
+  const uint32_t *rt = regs + REG_RT + ((regs[REG_CT_SELECT] >> 4) & 7u) * REG_RT_STRIDE;
+  const bool volume = (rt[RT_WORD_LAYERS] & RT_LAYERS_VOLUME) || (rt[RT_WORD_MEMORY] & RT_MEMORY_VOLUME);
+  log_info("[gpu] ... %u colour target(s), the first %ux%u format 0x%x, %u %s from %u; layer register 0x%x; depth target %s, its size word 0x%x",
+           regs[REG_CT_SELECT] & 0xfu, rt[2], rt[3], rt[4], rt[RT_WORD_LAYERS] & RT_LAYER_COUNT_MASK, volume ? "slice(s)" : "layer(s)",
+           rt[RT_WORD_BASE_LAYER] & RT_LAYER_COUNT_MASK, regs[REG_RT_LAYER], (regs[REG_ZT_SELECT] & 1u) ? "on" : "off",
+           regs[REG_ZT_SIZE_C]);
+}
+
 /* One pass over a draw: its instance draw->instance, and as many after it
  * (of draw->instances) as one GPU record can make. Returns how many. */
 static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
@@ -11299,6 +11363,7 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
       if (logged++ < STAGE_LOG_LIMIT)
         log_warn("[gpu] draw enables pipeline stage %u of type %u (program %llx): not run", j, type,
                  (unsigned long long)(region + p[1]));
+      if (type == SM_STAGE_GEOMETRY) log_geometry_stage(r, regs, mem, draw, region + p[1]);
     }
   }
   if (ctx->no_pixel_stage) ctx->ps = no_pixel_program();

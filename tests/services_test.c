@@ -3460,14 +3460,71 @@ static void test_audren_rates(void) {
 
 /* What a game asks for and quietly does not get is said once a kind - and
  * not for its everyday neighbours. */
+/* Six channels: the game is told six, its frames are six samples long, and
+ * the two of the host have the centre and the back ones at -3 dB beside
+ * their own front one; the low frequencies are left out. The next output
+ * has two again. */
+static void test_audout_surround(void) {
+  enum { FRAMES = 7, CHANNELS = 6 };
+  static const struct {
+    uint32_t channel;
+    float left, right;
+  } k_alone[FRAMES] = {{0, 1.0f, 0.0f}, {1, 0.0f, 1.0f}, {2, 0.7071f, 0.7071f}, {3, 0.0f, 0.0f},
+                       {4, 0.7071f, 0.0f}, {5, 0.0f, 0.7071f}, {CHANNELS, 0.0f, 0.0f}};
+  const int16_t level = 16384;
+  int16_t pcm[FRAMES * CHANNELS];
+  memset(pcm, 0, sizeof(pcm));
+  for (uint32_t i = 0; i < FRAMES; i++)
+    if (k_alone[i].channel < CHANNELS) pcm[i * CHANNELS + k_alone[i].channel] = level;
+  CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0xA000), pcm, sizeof(pcm)));
+  const uint64_t buffer[5] = {0, SCRATCH(0xA000), sizeof(pcm), sizeof(pcm), 0};
+  CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0xA100), buffer, sizeof(buffer)));
+  Test_Ipc_Message append;
+  memset(&append, 0, sizeof(append));
+  append.sends[0] = (Test_Ipc_Buffer){SCRATCH(0xA100), sizeof(buffer), 0};
+  append.send_count = 1;
+  const uint32_t manager = service("audout:u"), said = log_gap_hits(LOG_GAP_AUDIO_OUT);
+  const uint32_t still_open = g_emu.audout.open_count;
+  g_emu.audout.open_count = 0; /* (test_audout's) as if it had been closed */
+  const uint32_t surround[4] = {48000, 0xCAFE0006u, 0, 0}, stereo[4] = {48000, 0xCAFE0002u, 0, 0};
+  const Test_Ipc_Reply opened = call(manager, 1, surround, sizeof(surround), NULL);
+  CHECK(opened.move_count == 1 && test_le32(opened.data + 4) == CHANNELS);
+  const uint32_t out = opened.move_handles[0];
+  const uint64_t tag = 0xA0D51, before = g_emu.audout.played_frames;
+  (void)call(out, 3, &tag, sizeof(tag), &append);
+  audio_ring_reset();
+  (void)call(out, 1, NULL, 0, NULL); /* Start */
+  audout_update(&g_emu.audout, &g_emu.hle, g_emu.scheduler.ticks + (uint64_t)FRAMES * AUDOUT_TICKS_PER_FRAME);
+  CHECK(g_emu.audout.played_frames == before + FRAMES && g_emu.audout.queue_count == 0u);
+  audio_ring_mix_flush(AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_AUDOUT));
+  float ring[FRAMES * 2];
+  CHECK(audio_ring_drain(ring, FRAMES) == FRAMES);
+  for (uint32_t i = 0; i < FRAMES; i++)
+    CHECK(fabsf(ring[2u * i] - 0.5f * k_alone[i].left) < 1e-6f && fabsf(ring[2u * i + 1u] - 0.5f * k_alone[i].right) < 1e-6f);
+  /* A second output with two channels: the first one's buffers keep their six. */
+  const uint32_t two = object(manager, 1, stereo, sizeof(stereo));
+  const uint64_t played = g_emu.audout.played_frames;
+  (void)call(out, 3, &tag, sizeof(tag), &append);
+  (void)call(out, 1, NULL, 0, NULL);
+  audout_update(&g_emu.audout, &g_emu.hle, g_emu.scheduler.ticks + (uint64_t)FRAMES * AUDOUT_TICKS_PER_FRAME);
+  CHECK(g_emu.audout.played_frames == played + FRAMES && g_emu.audout.queue_count == 0u);
+  close_handle(two);
+  close_handle(out);
+  CHECK(g_emu.audout.open_count == 0u && log_gap_hits(LOG_GAP_AUDIO_OUT) == said + 1u); /* the second one was said */
+  const Test_Ipc_Reply again = call(manager, 1, stereo, sizeof(stereo), NULL);
+  CHECK(test_le32(again.data + 4) == 2u && log_gap_hits(LOG_GAP_AUDIO_OUT) == said + 1u);
+  close_handle(again.move_handles[0]);
+  g_emu.audout.open_count = still_open;
+}
+
 static void test_quiet_gaps(void) {
-  /* One output of two channels at a time is all there is. (The one that
-   * test_audout opened is still there.) */
-  const uint32_t audout = service("audout:u");
-  CHECK(g_emu.audout.open_count == 1u && log_gap_hits(LOG_GAP_AUDIO_OUT) == 0);
-  const uint32_t stereo[4] = {48000, 2, 0, 0}, surround[4] = {48000, 0xCAFE0006u, 0, 0};
+  /* One output at a time is all there is. (The one that test_audout opened
+   * is still there.) */
+  const uint32_t audout = service("audout:u"), said = log_gap_hits(LOG_GAP_AUDIO_OUT);
+  CHECK(g_emu.audout.open_count == 1u);
+  const uint32_t stereo[4] = {48000, 2, 0, 0}, quad[4] = {48000, 0xCAFE0004u, 0, 0};
   close_handle(object(audout, 1, stereo, sizeof(stereo)));
-  CHECK(g_emu.audout.open_count == 1u && log_gap_hits(LOG_GAP_AUDIO_OUT) == 1u);
+  CHECK(g_emu.audout.open_count == 1u && log_gap_hits(LOG_GAP_AUDIO_OUT) == said + 1u);
   g_emu.audout.open_count = 0; /* as if it had been closed */
   /* One after the other, as the SDK asks (the count in the low half, 0xCAFE
    * above it) and as libnx does. For 0, 1 and 2 it is two channels, and four
@@ -3498,9 +3555,10 @@ static void test_quiet_gaps(void) {
     CHECK(g_emu.audout.played_frames == before + 2u && test_le32(call(out, 5, NULL, 0, &released).data) == 1u);
     close_handle(out);
   }
-  CHECK(g_emu.audout.open_count == 0 && log_gap_hits(LOG_GAP_AUDIO_OUT) == 1u);
-  close_handle(object(audout, 1, surround, sizeof(surround)));
-  CHECK(log_gap_hits(LOG_GAP_AUDIO_OUT) == 2u);
+  CHECK(g_emu.audout.open_count == 0 && log_gap_hits(LOG_GAP_AUDIO_OUT) == said + 1u);
+  /* A count the console does not have is refused, and nothing is opened. */
+  CHECK(call_ex(audout, 1, quad, sizeof(quad), NULL, AUDOUT_RESULT_INVALID_CHANNEL_COUNT).move_count == 0);
+  CHECK(g_emu.audout.open_count == 0 && log_gap_hits(LOG_GAP_AUDIO_OUT) == said + 2u);
 
   /* Dates of a file that is there. */
   const uint32_t files = object(service("fsp-srv"), 18, NULL, 0); /* the SD card */
@@ -4015,6 +4073,7 @@ int main(void) {
   test_audren_sessions();
   CHECK(log_gap_hits(LOG_GAP_AUDIO_RATE) == 2u); /* frames of 480 and 120 samples are not */
   test_audren_queue();
+  test_audout_surround();
   test_quiet_gaps();
   test_sd_manifest();
   test_sd_leaves_room_for_saves();

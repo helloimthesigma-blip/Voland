@@ -24,11 +24,33 @@ static void release_head(Audout_State *s, HLE_Context *c) {
   if (s->buffer_event) hle_signal_event(c, s->buffer_event);
 }
 
+/* Six channels as two: the centre and the back ones at -3 dB beside the
+ * front ones, the low-frequency channel left out - as the audio renderer
+ * mixes its six-channel device down (audren.c). The ring cuts a sum past
+ * full scale. */
+#define DOWNMIX_GAIN 0.7071f
+enum { SURROUND_FRONT_LEFT, SURROUND_FRONT_RIGHT, SURROUND_CENTRE, SURROUND_LOW, SURROUND_BACK_LEFT, SURROUND_BACK_RIGHT };
+static void mix_down(Audout_State *s, uint64_t frames) {
+  for (uint64_t i = 0; i < frames; i++) {
+    const int16_t *in = s->pcm + i * AUDOUT_SURROUND_CHANNELS;
+    const float centre = (float)in[SURROUND_CENTRE] * DOWNMIX_GAIN;
+    const float left = (float)in[SURROUND_FRONT_LEFT] + centre + (float)in[SURROUND_BACK_LEFT] * DOWNMIX_GAIN;
+    const float right = (float)in[SURROUND_FRONT_RIGHT] + centre + (float)in[SURROUND_BACK_RIGHT] * DOWNMIX_GAIN;
+    s->frames[i * 2u] = left * PCM_SCALE * s->volume;
+    s->frames[i * 2u + 1u] = right * PCM_SCALE * s->volume;
+  }
+  for (uint64_t i = 0; i < frames * AUDOUT_SURROUND_CHANNELS && !s->surround_heard; i++) {
+    if (!s->pcm[i]) continue;
+    s->surround_heard = true;
+    log_info("[audout] the first sound on six channels (channel %llu)", (unsigned long long)(i % AUDOUT_SURROUND_CHANNELS));
+  }
+}
+
 /* Plays `frames` frames of the queue (or of silence once it runs dry). */
 static void play(Audout_State *s, HLE_Context *c, uint64_t frames) {
-  const uint32_t frame_bytes = AUDOUT_CHANNELS * (uint32_t)sizeof(int16_t);
   while (frames > 0 && s->queue_count > 0) {
     Audout_Buffer *b = &s->queue[s->queue_head];
+    const uint32_t frame_bytes = b->channels * (uint32_t)sizeof(int16_t);
     const uint64_t left = (b->size - b->consumed) / frame_bytes;
     if (left == 0) {
       release_head(s, c);
@@ -40,9 +62,10 @@ static void play(Audout_State *s, HLE_Context *c, uint64_t frames) {
       release_head(s, c); /* an unreadable buffer is returned, not retried */
       continue;
     }
-    for (uint64_t i = 0; i < n; i++) {
-      s->frames[i * 2u] = (float)s->pcm[i * AUDOUT_CHANNELS] * PCM_SCALE * s->volume;
-      s->frames[i * 2u + 1u] = (float)s->pcm[i * AUDOUT_CHANNELS + 1u] * PCM_SCALE * s->volume;
+    if (b->channels == AUDOUT_SURROUND_CHANNELS) {
+      mix_down(s, n);
+    } else {
+      for (uint64_t i = 0; i < n * AUDOUT_STEREO_CHANNELS; i++) s->frames[i] = (float)s->pcm[i] * PCM_SCALE * s->volume;
     }
     audio_ring_mix(AUDIO_RING_STREAM_AUDOUT, s->frames, (uint32_t)n);
     b->consumed += n * frame_bytes;
@@ -85,7 +108,8 @@ static HLE_ServiceResult cmd_list(HLE_Context *c, Service_Object *self, const IP
  * {rate, channels, format, state} + IAudioOut. The half that is not used
  * holds what the caller left there: a 2 from libnx, 0xCAFE from the SDK.
  * An output opens with two channels also when 0 or 1 is asked for, and says
- * so: that is what other emulators do; nobody has looked on a console. */
+ * so; with six for 6; any other count is refused. That is what other
+ * emulators do; nobody has looked on a console. */
 static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   Audout_State *s = state_of(self);
   uint32_t rate = 0, channel_word = 0;
@@ -93,10 +117,14 @@ static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IP
   (void)ipc_request_read_u32(req, 4, &channel_word);
   if (rate != 0 && rate != AUDOUT_SAMPLE_RATE) return HLE_RESULT_INVALID_ENUM_VALUE;
   const uint32_t count = channel_word & 0xFFFFu;
+  if (count > AUDOUT_STEREO_CHANNELS && count != AUDOUT_SURROUND_CHANNELS) {
+    log_gap(LOG_GAP_AUDIO_OUT, "the game asked for %u channels of audio output: refused", count);
+    return AUDOUT_RESULT_INVALID_CHANNEL_COUNT;
+  }
   if (s->open_count > 0)
     log_gap(LOG_GAP_AUDIO_OUT, "the game opened a second audio output: it takes the place of the first");
-  else if (count > AUDOUT_CHANNELS)
-    log_gap(LOG_GAP_AUDIO_OUT, "the game asked for %u channels of audio output: it gets two", count);
+  const uint32_t channels = count == AUDOUT_SURROUND_CHANNELS ? AUDOUT_SURROUND_CHANNELS : AUDOUT_STEREO_CHANNELS;
+  s->surround_sent = s->surround_heard = false;
   s->open = true;
   s->open_count++;
   s->started = false;
@@ -106,10 +134,10 @@ static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IP
   memcpy(name, AUDOUT_DEVICE_NAME, sizeof(AUDOUT_DEVICE_NAME));
   (void)service_write_out(c, req, 0, name, sizeof(name));
   (void)ipc_response_push_u32(res, AUDOUT_SAMPLE_RATE);
-  (void)ipc_response_push_u32(res, AUDOUT_CHANNELS);
+  (void)ipc_response_push_u32(res, channels);
   (void)ipc_response_push_u32(res, AUDOUT_PCM_INT16);
   (void)ipc_response_push_u32(res, AUDOUT_STATE_STOPPED);
-  (void)ipc_response_push_object(res, &s->audio_out, 0);
+  (void)ipc_response_push_object(res, &s->audio_out, channels);
   return HLE_RESULT_SUCCESS;
 }
 
@@ -132,7 +160,7 @@ static HLE_ServiceResult cmd_start(HLE_Context *c, Service_Object *self, const I
     s->started = true;
     s->last_ticks = c->scheduler ? c->scheduler->ticks : 0;
     s->tick_remainder = 0;
-    log_info("[audout] started: %u channel(s)", AUDOUT_CHANNELS);
+    log_info("[audout] started: %u channel(s)", (uint32_t)self->state);
   }
   return HLE_RESULT_SUCCESS;
 }
@@ -162,8 +190,12 @@ static HLE_ServiceResult cmd_append(HLE_Context *c, Service_Object *self, const 
   /* {next, buffer, buffer_size, data_size, data_offset} */
   const uint64_t data_size = desc[3] < desc[2] ? desc[3] : desc[2];
   Audout_Buffer *b = &s->queue[(s->queue_head + s->queue_count) % AUDOUT_MAX_BUFFERS];
-  *b = (Audout_Buffer){tag, desc[1] + desc[4], data_size, 0};
+  *b = (Audout_Buffer){tag, desc[1] + desc[4], data_size, 0, (uint32_t)self->state};
   s->queue_count++;
+  if (b->channels == AUDOUT_SURROUND_CHANNELS && !s->surround_sent) {
+    s->surround_sent = true;
+    log_info("[audout] the first buffer of six channels: %llu bytes", (unsigned long long)data_size);
+  }
   return HLE_RESULT_SUCCESS;
 }
 

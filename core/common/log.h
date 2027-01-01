@@ -111,7 +111,7 @@ typedef enum Log_Gap {
   LOG_GAP_SOCKET,         /* a network socket refused: the console is offline */
   LOG_GAP_NAME_LOOKUP,    /* a host name answered with "not found" */
   LOG_GAP_MICROPHONE,     /* a microphone could not be opened */
-  LOG_GAP_AUDIO_OUT,      /* a second audio output, or more than two channels */
+  LOG_GAP_AUDIO_OUT,      /* a second audio output, or a number of channels there is not */
   LOG_GAP_AUDIO_RATE,     /* an audio renderer's rate and frame the console does not have */
   LOG_GAP_FILE_DATE,      /* a file's dates, answered as not known */
   LOG_GAP_INLINE_KEYBOARD,/* the keyboard shown inside the game's own picture */

@@ -975,3 +975,41 @@ They warn once when a game gets there ("gap: ...", `log_gap`).
 - **Save sizes and a next start.** Making a save larger, and starting a
   program again with data, are accepted or missing.
 - **USB keyboard and mouse.** Never connected.
+
+## 9. Geometry stages (2026-12-29, design, not started)
+
+A draw with a geometry stage is drawn without it. One game is known to have
+one: Octopath Traveler, in the draws just before and after its first
+picture. What that program does is not known yet; the log names it now
+("geometry program ..."), and `VOLAND_DUMP_SHADERS` writes its words.
+
+**The case worth doing first**, if the log confirms it: the stage passes
+each triangle through and only chooses the layer. Engines use it to fill
+the slices of a volume (colour grading, light) on hardware whose vertex
+stage cannot name a layer. WebGPU has no geometry stage and needs none here:
+
+- Recognised, from the decoded program alone: no branches; at most three
+  vertices out, as a triangle strip, one run a primitive; vertex k's outputs
+  are copies of input vertex k's; one input word goes to the layer
+  (a[0x64]), the same for all three. Anything else keeps the warning.
+- `draw_pass` already runs a vertex program that writes the layer for its
+  first vertex and moves the draw's targets to that layer (`draw_layer`,
+  `layer_targets`), an instance at a time. The recognised stage only says
+  which of the vertex program's outputs is the layer.
+- The pixel program reads what the geometry stage wrote. Where the copy
+  changes an output's number, the varyings are looked up through a table of
+  them (`varying_index`, `output_word`).
+- No change to the stream or to the browser's side. Left out: a layer that
+  differs between the triangles of one instance (said once, as now).
+
+**Any other geometry stage** makes or drops vertices. It would run on the
+CPU after the vertex program, as stream output does, or as a compute pass
+into a vertex buffer. Needed: input attributes by vertex number (ALD's
+second register), OUT's emit and cut, the vertices' storage by primitive
+kind, runs per primitive, and a draw from the result.
+
+**A program near the end of its memory** (found on the way, not fixed):
+`program_get` doubles what it reads until it sees the program's end. If the
+larger read crosses the end of the mapping it fails, and the program is cut
+at what was read before, silently. Limiting the read to `Gpu_Memory.extent`
+would do.

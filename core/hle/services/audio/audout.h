@@ -1,6 +1,8 @@
 /**
  * audout:u - PCM audio output (§14): what libnx homebrew plays sound
- * through. One device, "DeviceOut": 48kHz, 16-bit PCM, 2 channels.
+ * through. One device, "DeviceOut": 48kHz, 16-bit PCM, 2 channels or 6
+ * (front left and right, centre, low frequencies, back left and right),
+ * which are mixed down to the host's two.
  *
  *   IAudioOutManager: 0/2 ListAudioOuts(Auto), 1/3 OpenAudioOut(Auto)
  *   IAudioOut: 0 GetAudioOutState, 1 Start, 2 Stop, 3/7 AppendAudioOut-
@@ -29,7 +31,9 @@
 #include "hle/services/sm/sm.h"
 
 #define AUDOUT_SAMPLE_RATE 48000u
-#define AUDOUT_CHANNELS 2u
+#define AUDOUT_STEREO_CHANNELS 2u     /* also what 0 and 1 asked for open */
+#define AUDOUT_SURROUND_CHANNELS 6u
+#define AUDOUT_MAX_CHANNELS AUDOUT_SURROUND_CHANNELS
 #define AUDOUT_TICKS_PER_FRAME 400u   /* 19.2MHz / 48kHz */
 #define AUDOUT_MAX_BUFFERS 32u
 #define AUDOUT_CHUNK_FRAMES 1024u
@@ -39,20 +43,23 @@
 #define AUDOUT_PCM_INT16 2u
 #define AUDOUT_MODULE 153u
 #define AUDOUT_RESULT_BUFFER_COUNT_REACHED ((8u << 9) | AUDOUT_MODULE)
+#define AUDOUT_RESULT_INVALID_CHANNEL_COUNT ((10u << 9) | AUDOUT_MODULE) /* 2153-0010: not 0, 1, 2 or 6 */
 
 typedef struct Audout_Buffer {
   uint64_t tag;
   uint64_t data;     /* guest VA of the first sample */
   uint64_t size;     /* bytes */
   uint64_t consumed; /* bytes played */
+  uint32_t channels; /* of a frame: what its output was opened with, 2 or 6 */
 } Audout_Buffer;
 
 typedef struct Audout_State {
   Service_Interface manager;
   Service_Interface audio_out;
   bool open;
-  uint32_t open_count; /* IAudioOut objects alive: they share this one stream */
+  uint32_t open_count; /* IAudioOut objects (state: their channels) alive: they share this one stream */
   bool started;
+  bool surround_sent, surround_heard; /* a six-channel buffer came; one with a sample that is not 0 (logged once each) */
   float volume;
   Audout_Buffer queue[AUDOUT_MAX_BUFFERS];
   uint32_t queue_head, queue_count;
@@ -62,7 +69,7 @@ typedef struct Audout_State {
   uint64_t played_frames;
   uint64_t last_ticks;
   uint64_t tick_remainder;
-  int16_t pcm[AUDOUT_CHUNK_FRAMES * 2u];
+  int16_t pcm[AUDOUT_CHUNK_FRAMES * AUDOUT_MAX_CHANNELS];
   float frames[AUDOUT_CHUNK_FRAMES * 2u];
 } Audout_State;
 
