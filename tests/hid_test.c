@@ -9,6 +9,7 @@
 #include "check.h"
 
 #include "common/input_region.h"
+#include "play.h"
 #include "hle/kernel/handle_table.h"
 #include "hle/kernel/shared_memory.h"
 #include "hle/kernel/svc_memory.h"
@@ -432,6 +433,48 @@ static void set_touch(uint32_t id0, uint16_t x0, uint16_t y0, uint32_t id1, uint
   input_region_write_touch(g_region, &t);
 }
 
+/* voland-cli --play: what a command holds is what the game reads in hid:'s
+ * shared memory, while it lasts and not after (the title before left the
+ * handheld controller the only one). */
+static void test_play_commands(void) {
+  FILE *file = tmpfile(), *answers = tmpfile();
+  CHECK(file && answers);
+  fputs("press A+DOWN 10\nstick -100 50 10\nrstick 100 -100 10\nquit\n", file);
+  rewind(file);
+  Cli_Play play;
+  play_init(&play, file, answers);
+  const uint64_t ms = SCHEDULER_TIMER_HZ / 1000u;
+  uint64_t now = 0;
+  Npad_State st;
+  const struct { uint64_t held; int32_t lx, ly, rx, ry; } expected[] = {
+      {INPUT_BUTTON_A | INPUT_BUTTON_DPAD_DOWN, 0, 0, 0, 0},
+      {0, -INPUT_AXIS_MAX, INPUT_AXIS_MAX / 2, 0, 0},
+      {0, 0, 0, INPUT_AXIS_MAX, -INPUT_AXIS_MAX},
+  };
+  for (size_t i = 0; i < sizeof(expected) / sizeof(expected[0]); i++) {
+    CHECK(play_step(&play, now) == PLAY_RUN);
+    play_write_input(&play, g_region);
+    CHECK(sample());
+    CHECK(read_lifo(HID_NPAD_HANDHELD_INDEX, LIFO_HANDHELD, &st, 1) == 1);
+    /* Bits 16 to 23 are the sticks as buttons, which hid: adds itself. */
+    CHECK((st.buttons & 0xFFFFu) == expected[i].held);
+    CHECK(st.lx == expected[i].lx && st.ly == expected[i].ly && st.rx == expected[i].rx && st.ry == expected[i].ry);
+    now += 10u * ms + 1u;
+    if (i == 0) { /* a press is let go before the next command */
+      CHECK(play_step(&play, now) == PLAY_RUN);
+      play_write_input(&play, g_region);
+      CHECK(sample());
+      CHECK(read_lifo(HID_NPAD_HANDHELD_INDEX, LIFO_HANDHELD, &st, 1) == 1 && st.buttons == 0);
+      now += PLAY_RELEASE_MS * ms;
+    }
+  }
+  CHECK(play_step(&play, now) == PLAY_QUIT);
+  fclose(file);
+  fclose(answers);
+  set_slot(0, INPUT_BUTTON_X, 0, 0, true);
+  CHECK(sample());
+}
+
 static void test_touch_screen(void) {
   set_touch(1, 640, 360, 0, 0, 0);
   sample();
@@ -596,6 +639,7 @@ static void test_rumble_of_the_last_title(void) {
 int main(void) {
   ipc_fixture_boot(&g_emu);
   test_shared_memory_and_npads();
+  test_play_commands();
   test_touch_screen();
   test_idle_devices();
   test_players();

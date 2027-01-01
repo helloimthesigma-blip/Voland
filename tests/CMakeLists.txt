@@ -301,7 +301,8 @@ add_executable(net_ring_test net_ring_test.c)
 target_link_libraries(net_ring_test PRIVATE switch_core)
 add_test(NAME net_ring_test COMMAND net_ring_test)
 
-add_executable(hid_test hid_test.c)
+add_executable(hid_test hid_test.c ${PROJECT_SOURCE_DIR}/platform/cli/play.c)
+target_include_directories(hid_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/cli)
 target_link_libraries(hid_test PRIVATE switch_core ipc_fixtures loader_fixtures)
 add_test(NAME hid_test COMMAND hid_test)
 
@@ -322,6 +323,16 @@ add_test(NAME cli_run_demo
 add_test(NAME cli_savestate_check
          COMMAND voland-cli run ${VOLAND_DEMO_NRO} --backend interpreter --savestate-check 2:6)
 set_tests_properties(cli_savestate_check PROPERTIES PASS_REGULAR_EXPRESSION "save state check OK")
+# --play: every command is answered in its turn, a wrong one refused and passed over, and quit ends the run before the program does.
+add_test(NAME cli_play_commands
+         COMMAND voland-cli run ${VOLAND_DEMO_NRO} --test-card --play ${CMAKE_CURRENT_SOURCE_DIR}/play_commands.txt)
+set_tests_properties(cli_play_commands PROPERTIES PASS_REGULAR_EXPRESSION
+                     "play 1 REFUSED nonsense.*play 2 REFUSED press A.Q 10.*play 3 REFUSED press A.LEFT x.*play 4 done skip 3.*play 5 done text hello there.*play 6 done wait 0.*play 7 FAILED shot no_such_folder/x.ppm.*play 8 done shot cli_play_test.ppm.*play 9 done saves ., 0 files.*play 10 FAILED saves no_such_folder.*after [1-9][0-9]* slices")
+# voland-cli --play's commands: times, refusals, what the caller is asked to do.
+add_executable(cli_play_test cli_play_test.c ${PROJECT_SOURCE_DIR}/platform/cli/play.c)
+target_include_directories(cli_play_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/cli)
+target_link_libraries(cli_play_test PRIVATE switch_core)
+add_test(NAME cli_play_test COMMAND cli_play_test)
 # Golden image: the core's test card must hash identically on every host.
 add_test(NAME cli_golden_test_card
          COMMAND voland-cli run ${VOLAND_DEMO_NRO} --test-card --expect-frame-hash 777dcb7dfea1bd25)

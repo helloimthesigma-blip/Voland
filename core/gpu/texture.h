@@ -166,8 +166,9 @@ bool tex_level_layout(const Tex_Header *header, uint32_t level, Tex_Level_Layout
  * its padding to whole GOBs and to the tile width included. 0 for a format
  * the decoder does not know. */
 uint32_t tex_guest_row_bytes(const Tex_Header *header);
-/* Whether the tile width makes those rows wider than whole GOBs: render
- * targets have no such padding, so none describes the same bytes. */
+/* Whether the tile width makes those rows wider than whole GOBs. Render
+ * targets have no such padding: one holds the same bytes only if it is as
+ * wide as the padded row, or if both are a single row of blocks. */
 bool tex_tile_padded(const Tex_Header *header);
 /* The same of a level `width` texels wide with rows of `row_bytes`. */
 bool tex_level_padded(const Tex_Header *header, uint32_t width, uint32_t row_bytes);

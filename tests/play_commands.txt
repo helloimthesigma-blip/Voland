@@ -1,0 +1,12 @@
+nonsense
+press A+Q 10
+press A+LEFT x
+skip 3
+# a comment is no command
+text hello there
+wait 0
+shot no_such_folder/x.ppm
+shot cli_play_test.ppm
+saves .
+saves no_such_folder
+quit

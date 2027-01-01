@@ -66,6 +66,11 @@
  *       --input SLICE:BUTTONS:SLICES player 1 holds BUTTONS (hex, HidNpadButton
  *                                    bits) from SLICE for SLICES slices (repeatable);
  *                                    bits 16-19 tilt the left stick (left, up, right, down)
+ *       --play FILE                  play from a file that is read as it grows, one command a line,
+ *                                    in the game's own time (press, stick, rstick, wait, shot, text,
+ *                                    saves, skip, quit: platform/cli/play.h). While no line is left
+ *                                    the game stands still; after PLAY_IDLE_LIMIT_MS of that the
+ *                                    run ends with exit code 6
  *       --swkbd TEXT                 answer software-keyboard prompts with TEXT
  *                                    (default: accept the prompt's initial text;
  *                                    --swkbd-cancel cancels them instead)
@@ -98,6 +103,7 @@
 #include "emulator.h"
 #include "gpu/gpu_mirror.h"
 #include "hle/kernel/parallel.h"
+#include "play.h"
 #ifdef __APPLE__
 #include <libproc.h>
 #include <sys/resource.h>
@@ -133,6 +139,7 @@
 #define EXIT_SLICE_LIMIT 3
 #define EXIT_OUTPUT_MISMATCH 4
 #define EXIT_FRAME_MISMATCH 5
+#define EXIT_PLAY_ABANDONED 6
 #define EXIT_USAGE 64
 #define EXIT_LOAD_FAILED 66
 
@@ -153,6 +160,7 @@ static uint64_t cli_now_ns(void) {
 #define FINGERPRINT_CHUNK 65536u
 #define SDMC_PATH_BYTES 0x301u
 #define MAX_INPUT_EVENTS 256u
+#define PLAY_DETAIL_BYTES 96u
 #define WAV_HEADER_BYTES 44u
 #define WAV_DRAIN_FRAMES 4096u
 
@@ -520,8 +528,8 @@ static bool dump_frame(const char *path) {
   for (uint32_t y = 0; y < height; y++) {
     for (uint32_t x = 0; x < width; x++) fwrite(pixels + (uint64_t)y * stride + x * 4u, 1, 3, out);
   }
-  fclose(out);
-  return true;
+  const bool written = !ferror(out);
+  return fclose(out) == 0 && written;
 }
 
 /* FNV-1a-64 over the newest published frame's visible pixels, or 0. */
@@ -1198,13 +1206,23 @@ static bool restore_save_archive(Emulator *emu, const char *path) {
   return true;
 }
 
-/* VOLAND_DUMP_SAVES=DIR: at exit, each committed save archive
- * (hle/fs/save_archive.h) as DIR/<SS>-<attribute hex>.vsave - what the
- * web build would store. */
-static void dump_saves(Emulator *emu, const char *dir) {
+/* VOLAND_DUMP_SAVES=DIR at exit, "saves DIR" of --play: each committed save
+ * archive (hle/fs/save_archive.h) as DIR/<SS>-<attribute hex>.vsave - what
+ * the web build would store. False when one was left out, with the reason
+ * on stderr; `written` counts the others. */
+static bool dump_saves(Emulator *emu, const char *dir, uint32_t *written) {
   static char manifest[1u << 16];
   static uint8_t bytes[1u << 24];
+  *written = 0;
+  DIR *open = opendir(dir);
+  if (!open) {
+    fprintf(stderr, "voland-cli: saves: no folder %s\n", dir);
+    return false;
+  }
+  closedir(open);
   const uint64_t n = emulator_save_committed_manifest(emu, manifest, sizeof(manifest) - 1u);
+  bool all = n < sizeof(manifest);
+  if (!all) fprintf(stderr, "voland-cli: saves: the list is cut at %zu bytes\n", sizeof(manifest) - 1u);
   manifest[n < sizeof(manifest) ? n : sizeof(manifest) - 1u] = '\0';
   for (char *line = strtok(manifest, "\n"); line; line = strtok(NULL, "\n")) {
     const char *path = strchr(line, ' ');
@@ -1212,16 +1230,21 @@ static void dump_saves(Emulator *emu, const char *dir) {
     if (!path) continue;
     path++;
     const int64_t size = emulator_sd_card_read_file(emu, path, bytes, sizeof(bytes));
-    if (size < 0 || (uint64_t)size > sizeof(bytes)) continue;
+    if (size < 0 || (uint64_t)size > sizeof(bytes)) {
+      fprintf(stderr, "voland-cli: saves: %s cannot be read (%lld bytes)\n", path, (long long)size);
+      all = false;
+      continue;
+    }
     char out[1024];
     snprintf(out, sizeof(out), "%s/%s.vsave", dir, strrchr(path, '/') ? strrchr(path, '/') + 1 : path);
     FILE *f = fopen(out, "wb");
-    if (f) {
-      fwrite(bytes, 1, (size_t)size, f);
-      fclose(f);
-      fprintf(stderr, "voland-cli: save %s (%lld bytes)\n", out, (long long)size);
-    }
+    bool ok = f != NULL && fwrite(bytes, 1, (size_t)size, f) == (size_t)size;
+    if (f && fclose(f) != 0) ok = false;
+    if (ok) (*written)++;
+    else all = false;
+    fprintf(stderr, "voland-cli: save %s (%lld bytes)%s\n", out, (long long)size, ok ? "" : ": NOT WRITTEN");
   }
+  return all;
 }
 
 /* --report: the run in a form a tool can read. A value a mode does not
@@ -1541,6 +1564,8 @@ static int run(int argc, char **argv) {
   uint32_t jit_hot_top = 0;
   uint32_t cpu_percent = 0;
   const char *swkbd_text = NULL;
+  static Cli_Play play;
+  bool play_abandoned = false;
   Input_Event inputs[MAX_INPUT_EVENTS];
   uint32_t input_count = 0;
   const char *expect_output = NULL, *expect_hash = NULL, *sdmc = NULL, *frame_path = NULL, *font_path = NULL, *audio_path = NULL;
@@ -1593,6 +1618,13 @@ static int run(int argc, char **argv) {
         return EXIT_USAGE;
       }
       inputs[input_count++] = (Input_Event){start, buttons, length};
+    } else if (!strcmp(argv[i], "--play") && has_value) {
+      FILE *commands = fopen(argv[++i], "rb");
+      if (!commands) {
+        fprintf(stderr, "voland-cli: cannot read %s\n", argv[i]);
+        return EXIT_USAGE;
+      }
+      play_init(&play, commands, stderr);
     } else if (!strcmp(argv[i], "--swkbd") && has_value) {
       swkbd_text = argv[++i];
     } else if (!strcmp(argv[i], "--swkbd-cancel")) {
@@ -1950,7 +1982,29 @@ static int run(int argc, char **argv) {
       savestate_to = 0;
     }
     if (progress_every && slices % progress_every == 0) fprintf(stderr, "voland-cli: slice %llu\n", (unsigned long long)slices);
-    apply_input(inputs, input_count, slices); /* player 1 is connected from the start, as on the web */
+    if (play.file) {
+      Play_Result todo;
+      while ((todo = play_step(&play, emu.scheduler.ticks)) == PLAY_SHOT || todo == PLAY_SAVES || todo == PLAY_SKIP) {
+        char detail[PLAY_DETAIL_BYTES];
+        bool done = true;
+        int at = 0;
+        if (todo == PLAY_SHOT) {
+          done = dump_frame(play_argument(&play));
+        } else if (todo == PLAY_SAVES) {
+          uint32_t written = 0;
+          done = dump_saves(&emu, play_argument(&play), &written);
+          at = snprintf(detail, sizeof(detail), ", %u files", written);
+        } else {
+          emulator_set_frame_skip(&emu, play.skip);
+        }
+        snprintf(detail + at, sizeof(detail) - (size_t)at, " (%.1f s, slice %llu)",
+                 (double)emu.scheduler.ticks / (double)SCHEDULER_TIMER_HZ, (unsigned long long)slices);
+        play_answer(&play, done, detail);
+      }
+      play_abandoned = todo == PLAY_ABANDONED;
+      if (todo != PLAY_RUN) break;
+      play_write_input(&play, (void *)(uintptr_t)layout_get()->input_region_base);
+    } else apply_input(inputs, input_count, slices); /* player 1 is connected from the start, as on the web */
     emu.renderer.trace_draws = slices >= trace_start && slices - trace_start < trace_length;
     const uint64_t ticks_before = emu.scheduler.ticks, run_before = emu.scheduler.run_counter;
     if (free_from && slices == free_from) {
@@ -1992,7 +2046,7 @@ static int run(int argc, char **argv) {
       /* A software keyboard is up: answer it like a player would. */
       static Am_Text_Request request;
       if (emulator_text_request(&emu, &request)) {
-        const char *answer = swkbd_text ? swkbd_text : request.initial;
+        const char *answer = play.has_text ? play.text : swkbd_text ? swkbd_text : request.initial;
         fprintf(stderr, "voland-cli: software keyboard \"%s\" -> %s\n", request.header[0] ? request.header : request.guide,
                 swkbd_cancel ? "(cancelled)" : answer);
         emulator_text_respond(&emu, answer, !swkbd_cancel);
@@ -2126,7 +2180,8 @@ static int run(int argc, char **argv) {
   if (stats_from) time_stats_print(&emu);
   if (g_pc_samples) fclose(g_pc_samples);
   if (getenv("VOLAND_DUMP_MODULES")) dump_modules(&emu, getenv("VOLAND_DUMP_MODULES"));
-  if (getenv("VOLAND_DUMP_SAVES")) dump_saves(&emu, getenv("VOLAND_DUMP_SAVES"));
+  uint32_t saves_written = 0;
+  if (getenv("VOLAND_DUMP_SAVES")) (void)dump_saves(&emu, getenv("VOLAND_DUMP_SAVES"), &saves_written);
 #ifdef __APPLE__
   {
     /* Host work, independent of machine load (a forked snapshot job counts
@@ -2418,6 +2473,7 @@ static int run(int argc, char **argv) {
     fprintf(stderr, "voland-cli: frame hash %016llx != expected %s\n", (unsigned long long)frame_hash, expect_hash);
     return EXIT_FRAME_MISMATCH;
   }
+  if (play_abandoned) return EXIT_PLAY_ABANDONED;
   switch (status) {
   case EMULATOR_EXITED: return EXIT_EXITED;
   case EMULATOR_CRASHED: return EXIT_CRASHED;
@@ -2489,6 +2545,7 @@ static void usage(void) {
           "usage: voland-cli run <file.nca|file.nro> [options]\n"
           "  running:   --backend interpreter|jit|noop  --budget N  --max-slices N\n"
           "             --host-cores N [--pin-ideal-cores]  --cpu-speed PERCENT  --sdmc DIR  --mods DIR  --restore-save FILE.vsave\n"
+          "             --play FILE\n"
           "             --input SLICE:BUTTONS_HEX:SLICES (repeatable; hold buttons)\n"
           "             --swkbd TEXT | --swkbd-cancel  --font FILE.ttf\n"
           "  output:    --dump-frame FILE.ppm [--dump-frames-every N]  --dump-audio FILE\n"

@@ -918,8 +918,9 @@ docked menu needs longer waits, out/fzd.sh).
 Nothing from the game either (2026-12-10): the same Fuse and Ultrahand
 attempt with `--log-match` on `[guest]` (svcOutputDebugString),
 svcBreak and `[hle]` logged no line. The game reports no error; it
-simply finds no target. Nor is the scissor flip the cause: none of the
-games here draws with a lower-left window origin.
+simply finds no target. Nor is the scissor flip the cause: Tears does
+not draw with a lower-left window origin (Dead Cells and Cassette Beasts
+do).
 
 Next: find where the highlight light's position and scissor come from
 (the guest writes cb14 at the CPU address the detector logs; watch it
