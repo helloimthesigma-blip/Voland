@@ -516,6 +516,7 @@ static void reset_process_services(Emulator* emulator) {
   hwopus_init(&emulator->hwopus);
   audout_init(&emulator->audout);
   audin_init(&emulator->audin);
+  irs_init(&emulator->irs, &emulator->shared_memory);
   if (emulator->audren) audren_init(emulator->audren);
   acc_init(&emulator->acc);
   ns_init(&emulator->ns);
@@ -539,6 +540,7 @@ static Error register_services(Emulator* emulator) {
   if (error_is_ok(err)) err = hwopus_register(&emulator->hwopus, &emulator->sm);
   if (error_is_ok(err)) err = audout_register(&emulator->audout, &emulator->sm);
   if (error_is_ok(err)) err = audin_register(&emulator->audin, &emulator->sm);
+  if (error_is_ok(err)) err = irs_register(&emulator->irs, &emulator->sm);
   if (error_is_ok(err) && emulator->audren) err = audren_register(emulator->audren, &emulator->sm);
   if (error_is_ok(err)) err = acc_register(&emulator->acc, &emulator->sm);
   if (error_is_ok(err)) err = ns_register(&emulator->ns, &emulator->sm);

@@ -755,10 +755,31 @@ static void test_mme(void) {
 static void test_inline_to_memory(void) {
   gpu_channel_init(&g_channel);
   CHECK(g_channel.engine3d[0x804 + 16u * 5u] == 4u && g_channel.engine3d[0x804 + 16u * 1u] == 0u);
-  /* SET_PIPELINE_SHADER power-on: each slot's type, only the vertex stage
-   * (slot 1) enabled - NVN never writes slot 1's control word. */
-  CHECK(g_channel.engine3d[0x800 + 16u * 1u] == 0x11u && g_channel.engine3d[0x800 + 16u * 5u] == 0x50u);
+  /* SET_PIPELINE_SHADER power-on: each slot's type, the vertex and the
+   * pixel stage enabled - NVN never writes slot 1's control word. */
+  CHECK(g_channel.engine3d[0x800 + 16u * 1u] == 0x11u && g_channel.engine3d[0x800 + 16u * 5u] == 0x51u);
   CHECK(g_channel.engine3d[0x800] == 0x00u);
+  /* Colour writes are on for the first target: Sonic Mania and Baba Is You
+   * never write a mask, and every one of their draws was dropped. */
+  CHECK(g_channel.engine3d[0x680] == 0x1111u && g_channel.shadow3d[0x680] == 0x1111u);
+  for (uint32_t i = 1; i < 8u; i++) CHECK(g_channel.engine3d[0x680 + i] == 0);
+  /* What else the renderer reads and a game need not write: no test passes
+   * or fails by accident, blending is source ONE, destination ZERO. */
+  static const uint32_t k_power_on[][2] = {
+      {0x200, 0},           {0x202, 0x400},       {0x203, 0x300},       {0x204, 0xcf},        {0x205, 0x40},
+      {0x206, 1},           {0x207, 0},           {0x214, 0},           {0x272, 0x400},       {0x276, 1},
+      {0x3f8, 0},           {0x3fa, 0x14},        {0x3fb, 0x40},        {0x43e, 0x1010},      {0x48a, 0x400},
+      {0x48b, 0x300},       {0x48c, 0x10001},     {0x54e, 1},           {0x644, 0x290},       {0x64b, 1},
+      {0x64f, 0x2c1c},
+      {0x35b, 0xffff0000u}, {0x35c, 0xffff0000u}, {0x380, 0},           {0x381, 0xffff0000u}, {0x3bd, 0xffff0000u},
+      {0x3be, 0xffff0000u}, {0x3eb, 1},           {0x458, 0x25e00040u}, {0x477, 0x25e00040u}, {0x478, 0},
+      {0x487, 0x0fac6881u}, {0x4c3, 1},           {0x4c5, 1},           {0x4d0, 1},           {0x4d1, 2},
+      {0x4d2, 1},           {0x4d3, 1},           {0x4d4, 2},           {0x4d6, 1},           {0x4e1, 1},
+      {0x4e4, 1},           {0x4e5, 0},           {0x566, 1},           {0x569, 1},           {0x5f6, 2},           {0x647, 0x900},
+      {0x648, 0x405},       {0x780, 1},           {0x782, 2},           {0x783, 1},           {0x785, 2},
+      {0x786, 1},           {0x787, 0},           {0x7be, 1}};
+  for (uint32_t i = 0; i < sizeof(k_power_on) / sizeof(k_power_on[0]); i++)
+    CHECK(g_channel.engine3d[k_power_on[i][0]] == k_power_on[i][1]);
   one(2, 0, 0xB197);
   /* Pitch: 2 lines of 6 bytes, pitch 0x40, at MEM_BASE + 0x2000. */
   const uint64_t dst = MEM_BASE + 0x2000u;

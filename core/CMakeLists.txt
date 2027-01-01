@@ -42,6 +42,7 @@ set(SWITCH_CORE_SOURCES
   hle/kernel/event.c
   hle/kernel/shared_memory.c
   hle/services/hid/hid.c
+  hle/services/irs/irs.c
   hle/services/am/am.c
   hle/services/apm/apm.c
   hle/services/set/set.c

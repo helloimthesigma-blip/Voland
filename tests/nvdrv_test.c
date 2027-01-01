@@ -146,6 +146,15 @@ int main(void) {
   const uint32_t init_in = 0x300000;
   CHECK(rd32(call(3, &init_in, 4, NULL).data) == 0);
   CHECK(open_device("/dev/nope") == 0xFFFFFFFFu);
+  /* GetStatus: the driver's own heap, all of it free. GameMaker prints it
+   * before its main loop, after DumpGraphicsMemoryInfo. */
+  {
+    CHECK(call(9, NULL, 0, NULL).result == 0);
+    const Test_Ipc_Reply status = call(6, NULL, 0, NULL);
+    CHECK(status.result == 0);
+    for (uint32_t i = 0; i < 4u; i++) CHECK(rd32(status.data + 4u * i) == init_in); /* free, largest, and the least of each */
+    for (uint32_t i = 4; i < 9u; i++) CHECK(rd32(status.data + 4u * i) == 0);       /* reserved, then the error */
+  }
 
   const uint32_t nvmap = open_device("/dev/nvmap");
   const uint32_t ctrl = open_device("/dev/nvhost-ctrl");

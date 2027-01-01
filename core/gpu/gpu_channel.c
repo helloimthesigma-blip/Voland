@@ -194,6 +194,7 @@
 #define M3D_PIPELINE_SHADER(j) (0x800u + 16u * (j))
 #define M3D_PIPELINE_TYPE_SHIFT 4u
 #define M3D_PIPELINE_VERTEX 1u
+#define M3D_PIPELINE_PIXEL 5u
 static const uint8_t k_default_binding_group[6] = {0, 0, 1, 2, 3, 4};
 /* VIEWPORT_SWIZZLE(i) power-on value: +x, +y, +z, +w. Only OpenGL-style
  * drivers write it (NEGATIVE_Y flips y). */
@@ -201,19 +202,77 @@ static const uint8_t k_default_binding_group[6] = {0, 0, 1, 2, 3, 4};
 #define M3D_VIEWPORTS 16u
 #define M3D_VIEWPORT_SWIZZLE_IDENTITY 0x6420u
 
+/* Registers the renderer reads that do not start at 0, as Linux's nouveau
+ * driver lists them for this GPU family (ctxgm107.c). Every game leaves
+ * some of them alone; Sonic Mania and Baba Is You the colour mask. */
+typedef struct Power_On_Value {
+  uint16_t method;
+  uint8_t count;  /* registers ... */
+  uint8_t stride; /* ... this far apart */
+  uint32_t value;
+} Power_On_Value;
+
+static const Power_On_Value k_power_on[] = {
+    {0x202u, 8u, 16u, 0x400u},       /* SET_COLOR_TARGET_WIDTH(i); without an address there is no target */
+    {0x203u, 8u, 16u, 0x300u},       /* ... HEIGHT(i) */
+    {0x204u, 1u, 1u, 0xCFu},         /* ... FORMAT(0): B8G8R8A8; the others none */
+    {0x205u, 8u, 16u, 0x40u},        /* ... MEMORY(i): blocks of 16 GOBs */
+    {0x206u, 8u, 16u, 1u},           /* ... THIRD_DIMENSION(i): one layer */
+    {0x35Bu, 2u, 1u, 0xFFFF0000u},   /* SET_CLEAR_RECT_HORIZONTAL, _VERTICAL: everything */
+    {0x381u, 16u, 4u, 0xFFFF0000u},  /* SET_SCISSOR_HORIZONTAL(i): everything */
+    {0x382u, 16u, 4u, 0xFFFF0000u},  /* SET_SCISSOR_VERTICAL(i) */
+    {0x3EBu, 1u, 1u, 1u},            /* SET_CT_MRT_ENABLE */
+    {0x3FAu, 1u, 1u, 0x14u},         /* SET_ZT_FORMAT: Z24S8 */
+    {0x3FBu, 1u, 1u, 0x40u},         /* SET_ZT_BLOCK_SIZE: 16 GOBs */
+    {0x43Eu, 1u, 1u, 0x1010u},       /* SET_CLEAR_SURFACE_CONTROL: inside the clear rectangle and viewport 0's clip */
+    {0x458u, 32u, 1u, 0x25E00040u},  /* SET_VERTEX_ATTRIBUTE_A(i): inactive */
+    {0x487u, 1u, 1u, 0x0FAC6881u},   /* SET_CT_SELECT: one target, each its own number */
+    {0x48Au, 1u, 1u, 0x400u},        /* SET_ZT_SIZE_A, _B, _C: 1024 x 768, one layer */
+    {0x48Bu, 1u, 1u, 0x300u},
+    {0x48Cu, 1u, 1u, 0x10001u},
+    {0x4C3u, 1u, 1u, 1u},            /* SET_DEPTH_FUNC: never */
+    {0x4C5u, 1u, 1u, 1u},            /* SET_ALPHA_FUNC: never */
+    {0x4D0u, 1u, 1u, 1u},            /* SET_BLEND_COLOR_OP: add */
+    {0x4D1u, 1u, 1u, 2u},            /* SET_BLEND_COLOR_SOURCE_COEFF: one */
+    {0x4D2u, 2u, 1u, 1u},            /* ... DEST_COEFF: zero; SET_BLEND_ALPHA_OP: add */
+    {0x4D4u, 1u, 1u, 2u},            /* SET_BLEND_ALPHA_SOURCE_COEFF: one */
+    {0x4D6u, 1u, 1u, 1u},            /* SET_BLEND_ALPHA_DEST_COEFF: zero */
+    {0x4E1u, 4u, 1u, 1u},            /* SET_STENCIL_OP_FAIL, _ZFAIL, _ZPASS: keep; _FUNC: never */
+    {0x54Eu, 1u, 1u, 1u},            /* SET_ZT_SELECT: a depth target, once it has an address */
+    {0x566u, 4u, 1u, 1u},            /* SET_BACK_STENCIL_OP_...: the same */
+    {0x5F6u, 1u, 1u, 2u},            /* SET_INDEX_BUFFER_E: 32-bit indices */
+    {0x644u, 1u, 1u, 0x290u},        /* SET_ATTRIBUTE_POINT_SIZE: off */
+    {0x647u, 1u, 1u, 0x900u},        /* OGL_SET_FRONT_FACE: clockwise */
+    {0x648u, 1u, 1u, 0x405u},        /* OGL_SET_CULL_FACE: back */
+    {0x64Bu, 1u, 1u, 1u},            /* SET_VIEWPORT_SCALE_OFFSET: on */
+    {0x64Fu, 1u, 1u, 0x2C1Cu},       /* SET_VIEWPORT_CLIP_CONTROL: geometry clipped in z */
+    {0x680u, 1u, 1u, 0x1111u},       /* SET_CT_WRITE(0): red, green, blue and alpha; the others 0 */
+    {0x780u, 8u, 8u, 1u},            /* SET_BLEND_PER_TARGET_SEPARATE_FOR_ALPHA(i) */
+    {0x781u, 8u, 8u, 1u},            /* ... colour: add, one, zero */
+    {0x782u, 8u, 8u, 2u},
+    {0x783u, 8u, 8u, 1u},
+    {0x784u, 8u, 8u, 1u},            /* ... alpha: the same */
+    {0x785u, 8u, 8u, 2u},
+    {0x786u, 8u, 8u, 1u},
+};
+
 void gpu_channel_init(Gpu_Channel *channel) {
   memset(channel, 0, sizeof(*channel));
   for (uint32_t j = 0; j < 6u; j++) channel->engine3d[M3D_PIPELINE_BINDING(j)] = k_default_binding_group[j];
   /* SET_PIPELINE_SHADER(j) power-on values: each slot's own stage type
-   * (bits 7:4), with only the vertex stage (slot 1) enabled. NVN writes
-   * the other slots but never slot 1's control word - it relies on this. */
+   * (bits 7:4), with the vertex stage (slot 1) and the pixel stage (slot 5)
+   * enabled. NVN writes the other slots but never slot 1's control word -
+   * it relies on this. */
   for (uint32_t j = 0; j < 6u; j++)
-    channel->engine3d[M3D_PIPELINE_SHADER(j)] = (j << M3D_PIPELINE_TYPE_SHIFT) | (j == M3D_PIPELINE_VERTEX ? 1u : 0u);
+    channel->engine3d[M3D_PIPELINE_SHADER(j)] = (j << M3D_PIPELINE_TYPE_SHIFT) | (j == M3D_PIPELINE_VERTEX || j == M3D_PIPELINE_PIXEL ? 1u : 0u);
   for (uint32_t i = 0; i < M3D_VIEWPORTS; i++) channel->engine3d[M3D_VIEWPORT_SWIZZLE(i)] = M3D_VIEWPORT_SWIZZLE_IDENTITY;
   /* Rendering is enabled at power-on: most titles never write SET_RENDER_ENABLE_C. */
   channel->engine3d[M3D_RENDER_ENABLE_C] = M3D_RENDER_ALWAYS;
   /* So is rasterization: a driver need not write SET_RASTER_ENABLE. */
   channel->engine3d[M3D_RASTER_ENABLE] = 1u;
+  for (uint32_t i = 0; i < sizeof(k_power_on) / sizeof(k_power_on[0]); i++)
+    for (uint32_t n = 0; n < k_power_on[i].count; n++)
+      channel->engine3d[k_power_on[i].method + n * k_power_on[i].stride] = k_power_on[i].value;
   memcpy(channel->shadow3d, channel->engine3d, sizeof(channel->shadow3d));
 }
 

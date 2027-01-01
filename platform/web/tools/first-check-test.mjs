@@ -229,7 +229,7 @@ test("a session without a report takes away passes, not failures", () => {
 test("what failed without a GPU keeps the game from playable", () => {
   const r = judge(good(), again(), native(["problem 3\t[WARN ] [ipc] IFoo: unimplemented command 12", "gpu_untranslated_draws 3000"]));
   assert.equal(r.checks.services.state, "fail");
-  assert.match(r.checks.shaders.detail, /without a GPU: 3000 of 9000 draws/);
+  assert.match(r.checks.shaders.detail, /without a GPU: 3000 draws untranslated beside 9000 carried out/);
   assert.equal(r.grade, "in-game");
   assert.equal(judge(good(), again(), native([])).grade, "playable", "what it could not check does not count");
   assert.equal(judge(good(), { ...again(), report: report({ gpu_untranslated_draws: 1 }) }).checks.shaders.state, "fail", "the second session counts");
@@ -315,6 +315,33 @@ test("without a GPU: draws lost for another reason than translation are seen", (
   assert.match(skipped.detail, /7 draws skipped.*\n +7x \[gpu\] draw skipped: RT0/);
 });
 
+test("every draw left out is said, with the reason, and is no pass", () => {
+  const why = "[gpu] draw skipped: RT0 ok (fmt 0xd5 1920x1080 @105190000), CT_WRITE 0x0";
+  const lost = (count) => native(["gpu_draws 0", `skipped_draws ${count}`, `problem 1\t[WARN ] ${why}`]);
+  const all = lost(2426);
+  assert.equal(all.checks.shaders.state, "fail");
+  assert.match(all.checks.shaders.detail, /every draw was left out, all 2426\n +1x \[gpu\] draw skipped: RT0 ok .*CT_WRITE 0x0/);
+  assert.equal(all.grade, "not checked", "300 pictures handed over, with nothing in them");
+  assert.equal(lost(3).checks.shaders.state, "not checked", "a run that ended with the first pictures");
+  assert.match(lost(3).checks.shaders.detail, /every draw was left out, all 3\n.*CT_WRITE 0x0\n +too few to tell/);
+  assert.equal(native(["gpu_draws 0"]).checks.shaders.detail, "nothing was drawn in this time");
+  const none = report({ gpu_draws: 0, skipped_draws: 900, problems: [problem(why)] });
+  const page = judge({ ...good(), report: none }, { ...again(), report: none });
+  assert.equal(page.checks.shaders.state, "fail");
+  const refused = judge({ ...good(), report: report({ gpu_draws: 0 }), gpuErrors: ["WebGPU device lost"] }, null);
+  assert.match(refused.checks.shaders.detail, /WebGPU device lost/);
+  /* Draws lost to a shader or the GPU, whatever else was left out: a fault, with its count and reason. */
+  const shader = "[gpu] pixel program 1f00 not translated: 2 unknown";
+  for (const skipped of [0, 3, 900]) {
+    const r = native(["gpu_draws 0", `skipped_draws ${skipped}`, "gpu_untranslated_draws 3000", `problem 3000\t[WARN ] ${shader}`]);
+    assert.equal(r.checks.shaders.state, "fail", String(skipped));
+    assert.match(r.checks.shaders.detail, new RegExp(`no draw was carried out: 3000 untranslated, ${skipped} skipped\n +3000x .*1f00 not translated`));
+    const gone = judge({ ...good(), report: report({ gpu_draws: 0, skipped_draws: skipped, problems: skipped ? [problem(why)] : [] }), gpuErrors: ["WebGPU device lost"] }, null);
+    assert.equal(gone.checks.shaders.state, "fail", String(skipped));
+    assert.match(gone.checks.shaders.detail, new RegExp(`no draw was carried out: 0 untranslated, ${skipped} skipped, and the GPU reported errors\n(.*\n)* +WebGPU device lost`));
+  }
+});
+
 test("a full list of problems is no clean one", () => {
   const r = native(["problem 12\t(other distinct problems not kept)"]);
   for (const name of ["services", "shaders", "limits", "gaps"]) assert.equal(r.checks[name].state, "not checked", name);
@@ -332,9 +359,12 @@ test("a voland-cli that could not run or was ended is the check's failure", () =
 
 const TOOL = join(dirname(fileURLToPath(import.meta.url)), "first-check.mjs");
 /* perf.mjs as far as first-check.mjs sees it. The game file says how it goes, as JSON. */
-const FAKE_PERF = `import { readFileSync, writeFileSync } from "node:fs";
+const FAKE_PERF = `import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 const arg = (name) => process.argv[process.argv.indexOf(name) + 1];
 const how = JSON.parse(readFileSync(arg("--game"), "utf8"));
+appendFileSync(join(dirname(arg("--drive")), "events"), basename(arg("--drive"), ".drive") + (process.argv.includes("--no-build") ? "" : " with a build") + "\\n");
+if (how.freeThen !== undefined) writeFileSync(join(dirname(arg("--game")), "free"), how.freeThen);
 if (how.before) { console.error(how.before); process.exit(how.exit); }
 console.log("drive: waiting for commands");
 if (how.log) console.log(how.log);
@@ -368,6 +398,7 @@ for (;;) {
 /* A minute in four seconds, for first-check.mjs's own clock and its stand-in's. */
 const FAST = 15;
 const fastClock = (times) => `data:text/javascript,${encodeURIComponent(`const now = Date.now, began = now(); Date.now = () => began + (now() - began) * ${times};`)}`;
+/* `events` in the result: what was started, in order. `npx` is a stand-in too: it notes the build, and leaves how.freeBuilt percent of memory. */
 function run(how, args = [], prepare = () => undefined, times = FAST) {
   const dir = mkdtempSync(join(tmpdir(), "first-check-test-"));
   try {
@@ -375,11 +406,16 @@ function run(how, args = [], prepare = () => undefined, times = FAST) {
     writeFileSync(perf, FAKE_PERF);
     writeFileSync(game, JSON.stringify(how));
     mkdirSync(out);
+    writeFileSync(join(dir, "free"), how.free ?? "90");
+    mkdirSync(join(dir, "bin"));
+    writeFileSync(join(dir, "bin", "npx"), `#!/bin/sh\necho "$1 $2" >> "${out}/events"\n${how.freeBuilt ? `echo ${how.freeBuilt} > "${dir}/free"` : ":"}\nexit ${how.buildExit ?? 0}\n`);
+    chmodSync(join(dir, "bin", "npx"), 0o755);
     prepare({ out, cli });
     const r = spawnSync(process.execPath, [TOOL, "--game", game, "--out", out, "--perf", perf, "--minutes", "0.1", ...args.map((a) => a.replace("DIR", dir))],
-      { encoding: "utf8", timeout: 60_000, env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${fastClock(times)}` } });
+      { encoding: "utf8", timeout: 60_000, env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${fastClock(times)}` } });
     const read = (name) => (existsSync(join(out, name)) ? readFileSync(join(out, name), "utf8") : "");
-    return { code: r.status, text: `${r.stdout}${r.stderr}`, result: read("result.txt"), json: JSON.parse(read("result.json") || "{}") };
+    return { code: r.status, text: `${r.stdout}${r.stderr}`, result: read("result.txt"), json: JSON.parse(read("result.json") || "{}"),
+      events: read("events").split("\n").filter(Boolean) };
   } finally {
     rmSync(dir, { recursive: true, force: true }); /* made above */
   }
@@ -407,6 +443,54 @@ test("a check that could not run is no grade and an error", () => {
   }
   assert.equal(run({}, ["--cli", "DIR/nothing", "--native-only"]).code, 1, "no voland-cli");
   assert.equal(run({}, ["--cli", "DIR/cli", "--native-only"], script("exit 64")).code, 1, "an option it does not know");
+});
+
+test("nothing starts with less free memory than asked for", () => {
+  const started = "echo cli >> \"$(dirname \"$0\")/out/events\"; exit 64";
+  const guarded = ["--free-from", "DIR/free", "--min-free", "40"], native = ["--cli", "DIR/cli", "--native-only", ...guarded];
+  const low = run({ free: "39" }, native, script(started));
+  assert.equal(low.code, 1);
+  assert.match(low.result, /CHECK FAILED\n.*not started: 39% of the memory free, 40% wanted/);
+  assert.deepEqual(low.events, []);
+  assert.deepEqual(run({ free: "40" }, native, script(started)).events, ["cli"]);
+  const unknown = run({ free: "no number" }, native, script(started));
+  assert.match(unknown.result, /CHECK FAILED\n.*free memory cannot be read here/);
+  assert.deepEqual(unknown.events, []);
+  const real = run({}, ["--cli", "DIR/cli", "--native-only", "--min-free", "1"], script(started)); /* this machine's own reading */
+  assert.deepEqual(real.events, ["cli"], real.result);
+});
+
+test("the memory is read before the page is built and again after it", () => {
+  const guarded = ["--free-from", "DIR/free", "--min-free", "40"];
+  const taken = run({ freeBuilt: 10 }, guarded);
+  assert.match(taken.result, /not started: 10% of the memory free/);
+  assert.deepEqual(taken.events, ["vite build"]);
+  const low = run({ free: "10" }, guarded);
+  assert.match(low.result, /not started: 10% of the memory free/);
+  assert.deepEqual(low.events, []);
+  assert.deepEqual(run({}, guarded).events, ["vite build", "first", "second"]);
+  assert.deepEqual(run({}, [...guarded, "--no-build"]).events, ["first", "second"]);
+  const broken = run({ buildExit: 1 });
+  assert.match(broken.result, /CHECK FAILED\n.*the build failed/);
+  assert.deepEqual(broken.events, ["vite build"]);
+});
+
+test("the second session starts only with the memory for it", () => {
+  for (const [freeThen, why] of [["20", /not started: 20% of the memory free, 40% wanted/], ["", /free memory cannot be read here/]]) {
+    const r = run({ freeThen }, ["--free-from", "DIR/free", "--min-free", "40", "--no-build"]);
+    assert.equal(r.code, 0, r.text);
+    assert.deepEqual(r.events, ["first"]);
+    assert.match(r.result, why);
+    assert.equal(r.json.checks.save.state, "not checked");
+  }
+  for (const percent of ["100", "0", "0.4", "", "-1", "forty"]) {
+    const r = run({}, ["--min-free", percent]);
+    assert.match(r.text, /--min-free: a whole number from 1 to 99/, percent);
+    assert.deepEqual(r.events, [], percent);
+  }
+  const alone = judge({ ...good(), noSecond: "not started: 20% of the memory free, 40% wanted" }, null);
+  assert.equal(alone.checks.save.state, "not checked");
+  assert.match(alone.checks.save.detail, /20% of the memory free/);
 });
 
 test("a file the page refuses, and a page that crashes in the game, are results", () => {

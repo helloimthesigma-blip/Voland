@@ -8,6 +8,7 @@
 #include "common/timeline.h"
 #include "hle/hle.h"
 #include "hle/kernel/scheduler.h"
+#include "hle/services/service_util.h"
 #include "video/host1x.h"
 
 #include <stdlib.h>
@@ -1317,8 +1318,19 @@ static HLE_ServiceResult cmd_close(HLE_Context *c, Service_Object *self, const I
 
 static HLE_ServiceResult cmd_initialize(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   (void)c;
-  (void)self;
-  (void)req; /* the transfer memory is the driver's private heap; nothing here needs it */
+  /* The transfer memory is the driver's private heap; nothing here needs it. */
+  if (!error_is_ok(ipc_request_read_u32(req, 0, &state_of(self)->heap_size))) return IPC_RESULT_SF_INVALID_IN_HEADER;
+  (void)ipc_response_push_u32(res, NV_SUCCESS);
+  return HLE_RESULT_SUCCESS;
+}
+
+/* {u32 free, largest free block, the least of either so far, 16 reserved
+ * bytes} of the driver's private heap, u32 error: never used here. */
+static HLE_ServiceResult cmd_get_status(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
+  (void)c;
+  (void)req;
+  const uint32_t status[8] = {state_of(self)->heap_size, state_of(self)->heap_size, state_of(self)->heap_size, state_of(self)->heap_size};
+  for (uint32_t i = 0; i < sizeof(status) / sizeof(status[0]); i++) (void)ipc_response_push_u32(res, status[i]);
   (void)ipc_response_push_u32(res, NV_SUCCESS);
   return HLE_RESULT_SUCCESS;
 }
@@ -1377,7 +1389,9 @@ static const Service_Command k_nvdrv_commands[] = {
     {2, cmd_close, "Close"},
     {3, cmd_initialize, "Initialize"},
     {4, cmd_query_event, "QueryEvent"},
+    {6, cmd_get_status, "GetStatus"},
     {8, cmd_set_aruid, "SetAruid"},
+    {9, service_cmd_ok, "DumpGraphicsMemoryInfo"}, /* to the console's log */
     {11, cmd_ioctl2, "Ioctl2"},
     {12, cmd_ioctl3, "Ioctl3"},
     {13, cmd_set_fw_margin_stub, "SetGraphicsFirmwareMemoryMarginEnabled_stub"},

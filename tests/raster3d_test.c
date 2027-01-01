@@ -264,6 +264,8 @@ static void write_program(uint32_t offset, const uint8_t sph[SM_SPH_BYTES], cons
   memcpy(p + SM_SPH_BYTES + 8u * w, &bra, 8);
 }
 
+#define SPH_MRT_BYTE 1u     /* the header's bit 14: MrtEnable */
+#define SPH_MRT_BIT 0x40u
 static void build_programs(void) {
   /* VS: position = attr0, generic0 = attr1. */
   uint8_t vs_sph[SM_SPH_BYTES];
@@ -362,6 +364,7 @@ static void build_programs(void) {
   memcpy(p1_sph, ps_sph, sizeof(p1_sph));
   p1_sph[0x18] = 0xff;
   p1_sph[0x48] = 0xf0;
+  p1_sph[SPH_MRT_BYTE] |= SPH_MRT_BIT; /* an output for each target */
   write_program(PS_RT1_OFFSET, p1_sph, ps, 5);
   p1_sph[0x18] = 0x0f;
   write_program(PS_RT1_TEX_OFFSET, p1_sph, pst, 4);
@@ -596,6 +599,65 @@ static void test_clear_ignores_write_mask(Raster3d *r) {
   raster3d_flush(r, &k_mem);
   CHECK(rgba_is(pixel(RT, false, 5, 5), 255, 0, 0, 255), "a clear writes every component it names");
   g_regs[0x680] = 0x1111;
+}
+
+/* A triangle over the whole target, `red` in its first colour component. */
+static void cover_target(Raster3d *r, float red) {
+  vertex(0, -1.0f, -1.0f, red, 0, 0, 1);
+  vertex(1, 3.0f, -1.0f, red, 0, 0, 1);
+  vertex(2, -1.0f, 3.0f, red, 0, 0, 1);
+  draw_arrays(r, 4, 3);
+  raster3d_flush(r, &k_mem);
+}
+
+/* Output 0 goes to every target unless the program's header (MrtEnable) and
+ * SET_CT_MRT_ENABLE both say that each has its own. The register is on from
+ * the start: a program that writes one colour still fills both targets. */
+static void test_one_colour_for_all_targets(Raster3d *r) {
+  const uint64_t second = GPU_BASE + 0x60000u;
+  uint8_t *header = g_gpu + (PROGRAM_REGION - GPU_BASE) + PS_OFFSET;
+  static const struct {
+    uint32_t enable;
+    bool header, second_drawn;
+  } k_cases[] = {{1, false, true}, {1, true, false}, {0, true, true}, {0, false, true}};
+  for (uint32_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    header[SPH_MRT_BYTE] = (uint8_t)((header[SPH_MRT_BYTE] & ~SPH_MRT_BIT) | (k_cases[i].header ? SPH_MRT_BIT : 0u));
+    base_state(second, false, PS_OFFSET);
+    raster3d_begin_submission(r);
+    clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+    base_state(RT, false, PS_OFFSET);
+    clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+    memcpy(&g_regs[0x210], &g_regs[0x200], 6u * sizeof(g_regs[0])); /* RT1: as RT0, elsewhere */
+    g_regs[0x210] = (uint32_t)(second >> 32);
+    g_regs[0x211] = (uint32_t)second;
+    g_regs[0x487] = 2u | (0u << 4) | (1u << 7); /* CT_SELECT: RT0, RT1 */
+    g_regs[0x681] = 0x1111;
+    g_regs[0x3eb] = k_cases[i].enable;
+    cover_target(r, 1.0f);
+    CHECK(rgba_is(pixel(RT, false, 5, 5), 255, 0, 0, 255), "MRT %u, header %u: the first target drawn", k_cases[i].enable, k_cases[i].header);
+    CHECK(rgba_is(pixel(second, false, 5, 5), k_cases[i].second_drawn ? 255 : 0, 0, k_cases[i].second_drawn ? 0 : 255, 255),
+          "MRT %u, header %u: the second one %s", k_cases[i].enable, k_cases[i].header, k_cases[i].second_drawn ? "drawn too" : "kept");
+  }
+  header[SPH_MRT_BYTE] &= (uint8_t)~SPH_MRT_BIT;
+}
+
+/* An attribute nobody set up reads (0, 0, 0, 1.0) whatever type its word
+ * names, as on the GPU (test_gpu_unwritten_attribute). */
+#define ATTRIBUTE_AT_POWER_ON 0x25E00040u /* inactive, four 8-bit integers */
+static void test_unwritten_attribute(Raster3d *r) {
+  static const struct {
+    uint32_t word;
+    bool stream;
+  } k_cases[] = {{ATTRIBUTE_AT_POWER_ON, true}, {ATTRIBUTE_AT_POWER_ON & ~(1u << 6), false}, {(1u << 6) | (0x01u << 21) | (7u << 27), true}};
+  for (uint32_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    base_state(RT, false, PS_OFFSET);
+    raster3d_begin_submission(r);
+    clear_to(r, 0.0f, 0.0f, 1.0f, 0.0f);
+    g_regs[REG_VERTEX_ATTRIB_TEST + 1u] = k_cases[i].word | (k_cases[i].stream ? 0u : 1u); /* stream 1 is off */
+    cover_target(r, 1.0f);
+    const uint8_t *p = pixel(RT, false, 5, 5);
+    CHECK(rgba_is(p, 0, 0, 0, 255), "attribute word %x: (%u %u %u %u)", g_regs[REG_VERTEX_ATTRIB_TEST + 1u], p[0], p[1], p[2], p[3]);
+  }
 }
 
 /* Viewport swizzle NEGATIVE_Y (OpenGL titles' y flip): the lower-left
@@ -1706,6 +1768,7 @@ static uint32_t g_depth_func;    /* gpu_draw_topology: a depth target, tested wi
 static uint32_t g_zeta_size;     /* gpu_draw_topology: the depth target's width and height (0: RT_SIZE) */
 static uint32_t g_provoking_vertex; /* gpu_draw_topology: PROVOKING_VERTEX (1: the last) */
 static uint32_t g_restart_index;    /* gpu_draw_topology: primitive restart on, at this index (0: off) */
+static uint32_t g_attribute1;       /* gpu_draw_topology: the second attribute's word (0: base_state's) */
 static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_t topology, uint32_t count) {
   static Gpu_Stream stream;
   Seen_Draw seen;
@@ -1732,6 +1795,7 @@ static Seen_Draw gpu_draw_topology(Raster3d *r, uint32_t front_face_reg, uint32_
   }
   if (g_bc1_texture) texture_state_bc1();
   g_regs[REG_BASE_INSTANCE_TEST] = g_base_instance;
+  if (g_attribute1) g_regs[REG_VERTEX_ATTRIB_TEST + 1u] = g_attribute1;
   if (g_masked_targets) g_regs[0x680] = 0;
   g_regs[REG_VIEW_VOLUME_CLIP_CONTROL_TEST] = g_clip_control;
   memcpy(&g_regs[REG_POINT_SIZE_TEST], &g_point_size, sizeof(g_point_size));
@@ -2946,6 +3010,21 @@ static void test_gpu_reinterpret(Raster3d *r) {
   CHECK(seen.count == 1 && seen.reinterprets == 0 && seen.texture_writes == 1, "reinterpret: 8-byte view loads (%u, %u)",
         seen.reinterprets, seen.texture_writes);
   g_rt_format = 0xD5;
+}
+
+/* GPU mode: the descriptor of an attribute nobody set up is empty, its type
+ * included, for which vfetch (wgsl.c) gives (0, 0, 0, 1.0). */
+static void test_gpu_unwritten_attribute(Raster3d *r) {
+  static const uint32_t k_words[] = {ATTRIBUTE_AT_POWER_ON, (ATTRIBUTE_AT_POWER_ON & ~(1u << 6)) | 1u /* stream 1 is off */};
+  for (uint32_t i = 0; i < 2u; i++) {
+    g_attribute1 = k_words[i];
+    const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+    uint32_t input[2][WGSL_VSI_WORDS];
+    memcpy(input, g_seen_data + 4u * WGSL_DRAW_VS_INPUTS, sizeof(input));
+    CHECK(seen.count == 1u && (seen.last.flags & GPU_DRAW_VERTEX_PULL) && input[0][1] && !input[1][1] && !input[1][2],
+          "attribute word %x: %u draws, descriptor %x %x", k_words[i], seen.count, input[1][1], input[1][2]);
+  }
+  g_attribute1 = 0;
 }
 
 /* GPU mode: a bound target the pixel program has no output for still
@@ -9126,6 +9205,62 @@ static void write_copy(uint32_t i, uint32_t component) {
   write_program(PS_COPIES_OFFSET + i * PS_COPIES_STRIDE, sph, code, sizeof(code) / sizeof(code[0]));
 }
 
+/* A clear is limited to the clear rectangle and to viewport 0's clip as the
+ * register says, depth and stencil as well as colour. */
+#define CLEAR_CLIP_TEST 16u
+static void test_clear_limits(Raster3d *r) {
+  static const struct {
+    uint32_t control, rows, columns; /* the register; what it limits */
+  } k_cases[] = {{0x1000u, 0, 1}, {0x10u, 1, 0}, {0x1010u, 1, 1}, {0u, 0, 0}};
+  for (size_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    base_state(RT, false, PS_OFFSET);
+    g_regs[0x3f8] = (uint32_t)(ZT >> 32);
+    g_regs[0x3f9] = (uint32_t)ZT;
+    g_regs[0x3fa] = ZT_Z24S8;
+    g_regs[0x3fb] = 0;
+    g_regs[0x48a] = g_regs[0x48b] = RT_SIZE;
+    g_regs[0x54e] = 1;
+    g_regs[0x4e7] = 0xffu;
+    raster3d_begin_submission(r);
+    memcpy(&g_regs[0x364], &(float){1.0f}, 4);
+    g_regs[0x43e] = 0;
+    clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+    raster3d_clear(r, g_regs, &k_mem, 1u);
+    g_regs[0x300] = CLEAR_CLIP_TEST << 16; /* viewport 0's clip: the left columns */
+    g_regs[0x301] = (uint32_t)RT_SIZE << 16;
+    g_regs[0x35b] = (uint32_t)RT_SIZE << 16; /* the clear rectangle: the top rows */
+    g_regs[0x35c] = CLEAR_CLIP_TEST << 16;
+    g_regs[0x43e] = k_cases[i].control;
+    memcpy(&g_regs[0x364], &(float){0.0f}, 4);
+    clear_to(r, 1.0f, 0.0f, 0.0f, 1.0f);
+    raster3d_clear(r, g_regs, &k_mem, 1u);
+    raster3d_flush(r, &k_mem);
+    for (uint32_t p = 0; p < 4u; p++) {
+      const uint32_t x = p & 1u ? 40u : 4u, y = p & 2u ? 40u : 4u;
+      const bool in = !(k_cases[i].columns && x >= CLEAR_CLIP_TEST) && !(k_cases[i].rows && y >= CLEAR_CLIP_TEST);
+      CHECK(rgba_is(pixel(RT, false, x, y), in ? 255 : 0, 0, in ? 0 : 255, 255), "control 0x%x: colour at %u,%u", k_cases[i].control, x, y);
+      CHECK((depth24_at(x, y) == 0) == in, "control 0x%x: depth at %u,%u is %06x", k_cases[i].control, x, y, depth24_at(x, y));
+    }
+    /* The records of the GPU path: the colour's, then the depth's (the last, which `seen` keeps). */
+    static Gpu_Stream stream;
+    static State_Draws seen;
+    memset(&seen, 0, sizeof(seen));
+    gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, state_drain, &seen);
+    raster3d_gpu_forget(r);
+    raster3d_set_gpu(r, &stream);
+    raster3d_clear(r, g_regs, &k_mem, 0x3cu | 1u);
+    gpu_stream_publish(&stream);
+    state_drain(&seen, NULL, 0);
+    raster3d_set_gpu(r, NULL);
+    const Gpu_Rec_Clear *c = &seen.clear;
+    CHECK((c->flags & GPU_CLEAR_DEPTH) && c->rect[0] == 0 && c->rect[1] == 0 &&
+              c->rect[2] == (k_cases[i].columns ? CLEAR_CLIP_TEST : RT_SIZE) && c->rect[3] == (k_cases[i].rows ? CLEAR_CLIP_TEST : RT_SIZE),
+          "control 0x%x: the GPU's depth clear is %dx%d", k_cases[i].control, c->rect[2], c->rect[3]);
+  }
+  g_regs[0x43e] = g_regs[0x300] = g_regs[0x301] = g_regs[0x35b] = g_regs[0x35c] = 0;
+  g_regs[0x54e] = 0;
+}
+
 static void test_program_copies(Raster3d *r) {
   for (uint32_t i = 0; i < PS_COPIES; i++) write_copy(i, i & 1u);
   raster3d_begin_submission(r);
@@ -9520,6 +9655,8 @@ int main(void) {
   test_triangle_and_blend(&r, true);
   test_clear_layer(&r);
   test_clear_ignores_write_mask(&r);
+  test_one_colour_for_all_targets(&r);
+  test_unwritten_attribute(&r);
   test_viewport_swizzle(&r);
   test_viewport_disabled(&r);
   test_texture(&r);
@@ -9554,6 +9691,7 @@ int main(void) {
   test_gpu_float32_filter(&r);
   test_gpu_padded_target(&r);
   test_gpu_unexported_target(&r);
+  test_gpu_unwritten_attribute(&r);
   test_gpu_depth_equal(&r);
   test_gpu_depth_larger(&r);
   test_gpu_gathered_cube(&r);
@@ -9596,6 +9734,7 @@ int main(void) {
   test_gpu_compute(&r);
   test_gpu_compute_volume(&r);
   test_program_copies(&r);
+  test_clear_limits(&r);
   test_gpu_compute_uniforms(&r);
   test_gpu_compute_profile(&r);
   test_gpu_buffers_let_go(&r);

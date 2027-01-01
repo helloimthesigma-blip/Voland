@@ -123,7 +123,7 @@ function judgeSave(first, second) {
   if (first.saves === null) return unchecked(`the saves could not be taken out${first.savesError ? `: ${first.savesError}` : ""}`);
   const files = Object.keys(first.saves);
   if (files.length === 0) return unchecked("the game wrote no save in this run");
-  if (!second) return unchecked("no second session was run");
+  if (!second) return unchecked(first.noSecond || "no second session was run");
   if (!second.loaded) return fail(`the second start failed: ${second.loadError}`);
   const lost = second.savesAtStart ? files.filter((f) => second.savesAtStart[f] !== first.saves[f]) : [];
   if (lost.length > 0) return fail(`${lost.length} of ${files.length} save file(s) lost or changed at the second start: ${lost.slice(0, 3).join(", ")}`);
@@ -171,6 +171,7 @@ const SKIPPED = /draw skipped/;
 const LIMIT = /^limit: /;
 const GAP = /^gap: /;
 const LISTED = 12;
+const MANY_DRAWS = 100;      /* a game past its first pictures: none of them carried out is a fault */
 const LINE = "\n                 ";
 const listed = (problems) => problems.slice(0, LISTED).map((p) => `${LINE}${p.count}x ${p.text}`).join("") +
   (problems.length > LISTED ? `${LINE}and ${problems.length - LISTED} more` : "");
@@ -195,10 +196,19 @@ function judgeServices({ files, missing, incomplete }, ran) {
 
 /** Whether every draw was made: `report` as parseNativeReport or parsePageReport give it, `gpuErrors` the browser's own. */
 function judgeShaders(report, { shaders, skipped, limits, incomplete }, gpuErrors, more) {
-  if (!(report.gpu_draws > 0)) return unchecked("nothing was drawn in this time");
-  if (shaders.length > 0 || report.gpu_untranslated_draws > 0 || gpuErrors.length > 0)
-    return fail(`${report.gpu_untranslated_draws} of ${report.gpu_draws} draws untranslated${listed(shaders)}` +
-      gpuErrors.slice(0, LISTED).map((e) => `${LINE}${e}`).join(""));
+  /* gpu_draws are those carried out: the untranslated and the skipped ones are not among them. */
+  const none = !(report.gpu_draws > 0), lost = report.gpu_untranslated_draws, left = report.skipped_draws;
+  if (shaders.length > 0 || lost > 0 || gpuErrors.length > 0) {
+    const counts = none
+      ? `no draw was carried out: ${lost} untranslated, ${left} skipped${gpuErrors.length > 0 ? ", and the GPU reported errors" : ""}`
+      : `${lost} draws untranslated beside ${report.gpu_draws} carried out`;
+    return fail(counts + listed(none ? [...shaders, ...skipped] : shaders) + gpuErrors.slice(0, LISTED).map((e) => `${LINE}${e}`).join(""));
+  }
+  if (none && left > 0) {
+    const all = `every draw was left out, all ${left}${listed(skipped)}`;
+    return left >= MANY_DRAWS ? fail(all) : unchecked(`${all}${LINE}too few to tell: the first ones may rightly have no target`);
+  }
+  if (none) return unchecked("nothing was drawn in this time");
   if (report.skipped_draws > 0)
     return unchecked(`${report.skipped_draws} draws skipped, perhaps rightly (without a target or a program)${listed(skipped)}`);
   if (limits.length > 0) return unchecked("a limit was reached: draws may be left out for it");

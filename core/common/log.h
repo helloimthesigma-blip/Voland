@@ -120,6 +120,7 @@ typedef enum Log_Gap {
   LOG_GAP_GESTURE,        /* touch gestures, never reported */
   LOG_GAP_SAVE_SIZE,      /* a save made larger: its size reads as before */
   LOG_GAP_LAUNCH_DATA,    /* data for the game's next start, dropped */
+  LOG_GAP_INFRARED,       /* the right Joy-Con's infrared camera, never connected */
   LOG_GAP_COUNT,
 } Log_Gap;
 void log_gap(Log_Gap kind, const char *format, ...) SWITCH_PRINTF_FORMAT(2, 3);

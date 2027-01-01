@@ -32,6 +32,7 @@
 #include "hle/services/audio/audren.h"
 #include "hle/services/fs/fs.h"
 #include "hle/services/hid/hid.h"
+#include "hle/services/irs/irs.h"
 #include "hle/services/network/network.h"
 #include "hle/services/pl/pl.h"
 #include "hle/services/misc/misc.h"
@@ -129,6 +130,7 @@ typedef struct Emulator
   Hwopus_State hwopus;   /* Opus decoding (silent until a decoder lands) */
   Audout_State audout;   /* PCM audio out (§14) */
   Audin_State audin;     /* microphones: none */
+  Irs_State irs;         /* infrared cameras: none */
   Audren_State *audren;  /* the audio renderer (§14); service arena */
   Ns_State ns;           /* application records (§12) */
   Acc_State acc;         /* one local user */

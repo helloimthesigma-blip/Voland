@@ -4,7 +4,7 @@
  * in a new browser profile, on the host's real GPU.
  *
  *   node tools/first-check.mjs --game FILE [--minutes M] [--out DIR] [--system-file FILE]... [--no-build]
- *                              [--fps N] [--cli FILE [--native-only] [--native-seconds S]]
+ *                              [--fps N] [--cli FILE [--native-only] [--native-seconds S]] [--min-free P]
  *
  * --cli FILE (voland-cli, a release build): first a run without a browser
  * or a GPU, at low priority, for S seconds of processor time (default
@@ -29,6 +29,11 @@
  * between 19 and 57 is "not checked": right for a game made for 30, half
  * speed for one made for 60; and one under 19 fails.
  *
+ * --min-free P (1 to 99): nothing starts with less than P percent of the
+ * machine's memory free, read directly before each start (the run without a
+ * GPU, the page's build, either session): the machine may be busy with
+ * other work.
+ *
  * The result is one grade (nothing, boots, in-game, playable; how, in
  * first-check-judge.mjs), every check with its reason, the compatibility
  * report and screenshots, in DIR (default: a new folder under the OS temp
@@ -42,13 +47,13 @@
  * Exit code: 0 when graded, whatever the grade. 1 when the check itself
  * failed - the GPU sentinel refused, the build failed, the port was taken,
  * the page did not start or could not be read (its picture, its state, its
- * report), voland-cli is not there: result.txt then says CHECK FAILED and
- * why, and has no grade.
+ * report), voland-cli is not there, too little memory was free: result.txt
+ * then says CHECK FAILED and why, and has no grade.
  *
  * The browser is run by tools/perf.mjs, steered through its --drive file
  * (and so goes through the GPU sentinel and the run guard).
  */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, statfsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -59,6 +64,8 @@ import { FROZEN_SECONDS, PAGE_TROUBLE, PICTURE_SAMPLE, PictureWatch, STATE_SAMPL
   parseNativeReport, parsePageReport, thumbDifference } from "./first-check-judge.mjs";
 
 const PERF = join(dirname(fileURLToPath(import.meta.url)), "perf.mjs");
+const WEB_DIR = dirname(dirname(PERF));
+const BUILD_MS = 600_000;
 const START_MS = 1_200_000;  /* build, page, core and game file up to the first drive command (perf.mjs gives the file alone 600 s) */
 const COMMAND_MS = 90_000;
 const SPARE_DISK = 10 * 2 ** 30; /* a profile keeps a copy of the game */
@@ -77,7 +84,7 @@ class SessionError extends Error {}
 const THREW = /^throws /;
 
 function parseArgs(argv) {
-  const opts = { game: "", minutes: 5, out: "", systemFiles: [], build: true, cli: "", nativeOnly: false, nativeSeconds: 120, fps: null, perf: PERF };
+  const opts = { game: "", minutes: 5, out: "", systemFiles: [], build: true, cli: "", nativeOnly: false, nativeSeconds: 120, fps: null, minFree: 0, freeFrom: "", perf: PERF };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--game") opts.game = resolve(argv[++i]);
@@ -87,6 +94,12 @@ function parseArgs(argv) {
     else if (a === "--no-build") opts.build = false;
     else if (a === "--cli") opts.cli = resolve(argv[++i]);
     else if (a === "--fps") opts.fps = Number(argv[++i]);
+    else if (a === "--min-free") {
+      const percent = argv[++i] ?? ""; /* an empty one, from an unset variable, would be no guard at all */
+      if (!/^[1-9]\d?$/.test(percent)) throw new Error("--min-free: a whole number from 1 to 99");
+      opts.minFree = Number(percent);
+    }
+    else if (a === "--free-from") opts.freeFrom = resolve(argv[++i]); /* the tests' stand-in for the reading: a file with the percentage */
     else if (a === "--perf") opts.perf = resolve(argv[++i]); /* the tests' stand-in for perf.mjs */
     else if (a === "--native-only") opts.nativeOnly = true;
     else if (a === "--native-seconds") opts.nativeSeconds = Number(argv[++i]);
@@ -101,6 +114,27 @@ function parseArgs(argv) {
   if (opts.out && existsSync(opts.out) && readdirSync(opts.out).length > 0)
     throw new Error(`--out: ${opts.out} is not empty: an earlier run's files would be taken for this one's`);
   return opts;
+}
+
+/** The machine's free memory in percent, what macOS and Linux could give a new program counted in; null when it cannot be read. */
+function freeMemory(from) {
+  try {
+    if (from) return Number(/^(\d+)$/.exec(readFileSync(from, "utf8").trim())[1]);
+    if (process.platform === "darwin")
+      return Number(/free percentage: (\d+)%/.exec(execFileSync("/usr/bin/memory_pressure", { encoding: "utf8" }))[1]);
+    const kib = (key) => Number(new RegExp(`^${key}: +(\\d+) kB`, "m").exec(readFileSync("/proc/meminfo", "utf8"))[1]);
+    return Math.floor((kib("MemAvailable") / kib("MemTotal")) * 100);
+  } catch {
+    return null;
+  }
+}
+
+/** Why nothing may be started now (--min-free), or "". */
+function noRoom(opts) {
+  if (opts.minFree === 0) return "";
+  const free = freeMemory(opts.freeFrom);
+  if (free === null) return "the machine's free memory cannot be read here (--min-free)";
+  return free < opts.minFree ? `not started: ${free}% of the memory free, ${opts.minFree}% wanted` : "";
 }
 
 const NATIVE_SLICE_LIMIT = 1e9;       /* the time limit ends the run */
@@ -118,6 +152,8 @@ async function nativeStage(opts, name) {
   const sd = join(opts.out, "native-sd");
   if (opts.systemFiles.length > 0) mkdirSync(join(sd, "systemdata"), { recursive: true });
   for (const file of opts.systemFiles) copyFileSync(file, join(sd, "systemdata", basename(file)));
+  const full = noRoom(opts);
+  if (full) throw new CheckError(full);
   const child = spawn("nice", ["-n", "10", opts.cli, "run", opts.game, "--max-slices", String(NATIVE_SLICE_LIMIT), "--stop-after",
     String(opts.nativeSeconds), "--no-host-video", "--gpu-stream", "/dev/null", "--report", reportPath,
     ...(opts.systemFiles.length > 0 ? ["--sdmc", sd] : []), ...presses],
@@ -142,7 +178,7 @@ const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
 /** One perf.mjs run steered by its drive file. */
 class Session {
-  constructor(opts, profile, name, build) {
+  constructor(opts, profile, name) {
     this.drive = join(opts.out, `${name}.drive`);
     this.log = join(opts.out, `${name}.log`);
     writeFileSync(this.drive, "");
@@ -151,7 +187,7 @@ class Session {
     this.exited = null;
     this.started = false;
     const args = [opts.perf, "--game", opts.game, "--clock", "presents", "--warmup-slices", "0", "--seconds", "1", "--drive", this.drive,
-      "--user-data-dir", profile, "--log-match", PAGE_TROUBLE.source, ...(build ? [] : ["--no-build"]),
+      "--user-data-dir", profile, "--log-match", PAGE_TROUBLE.source, "--no-build",
       ...opts.systemFiles.flatMap((f) => ["--system-file", f])];
     this.child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"] });
     for (const stream of [this.child.stdout, this.child.stderr]) {
@@ -315,8 +351,8 @@ const nothingSeen = (opts) => ({ loaded: false, loadError: "", crash: "", ended:
   audioReports: 0, audioPeak: 0, speed: null, fps: null, madeFor: opts.fps, saves: null, savesError: "", savesAtStart: null, report: null, gpuErrors: [] });
 
 /** One session: starts the game, lets `during` watch it, and ends it. Throws only when the check itself failed. */
-async function watchSession(opts, profile, name, build, during) {
-  const seen = nothingSeen(opts), session = new Session(opts, profile, name, build), watch = new PictureWatch();
+async function watchSession(opts, profile, name, during) {
+  const seen = nothingSeen(opts), session = new Session(opts, profile, name), watch = new PictureWatch();
   try {
     await session.start();
     seen.loaded = true;
@@ -344,7 +380,7 @@ function firstSession(opts, profile) {
     if (thumb) lastShot = thumb;
     await s.run(`shot ${join(opts.out, force ? "stopped.png" : `scene-${++shots}.png`)}`, 200_000);
   };
-  return watchSession(opts, profile, "first", opts.build, async (session, seen, watch) => {
+  return watchSession(opts, profile, "first", async (session, seen, watch) => {
     await play(session, seen, watch, opts.minutes * 60_000, shot);
     if (!seen.crash) {
       const measured = /fps ([\d.]+)\s+virtual ([\d.]+)%/.exec(await session.run("measure 15"));
@@ -358,13 +394,22 @@ function firstSession(opts, profile) {
   });
 }
 
-const secondSession = (opts, profile) => watchSession(opts, profile, "second", false, async (session, seen, watch) => {
+const secondSession = (opts, profile) => watchSession(opts, profile, "second", async (session, seen, watch) => {
   const { files, error } = await savesOf(session, join(opts.out, "saves-second.tar"));
   Object.assign(seen, { savesAtStart: files, savesError: error });
   await play(session, seen, watch, SECOND_SESSION_MS, async () => undefined);
   await session.run(`shot ${join(opts.out, "second-start.png")}`, 200_000);
   seen.report = await reportOf(session, join(opts.out, "report-second.txt"));
 });
+
+/** The page, before any browser. --min-free is read before it and again after it: a build takes memory and time. */
+function buildPage() {
+  try {
+    execFileSync("npx", ["vite", "build", "--logLevel", "warn"], { cwd: WEB_DIR, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: BUILD_MS });
+  } catch (e) {
+    throw new CheckError(`the build failed: ${(`${e.stdout ?? ""}${e.stderr ?? ""}`.trim() || e.message).slice(-300)}`);
+  }
+}
 
 /** Both stages; the final text. */
 async function check(opts, name) {
@@ -378,10 +423,16 @@ async function check(opts, name) {
   }
   const disk = statfsSync(opts.out), free = disk.bavail * disk.bsize, need = statSync(opts.game).size + SPARE_DISK;
   if (free < need) throw new CheckError(`${(free / 2 ** 30).toFixed(0)} GiB free, ${(need / 2 ** 30).toFixed(0)} GiB wanted (the test profile keeps a copy of the game)`);
+  for (const step of opts.build ? [buildPage, null] : [null]) { /* the build needs memory too, and may leave less */
+    const full = noRoom(opts);
+    if (full) throw new CheckError(full);
+    step?.();
+  }
   const profile = mkdtempSync(join(opts.out, "profile-"));
   try {
     const first = await firstSession(opts, profile);
-    const second = first.ended && first.saves && Object.keys(first.saves).length > 0 ? await secondSession(opts, profile) : null;
+    first.noSecond = noRoom(opts);
+    const second = !first.noSecond && first.ended && first.saves && Object.keys(first.saves).length > 0 ? await secondSession(opts, profile) : null;
     const result = judge(first, second, native), text = formatResult(name, result);
     writeFileSync(join(opts.out, "result.txt"), `${text}\n`);
     writeFileSync(join(opts.out, "result.json"), JSON.stringify({ name, ...result, first, second }, null, 1));

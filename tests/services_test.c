@@ -1589,6 +1589,41 @@ static void test_sdk_startup_services(void) {
     CHECK(call_ex(audin, 3, open_in, sizeof(open_in), &names, AUDIN_RESULT_NOT_FOUND).move_count == 0);
     CHECK(log_gap_hits(LOG_GAP_MICROPHONE) == 2u);
   }
+  /* irs: every controller has a camera handle, no camera is connected and
+   * none reports anything. GameMaker games ask for the handles while they start and
+   * use the session unchecked: without the service they stop there. */
+  {
+    const uint32_t irs = service("irs");
+    CHECK(call(irs, 319, (const uint64_t[2]){3, 0}, 16, NULL).result == 0);
+    static const uint32_t k_npads[][2] = {{0, 0}, {7, 7}, {0x20, 8}}; /* the last is handheld */
+    for (uint32_t i = 0; i < sizeof(k_npads) / sizeof(k_npads[0]); i++)
+      CHECK(test_le32(call(irs, 311, &k_npads[i][0], 4, NULL).data) == k_npads[i][1]);
+    const uint32_t no_player = 9;
+    (void)call_ex(irs, 311, &no_player, 4, NULL, HLE_RESULT_INVALID_ENUM_VALUE);
+    const Test_Ipc_Reply shared = call(irs, 304, (const uint64_t[1]){0}, 8, NULL);
+    CHECK(shared.copy_count == 1 && shared.copy_handles[0] != 0);
+    const uint64_t status = g_emu.irs.shared_memory->guest_pa;
+    CHECK(g_emu.irs.shared_memory->size == 0x8000u);
+    for (uint32_t i = 0; i < 9u; i++) {
+      uint32_t camera[3] = {0, 1, 1};
+      CHECK_OK(vmm_read_physical(g_emu.vmm, status + i * 0xE30ull, camera, sizeof(camera)));
+      CHECK(camera[0] == 2u && camera[1] == 0 && camera[2] == 0); /* not connected, stopped, no mode */
+    }
+    CHECK(log_gap_hits(LOG_GAP_INFRARED) == 0); /* looking is no gap */
+    const uint64_t run[8] = {0};
+    CHECK(IRS_RESULT_NOT_CONNECTED == 0xDCCDu); /* 2205-0110 */
+    /* The SDK ends the program when starting a processor fails; reading one
+     * and the plugin's give the game their result. */
+    static const uint32_t k_starts[] = {306, 307, 308, 312, 316, 317}, k_results[] = {309, 310};
+    for (uint32_t i = 0; i < 6u; i++) CHECK(call(irs, k_starts[i], run, sizeof(run), NULL).result == 0);
+    for (uint32_t i = 0; i < 2u; i++) (void)call_ex(irs, k_results[i], run, sizeof(run), NULL, IRS_RESULT_NOT_CONNECTED);
+    CHECK(log_gap_hits(LOG_GAP_INFRARED) == 8u);
+    uint32_t still = 0;
+    CHECK_OK(vmm_read_physical(g_emu.vmm, status, &still, sizeof(still)));
+    CHECK(still == 2u); /* not connected */
+    CHECK(call(irs, 305, run, 16, NULL).result == 0);
+    CHECK(call(irs, 303, run, 8, NULL).result == 0);
+  }
   const uint32_t ro = service("ldr:ro");
   CHECK(call(ro, 4, NULL, 0, NULL).result == 0);
   /* LoadModule: a 3-page NRO (.text, .rodata, .data) plus a 1-page .bss

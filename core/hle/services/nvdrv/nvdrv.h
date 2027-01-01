@@ -5,7 +5,8 @@
  *
  * Commands (libnx services/nv.c): 0 Open (path in an A/X buffer -> fd,
  * error), 1 Ioctl (fd, request; in A/X, out B/C -> error), 2 Close,
- * 3 Initialize, 4 QueryEvent (-> copy handle), 8 SetAruid, 11 Ioctl2
+ * 3 Initialize, 4 QueryEvent (-> copy handle), 6 GetStatus (the driver's
+ * own heap, all free), 8 SetAruid, 9 DumpGraphicsMemoryInfo, 11 Ioctl2
  * (extra in buffer), 12 Ioctl3 (extra out buffer), 13
  * SetGraphicsFirmwareMemoryMarginEnabled. Ioctl requests use the Linux
  * encoding (dir<<30 | size<<16 | type<<8 | nr); results are NvError codes
@@ -205,6 +206,7 @@ typedef struct Nvdrv_State {
    * (gpu_thread.h); never NULL once the emulator is set up. */
   Gpu_Thread *gpu_thread;
   /* Host1x multimedia engines (nvdec.h): buffer IOVAs and register files. */
+  uint32_t heap_size;  /* Initialize's transfer memory, for GetStatus */
   Video_Stream *video; /* decode requests and frames (NULL: decoding off) */
   Mm_Iova iova;
   Mm_Engine nvdec;

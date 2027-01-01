@@ -1033,6 +1033,20 @@ static void rect_viewport_clip(Rect *rect, const uint32_t *regs) {
 
 /* ---- clears ------------------------------------------------------- */
 
+/* What a clear is limited to, colour, depth and stencil alike (SET_CLEAR_SURFACE_CONTROL). */
+#define CLEAR_IN_RECT 0x10u
+#define CLEAR_IN_SCISSOR 0x100u
+#define CLEAR_IN_VIEWPORT_CLIP 0x1000u
+static void rect_clear(Rect *rect, const uint32_t *regs) {
+  const uint32_t control = regs[REG_CLEAR_CONTROL];
+  if (control & CLEAR_IN_SCISSOR) rect_scissor(rect, regs);
+  if (control & CLEAR_IN_RECT) {
+    const uint32_t h = regs[REG_CLEAR_RECT_H], v = regs[REG_CLEAR_RECT_V];
+    rect_intersect(rect, (int32_t)(h & 0xffffu), (int32_t)(v & 0xffffu), (int32_t)(h >> 16), (int32_t)(v >> 16));
+  }
+  if (control & CLEAR_IN_VIEWPORT_CLIP) rect_viewport_clip(rect, regs);
+}
+
 static void gpu_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, uint32_t clear);
 
 void raster3d_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, uint32_t clear) {
@@ -1057,7 +1071,6 @@ void raster3d_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, ui
     gpu_clear(r, regs, mem, clear);
     return;
   }
-  const uint32_t control = regs[REG_CLEAR_CONTROL];
   const bool color = (clear & 0x3cu) != 0;
   const bool depth = (clear & 1u) != 0;
   const bool stencil = (clear & 2u) != 0;
@@ -1069,12 +1082,7 @@ void raster3d_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, ui
     const Color_Format *f;
     if (clear_target_desc(r, regs, target, clear, &d) && (f = color_format(d.format)) != NULL) {
       Rect rect = {0, 0, (int32_t)d.width, (int32_t)d.height};
-      if (control & 0x100u) rect_scissor(&rect, regs);
-      if (control & 0x10u) {
-        const uint32_t h = regs[REG_CLEAR_RECT_H], v = regs[REG_CLEAR_RECT_V];
-        rect_intersect(&rect, (int32_t)(h & 0xffffu), (int32_t)(v & 0xffffu), (int32_t)(h >> 16), (int32_t)(v >> 16));
-      }
-      if (control & 0x1000u) rect_viewport_clip(&rect, regs);
+      rect_clear(&rect, regs);
       /* The clear's own component bits only: the colour write masks are
        * the draws' (CLEAR_COMPONENTS). */
       const uint32_t comps = (clear >> CLEAR_COMPONENTS_SHIFT) & CLEAR_COMPONENTS_MASK;
@@ -1121,7 +1129,7 @@ void raster3d_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, ui
     Surface_Desc d;
     if (clear_zeta_desc(r, regs, clear, &d)) {
       Rect rect = {0, 0, (int32_t)d.width, (int32_t)d.height};
-      if (control & 0x100u) rect_scissor(&rect, regs);
+      rect_clear(&rect, regs);
       const uint32_t sbyte = stencil_byte(d.format);
       const bool has_depth = d.format != ZT_S8;
       const bool clear_depth = depth && has_depth;
@@ -3363,11 +3371,15 @@ static void fetch_attribute(Draw_Context *ctx, uint32_t attrib, uint32_t vertex,
   const uint32_t a = regs[REG_VERTEX_ATTRIB + attrib];
   const uint32_t type = (a >> 27) & 7u;
   out[0] = out[1] = out[2] = 0;
-  out[3] = type == NUM_SINT || type == NUM_UINT ? 1u : u32f(1.0f);
-  if ((a >> 6) & 1u) return; /* inactive: constant default */
+  /* Inactive, or its stream is off: (0, 0, 0, 1.0) whatever its type, as
+   * the pulled path gives (its zeroed descriptor, vfetch in wgsl.c). An
+   * attribute nobody set up starts as an inactive integer one. */
+  out[3] = u32f(1.0f);
+  if ((a >> 6) & 1u) return;
   const uint32_t stream = a & 0x1fu;
   const uint32_t *st = regs + REG_STREAM + 4u * stream;
   if (!((st[0] >> 12) & 1u)) return;
+  if (type == NUM_SINT || type == NUM_UINT) out[3] = 1u;
   Attrib_Layout layout;
   if (!attrib_layout((a >> 21) & 0x3fu, &layout)) return;
   const uint32_t stride = st[0] & 0xfffu;
@@ -3858,11 +3870,12 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs, uint32_t topology) 
                  topology == TOPOLOGY_LINE_STRIP;
   const uint32_t select = regs[REG_CT_SELECT];
   const uint32_t count = select & 0xfu;
-  /* Separate outputs per target: SET_CT_MRT_ENABLE, or the pixel
-   * program's own header (SPH MRT enable). MK8DX draws its 3D LUT's eight
-   * slices as eight targets with the register clear and the header set;
-   * broadcasting output 0 made every slice the blue = 0 one. */
-  rs->mrt = (regs[REG_CT_MRT_ENABLE] & 1u) != 0 || (ctx->ps && ctx->ps->header.mrt_enable);
+  /* An output of its own for each target when the pixel program's header
+   * asks for it and SET_CT_MRT_ENABLE, on from the start, allows it; else
+   * output 0 goes to every target (NVIDIA's Shader Program Header, "MrtEnable").
+   * MK8DX draws its 3D LUT's eight slices as eight targets by the header:
+   * output 0 in all of them made every slice the blue = 0 one. */
+  rs->mrt = (regs[REG_CT_MRT_ENABLE] & 1u) != 0 && ctx->ps && ctx->ps->header.mrt_enable;
   const bool per_target = (regs[REG_BLEND_PER_TARGET] & 1u) != 0;
   int32_t width = 0x7fffffff, height = 0x7fffffff;
   int32_t masked_width = 0x7fffffff, masked_height = 0x7fffffff; /* targets with every channel masked */
@@ -10185,7 +10198,6 @@ static uint32_t gpu_draw_end(Raster_State *rs, uint32_t wanted) {
 /* ---- clears, presents, copies ---- */
 
 static void gpu_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, uint32_t clear) {
-  const uint32_t control = regs[REG_CLEAR_CONTROL];
   const bool color = (clear & 0x3cu) != 0;
   const bool depth = (clear & 1u) != 0;
   const bool stencil = (clear & 2u) != 0;
@@ -10199,12 +10211,7 @@ static void gpu_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, 
     Surface_Desc d;
     if (clear_target_desc(r, regs, target, clear, &d)) {
       rect = (Rect){0, 0, (int32_t)d.width, (int32_t)d.height};
-      if (control & 0x100u) rect_scissor(&rect, regs);
-      if (control & 0x10u) {
-        const uint32_t h = regs[REG_CLEAR_RECT_H], v = regs[REG_CLEAR_RECT_V];
-        rect_intersect(&rect, (int32_t)(h & 0xffffu), (int32_t)(v & 0xffffu), (int32_t)(h >> 16), (int32_t)(v >> 16));
-      }
-      if (control & 0x1000u) rect_viewport_clip(&rect, regs);
+      rect_clear(&rect, regs);
       c.color_mask = (clear >> CLEAR_COMPONENTS_SHIFT) & CLEAR_COMPONENTS_MASK; /* CLEAR_COMPONENTS */
       if (rect.x0 < rect.x1 && rect.y0 < rect.y1 && c.color_mask) {
         const bool full = rect.x0 == 0 && rect.y0 == 0 && rect.x1 == (int32_t)d.width && rect.y1 == (int32_t)d.height &&
@@ -10239,7 +10246,7 @@ static void gpu_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, 
     Surface_Desc d;
     if (clear_zeta_desc(r, regs, clear, &d)) {
       Rect zr = {0, 0, (int32_t)d.width, (int32_t)d.height};
-      if (control & 0x100u) rect_scissor(&zr, regs);
+      rect_clear(&zr, regs);
       const uint32_t sbyte = stencil_byte(d.format);
       const bool clear_depth = depth && d.format != ZT_S8;
       const uint8_t smask = (uint8_t)regs[REG_STENCIL_FRONT + 6u];
