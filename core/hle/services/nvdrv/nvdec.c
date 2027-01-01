@@ -648,7 +648,10 @@ static void vic_execute(Mm_Engine *e, const Mm_Context *c) {
   }
   Vic_Output o;
   vic_output(config, &o);
-  if (o.width > VIDEO_MAX_WIDTH || o.height > VIDEO_MAX_HEIGHT) return;
+  if (o.width > VIDEO_MAX_WIDTH || o.height > VIDEO_MAX_HEIGHT) {
+    log_limit(LOG_LIMIT_VIDEO, "a movie picture of %ux%u is not shown (%ux%u at most)", o.width, o.height, VIDEO_MAX_WIDTH, VIDEO_MAX_HEIGHT);
+    return;
+  }
   const uint32_t w = o.width < frame.width ? o.width : frame.width;
   const uint32_t h = o.height < frame.height ? o.height : frame.height;
   bool ok = false;

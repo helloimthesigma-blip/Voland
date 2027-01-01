@@ -41,8 +41,12 @@ export function requestCoreReport(): Promise<CoreReport | null> {
   });
 }
 
+/** The core's own limits a game reached (core/common/log.h, log_limit): something of it was left out. */
+const LIMITS_AREA = "Limits reached";
+
 /** Groups problem lines by kind so the report reads by area. Pure. */
 export function problemArea(line: string): string {
+  if (/^limit: /.test(line)) return LIMITS_AREA;
   if (/unimplemented command|no HLE service|unimplemented control/.test(line)) return "Missing services / commands";
   if (/\[ipc\].*failed/.test(line)) return "Calls that failed";
   if (/svcBreak|fault|crash|undefined instruction/i.test(line)) return "Crashes and aborts";
@@ -51,7 +55,7 @@ export function problemArea(line: string): string {
   return "Other";
 }
 
-const AREA_ORDER = ["Crashes and aborts", "Missing services / commands", "Calls that failed", "Graphics", "Audio", "Other"];
+const AREA_ORDER = ["Crashes and aborts", "Missing services / commands", "Calls that failed", LIMITS_AREA, "Graphics", "Audio", "Other"];
 
 /** The report text. Pure. */
 export function formatReport(core: CoreReport | null, context: ReportContext): string {

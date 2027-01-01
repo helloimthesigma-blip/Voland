@@ -276,3 +276,41 @@ void log_message(Log_Level level, const char* format, ...) {
   fputc('\n', stderr);
 #endif
 }
+
+/* ---- limits ---- */
+
+static const char *const k_limit_names[] = {
+    [LOG_LIMIT_READBACK] = "read-back size",
+    [LOG_LIMIT_SAVE_STATE] = "save state",
+    [LOG_LIMIT_READBACK_COUNT] = "read-back count",
+    [LOG_LIMIT_TARGET] = "target size",
+    [LOG_LIMIT_TARGET_UPLOAD] = "target upload",
+    [LOG_LIMIT_TARGET_BUDGET] = "target memory",
+    [LOG_LIMIT_TEXTURE] = "texture size",
+    [LOG_LIMIT_TEXTURE_CACHE] = "texture cache",
+    [LOG_LIMIT_TEXTURE_BINDINGS] = "textures in a draw",
+    [LOG_LIMIT_SHADER] = "shader length",
+    [LOG_LIMIT_LOCAL_MEMORY] = "shader local memory",
+    [LOG_LIMIT_GLOBAL_BUFFER] = "storage buffer size",
+    [LOG_LIMIT_COMPUTE_STORES] = "compute stores",
+    [LOG_LIMIT_BLIT] = "2D copy width",
+    [LOG_LIMIT_MACRO] = "GPU macro",
+    [LOG_LIMIT_VIDEO] = "video",
+    [LOG_LIMIT_GPU_MEMORY] = "GPU memory table",
+};
+_Static_assert(sizeof(k_limit_names) / sizeof(k_limit_names[0]) == LOG_LIMIT_COUNT, "every limit has a name");
+static uint32_t g_limit_hits[LOG_LIMIT_COUNT];
+
+void log_limit(Log_Limit kind, const char *format, ...) {
+  if ((uint32_t)kind >= LOG_LIMIT_COUNT || __atomic_fetch_add(&g_limit_hits[kind], 1u, __ATOMIC_RELAXED)) return;
+  char text[LOG_RECENT_LINE_BYTES];
+  va_list args;
+  va_start(args, format);
+  (void)vsnprintf(text, sizeof(text), format, args);
+  va_end(args);
+  log_warn("limit: %s: %s", k_limit_names[kind], text);
+}
+
+uint32_t log_limit_hits(Log_Limit kind) {
+  return (uint32_t)kind < LOG_LIMIT_COUNT ? __atomic_load_n(&g_limit_hits[kind], __ATOMIC_RELAXED) : 0u;
+}

@@ -225,7 +225,7 @@ static float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); 
 #define SURFACE_OFFSET(i) (RASTER_MAX_SURFACE_BYTES * (1u + (i)))
 #define PROGRAMS_OFFSET (RASTER_MAX_SURFACE_BYTES * (1u + RASTER_SURFACES))
 #define GPU_ROWS_OFFSET (STAGING_OFFSET + RASTER_MAX_GPU_TARGET_BYTES) /* over the software surfaces */
-_Static_assert(GPU_ROWS_OFFSET + RASTER_MAX_GPU_TARGET_BYTES <= PROGRAMS_OFFSET, "GPU mode's target buffers outgrow the software surfaces");
+_Static_assert(GPU_ROWS_OFFSET + GPU_READBACK_PIXELS + RASTER_MAX_GPU_TARGET_BYTES <= PROGRAMS_OFFSET, "GPU mode's target buffers outgrow the software surfaces");
 #define PROGRAM_BYTES_OFFSET (PROGRAMS_OFFSET + sizeof(Raster3d_Program) * RASTER_PROGRAMS)
 #define TEXTURE_POOL_OFFSET (PROGRAM_BYTES_OFFSET + RASTER_PROGRAM_READ_BYTES)
 #define TEXTURE_RAW_OFFSET (TEXTURE_POOL_OFFSET + RASTER_TEXTURE_POOL_BYTES)
@@ -269,7 +269,9 @@ _Static_assert(GPU_ROWS_OFFSET + RASTER_MAX_GPU_TARGET_BYTES <= PROGRAMS_OFFSET,
  * Scarlet draws the player's enrollment photo into two 1280x720 RGBA8 ones
  * (3.5 MiB each) and compresses it on the CPU: under a 1 MiB limit the
  * photo on the application form was black. */
-#define ROWS_TARGET_BYTES RASTER_READBACK_BYTES
+#define ROWS_SLOT_BYTES RASTER_READBACK_BYTES
+/* The largest: it fills slots in a row (a 1920x1080 RGBA8 one two). */
+#define ROWS_TARGET_BYTES ((size_t)RASTER_ROWS_SLOTS_MAX * RASTER_READBACK_BYTES)
 #define ROWS_TARGET_LAG 1u /* frames its answer may take */
 /* One over this many texel bytes not drawn the frame before (a photo, not
  * a map redrawn every frame) is waited for at the fence of the submission
@@ -278,7 +280,7 @@ _Static_assert(GPU_ROWS_OFFSET + RASTER_MAX_GPU_TARGET_BYTES <= PROGRAMS_OFFSET,
 #define SMALL_TARGET_STRIDE (GPU_READBACK_PIXELS + SMALL_TARGET_BYTES + 56u) /* a multiple of 64 */
 #define SMALL_READBACK_OFFSET ((READBACK_OFFSET + GPU_READBACK_PIXELS + RASTER_READBACK_BYTES + 63u) & ~(size_t)63u)
 #define SMALL_READBACK_STORAGE ((size_t)RASTER_SMALL_READBACKS * SMALL_TARGET_STRIDE)
-#define ROWS_TARGET_STRIDE (GPU_READBACK_PIXELS + ROWS_TARGET_BYTES + 56u) /* a multiple of 64 */
+#define ROWS_TARGET_STRIDE (GPU_READBACK_PIXELS + ROWS_SLOT_BYTES + 56u) /* a multiple of 64 */
 #define ROWS_READBACK_OFFSET (SMALL_READBACK_OFFSET + SMALL_READBACK_STORAGE)
 #define ROWS_READBACK_STORAGE ((size_t)RASTER_ROWS_READBACKS * ROWS_TARGET_STRIDE)
 /* The layer the current draw renders into (raster3d_draw's layered draws;
@@ -724,6 +726,18 @@ static bool surface_fits(const Raster3d *r, const Surface_Desc *d) {
   return surface_guest_bytes(d) <= limit && (uint64_t)d->width * d->height * d->bytes_per_pixel <= limit;
 }
 
+/* Whether a target can be drawn into. On the GPU it only passes through
+ * those buffers for what guest memory has to give or get. */
+static bool target_fits(const Raster3d *r, const Surface_Desc *d) {
+  const uint64_t bytes = (uint64_t)d->width * d->height * d->bytes_per_pixel;
+  if (r->gpu ? d->width <= RASTER_MAX_TARGET_SIDE && d->height <= RASTER_MAX_TARGET_SIDE && bytes <= RASTER_MAX_GPU_DRAW_BYTES
+             : surface_fits(r, d))
+    return true;
+  log_limit(LOG_LIMIT_TARGET, "%s target %ux%u format 0x%x at %llx is left out of its draws and clears", d->depth ? "depth" : "colour",
+            d->width, d->height, d->format, (unsigned long long)d->address);
+  return false;
+}
+
 static bool color_target_desc(const Raster3d *r, const uint32_t *regs, uint32_t target, Surface_Desc *out) {
   const uint32_t *rt = regs + REG_RT + target * REG_RT_STRIDE;
   memset(out, 0, sizeof(*out));
@@ -747,7 +761,7 @@ static bool color_target_desc(const Raster3d *r, const uint32_t *regs, uint32_t 
   out->height = rt[3] & 0x1ffffu;
   if (out->block_height_log2 > 5u) out->block_height_log2 = 5u;
   if (!out->width || !out->height) return false;
-  return surface_fits(r, out);
+  return target_fits(r, out);
 }
 
 /* Moves `d` (colour target `target`) to the layer `layer` past the
@@ -808,7 +822,7 @@ static bool zeta_desc(const Raster3d *r, const uint32_t *regs, Surface_Desc *out
   out->height = regs[REG_ZT_SIZE_B] & 0x1ffffu;
   out->depth = true;
   if (!out->address || !out->bytes_per_pixel || !out->width || !out->height) return false;
-  return surface_fits(r, out);
+  return target_fits(r, out);
 }
 
 /* color_layer for the depth target. */
@@ -1140,6 +1154,10 @@ void raster3d_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, ui
  * with its first full word, so one warning shows all that is missing. */
 #define UNKNOWN_OPS_LISTED 6u
 static void warn_program_gaps(const char *kind, const Sm_Program *p) {
+  const uint32_t local = sm_program_local_bytes(p);
+  if (local > SM_LOCAL_BYTES)
+    log_limit(LOG_LIMIT_LOCAL_MEMORY, "%s @%llx has %u bytes of local memory, %u are kept: past them it reads 0", kind,
+              (unsigned long long)p->address, local, SM_LOCAL_BYTES);
   static bool ldc_logged;
   for (uint32_t i = 0; i < p->word_count && !ldc_logged; i++) {
     if (p->insns[i].op != SM_OP_LDC || !(sm_ldc_mode(p->insns[i].raw) & SM_LDC_LINEAR)) continue;
@@ -1251,15 +1269,33 @@ static Raster3d_Program *program_slot(Raster3d *r, uint64_t address, uint32_t by
   return slot;
 }
 
+/* The sizes a program is read in until its end shows: doubled up to all the decoder takes. */
+#define PROGRAM_FIRST_READ 0x800u
+static uint32_t program_next_read(uint32_t read) {
+  if (read >= RASTER_PROGRAM_READ_BYTES) return 0;
+  return 2u * read < RASTER_PROGRAM_READ_BYTES ? 2u * read : (uint32_t)RASTER_PROGRAM_READ_BYTES;
+}
+
+/* Whether a program runs on past the words the decoder takes: not run at
+ * all then, instead of cut off in its middle. (One without an end marker
+ * whose code ends before them is whole.) */
+static bool program_too_long(const Sm_Program *p, uint32_t extent, uint32_t got) {
+  if (extent < got || got < RASTER_PROGRAM_READ_BYTES || !sm_program_runs_past(p)) return false;
+  log_limit(LOG_LIMIT_SHADER, "%s program %llx is longer than %u words: not translated, what it draws or computes is left out",
+            p->header.stage == SM_STAGE_PIXEL ? "pixel" : p->header.stage == SM_STAGE_VERTEX ? "vertex" : "compute",
+            (unsigned long long)p->address, SM_MAX_WORDS);
+  return true;
+}
+
 static const Sm_Program *program_get(Raster3d *r, uint64_t address, const Gpu_Memory *mem) {
   r->tick++;
   Raster3d_Program_Place *place;
   Raster3d_Program *slot = program_known(r, address, false, mem, &place);
-  if (slot) return &slot->program;
+  if (slot) return slot->too_long ? NULL : &slot->program;
   /* (Re)read: grow the read until the end marker or the limit. */
   uint32_t got = 0;
   uint32_t extent = 0;
-  for (uint32_t want = 0x800u; want <= RASTER_PROGRAM_READ_BYTES; want *= 2u) {
+  for (uint32_t want = PROGRAM_FIRST_READ; want; want = program_next_read(want)) {
     if (want > got && !mem->read(mem->user, address + got, r->program_bytes + got, want - got)) break;
     got = want;
     extent = sm_program_extent(r->program_bytes, got);
@@ -1269,14 +1305,16 @@ static const Sm_Program *program_get(Raster3d *r, uint64_t address, const Gpu_Me
   if (!extent) extent = got;
   bool decoded;
   slot = program_slot(r, address, extent, false, place, &decoded);
-  if (decoded) return &slot->program;
+  if (decoded) return slot->too_long ? NULL : &slot->program;
   sm_program_decode(r->program_bytes, extent, address, &slot->program);
+  slot->too_long = program_too_long(&slot->program, extent, got);
   slot->globals_state = RASTER_GLOBALS_UNKNOWN;
   slot->handles_state = RASTER_HANDLES_UNKNOWN;
   slot->image_state = RASTER_IMAGE_UNKNOWN;
   slot->desc_ready = false;
   if (r->on_program_decoded) r->on_program_decoded(r->on_program_user, &slot->program);
   slot->valid = true;
+  if (slot->too_long) return NULL;
   r->stats.unknown_ops += slot->program.unknown_ops;
   warn_program_gaps("shader", &slot->program);
   if (r->gpu && slot->program.uses_surfaces && slot->program.header.stage == SM_STAGE_PIXEL) {
@@ -2560,6 +2598,13 @@ static void texture_miss(Raster3d *r, const Tex_Header *h, const char *why) {
   r->stats.texture_misses++;
 }
 
+/* A texture Voland has no room for: `kind` says which limit. */
+static void texture_over(Raster3d *r, const Tex_Header *h, Log_Limit kind, const char *why) {
+  log_limit(kind, "texture %ux%u x%u format 0x%02x layout %u type %u at %llx is not sampled: %s", h->width, h->height, h->depth,
+            h->format, h->layout, h->type, (unsigned long long)h->address, why);
+  r->stats.texture_misses++;
+}
+
 /* The texture-descriptor index: open addressing on a hash of the eight
  * words. Buckets name a slot that once held the descriptor; a slot reused
  * since fails the compare (stale entries only lengthen probes, and the
@@ -2604,6 +2649,9 @@ static void texture_index_add(Raster3d *r, uint32_t slot) {
 static uint32_t gpu_native_format(const Raster3d *r, const Tex_Header *h);
 static bool gpu_texture_native(Raster3d *r, Raster3d_Texture *t, const Tex_Header *h, const Gpu_Memory *mem,
                                uint32_t format);
+static const char *gpu_texture_pieces_over(const Raster3d *r, const Tex_Header *h);
+static uint32_t texture_slices(const Tex_Header *h);
+static bool gpu_texture_pieces(Raster3d *r, Raster3d_Texture *t, const Tex_Header *h, const Gpu_Memory *mem, uint64_t hash);
 
 /* `texels`: the caller samples on the CPU (GPU mode releases decoded
  * copies once uploaded; this decodes again where needed). GPU mode uploads
@@ -2684,9 +2732,20 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
     return NULL;
   }
   const uint32_t native = texels ? GPU_FMT_NONE : gpu_native_format(r, &h);
-  if (native ? tex_layer_stride(&h) > RASTER_TEXTURE_RAW_BYTES
-             : raw_bytes > RASTER_TEXTURE_RAW_BYTES || decoded_aligned > RASTER_TEXTURE_POOL_BYTES) {
-    texture_miss(r, &h, "larger than the texture cache");
+  if (r->gpu && !texels && texture_slices(&h) > GPU_MAX_ARRAY_LAYERS) {
+    texture_over(r, &h, LOG_LIMIT_TEXTURE, "more layers or slices than a WebGPU texture has");
+    return NULL;
+  }
+  /* Too large to decode whole: in pieces, straight to the GPU. What cannot
+   * go is refused here, from the header: a refusal is not remembered, and
+   * every draw that binds the texture asks again. */
+  const bool pieces = !native && (raw_bytes > RASTER_TEXTURE_RAW_BYTES || decoded_aligned > RASTER_TEXTURE_POOL_BYTES);
+  const char *over = native ? (tex_layer_stride(&h) > RASTER_TEXTURE_RAW_BYTES ? "a layer of it is larger than the read buffer" : NULL)
+                     : !pieces ? NULL
+                     : texels  ? "too large to decode for the CPU"
+                               : gpu_texture_pieces_over(r, &h);
+  if (over) {
+    texture_over(r, &h, LOG_LIMIT_TEXTURE, over);
     return NULL;
   }
   /* A texture the GPU just rendered: write those pixels back first. */
@@ -2755,29 +2814,31 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
    * which then waited for the periodic whole hash. */
   uint64_t stripes[RASTER_TEXTURE_STRIPES] = {0};
   for (uint32_t k = 0; watch && k < RASTER_TEXTURE_STRIPES; k++) watch = guest_stripe_hash(mem, h.address, raw_bytes, k, &stripes[k]);
-  if (native) {
-    /* Uploaded as it is: no decoded copy, no pool block. */
+  if (native || pieces) {
+    /* Uploaded as it is, or a piece at a time: no decoded copy, no pool block kept. */
     if (!t) {
       t = texture_slot_take(r);
       if (!t) {
-        texture_miss(r, &h, "every cached texture is in use");
+        texture_over(r, &h, LOG_LIMIT_TEXTURE_CACHE, "every cached texture is in use");
         return NULL;
       }
       t->valid = false;
       t->pool_bytes = 0;
     }
-    if (!gpu_texture_native(r, t, &h, mem, native)) {
+    if (!(native ? gpu_texture_native(r, t, &h, mem, native) : gpu_texture_pieces(r, t, &h, mem, hash))) {
       t->valid = false;
       r->stats.texture_misses++;
       return NULL;
     }
+  }
+  if (native) {
     memset(&t->image, 0, sizeof(t->image));
     t->image.header = h;
     t->image.format = h.format;
     t->image.width = h.width;
     t->image.height = h.height;
     t->image.layers = tex_layer_count(&h);
-  } else {
+  } else if (!pieces) {
   uint8_t *raw = r->texture_raw;
   if (!mem->read(mem->user, h.address, raw, raw_bytes)) {
     texture_miss(r, &h, "unreadable");
@@ -2789,7 +2850,7 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
   if (t && t->pool_bytes < decoded_aligned) {
     const size_t offset = pool_allocate(r, decoded_aligned);
     if (offset == SIZE_MAX) {
-      texture_miss(r, &h, "texture cache full");
+      texture_over(r, &h, LOG_LIMIT_TEXTURE_CACHE, "the texture cache is full");
       return NULL;
     }
     t->pool_offset = offset;
@@ -2798,14 +2859,14 @@ static Raster3d_Texture *texture_load(Raster3d *r, const uint32_t tic[8], const 
   if (!t) {
     t = texture_slot_take(r);
     if (!t) {
-      texture_miss(r, &h, "every cached texture is in use");
+      texture_over(r, &h, LOG_LIMIT_TEXTURE_CACHE, "every cached texture is in use");
       return NULL;
     }
     t->valid = false;
     t->native = false;
     const size_t offset = pool_allocate(r, decoded_aligned);
     if (offset == SIZE_MAX) {
-      texture_miss(r, &h, "texture cache full");
+      texture_over(r, &h, LOG_LIMIT_TEXTURE_CACHE, "the texture cache is full");
       return NULL;
     }
     t->pool_offset = offset;
@@ -5534,7 +5595,11 @@ static bool gpu_texture_native(Raster3d *r, Raster3d_Texture *t, const Tex_Heade
       const uint64_t band_bytes = block_linear_size(row_bytes, band_rows, m.block_height_log2);
       for (uint32_t y = 0; y < m.rows; y += band_rows) {
         const uint32_t n = m.rows - y < band_rows ? m.rows - y : band_rows;
-        if ((uint64_t)n * row_bytes > RASTER_MAX_SURFACE_BYTES) return false;
+        if ((uint64_t)n * row_bytes > RASTER_MAX_SURFACE_BYTES) {
+          log_limit(LOG_LIMIT_TEXTURE, "compressed texture %ux%u format 0x%02x at %llx is not sampled: a row of its blocks is over %zu MiB",
+                    h->width, h->height, h->format, (unsigned long long)h->address, RASTER_MAX_SURFACE_BYTES >> 20);
+          return false;
+        }
         block_linear_to_pitch(raw + m.offset + band_bytes * (y / band_rows), r->staging, row_bytes, row_bytes, n,
                               m.block_height_log2);
         if (astc) astc_clear_zero_blocks(r->staging, (uint64_t)n * row_bytes);
@@ -5598,9 +5663,7 @@ static bool gpu_surface_uploads(const Raster3d_Gpu_Surface *s, const Color_Forma
   bool direct = false;
   (void)gpu_color_format(s->format, &direct);
   *norm16 = norm16_kept_as_half(s);
-  const uint32_t texel = *norm16 ? HALF_TEXEL_BYTES : s->bytes_per_pixel;
-  if (s->block_linear && s->guest_bytes > RASTER_MAX_GPU_TARGET_BYTES) return false; /* a copy's target is not checked before */
-  return (direct || *norm16) && (uint64_t)s->width * s->height * texel <= RASTER_MAX_GPU_TARGET_BYTES;
+  return direct || *norm16;
 }
 
 /* `rows` rows of guest texels in `pixels` to a layer of the GPU texture, from row y0. */
@@ -5617,22 +5680,65 @@ static void gpu_surface_write_texels(Raster3d *r, const Raster3d_Gpu_Surface *s,
   r->gpu_stats.surface_upload_bytes += (uint64_t)row * rows;
 }
 
+/* A live surface's GPU bytes (its texels; RASTER_GPU_SURFACE_BUDGET). */
+static uint64_t gpu_surface_size(const Raster3d_Gpu_Surface *s) {
+  return (uint64_t)s->width * s->height * s->bytes_per_pixel;
+}
+
+/* The guest bytes of a row of blocks (a 3D target's slice: with the block
+ * depth's other slices between them), and its lines. */
+static uint64_t gpu_surface_block_row(const Raster3d_Gpu_Surface *s, uint32_t *lines) {
+  const uint64_t gobs_x = ((uint64_t)s->width * s->bytes_per_pixel + BLOCK_LINEAR_GOB_WIDTH - 1u) / BLOCK_LINEAR_GOB_WIDTH;
+  *lines = BLOCK_LINEAR_GOB_HEIGHT << s->block_height_log2;
+  return (gobs_x * BLOCK_LINEAR_GOB_WIDTH * *lines) << s->block_depth_log2;
+}
+
+/* Rows [y0, y1) of guest memory into a layer of the GPU texture, as many at
+ * a time as the staging buffers hold; y0 begins a row of blocks. */
+static void gpu_surface_upload_rows(Raster3d *r, const Raster3d_Gpu_Surface *s, const Gpu_Memory *mem, const Color_Format *norm16,
+                                    uint32_t y0, uint32_t y1, uint32_t layer) {
+  const uint32_t row = s->width * s->bytes_per_pixel;
+  const uint32_t texel = norm16 && s->bytes_per_pixel < HALF_TEXEL_BYTES ? HALF_TEXEL_BYTES : s->bytes_per_pixel;
+  uint8_t *pixels = r->gpu_rows;
+  uint32_t lines = 1;
+  const uint64_t block_row = s->block_linear ? gpu_surface_block_row(s, &lines) : 0u;
+  uint64_t band = s->height;
+  if (gpu_surface_size(s) / s->bytes_per_pixel * texel > RASTER_MAX_GPU_TARGET_BYTES ||
+      (s->block_linear && s->guest_bytes > RASTER_MAX_GPU_TARGET_BYTES)) {
+    band = RASTER_MAX_GPU_TARGET_BYTES / ((uint64_t)s->width * texel);
+    if (s->block_linear) {
+      const uint64_t staged = RASTER_MAX_GPU_TARGET_BYTES / block_row * lines;
+      band = (band < staged ? band : staged) / lines * lines;
+    }
+  }
+  if (!band) {
+    log_limit(LOG_LIMIT_TARGET_UPLOAD, "target %ux%u format 0x%x at %llx starts without its guest bytes", s->width, s->height,
+              s->format, (unsigned long long)s->address);
+    return;
+  }
+  for (uint32_t n; y0 < y1; y0 += n) {
+    n = y1 - y0 < band ? y1 - y0 : (uint32_t)band;
+    if (s->block_linear) {
+      const uint64_t start = y0 / lines * block_row, whole = (uint64_t)((n + lines - 1u) / lines) * block_row;
+      if (start >= s->guest_bytes) return;
+      const uint64_t bytes = whole < s->guest_bytes - start ? whole : s->guest_bytes - start;
+      if (!mem->read(mem->user, s->address + start, r->staging, bytes)) continue;
+      block_linear_to_pitch_d(r->staging, pixels, row, row, n, s->block_height_log2, s->block_depth_log2);
+    } else {
+      for (uint32_t y = 0; y < n; y++)
+        if (!mem->read(mem->user, s->address + (uint64_t)(y0 + y) * s->pitch, pixels + (uint64_t)y * row, row))
+          memset(pixels + (uint64_t)y * row, 0, row);
+    }
+    gpu_surface_write_texels(r, s, norm16, pixels, y0, n, layer);
+  }
+}
+
 /* Uploads the guest contents of `s` (formats gpu_surface_uploads takes)
  * into a layer of its GPU texture. */
 static void gpu_surface_upload_layer(Raster3d *r, const Raster3d_Gpu_Surface *s, const Gpu_Memory *mem, uint32_t layer) {
   const Color_Format *norm16;
   if (s->depth || !gpu_surface_uploads(s, &norm16)) return;
-  const uint32_t row = s->width * s->bytes_per_pixel;
-  uint8_t *pixels = r->gpu_rows;
-  if (s->block_linear) {
-    if (!mem->read(mem->user, s->address, r->staging, s->guest_bytes)) return;
-    block_linear_to_pitch_d(r->staging, pixels, row, row, s->height, s->block_height_log2, s->block_depth_log2);
-  } else {
-    for (uint32_t y = 0; y < s->height; y++)
-      if (!mem->read(mem->user, s->address + (uint64_t)y * s->pitch, pixels + (uint64_t)y * row, row))
-        memset(pixels + (uint64_t)y * row, 0, row);
-  }
-  gpu_surface_write_texels(r, s, norm16, pixels, 0, s->height, layer);
+  gpu_surface_upload_rows(r, s, mem, norm16, 0, s->height, layer);
 }
 
 static void gpu_surface_upload(Raster3d *r, Raster3d_Gpu_Surface *s, const Gpu_Memory *mem) {
@@ -5648,35 +5754,18 @@ static void gpu_surface_upload_range(Raster3d *r, Raster3d_Gpu_Surface *s, const
   if (s->depth) return;
   s->written = s->changed = ++r->tick;
   if (hi <= lo || !gpu_surface_uploads(s, &norm16)) return;
-  const uint32_t row = s->width * s->bytes_per_pixel;
-  uint8_t *pixels = r->gpu_rows;
-  uint32_t y0, y1;
+  uint64_t y0, y1;
   if (s->block_linear) {
-    const uint32_t block_lines = BLOCK_LINEAR_GOB_HEIGHT << s->block_height_log2;
-    const uint64_t gobs_x = (row + BLOCK_LINEAR_GOB_WIDTH - 1u) / BLOCK_LINEAR_GOB_WIDTH;
-    /* A 3D target's slice: a block row spans the block depth's slices. */
-    const uint64_t block_row_bytes = (gobs_x * BLOCK_LINEAR_GOB_WIDTH * block_lines) << s->block_depth_log2;
-    const uint64_t first = lo / block_row_bytes, last = (hi + block_row_bytes - 1u) / block_row_bytes;
-    y0 = (uint32_t)(first * block_lines);
-    y1 = (uint32_t)(last * block_lines);
-    if (y1 > s->height) y1 = s->height;
-    if (y0 >= y1) return;
-    const uint64_t start = first * block_row_bytes;
-    if (start >= s->guest_bytes) return;
-    const uint64_t bytes = (last - first) * block_row_bytes < s->guest_bytes - start ? (last - first) * block_row_bytes
-                                                                                    : s->guest_bytes - start;
-    if (!mem->read(mem->user, s->address + start, r->staging, bytes)) return;
-    block_linear_to_pitch_d(r->staging, pixels, row, row, y1 - y0, s->block_height_log2, s->block_depth_log2);
+    uint32_t lines;
+    const uint64_t block_row = gpu_surface_block_row(s, &lines);
+    y0 = lo / block_row * lines;
+    y1 = (hi + block_row - 1u) / block_row * lines;
   } else {
-    y0 = (uint32_t)(lo / s->pitch);
-    y1 = (uint32_t)((hi + s->pitch - 1u) / s->pitch);
-    if (y1 > s->height) y1 = s->height;
-    if (y0 >= y1) return;
-    for (uint32_t y = y0; y < y1; y++)
-      if (!mem->read(mem->user, s->address + (uint64_t)y * s->pitch, pixels + (uint64_t)(y - y0) * row, row))
-        memset(pixels + (uint64_t)(y - y0) * row, 0, row);
+    y0 = lo / s->pitch;
+    y1 = (hi + s->pitch - 1u) / s->pitch;
   }
-  gpu_surface_write_texels(r, s, norm16, pixels, y0, y1 - y0, 0);
+  if (y1 > s->height) y1 = s->height;
+  if (y0 < y1) gpu_surface_upload_rows(r, s, mem, norm16, (uint32_t)y0, (uint32_t)y1, 0);
 }
 
 /* Whether guest memory has every texel of `s`: read back since it was last
@@ -5744,15 +5833,19 @@ static void half_texels_to_norm16(const uint8_t *pixels, uint64_t count, const C
 }
 
 /* A save state cannot keep `s`'s GPU-only texels: logged, so a state
- * that loads wrong points at the target it left out. */
+ * that loads wrong points at the target it left out. One too large is
+ * Voland's own limit, and a warning. */
 #define WRITEBACK_SKIP_LOG_MAX 24u
 static void log_writeback_skip(const Raster3d_Gpu_Surface *s, uint32_t *logged) {
   if (!s->in_use || s->stale || !s->cpu_address || *logged >= WRITEBACK_SKIP_LOG_MAX) return;
   (*logged)++;
-  const uint64_t bytes = (uint64_t)s->width * s->height * s->bytes_per_pixel;
-  log_info("[gpu] save state leaves out %s target 0x%llx %ux%u format 0x%x (GPU format %u)%s", s->depth ? "depth" : "colour",
-           (unsigned long long)s->cpu_address, s->width, s->height, s->format, s->gpu_format,
-           bytes > RASTER_MAX_GPU_TARGET_BYTES ? ", over the size limit" : ", not stored byte for byte");
+  if ((uint64_t)s->width * s->height * s->bytes_per_pixel > RASTER_MAX_GPU_TARGET_BYTES || norm16_kept_as_half(s)) {
+    log_limit(LOG_LIMIT_SAVE_STATE, "a save state leaves out %s target %ux%u format 0x%x at %llx: too large",
+              s->depth ? "depth" : "colour", s->width, s->height, s->format, (unsigned long long)s->address);
+    return;
+  }
+  log_info("[gpu] save state leaves out %s target 0x%llx %ux%u format 0x%x (GPU format %u), not stored byte for byte",
+           s->depth ? "depth" : "colour", (unsigned long long)s->cpu_address, s->width, s->height, s->format, s->gpu_format);
 }
 
 /* Writeback order: least recently drawn first, by slot on a tie. */
@@ -5852,17 +5945,31 @@ static void log_readback_skip(const Raster3d_Gpu_Surface *s, uint64_t address, u
            s->format, (unsigned long long)s->address, why);
 }
 
+/* What the CPU or a copy reads there is what guest memory held before the target was drawn. */
+static void log_readback_size(const Raster3d_Gpu_Surface *s) {
+  log_limit(LOG_LIMIT_READBACK, "%s target %ux%u format 0x%x%s at %llx is not read back: its guest bytes stay old",
+            s->depth ? "depth" : "colour", s->width, s->height, s->format, s->block_linear ? "" : " in rows",
+            (unsigned long long)s->address);
+}
+
 /* The targets over [address, address + bytes) drawn since guest memory last
  * had their texels, oldest drawn first; returns how many. */
 static uint32_t read_back_list(const Raster3d *r, uint64_t address, uint64_t bytes, uint32_t order[READBACK_MAX_SURFACES]) {
   uint32_t count = 0;
-  for (uint32_t i = 0; i < r->gpu_surface_end && count < READBACK_MAX_SURFACES; i++) {
+  for (uint32_t i = 0; i < r->gpu_surface_end; i++) {
     if (r->gpu_surface_span[i][0] >= address + bytes || address >= r->gpu_surface_span[i][1]) continue;
     const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
     if (!s->in_use || s->read_back == s->written) continue;
     if (!gpu_surface_writes_back(s)) {
-      if (!s->stale && s->cpu_address) log_readback_skip(s, address, bytes, "format not written back");
+      if (s->stale || !s->cpu_address) continue;
+      if (gpu_surface_size(s) > RASTER_MAX_GPU_TARGET_BYTES) log_readback_size(s);
+      else log_readback_skip(s, address, bytes, "format not written back");
       continue;
+    }
+    if (count == READBACK_MAX_SURFACES) {
+      log_limit(LOG_LIMIT_READBACK_COUNT, "a copy of %llx+%llx lies over more than %u drawn targets: the others keep their old bytes",
+                (unsigned long long)address, (unsigned long long)bytes, READBACK_MAX_SURFACES);
+      break;
     }
     uint32_t k = count++;
     for (; k > 0u && (int32_t)(r->gpu_surfaces[order[k - 1u]].written - s->written) > 0; k--) order[k] = order[k - 1u]; /* ticks wrap */
@@ -5876,19 +5983,21 @@ static uint32_t read_back_list(const Raster3d *r, uint64_t address, uint64_t byt
  * bytes) is what the copy asked for (the log). */
 static void surface_read_back(Raster3d *r, const Gpu_Memory *mem, Raster3d_Gpu_Surface *s, uint64_t address, uint64_t bytes) {
   const uint64_t texel_bytes = (uint64_t)s->width * s->height * s->bytes_per_pixel;
-  if (texel_bytes > RASTER_READBACK_BYTES) {
-    log_readback_skip(s, address, bytes, "over RASTER_READBACK_BYTES");
+  if (texel_bytes > RASTER_MAX_GPU_TARGET_BYTES || (s->block_linear && s->guest_bytes > RASTER_MAX_GPU_TARGET_BYTES)) {
+    log_readback_size(s);
     return;
   }
+  /* A large one through the upload's buffer, idle while this waits. */
+  uint8_t *answer = texel_bytes > RASTER_READBACK_BYTES ? r->gpu_rows : r->readback;
   const Gpu_Rec_Readback rec = {s->id, s->width, s->height, s->bytes_per_pixel,
-                                (uint64_t)(uintptr_t)r->readback, ++r->readback_sequence, 0u};
+                                (uint64_t)(uintptr_t)answer, ++r->readback_sequence, 0u};
   const uint32_t pending = 0u;
-  memcpy(r->readback, &pending, sizeof(pending));
+  memcpy(answer, &pending, sizeof(pending));
   gpu_stream_write(r->gpu, GPU_REC_READBACK, &rec, sizeof(rec));
   uint32_t status = 0;
-  if (gpu_stream_wait_readback(r->gpu, rec.sequence)) memcpy(&status, r->readback, sizeof(status));
+  if (gpu_stream_wait_readback(r->gpu, rec.sequence)) memcpy(&status, answer, sizeof(status));
   if (status != GPU_READBACK_OK ||
-      !write_surface_texels(r, mem, s, r->readback + GPU_READBACK_PIXELS, texel_bytes)) {
+      !write_surface_texels(r, mem, s, answer + GPU_READBACK_PIXELS, texel_bytes)) {
     log_readback_skip(s, address, bytes, status != GPU_READBACK_OK ? "read back failed" : "guest write failed");
     r->gpu_stats.readback_failures++;
     return;
@@ -6030,7 +6139,7 @@ static void small_targets_send(Raster3d *r, const Gpu_Memory *mem) {
     memset(dest, 0, GPU_READBACK_PIXELS);
     gpu_stream_write(r->gpu, GPU_REC_READBACK, &rec, sizeof(rec));
     r->small[r->small_tail % RASTER_SMALL_READBACKS] =
-        (Raster3d_Small_Readback){i, s->id, s->written, rec.sequence, r->texture_epoch, hash, !s->block_linear};
+        (Raster3d_Small_Readback){i, s->id, s->written, rec.sequence, r->texture_epoch, hash, !s->block_linear, 1u};
     r->small_tail++;
     if (!s->block_linear) {
       r->small_linear++;
@@ -6148,8 +6257,16 @@ static uint64_t rows_target_texel_bytes(const Raster3d_Gpu_Surface *s) {
 }
 
 static bool rows_target(const Raster3d_Gpu_Surface *s) {
-  return s->in_use && !s->depth && !s->block_linear && s->guest_bytes <= ROWS_TARGET_BYTES && gpu_surface_writes_back(s) &&
-         rows_target_texel_bytes(s) > SMALL_TARGET_BYTES && rows_target_texel_bytes(s) <= ROWS_TARGET_BYTES;
+  if (!s->in_use || s->depth || s->block_linear || rows_target_texel_bytes(s) <= SMALL_TARGET_BYTES) return false;
+  if (s->guest_bytes > ROWS_TARGET_BYTES || rows_target_texel_bytes(s) > ROWS_TARGET_BYTES) {
+    if (!s->stale && s->cpu_address) log_readback_size(s); /* a copy of it still waits for it (surface_read_back) */
+    return false;
+  }
+  return gpu_surface_writes_back(s);
+}
+
+static uint32_t rows_target_slots(const Raster3d_Gpu_Surface *s) {
+  return (uint32_t)((GPU_READBACK_PIXELS + rows_target_texel_bytes(s) + ROWS_TARGET_STRIDE - 1u) / ROWS_TARGET_STRIDE);
 }
 
 static uint8_t *rows_answer(const Raster3d *r, uint32_t n) {
@@ -6163,7 +6280,10 @@ static void rows_targets_send(Raster3d *r, const Gpu_Memory *mem) {
   for (uint32_t i = 0; i < r->gpu_surface_end; i++) {
     Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
     if (s->small_sent == s->written || s->read_back == s->written || !rows_target(s)) continue;
-    if (r->rows_tail - r->rows_head == RASTER_ROWS_READBACKS) { /* the rest next time */
+    /* Its slots lie side by side: those left at the ring's end are skipped. */
+    const uint32_t slots = rows_target_slots(s), left = RASTER_ROWS_READBACKS - r->rows_tail % RASTER_ROWS_READBACKS;
+    const uint32_t skipped = left < slots ? left : 0u;
+    if (r->rows_tail - r->rows_head + skipped + slots > RASTER_ROWS_READBACKS) { /* the rest next time */
       r->rows_due = true;
       break;
     }
@@ -6173,14 +6293,15 @@ static void rows_targets_send(Raster3d *r, const Gpu_Memory *mem) {
     const bool every_frame = s->rows_epoch && r->texture_epoch + 1u - s->rows_epoch <= 1u;
     const bool wait = rows_target_texel_bytes(s) > ROWS_WAIT_BYTES && !every_frame;
     s->rows_epoch = r->texture_epoch + 1u;
+    for (uint32_t k = 0; k < skipped; k++) r->rows[r->rows_tail++ % RASTER_ROWS_READBACKS] = (Raster3d_Small_Readback){0};
     uint8_t *dest = rows_answer(r, r->rows_tail);
     const Gpu_Rec_Readback rec = {s->id, s->width, s->height, s->bytes_per_pixel, (uint64_t)(uintptr_t)dest,
                                   ++r->readback_sequence, GPU_READBACK_LATER};
     memset(dest, 0, GPU_READBACK_PIXELS);
     gpu_stream_write(r->gpu, GPU_REC_READBACK, &rec, sizeof(rec));
-    r->rows[r->rows_tail % RASTER_ROWS_READBACKS] =
-        (Raster3d_Small_Readback){i, s->id, s->written, rec.sequence, r->texture_epoch, hash, wait};
-    r->rows_tail++;
+    r->rows[r->rows_tail++ % RASTER_ROWS_READBACKS] =
+        (Raster3d_Small_Readback){i, s->id, s->written, rec.sequence, r->texture_epoch, hash, wait, slots};
+    for (uint32_t k = 1; k < slots; k++) r->rows[r->rows_tail++ % RASTER_ROWS_READBACKS] = (Raster3d_Small_Readback){0};
     asked = true;
   }
   if (asked) gpu_stream_publish(r->gpu);
@@ -6207,13 +6328,17 @@ static void rows_targets_land(Raster3d *r, const Gpu_Memory *mem) {
     if (r->rows[n % RASTER_ROWS_READBACKS].linear) wait_through = n + 1u;
   while (r->rows_head != r->rows_tail) {
     const Raster3d_Small_Readback b = r->rows[r->rows_head % RASTER_ROWS_READBACKS];
+    if (!b.slots) { /* skipped at the ring's end */
+      r->rows_head++;
+      continue;
+    }
     uint8_t *answer = rows_answer(r, r->rows_head);
     const bool overdue = (int32_t)(wait_through - r->rows_head) > 0 || r->texture_epoch - b.epoch >= g_rows_lag;
     const int32_t got = later_answer(r, answer, b.sequence, overdue, &r->gpu_stats.rows_waited);
     if (!got && !overdue) return;
     if (got == (int32_t)GPU_READBACK_OK && rows_target_land(r, mem, &b, answer)) r->gpu_stats.rows_read++;
     else r->gpu_stats.rows_dropped++;
-    r->rows_head++;
+    r->rows_head += b.slots;
   }
 }
 
@@ -6324,7 +6449,7 @@ static void compute_target_send(Raster3d *r, const Gpu_Memory *mem, uint32_t sur
   memset(dest, 0, GPU_READBACK_PIXELS);
   gpu_stream_write(r->gpu, GPU_REC_READBACK, &rec, sizeof(rec));
   r->compute[r->compute_tail % RASTER_COMPUTE_READBACKS] =
-      (Raster3d_Small_Readback){surface, s->id, s->written, rec.sequence, r->texture_epoch, hash, false};
+      (Raster3d_Small_Readback){surface, s->id, s->written, rec.sequence, r->texture_epoch, hash, false, 1u};
   r->compute_tail++;
 }
 
@@ -6424,11 +6549,6 @@ static bool surface_same_bytes(const Raster3d_Gpu_Surface *s, const Surface_Desc
                           : s->pitch == d->pitch);
 }
 
-/* A live surface's GPU bytes (its texels; RASTER_GPU_SURFACE_BUDGET). */
-static uint64_t gpu_surface_size(const Raster3d_Gpu_Surface *s) {
-  return (uint64_t)s->width * s->height * s->bytes_per_pixel;
-}
-
 /* Destroys every texture, render target and gathered texture the
  * consumer holds, before raster3d_gpu_forget drops their ids: forgetting
  * alone left them all in the GPU worker at each recording mark (Tears of
@@ -6478,6 +6598,10 @@ static void gpu_surface_budget(Raster3d *r, uint64_t bytes) {
     if (logged++ < SURFACE_EVICT_LOG_LIMIT)
       log_info("[gpu] render targets over %llu MB: dropping idle %ux%u @%llx", (unsigned long long)(r->gpu_surface_budget >> 20),
                r->gpu_surfaces[oldest].width, r->gpu_surfaces[oldest].height, (unsigned long long)r->gpu_surfaces[oldest].address);
+    if (!gpu_surface_guest_holds(&r->gpu_surfaces[oldest]))
+      log_limit(LOG_LIMIT_TARGET_BUDGET, "idle targets go once they pass %llu MB: what was drawn into %ux%u format 0x%x at %llx is lost",
+                (unsigned long long)(r->gpu_surface_budget >> 20), r->gpu_surfaces[oldest].width, r->gpu_surfaces[oldest].height,
+                r->gpu_surfaces[oldest].format, (unsigned long long)r->gpu_surfaces[oldest].address);
     gpu_surface_drop(r, (uint32_t)oldest);
   }
 }
@@ -7022,6 +7146,11 @@ static bool image_is_astc(const Tex_Image *img) {
   return false;
 }
 
+/* The device samples BCn but not ASTC: ASTC goes up as BC (gpu_texture_bc). */
+static bool gpu_reencodes_astc(const Raster3d *r) {
+  return (r->gpu_compression & GPU_COMPRESSION_BC) && !(r->gpu_compression & GPU_COMPRESSION_ASTC);
+}
+
 /* `src` (w x h RGBA8, rows of `stride` bytes) at half size, each texel the
  * mean of its 2x2 (edges repeat), packed into `dst`. */
 static void box_half(const uint8_t *src, uint32_t w, uint32_t h, size_t stride, uint8_t *dst) {
@@ -7075,7 +7204,7 @@ static void bc_encode_level(Raster3d *r, uint32_t id, uint32_t level, uint32_t l
 static uint32_t gpu_texture_bc(Raster3d *r, Raster3d_Texture *t, bool srgb8) {
   const Tex_Image *img = &t->image;
   const Tex_Type type = img->header.type;
-  if (!(r->gpu_compression & GPU_COMPRESSION_BC) || (r->gpu_compression & GPU_COMPRESSION_ASTC) || !image_is_astc(img) ||
+  if (!gpu_reencodes_astc(r) || !image_is_astc(img) ||
       !(img->rgba8 || srgb8) || img->width % BC_BLOCK_DIM || img->height % BC_BLOCK_DIM ||
       (type != TEX_TYPE_2D && type != TEX_TYPE_2D_NO_MIPMAP && type != TEX_TYPE_2D_ARRAY && type != TEX_TYPE_CUBE &&
        type != TEX_TYPE_CUBE_ARRAY))
@@ -7168,45 +7297,12 @@ static void gpu_write_folded(Raster3d *r, uint32_t id, const Tex_Image *img, boo
   }
 }
 
-static uint32_t gpu_texture(Raster3d *r, Raster3d_Texture *t) {
-  if (t->native) return t->gpu_id; /* gpu_texture_native uploaded it with the load */
-  const Tex_Image *img = &t->image;
-  const uint32_t layers = img->layers ? img->layers : 1u;
-  const bool is_int = img->header.data_type[0] == TEX_DATA_UINT || img->header.data_type[0] == TEX_DATA_SINT;
-  const bool half = image_is_rgba16f(img);
-  /* sRGB A8B8G8R8 (and BCn/ASTC expanded to it): the bytes as they are,
-   * decoded to linear by the sampler, not by tex_texel into RGBA32F. */
-  const bool srgb8 = !img->rgba8 && image_is_srgb8(img);
-  const uint32_t bc = gpu_texture_bc(r, t, srgb8);
-  if (bc) return bc;
-  const uint32_t format = img->rgba8 ? GPU_FMT_RGBA8_UNORM
-                          : srgb8   ? GPU_FMT_RGBA8_SRGB
-                          : half    ? GPU_FMT_RGBA16_FLOAT
-                          : !is_int ? GPU_FMT_RGBA32_FLOAT
-                          : img->header.data_type[0] == TEX_DATA_UINT ? GPU_FMT_RGBA32_UINT
-                                                                     : GPU_FMT_RGBA32_SINT;
-  const uint32_t levels = gpu_texture_levels(r, img, is_int);
-  const bool folded = gpu_buffer_folds(&img->header);
-  const uint32_t width = folded ? WGSL_BUFFER_ROW : img->width;
-  const uint32_t height = folded ? (img->width + WGSL_BUFFER_ROW - 1u) / WGSL_BUFFER_ROW : img->height;
-  const bool same = t->gpu_id && t->gpu_width == width && t->gpu_height == height && t->gpu_layers == layers &&
-                    t->gpu_format == format && t->gpu_levels == levels;
-  if (same && t->gpu_hash == t->raw_hash) return t->gpu_id;
-  if (!same) {
-    gpu_destroy(r, t->gpu_id);
-    t->gpu_id = gpu_new_id(r);
-    gpu_create(r, t->gpu_id, format, width, height, layers, GPU_USAGE_SAMPLED, levels);
-    gpu_texture_account(r, t, gpu_decoded_bytes(format, width, height, layers, levels));
-    t->gpu_width = width;
-    t->gpu_height = height;
-    t->gpu_layers = layers;
-    t->gpu_format = format;
-    t->gpu_levels = levels;
-  }
-  if (folded) gpu_write_folded(r, t->gpu_id, img, img->rgba8 || half || srgb8);
-  for (uint32_t l = 0; l < layers && !folded; l++) {
-    if (img->rgba8 || half || srgb8) {
-      gpu_write_rows(r, t->gpu_id, img->width, img->height, l, img->row_bytes,
+/* The decoded layers of `img` into texture `id`, from layer `first` on:
+ * `direct` as they are, else as the 32-bit texels sampling sees. */
+static void gpu_write_layers(Raster3d *r, uint32_t id, const Tex_Image *img, uint32_t first, bool direct) {
+  for (uint32_t l = 0; l < img->layers; l++) {
+    if (direct) {
+      gpu_write_rows(r, id, img->width, img->height, first + l, img->row_bytes,
                      img->texels + img->layer_bytes * l);
       continue;
     }
@@ -7225,7 +7321,7 @@ static uint32_t gpu_texture(Raster3d *r, Raster3d_Texture *t) {
       for (uint32_t y = 0; y < n; y += per_record) {
         const uint32_t m = n - y < per_record ? n - y : per_record;
         uint8_t *p = gpu_stream_begin(r->gpu, GPU_REC_TEXTURE_WRITE, (uint32_t)sizeof(Gpu_Rec_Texture_Write) + m * row);
-        const Gpu_Rec_Texture_Write w = {t->gpu_id, 0, y0 + y, img->width, m, l, row, m * row};
+        const Gpu_Rec_Texture_Write w = {id, 0, y0 + y, img->width, m, first + l, row, m * row};
         memcpy(p, &w, sizeof(w));
         memcpy(p + sizeof(w), r->staging + (size_t)y * row, (size_t)m * row);
         gpu_stream_end(r->gpu);
@@ -7233,6 +7329,148 @@ static uint32_t gpu_texture(Raster3d *r, Raster3d_Texture *t) {
       }
     }
   }
+}
+
+static bool image_is_int(const Tex_Image *img) {
+  return img->header.data_type[0] == TEX_DATA_UINT || img->header.data_type[0] == TEX_DATA_SINT;
+}
+
+/* The GPU format of a decoded texture's copy (gpu_texture); `*direct`: its
+ * texels go up as they are. sRGB A8B8G8R8 (and BCn/ASTC expanded to it) are:
+ * decoded to linear by the sampler, not by tex_texel into RGBA32F. */
+static uint32_t gpu_decoded_format(const Tex_Image *img, bool *direct) {
+  const uint32_t type = img->header.data_type[0];
+  const bool half = image_is_rgba16f(img), srgb8 = !img->rgba8 && image_is_srgb8(img);
+  *direct = img->rgba8 || half || srgb8;
+  if (img->rgba8) return GPU_FMT_RGBA8_UNORM;
+  if (srgb8) return GPU_FMT_RGBA8_SRGB;
+  if (half) return GPU_FMT_RGBA16_FLOAT;
+  if (type == TEX_DATA_UINT) return GPU_FMT_RGBA32_UINT;
+  return type == TEX_DATA_SINT ? GPU_FMT_RGBA32_SINT : GPU_FMT_RGBA32_FLOAT;
+}
+
+/* A texture's layers, or a 3D one's slices. */
+static uint32_t texture_slices(const Tex_Header *h) { return h->type == TEX_TYPE_3D ? h->depth : tex_layer_count(h); }
+
+/* A texture's guest bytes a piece at a time: one layer, or of a 3D one a
+ * row of blocks deep, whose slices lie between each other. False past the
+ * last piece. */
+static bool texture_piece(const Tex_Header *h, uint32_t first, Tex_Header *piece) {
+  const uint32_t layers = texture_slices(h);
+  if (first >= layers) return false;
+  *piece = *h;
+  uint32_t n = 1;
+  if (h->type == TEX_TYPE_3D && h->layout == TEX_LAYOUT_BLOCK_LINEAR) {
+    n = 1u << h->block_depth_log2;
+    piece->depth = n;
+    piece->address = h->address + tex_read_bytes(piece) * (first >> h->block_depth_log2);
+    if (n > layers - first) n = layers - first;
+    piece->depth = n;
+  } else {
+    piece->address = h->address + tex_layer_stride(h) * first;
+    piece->type = TEX_TYPE_2D_ARRAY;
+    piece->depth = 1;
+  }
+  return true;
+}
+
+/* Why a texture too large to decode whole cannot go up in pieces either
+ * (NULL: it can), from its header alone. Each piece has to fit the buffers,
+ * the GPU copy a part of its budget. ASTC a device with only BCn cannot
+ * sample stays out as before: a piece would skip the BC re-encoding
+ * (gpu_texture_bc), and a few such arrays as RGBA8 fill the budget. */
+#define PIECES_GPU_BYTES (RASTER_GPU_TEXTURE_BUDGET_BYTES / 4u)
+static const char *gpu_texture_pieces_over(const Raster3d *r, const Tex_Header *h) {
+  Tex_Header piece;
+  Tex_Image whole;
+  if (!r->gpu || h->type == TEX_TYPE_1D_BUFFER || !texture_piece(h, 0, &piece) || !tex_decoded_desc(h, &whole))
+    return "too large to decode";
+  if (h->width > RASTER_MAX_TARGET_SIDE || h->height > RASTER_MAX_TARGET_SIDE) return "wider or higher than any device takes";
+  if (tex_read_bytes(&piece) > RASTER_TEXTURE_RAW_BYTES || tex_decoded_bytes(&piece) > RASTER_TEXTURE_POOL_BYTES / 2u)
+    return "a layer of it is too large to decode";
+  if (image_is_astc(&whole) && gpu_reencodes_astc(r)) return "too large to encode again for a device without ASTC";
+  bool direct;
+  const uint32_t format = gpu_decoded_format(&whole, &direct);
+  const uint32_t levels = gpu_texture_levels(r, &whole, image_is_int(&whole));
+  if (gpu_decoded_bytes(format, h->width, h->height, texture_slices(h), levels) > PIECES_GPU_BYTES)
+    return "its GPU copy would take too much memory";
+  return NULL;
+}
+
+/* Decodes and uploads such a texture piece by piece, through one pool block. */
+static bool gpu_texture_pieces(Raster3d *r, Raster3d_Texture *t, const Tex_Header *h, const Gpu_Memory *mem, uint64_t hash) {
+  const uint32_t layers = texture_slices(h);
+  Tex_Header piece;
+  if (!texture_piece(h, 0, &piece)) return false;
+  const size_t block = pool_allocate(r, (size_t)((tex_decoded_bytes(&piece) + 63u) & ~63ull));
+  if (block == SIZE_MAX) {
+    texture_over(r, h, LOG_LIMIT_TEXTURE_CACHE, "the texture cache is full");
+    return false;
+  }
+  for (uint32_t first = 0; texture_piece(h, first, &piece); first += t->image.layers) {
+    if (!mem->read(mem->user, piece.address, r->texture_raw, tex_read_bytes(&piece)) ||
+        !tex_decode(&piece, r->texture_raw, r->texture_pool + block, &t->image))
+      return false;
+    const Tex_Image *img = &t->image;
+    bool direct;
+    const uint32_t format = gpu_decoded_format(img, &direct);
+    if (!first) {
+      Tex_Image whole = *img;
+      whole.header.type = h->type;
+      const uint32_t levels = gpu_texture_levels(r, &whole, image_is_int(img));
+      gpu_destroy(r, t->gpu_id);
+      t->gpu_id = gpu_new_id(r);
+      gpu_create(r, t->gpu_id, format, img->width, img->height, layers, GPU_USAGE_SAMPLED, levels);
+      gpu_texture_account(r, t, gpu_decoded_bytes(format, img->width, img->height, layers, levels));
+      t->gpu_width = img->width;
+      t->gpu_height = img->height;
+      t->gpu_layers = layers;
+      t->gpu_format = format;
+      t->gpu_levels = levels;
+    }
+    gpu_write_layers(r, t->gpu_id, img, first, direct);
+  }
+  /* What gpu_texture sees: whole, uploaded, its decoded copy released. */
+  t->native = false;
+  t->pool_bytes = 0;
+  t->image.header.type = h->type;
+  t->image.header.depth = h->depth;
+  t->image.header.address = h->address;
+  t->image.layers = layers;
+  t->image.texels = NULL;
+  t->gpu_hash = hash;
+  r->gpu_stats.texture_uploads++;
+  return true;
+}
+
+static uint32_t gpu_texture(Raster3d *r, Raster3d_Texture *t) {
+  if (t->native) return t->gpu_id; /* gpu_texture_native uploaded it with the load */
+  const Tex_Image *img = &t->image;
+  const uint32_t layers = img->layers ? img->layers : 1u;
+  const uint32_t bc = gpu_texture_bc(r, t, !img->rgba8 && image_is_srgb8(img));
+  if (bc) return bc;
+  bool direct;
+  const uint32_t format = gpu_decoded_format(img, &direct);
+  const uint32_t levels = gpu_texture_levels(r, img, image_is_int(img));
+  const bool folded = gpu_buffer_folds(&img->header);
+  const uint32_t width = folded ? WGSL_BUFFER_ROW : img->width;
+  const uint32_t height = folded ? (img->width + WGSL_BUFFER_ROW - 1u) / WGSL_BUFFER_ROW : img->height;
+  const bool same = t->gpu_id && t->gpu_width == width && t->gpu_height == height && t->gpu_layers == layers &&
+                    t->gpu_format == format && t->gpu_levels == levels;
+  if (same && t->gpu_hash == t->raw_hash) return t->gpu_id;
+  if (!same) {
+    gpu_destroy(r, t->gpu_id);
+    t->gpu_id = gpu_new_id(r);
+    gpu_create(r, t->gpu_id, format, width, height, layers, GPU_USAGE_SAMPLED, levels);
+    gpu_texture_account(r, t, gpu_decoded_bytes(format, width, height, layers, levels));
+    t->gpu_width = width;
+    t->gpu_height = height;
+    t->gpu_layers = layers;
+    t->gpu_format = format;
+    t->gpu_levels = levels;
+  }
+  if (folded) gpu_write_folded(r, t->gpu_id, img, direct);
+  else gpu_write_layers(r, t->gpu_id, img, 0, direct);
   t->gpu_hash = t->raw_hash;
   r->gpu_stats.texture_uploads++;
   /* The GPU holds it now: release the decoded copy (the pool is then free
@@ -7253,6 +7491,18 @@ typedef struct Gpu_Probe {
   bool vertex[GPU_MAX_PROBE_TEXTURES]; /* the GPU vertex stage's instruction (else the pixel program's) */
   void *resolver; /* the draw's Tex_Resolver, for global reads */
 } Gpu_Probe;
+
+static void probe_add(Gpu_Probe *probe, uint32_t pc, uint32_t handle, bool vertex) {
+  if (probe->count == GPU_MAX_PROBE_TEXTURES) {
+    log_limit(LOG_LIMIT_TEXTURE_BINDINGS, "a draw or dispatch has more than %u texture instructions: the others read 0",
+              GPU_MAX_PROBE_TEXTURES);
+    return;
+  }
+  probe->pc[probe->count] = pc;
+  probe->handle[probe->count] = handle;
+  probe->vertex[probe->count] = vertex;
+  probe->count++;
+}
 
 /* A probe run reads global memory like the draw would, and drops its
  * writes: the real invocations make them. */
@@ -7275,12 +7525,7 @@ static void gpu_probe_texture(void *user, const Sm_Tex_Request *requests, Sm_Mas
     const Sm_Tex_Request *q = &requests[l];
     bool seen = false;
     for (uint32_t i = 0; i < p->count && !seen; i++) seen = p->pc[i] == q->pc;
-    if (!seen && p->count < GPU_MAX_PROBE_TEXTURES) {
-      p->pc[p->count] = q->pc;
-      p->handle[p->count] = q->handle;
-      p->vertex[p->count] = false;
-      p->count++;
-    }
+    if (!seen) probe_add(p, q->pc, q->handle, false);
     (void)out;
   }
 }
@@ -7805,6 +8050,9 @@ static bool gpu_plan_pixel_globals(Draw_Context *ctx, Gpu_Draw *g, bool stores) 
     const uint32_t size = g->ps_global_size[k];
     total += ((uint64_t)size + 7u) & ~(uint64_t)3u;
     if (!g->ps_global_base[k] || !size || (windows ? size > GPU_MIRROR_WINDOW_BYTES : total > GPU_GLOBAL_BYTES)) {
+      if (g->ps_global_base[k] && size)
+        log_limit(LOG_LIMIT_GLOBAL_BUFFER, "pixel program %llx is not drawn: a storage buffer of %u bytes at %llx, %llu with the others",
+                  (unsigned long long)ctx->ps->address, size, (unsigned long long)g->ps_global_base[k], (unsigned long long)total);
       if (!g_ps_globals_refused++)
         log_warn("[gpu] pixel program %llx not drawn: its global buffer of %u bytes at 0x%llx (c%u[0x%x]) does not fit",
                  (unsigned long long)ctx->ps->address, size, (unsigned long long)g->ps_global_base[k],
@@ -8565,12 +8813,9 @@ static bool gpu_image_desc(const Draw_Context *ctx, const Raster3d_Program *p, c
   return s && s->image_reduced && s->format == d->format && s->width == d->width && s->height == d->height;
 }
 
-static void probe_add(Gpu_Probe *probe, uint32_t pc, uint32_t handle, bool vertex) {
-  if (probe->count == GPU_MAX_PROBE_TEXTURES) return;
-  probe->pc[probe->count] = pc;
-  probe->handle[probe->count] = handle;
-  probe->vertex[probe->count] = vertex;
-  probe->count++;
+static void texture_bindings_over(const Raster3d *r) {
+  log_limit(LOG_LIMIT_TEXTURE_BINDINGS, "a draw or dispatch samples more than the %u textures this device binds: the others read 0",
+            gpu_texture_limit(r));
 }
 
 /* A texture instruction's handle is a word of the texture constant buffer
@@ -8588,7 +8833,7 @@ static bool gpu_static_probe_append(const Sm_Program *program, const Sm_Env *env
   const uint32_t slot = env->texture_cbuf_slot;
   const bool listed = sm_texture_pcs_complete(program);
   const uint32_t n = listed ? program->texture_pc_count : program->word_count;
-  for (uint32_t k = 0; k < n && probe->count < GPU_MAX_PROBE_TEXTURES; k++) {
+  for (uint32_t k = 0; k < n; k++) {
     const uint32_t pc = listed ? program->texture_pcs[k] : k;
     const Sm_Insn *in = &program->insns[pc];
     if (!sm_is_texture_op(in->op) || sm_is_bindless_texture_op(in->op)) continue;
@@ -8944,7 +9189,10 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
     uint32_t b = 0;
     while (b < desc->texture_count && handles[b] != probe->handle[i]) b++;
     if (b == desc->texture_count) {
-      if (b >= gpu_texture_limit(r)) continue;
+      if (b >= gpu_texture_limit(r)) {
+        texture_bindings_over(r);
+        continue;
+      }
       const uint32_t handle = probe->handle[i];
       if (!gpu_bind_texture(r, ctx->mem, ctx->regs, handle, b, desc, data, g->texture_id, g->sampler_state)) continue;
       handles[b] = handle;
@@ -10237,7 +10485,7 @@ static void readback_all(Raster3d *r, const Gpu_Memory *mem) {
     used++;
     if (s->read_back == s->written) continue;
     fresh++;
-    if (bytes > (uint64_t)g_readback_all || bytes > RASTER_READBACK_BYTES || !gpu_surface_writes_back(s)) {
+    if (bytes > (uint64_t)g_readback_all || !gpu_surface_writes_back(s)) {
       /* What this pass cannot cover: one line per kind (a target the CPU
        * reads among them would still read stale bytes). */
       static uint64_t uncovered[READBACK_ALL_LOG_LIMIT];
@@ -10250,7 +10498,7 @@ static void readback_all(Raster3d *r, const Gpu_Memory *mem) {
         log_info("[gpu] readback-all: NOT covered %s %ux%u format 0x%x (gpu fmt %u, %u B/px) at gpu %llx: %s",
                  s->depth ? "depth" : "colour", s->width, s->height, s->format, s->gpu_format, s->bytes_per_pixel,
                  (unsigned long long)s->address,
-                 bytes > RASTER_READBACK_BYTES || bytes > (uint64_t)g_readback_all ? "too big" : "format not written back");
+                 bytes > RASTER_MAX_GPU_TARGET_BYTES || bytes > (uint64_t)g_readback_all ? "too big" : "format not written back");
       }
       continue;
     }
@@ -11304,11 +11552,11 @@ static const Sm_Program *compute_program_get(Raster3d *r, uint64_t address, cons
   r->tick++;
   Raster3d_Program_Place *place;
   Raster3d_Program *slot = program_known(r, address, true, mem, &place);
-  if (slot) return &slot->program;
+  if (slot) return slot->too_long ? NULL : &slot->program;
   uint8_t *bytes = r->program_bytes;
   memset(bytes, 0, SM_SPH_BYTES);
   uint32_t got = SM_SPH_BYTES, extent = 0;
-  for (uint32_t want = 0x800u; want <= RASTER_PROGRAM_READ_BYTES; want *= 2u) {
+  for (uint32_t want = PROGRAM_FIRST_READ; want; want = program_next_read(want)) {
     if (want > got && !mem->read(mem->user, address + (got - SM_SPH_BYTES), bytes + got, want - got)) break;
     got = want;
     extent = sm_program_extent(bytes, got);
@@ -11318,11 +11566,13 @@ static const Sm_Program *compute_program_get(Raster3d *r, uint64_t address, cons
   if (!extent) extent = got;
   bool decoded;
   slot = program_slot(r, address, extent, true, place, &decoded);
-  if (decoded) return &slot->program;
+  if (decoded) return slot->too_long ? NULL : &slot->program;
   sm_program_decode(bytes, extent, address, &slot->program);
+  slot->too_long = program_too_long(&slot->program, extent, got);
   slot->program.header.stage = SM_STAGE_COMPUTE;
   if (r->on_program_decoded) r->on_program_decoded(r->on_program_user, &slot->program);
   slot->valid = true;
+  if (slot->too_long) return NULL;
   r->stats.unknown_ops += slot->program.unknown_ops;
   warn_program_gaps("compute program", &slot->program);
   return &slot->program;
@@ -12360,6 +12610,7 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
                here ? "it stays on the CPU while no dispatch's output is in them" : "lost on the GPU, where its input is");
     prof->outside_logged = true;
     if (here) return false;
+    log_limit(LOG_LIMIT_COMPUTE_STORES, "compute program %08x stores outside its storage buffers: lost", program->hash);
   }
   for (uint32_t k = 0; k < n; k++) stream_out_elsewhere(r, mem, win[k].base, win[k].bytes, false, "a compute program");
   /* Mirrors first: a window that cannot be mirrored keeps the CPU path.
@@ -12456,7 +12707,10 @@ static bool compute_on_gpu(Raster3d *r, const Sm_Program *program, const Compute
     uint32_t b = 0;
     while (b < desc.texture_count && handles[b] != probe.handle[i]) b++;
     if (b == desc.texture_count) {
-      if (b >= gpu_texture_limit(r)) continue;
+      if (b >= gpu_texture_limit(r)) {
+        texture_bindings_over(r);
+        continue;
+      }
       sampler_state[b] = 0;
       if (!gpu_bind_texture(r, mem, regs, probe.handle[i], b, &desc, data, texture_id, sampler_state)) {
         /* No texture there (Pokemon Scarlet's particle programs leave slots

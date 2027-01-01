@@ -641,3 +641,15 @@ export function parseBufferCopy(v: DataView): BufferCopy {
 export function parsePresent(v: DataView): Present {
   return { id: u32(v, 0), rect: i32s(v, 4, 4), flags: u32(v, 20) };
 }
+
+/** Texture-to-buffer copies start each row at a multiple of this. */
+export const COPY_ROW_ALIGN = 256;
+/** The largest target read back without the producer waiting: the core's
+ * four 4 MiB slots (ROWS_TARGET_BYTES; 1920x1080 at 8 bytes a texel fits
+ * them), and what padding its rows for the copy adds. */
+export const LATER_MAX_BYTES = 20 * 1024 * 1024;
+
+/** The bytes a texture-to-buffer copy of such a target takes. */
+export function readbackBufferBytes(width: number, height: number, bytesPerPixel: number): number {
+  return Math.ceil((width * bytesPerPixel) / COPY_ROW_ALIGN) * COPY_ROW_ALIGN * height;
+}

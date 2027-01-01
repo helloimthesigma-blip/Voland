@@ -1943,6 +1943,47 @@ static void test_lanes_meet_again(void) {
   }
 }
 
+/* A program cut off runs past its last word when its code gets there, by
+ * falling through or by a branch; one that ends before does not, whatever
+ * follows. LDL and STL say how much local memory it needs. */
+static uint64_t STL(uint32_t s, uint32_t offset) { return op_top(0xef54) | GUARD | ((uint64_t)offset << 20) | ra(RZ) | rd(s); }
+static uint64_t STS(uint32_t s, uint32_t offset) { return op_top(0xef5c) | GUARD | ((uint64_t)offset << 20) | ra(RZ) | rd(s); }
+static void test_cut_program(void) {
+  Builder b;
+  const uint64_t filler = ALD(0, 0x80, 1);
+  begin(&b, SM_STAGE_VERTEX);
+  emit(&b, filler);
+  emit(&b, BRA(offset_to(next_index(&b), 9), 0, false)); /* where P0 says, over the EXIT */
+  emit(&b, EXIT());
+  for (uint32_t i = 0; i < 6u; i++) emit(&b, filler);
+  load(&b);
+  CHECK(sm_program_runs_past(&g_prog), "a branch over the exit falls off the end");
+  emit(&b, EXIT());
+  emit(&b, filler);
+  load(&b);
+  CHECK(!sm_program_runs_past(&g_prog), "every way ends in an exit; what follows is never reached");
+  begin(&b, SM_STAGE_VERTEX);
+  emit(&b, SSY(800)); /* past what is there */
+  emit(&b, SYNC());
+  load(&b);
+  CHECK(sm_program_runs_past(&g_prog), "a join past the end");
+  begin(&b, SM_STAGE_VERTEX);
+  emit(&b, EXIT());
+  const uint32_t local = 0x900u; /* the header's local memory, unused */
+  memcpy(b.bytes + 4, &local, sizeof(local));
+  load(&b);
+  CHECK(sm_program_local_bytes(&g_prog) == 0u, "no local memory used");
+  emit(&b, STS(0, 0x2000));
+  load(&b);
+  CHECK(sm_program_local_bytes(&g_prog) == 0u, "shared memory is not local");
+  emit(&b, STL(0, 0x10));
+  load(&b);
+  CHECK(sm_program_local_bytes(&g_prog) == local, "what the header asks for (%u)", sm_program_local_bytes(&g_prog));
+  emit(&b, STL(0, 0xa00));
+  load(&b);
+  CHECK(sm_program_local_bytes(&g_prog) == 0xa04u, "or the farthest store (%u)", sm_program_local_bytes(&g_prog));
+}
+
 int main(void) {
   test_float_arith();
   test_integer_arith();
@@ -1985,6 +2026,7 @@ int main(void) {
   test_sync_condition();
   test_fswzadd_operations();
   test_vmnmx_bytes();
+  test_cut_program();
   if (g_failures) {
     fprintf(stderr, "maxwell_shader_test: %d failure(s)\n", g_failures);
     return 1;

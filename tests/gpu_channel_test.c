@@ -10,12 +10,13 @@
 #include "check.h"
 
 #include "gpu/block_linear.h"
+#include "common/log.h"
 #include "gpu/gpu_channel.h"
 
 #include <string.h>
 
 #define MEM_BASE 0x100000ull
-#define MEM_BYTES 0x80000u
+#define MEM_BYTES 0x100000u
 static uint8_t g_mem[MEM_BYTES];
 static uint32_t g_syncpoint_increments[8];
 static Gpu_Channel g_channel;
@@ -788,6 +789,37 @@ static void test_inline_to_memory(void) {
   CHECK(g_mem[0x3000 + block_linear_offset(63, 1, 64, 0)] == 32);
 }
 
+/* Lines longer than the 64 KiB staging one: every byte lands, in rows and
+ * tiled, and the lines' padding stays. */
+#define I2M_LONG_BYTES 0x18006u /* 98,310: no whole number of words or blocks */
+#define I2M_LONG_PITCH 0x18040u
+#define I2M_LONG_LINES 2u
+static uint8_t i2m_long_byte(uint32_t i) { return (uint8_t)(i * 7u ^ (i >> 8) ^ (i >> 16)); }
+static void test_inline_long_lines(void) {
+  for (uint32_t tiled = 0; tiled < 2u; tiled++) {
+    gpu_channel_init(&g_channel);
+    memset(g_mem, 0xEE, sizeof(g_mem));
+    one(3, 0, 0xA140);
+    const uint64_t dst = MEM_BASE + 0x2000u;
+    const uint32_t setup[7] = {I2M_LONG_BYTES, I2M_LONG_LINES, (uint32_t)(dst >> 32), (uint32_t)dst, I2M_LONG_PITCH, 0, I2M_LONG_PITCH};
+    inc(3, 0x60, setup, 7);
+    one(3, 0x6C, !tiled);
+    submit();
+    for (uint32_t i = 0; i < I2M_LONG_BYTES * I2M_LONG_LINES; i += 4u) {
+      uint32_t word = 0;
+      for (uint32_t b = 0; b < 4u; b++) word |= (uint32_t)i2m_long_byte(i + b) << (8u * b);
+      gpu_channel_method(&g_channel, &k_mem, 3, 0x6D, word);
+    }
+    uint32_t wrong = 0;
+    for (uint32_t y = 0; y < I2M_LONG_LINES; y++)
+      for (uint32_t x = 0; x < I2M_LONG_PITCH; x++) {
+        const uint32_t at = tiled ? (uint32_t)block_linear_offset(x, y, I2M_LONG_PITCH, 0) : y * I2M_LONG_PITCH + x;
+        wrong += g_mem[0x2000u + at] != (x < I2M_LONG_BYTES ? i2m_long_byte(y * I2M_LONG_BYTES + x) : 0xEEu);
+      }
+    CHECK(!wrong && g_channel.i2m_uploads == 1 && g_channel.faults == 0);
+  }
+}
+
 /* 2D engine (902D) PIXELS_FROM_MEMORY: a pitch -> block-linear upload at
  * 1:1 into a sub-rectangle (NVN's texture uploads), then a 2x downscale
  * back to pitch with an R/B swap (A8B8G8R8 -> A8R8G8B8). Register offsets
@@ -1016,6 +1048,54 @@ static void test_method_runs(void) {
   CHECK(g_channel.mme_runs > RUN_LISTS && g_channel.draws > RUN_LISTS / 8u);
 }
 
+/* A macro that asks the GPU's firmware for something waits for its answer in
+ * scratch register 0: it goes on at once. */
+static void test_firmware_call(void) {
+  const uint32_t ask[] = {
+      mme_addi(2, 6, 0, 0xD00, false),
+      mme_alu(4, 0, 0, 0, 0, false),      /* scratch 0 = 0 */
+      mme_addi(2, 6, 0, 0x8C4, false),
+      mme_alu(4, 0, 1, 0, 0, false),      /* SET_FALCON04 = r1 */
+      mme_state(1, 3, 0, 0xD00),
+      mme_branch(3, false, true, -1, false), /* until it is set */
+      mme_addi(2, 6, 0, 0xD10, false),
+      mme_alu(4, 0, 1, 0, 0, true),       /* 0xD10 = r1: it got here */
+      mme_alu(1, 0, 0, 0, 0, false),
+  };
+  gpu_channel_init(&g_channel);
+  one(2, 0, 0xB197);
+  one(2, 0x45, 0);
+  port(2, 0x46, ask, sizeof(ask) / 4);
+  one(2, 0x47, 0);
+  one(2, 0x48, 0);
+  submit();
+  one(2, 0xE00, 0x418800);
+  submit();
+  CHECK(g_channel.engine3d[0xD10] == 0x418800 && g_channel.engine3d[0xD00] == 1u);
+  CHECK(g_channel.mme_runs == 1 && g_channel.mme_faults == 0);
+}
+
+/* What is past the row buffer or a macro's parameters is left out, and said. */
+#define WIDE_BLIT 0x5000u /* texels of 4 bytes: 80 KiB a row */
+static void test_limits_said(void) {
+  gpu_channel_init(&g_channel);
+  one(3, 0, 0x902D);
+  blit_surface(R(0x230), FMT_A8B8G8R8, true, WIDE_BLIT * 4u, WIDE_BLIT, 1, B2_SRC);
+  blit_surface(R(0x200), FMT_A8B8G8R8, true, WIDE_BLIT * 4u, WIDE_BLIT, 1, B2_OUT);
+  const uint32_t blits = log_limit_hits(LOG_LIMIT_BLIT), macros = log_limit_hits(LOG_LIMIT_MACRO);
+  blit(0, 0, WIDE_BLIT, 1, 1);
+  submit();
+  CHECK(log_limit_hits(LOG_LIMIT_BLIT) == blits + 1u && g_channel.blits == 0);
+  gpu_channel_init(&g_channel);
+  one(2, 0, 0xB197);
+  submit();
+  gpu_channel_method(&g_channel, &k_mem, 2, 0xE00, 0);
+  for (uint32_t n = 1; n < GPU_MME_MAX_PARAMS; n++) gpu_channel_method(&g_channel, &k_mem, 2, 0xE01, n);
+  CHECK(log_limit_hits(LOG_LIMIT_MACRO) == macros);
+  gpu_channel_method(&g_channel, &k_mem, 2, 0xE01, 0);
+  CHECK(log_limit_hits(LOG_LIMIT_MACRO) == macros + 1u);
+}
+
 int main(void) {
   test_headers_and_host();
   test_pitch_to_block_linear();
@@ -1027,6 +1107,9 @@ int main(void) {
   test_conditional_render();
   test_mme();
   test_inline_to_memory();
+  test_inline_long_lines();
+  test_firmware_call();
+  test_limits_said();
   test_2d_blit();
   test_end_pb_segment();
   test_arguments_entry();

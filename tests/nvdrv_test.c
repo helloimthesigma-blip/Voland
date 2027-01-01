@@ -10,6 +10,7 @@
 #define CHECK_NAME "nvdrv_test"
 #include "check.h"
 
+#include "common/log.h"
 #include "gpu/syncpoint.h"
 #include "hle/kernel/handle_table.h"
 #include "hle/services/nvdrv/nvdrv.h"
@@ -626,6 +627,20 @@ int main(void) {
   CHECK(rd32(call(2, &gpu, 4, NULL).data) == 0);
   CHECK(ioctl(gpu, IOWR(0x48u, 0x08u, 32), d) == NV_BAD_VALUE);
   CHECK(g_emu.nvdrv.ioctl_count > 20);
+
+  /* A full table fails the call, and says so. */
+  CHECK(log_limit_hits(LOG_LIMIT_GPU_MEMORY) == 0);
+  uint32_t made = 0, error = 0;
+  while (made <= NVMAP_MAX_HANDLES && !error) {
+    memset(d, 0, sizeof(d));
+    wr32(d, 0x1000u);
+    error = ioctl(nvmap, IOWR(0x01u, 0x01u, 8), d);
+    made += !error;
+  }
+  CHECK(error && made < NVMAP_MAX_HANDLES + 1u && log_limit_hits(LOG_LIMIT_GPU_MEMORY) == 1u);
+  uint32_t files = 0;
+  while (files <= NVDRV_MAX_FDS && open_device("/dev/nvhost-vic") != 0xFFFFFFFFu) files++;
+  CHECK(files < NVDRV_MAX_FDS && log_limit_hits(LOG_LIMIT_GPU_MEMORY) == 2u);
 
   emulator_destroy(&g_emu);
   printf("[nvdrv_test] passed\n");

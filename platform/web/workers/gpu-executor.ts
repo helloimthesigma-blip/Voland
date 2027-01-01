@@ -27,6 +27,7 @@ import type { GpuReadbackSurface } from "@bindings/protocol";
 import type { PassTimer } from "./gpu-pass-timer";
 import { type CacheContents, type PipelineSpec, type ShaderCacheStore, roundBiasSlope, specKey, wgslHash } from "./shader-cache";
 import { attachmentPlan } from "./attachment-sizes";
+import { FreeBuffers } from "./free-buffers";
 import { lruVictims } from "./pipeline-lru";
 import { SKIP_HISTORY_MASK, skipAllowed } from "./skip-building";
 import { FILTER_KEYS, type Filter, filterOf, gammaSteps, hwFiltered, siblingFormat, textureLayout } from "./texture-binding";
@@ -123,6 +124,9 @@ import {
   parseTextureWriteLevel,
   BASE_TEXTURES,
   textureBinding,
+  COPY_ROW_ALIGN,
+  LATER_MAX_BYTES,
+  readbackBufferBytes,
 } from "@bindings/gpu-records";
 
 const VERTEX_BUFFER_BYTES = 16 * 1024 * 1024;
@@ -224,11 +228,8 @@ const NO_SHADOW_SERIES = -1;
 const READBACK_BATCH = 16;
 /* Small targets read back without the producer waiting (readbackLater)
  * share staging buffers of this size, kept for reuse once read; a larger
- * target gets a buffer of its own, up to the maximum: the core's 4 MiB of
- * texels for a target in rows (ROWS_TARGET_BYTES, Pokemon Scarlet's
- * 1280x720 RGBA8 photo), with rows padded for the copy. */
+ * target gets a buffer of its own, up to LATER_MAX_BYTES. */
 const LATER_BUFFER_BYTES = 64 * 1024;
-const LATER_MAX_BYTES = 5 * 1024 * 1024;
 interface LaterReadback {
   readonly offset: number;
   readonly row: number;
@@ -254,8 +255,6 @@ const SLOW_QUEUE_MS = 1000;
 const MEMORY_REPORT_PRESENTS = 300;
 /* Render-target shapes the memory report names (the most numerous). */
 const REPORT_SHAPES = 3;
-/* WebGPU's bytesPerRow alignment for buffer <-> texture copies. */
-const COPY_ROW_ALIGN = 256;
 /** Approximate bytes per texel of a format (block-compressed: per texel of its blocks). */
 function texelBytes(format: GPUTextureFormat): number {
   if (format.startsWith("bc1") || format.startsWith("bc4")) return 0.5;
@@ -690,7 +689,7 @@ export class GpuExecutor {
   private reinterpretBuffer: GPUBuffer | null = null; /* copyBuffer's, grown as needed */
   /* readbackLater: copies encoded but not submitted, and free buffers. */
   private laterBatches: LaterBatch[] = [];
-  private readonly laterFree: GPUBuffer[] = [];
+  private readonly laterFree = new FreeBuffers<GPUBuffer>();
   private readonly computePipelines = new Map<string, { pipeline: GPUComputePipeline; layout: GPUBindGroupLayout }>();
   private readonly vertexStaging = new Uint8Array(VERTEX_BUFFER_BYTES);
   private readonly dataStaging = new Uint8Array(DATA_BUFFER_BYTES);
@@ -1055,7 +1054,7 @@ export class GpuExecutor {
     const t = this.textures.get(s.id);
     const row = s.width * s.bytesPerPixel;
     const bytesPerRow = Math.ceil(row / COPY_ROW_ALIGN) * COPY_ROW_ALIGN;
-    const bytes = bytesPerRow * s.height;
+    const bytes = readbackBufferBytes(s.width, s.height, s.bytesPerPixel);
     if (!t || t.fallback || !t.renderView || t.width !== s.width || t.height !== s.height ||
         texelBytes(t.format) !== s.bytesPerPixel || bytes > LATER_MAX_BYTES) {
       done(null);
@@ -1066,8 +1065,7 @@ export class GpuExecutor {
     let batch = this.laterBatches[this.laterBatches.length - 1];
     if (!batch || batch.used + bytes > batch.buffer.size) {
       const size = Math.max(LATER_BUFFER_BYTES, bytes);
-      const free = this.laterFree.findIndex((b) => b.size === size);
-      const buffer = free >= 0 ? this.laterFree.splice(free, 1)[0]! :
+      const buffer = this.laterFree.take(size) ??
         this.device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
       batch = { buffer, used: 0, reads: [] };
       this.laterBatches.push(batch);
@@ -1095,7 +1093,7 @@ export class GpuExecutor {
           r.done(rows);
         }
         batch.buffer.unmap();
-        this.laterFree.push(batch.buffer);
+        this.laterFree.give(batch.buffer);
       }).catch(() => { /* the device went: nobody waits, but each gets its answer */
         for (const r of batch.reads) r.done(null);
       });
@@ -1288,6 +1286,11 @@ export class GpuExecutor {
     const maxSize = this.device.limits.maxTextureDimension2D;
     if (width > maxSize || height > maxSize) { /* creating it would invalidate every command that binds it */
       this.warnOnce(`size ${width}x${height}`, `GPU texture ${width}x${height} exceeds the device's ${maxSize}`);
+      return;
+    }
+    const maxLayers = this.device.limits.maxTextureArrayLayers;
+    if (c.layers > maxLayers) {
+      this.warnOnce(`layers ${c.layers}`, `GPU texture with ${c.layers} layers exceeds the device's ${maxLayers}`);
       return;
     }
     /* Mip chains: float formats the box filter can render (the producer

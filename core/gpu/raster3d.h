@@ -46,9 +46,15 @@ struct Gpu_Stream;
  * board into a 2560x1376 RGBA8 target (14 MB); refused, it showed what its
  * memory held before. */
 #define RASTER_MAX_GPU_TARGET_BYTES ((size_t)64 << 20)
-/* A render target read back for the guest's copies (raster3d_gpu_read_back)
- * is at most this big: 1280x720 RGBA8 fits; larger ones keep what guest
- * memory holds. */
+/* The largest target drawn into in GPU mode. Its texels are on the GPU
+ * alone; its guest bytes go up a band of rows at a time through the buffers
+ * above. One over RASTER_MAX_GPU_TARGET_BYTES cannot come back: a read-back
+ * is one piece (docs/NEXT.md, "read-back in pieces"). */
+#define RASTER_MAX_GPU_DRAW_BYTES ((uint64_t)256 << 20)
+#define RASTER_MAX_TARGET_SIDE 16384u /* the console's GPU has no larger */
+/* The buffer of a render target read back for the guest's copies
+ * (raster3d_gpu_read_back): 1280x720 RGBA8 fits. A larger one, up to
+ * RASTER_MAX_GPU_TARGET_BYTES, comes back through Raster3d.gpu_rows. */
 #define RASTER_READBACK_BYTES ((size_t)4 << 20)
 /* Decoded shader programs (~100 KB each; a slot costs memory only once
  * used). Super Mario Odyssey's levels use ~600: at 160 the cache thrashed,
@@ -200,6 +206,7 @@ typedef struct Raster3d_Surface {
 
 typedef struct Raster3d_Program {
   bool valid;
+  bool too_long; /* past what the decoder takes: never run (program_too_long) */
   uint32_t last_used;
   /* Its storage buffers (wgsl_find_globals / _pixel_globals), worked out
    * once per decode: RASTER_GLOBALS_* state, then descriptor slots and
@@ -316,9 +323,11 @@ typedef struct Raster3d_Small_Readback {
   uint32_t epoch;      /* texture_epoch when asked */
   uint64_t guest_hash; /* its guest bytes when asked: changed since, the answer is dropped */
   bool linear;         /* a pitch-linear small target, or a large target in rows drawn now and then: waited for at its fence */
+  uint32_t slots;      /* rows only: slots from this one on that its texels fill (0: another's, or skipped at the ring's end) */
 } Raster3d_Small_Readback;
 #define RASTER_SMALL_READBACKS 64u /* a power of two. Breath of the Wild asks for ~14 a frame; each takes a frame or two */
 #define RASTER_COMPUTE_READBACKS 8u /* targets CPU compute samples, a power of two: Breath of the Wild has 3 a frame, Tears of the Kingdom 5 */
+#define RASTER_ROWS_SLOTS_MAX 4u /* of the slots below, what one target may fill: 1920x1080 at 8 bytes a texel, two of them at once */
 #define RASTER_ROWS_READBACKS 8u /* larger targets in plain rows, a power of two: Super Mario Odyssey draws 2-3 a frame */
 
 typedef struct Raster3d_Gpu_Shader {

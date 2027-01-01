@@ -164,6 +164,9 @@ bool tex_level_layout(const Tex_Header *header, uint32_t level, Tex_Level_Layout
 /* Decodes `raw` (tex_read_bytes of guest memory at header->address) into
  * `dst` (tex_decoded_bytes long). */
 uint64_t tex_decoded_bytes(const Tex_Header *header);
+/* What tex_decode makes of a texture - format, sizes, rgba8 - without its
+ * texels (texels NULL, valid false). False for an unsupported format. */
+bool tex_decoded_desc(const Tex_Header *header, Tex_Image *out);
 bool tex_decode(const Tex_Header *header, const uint8_t *raw, uint8_t *dst, Tex_Image *out);
 
 /* Sampling. Results follow the header swizzle; integer formats return

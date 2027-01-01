@@ -152,6 +152,10 @@ enum {
   GPU_FMT_COUNT,
 };
 #define GPU_ASTC_FOOTPRINTS 14u
+/* The layers a texture may have on any WebGPU device (maxTextureArrayLayers'
+ * default). Creating one with more fails, and with it every submission that
+ * binds it. */
+#define GPU_MAX_ARRAY_LAYERS 256u
 
 /* Device support for the compressed formats (raster3d_set_gpu_compression),
  * and 32-lane subgroups (WebGPU "subgroups" with a subgroup size of 32:

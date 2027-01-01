@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { PictureWatch, chanceOfAnswers, distinctScenes, formatNative, formatResult, isBlank, judge, judgeNative, nativeFailure, pageTrouble,
+import { PictureWatch, chanceOfAnswers, distinctScenes, formatNative, formatResult, isBlank, judge, judgeNative, limitsIn, nativeFailure, pageTrouble,
   parseNativeReport, parsePageReport, responded, thumbDifference } from "./first-check-judge.mjs";
 
 const CELLS = 144;
@@ -51,7 +51,7 @@ test("everything seen and good: playable", () => {
 
 test("what was not checked is never a pass and keeps a game from playable", () => {
   for (const [name, change] of [["save", { saves: {} }], ["save", { saves: null }], ["sound", { audioReports: 0, audioPeak: 0 }], ["speed", { speed: null }],
-    ["services", { report: null }], ["shaders", { report: null }]]) {
+    ["limits", { report: null }], ["services", { report: null }], ["shaders", { report: null }]]) {
     const r = judge({ ...good(), ...change }, again());
     assert.equal(r.checks[name].state, "not checked", name);
     assert.equal(r.grade, "in-game", name);
@@ -63,6 +63,7 @@ test("each failure is named and lowers the grade", () => {
   const cases = [
     ["sound", { audioPeak: 0 }, "in-game"],
     ["speed", { speed: 60 }, "in-game"],
+    ["limits", { report: report({ problems: [problem("limit: texture size: texture 1024x1024 is not sampled")] }) }, "in-game"],
     ["services", { report: report({ problems: [problem("[ipc] IFoo: unimplemented command 12")] }) }, "in-game"],
     ["shaders", { report: report({ problems: [problem("[gpu] pixel program 1f00 not translated: 40 varyings")] }) }, "in-game"],
     ["shaders", { report: report({ gpu_untranslated_draws: 3000 }) }, "in-game"],
@@ -252,7 +253,7 @@ test("the text names the grade and every check, and never says finished", () => 
   const text = formatResult("game", judge({ ...good(), saves: {} }, null));
   assert.match(text, /^game: IN-GAME\n/);
   assert.match(text, /NOT CHECKED\s+save/);
-  assert.equal(text.split("\n").length, 11);
+  assert.equal(text.split("\n").length, 12);
 });
 
 const REPORT = ["status running", "slices 90000", "virtual_seconds 7.500", "svcs 5000", "audio_frames 360000", "audio_peak 0.250000",
@@ -263,7 +264,7 @@ test("without a GPU: a clean run boots, and what needs a GPU is not checked", ()
   const r = native([]);
   assert.equal(r.grade, "boots");
   assert.deepEqual(states(r), { loads: "pass", "no crash": "pass", services: "pass", shaders: "pass", pictures: "not checked",
-    sound: "pass", input: "not checked", speed: "not checked", save: "not checked" });
+    sound: "pass", input: "not checked", speed: "not checked", save: "not checked", limits: "pass" });
 });
 
 test("without a GPU: missing commands and shaders are listed", () => {
@@ -315,9 +316,9 @@ test("without a GPU: draws lost for another reason than translation are seen", (
 
 test("a full list of problems is no clean one", () => {
   const r = native(["problem 12\t(other distinct problems not kept)"]);
-  for (const name of ["services", "shaders"]) assert.equal(r.checks[name].state, "not checked", name);
+  for (const name of ["services", "shaders", "limits"]) assert.equal(r.checks[name].state, "not checked", name);
   const page = judge({ ...good(), report: report({ problems: [problem("(other distinct problems not kept)", 12)] }) }, again());
-  for (const name of ["services", "shaders"]) assert.equal(page.checks[name].state, "not checked", name);
+  for (const name of ["services", "shaders", "limits"]) assert.equal(page.checks[name].state, "not checked", name);
 });
 
 test("a voland-cli that could not run or was ended is the check's failure", () => {
@@ -458,4 +459,19 @@ test("a folder with white space in its path is refused", () => {
   const r = run({}, ["--out", "DIR/a folder"]);
   assert.equal(r.code, 1);
   assert.match(r.text, /white space/);
+});
+
+test("limits that were reached are listed, by either stage", () => {
+  const line = "limit: shader length: pixel program 1f00 is longer than 4096 words: not translated, left out";
+  const r = native([`problem 1\t[WARN ] ${line}`, "problem 2\t[WARN ] [gpu] something else"]);
+  assert.equal(r.checks.limits.state, "fail");
+  assert.match(r.checks.limits.detail, /^1 reached\n +shader length: pixel program 1f00/);
+  assert.equal(r.checks.shaders.state, "not checked", "listed once, but not every draw was made");
+  assert.doesNotMatch(r.checks.shaders.detail, /1f00/);
+  assert.equal(r.others.length, 1);
+  const mute = { ...again(), report: null, crash: "the browser run ended" };
+  assert.equal(judge({ ...good(), report: report({ problems: [problem(line)] }) }, mute).checks.limits.state, "fail", "one report is enough to fail");
+  assert.equal(judge(good(), mute).checks.limits.state, "not checked");
+  assert.deepEqual(limitsIn(`GPU\n        1x  ${line}\n        1x  a limit\n        3x  ${line}\n`), [line.slice("limit: ".length)]);
+  assert.deepEqual(limitsIn("nothing\n"), []);
 });

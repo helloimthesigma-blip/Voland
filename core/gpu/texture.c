@@ -381,6 +381,11 @@ static bool expands_to_rgba8(const Tex_Header *h) {
   return true;
 }
 
+/* Two-channel or one-channel blocks holding signed values. */
+static bool bc_is_snorm(const Tex_Header *h) {
+  return (h->format == FMT_DXN1 || h->format == FMT_DXN2) && h->data_type[0] == TEX_DATA_SNORM;
+}
+
 static bool is_bc6h(uint32_t format) { return format == FMT_BC6H_SF16 || format == FMT_BC6H_UF16; }
 
 #define RGBA16F_TEXEL_BYTES 8u
@@ -524,11 +529,42 @@ static void decode_bc_block(uint32_t format, bool snorm, const uint8_t *block, u
   }
 }
 
-bool tex_decode(const Tex_Header *h, const uint8_t *raw, uint8_t *dst, Tex_Image *out) {
+bool tex_decoded_desc(const Tex_Header *h, Tex_Image *out) {
   memset(out, 0, sizeof(*out));
   const Format_Info *f = format_info(h->format);
   if (!f) return false;
-  const uint32_t layers = layer_count(h);
+  out->header = *h;
+  out->width = h->width;
+  out->height = h->height;
+  out->layers = layer_count(h);
+  const bool expand = expands_to_rgba8(h);
+  if (f->bw == 1u && !expand) {
+    out->format = h->format;
+    out->bytes_per_texel = f->bytes;
+  } else if (is_bc6h(h->format)) { /* HDR blocks: half-float RGBA texels */
+    out->format = FMT_R16_G16_B16_A16;
+    out->bytes_per_texel = RGBA16F_TEXEL_BYTES;
+    for (uint32_t c = 0; c < 4u; c++) out->header.data_type[c] = TEX_DATA_FLOAT;
+  } else {
+    out->format = FMT_A8B8G8R8;
+    out->bytes_per_texel = 4;
+    out->rgba8 = expand;
+    if (!expand) { /* blocks */
+      const bool snorm = bc_is_snorm(h);
+      for (uint32_t c = 0; c < 4u; c++) out->header.data_type[c] = TEX_DATA_UNORM;
+      if (snorm) out->header.data_type[0] = out->header.data_type[1] = TEX_DATA_SNORM; /* blue 0, alpha 255: UNORM */
+      out->rgba8 = !h->srgb && !snorm;
+    }
+  }
+  out->row_bytes = h->width * out->bytes_per_texel;
+  out->layer_bytes = (uint64_t)out->row_bytes * h->height;
+  return true;
+}
+
+bool tex_decode(const Tex_Header *h, const uint8_t *raw, uint8_t *dst, Tex_Image *out) {
+  if (!tex_decoded_desc(h, out)) return false;
+  const Format_Info *f = format_info(h->format);
+  const uint32_t layers = out->layers;
   const uint32_t cols = (h->width + f->bw - 1u) / f->bw, rows = (h->height + f->bh - 1u) / f->bh;
   const uint32_t row_bytes = cols * f->bytes;
   const uint64_t linear_layer = (uint64_t)row_bytes * rows;
@@ -560,10 +596,8 @@ bool tex_decode(const Tex_Header *h, const uint8_t *raw, uint8_t *dst, Tex_Image
       break;
     }
   }
-  out->header = *h;
-  out->width = h->width;
-  out->height = h->height;
-  out->layers = layers;
+  out->texels = dst;
+  out->valid = true;
   if (expand) {
     const uint32_t bpp = f->bytes;
     for (uint32_t layer = 0; layer < layers; layer++) {
@@ -578,24 +612,9 @@ bool tex_decode(const Tex_Header *h, const uint8_t *raw, uint8_t *dst, Tex_Image
         q[3] = (bpp > 3u && h->format != FMT_X8B8G8R8) ? p[3] : 255u;
       }
     }
-    out->format = FMT_A8B8G8R8;
-    out->bytes_per_texel = 4;
-    out->row_bytes = h->width * 4u;
-    out->layer_bytes = (uint64_t)h->width * h->height * 4u;
-    out->texels = dst;
-    out->rgba8 = true;
-    out->valid = true;
     return true;
   }
-  if (f->bw == 1u) {
-    out->format = h->format;
-    out->bytes_per_texel = f->bytes;
-    out->row_bytes = row_bytes;
-    out->layer_bytes = linear_layer;
-    out->texels = dst;
-    out->valid = true;
-    return true;
-  }
+  if (f->bw == 1u) return true;
   if (is_bc6h(h->format)) { /* HDR blocks: half-float RGBA texels */
     const uint32_t out_row = h->width * RGBA16F_TEXEL_BYTES;
     for (uint32_t layer = 0; layer < layers; layer++) {
@@ -612,18 +631,11 @@ bool tex_decode(const Tex_Header *h, const uint8_t *raw, uint8_t *dst, Tex_Image
           }
         }
     }
-    out->format = FMT_R16_G16_B16_A16;
-    for (uint32_t c = 0; c < 4u; c++) out->header.data_type[c] = TEX_DATA_FLOAT;
-    out->bytes_per_texel = RGBA16F_TEXEL_BYTES;
-    out->row_bytes = out_row;
-    out->layer_bytes = (uint64_t)out_row * h->height;
-    out->texels = dst;
-    out->valid = true;
     return true;
   }
   /* Expand blocks to A8B8G8R8 (signed red/green for BC4/BC5 SNORM). */
   const uint32_t out_row = h->width * 4u;
-  const bool bc_snorm = (h->format == FMT_DXN1 || h->format == FMT_DXN2) && h->data_type[0] == TEX_DATA_SNORM;
+  const bool bc_snorm = bc_is_snorm(h);
   const bool astc = f->bytes == ASTC_BLOCK_BYTES && h->format >= 0x40u;
   /* Error blocks per texture (diagnostics): how many, and where each of
    * the first rows starts going bad - a partial upload stops at one
@@ -680,15 +692,6 @@ bool tex_decode(const Tex_Header *h, const uint8_t *raw, uint8_t *dst, Tex_Image
              f->bw, f->bh, h->width, h->height, (unsigned long long)h->address, astc_bad, rows * cols * layers, rows_text,
              h->words[0], h->words[1], h->words[2], h->words[3], h->words[4], h->words[5], h->words[6], h->words[7]);
   }
-  out->format = FMT_A8B8G8R8;
-  out->header.data_type[0] = out->header.data_type[1] = out->header.data_type[2] = out->header.data_type[3] = TEX_DATA_UNORM;
-  if (bc_snorm) out->header.data_type[0] = out->header.data_type[1] = TEX_DATA_SNORM; /* blue 0, alpha 255: UNORM */
-  out->bytes_per_texel = 4;
-  out->row_bytes = out_row;
-  out->layer_bytes = (uint64_t)out_row * h->height;
-  out->texels = dst;
-  out->rgba8 = !h->srgb && !bc_snorm;
-  out->valid = true;
   return true;
 }
 

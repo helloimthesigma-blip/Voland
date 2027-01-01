@@ -168,15 +168,17 @@ const MISSING = /unimplemented|no HLE service|not implemented|unknown capability
 const SYSTEM_FILE = /OpenDataStorageByDataId\(([0-9a-f]{16})\): system archives are not shipped/;
 const SHADERS = /not translated|undecoded instruction|stays on the CPU|not drawn|nothing is drawn|record limit: dropped|draws are dropped|: not run$/;
 const SKIPPED = /draw skipped/;
+const LIMIT = /^limit: /;
 const LISTED = 12;
 const LINE = "\n                 ";
 const listed = (problems) => problems.slice(0, LISTED).map((p) => `${LINE}${p.count}x ${p.text}`).join("") +
   (problems.length > LISTED ? `${LINE}and ${problems.length - LISTED} more` : "");
 
-/** A report's problems by what they are. */
+/** A report's problems by what they are. A limit's line is a limit, whatever words it has. */
 function sortProblems(problems) {
-  const of = (pattern) => problems.filter((p) => pattern.test(p.text));
-  return { missing: of(MISSING), files: of(SYSTEM_FILE), shaders: of(SHADERS), skipped: of(SKIPPED),
+  const limits = problems.filter((p) => LIMIT.test(p.text)), rest = problems.filter((p) => !LIMIT.test(p.text));
+  const of = (pattern) => rest.filter((p) => pattern.test(p.text));
+  return { limits, missing: of(MISSING), files: of(SYSTEM_FILE), shaders: of(SHADERS), skipped: of(SKIPPED),
     incomplete: problems.some((p) => NOT_KEPT.test(p.text)) };
 }
 
@@ -190,13 +192,14 @@ function judgeServices({ files, missing, incomplete }, ran) {
 }
 
 /** Whether every draw was made: `report` as parseNativeReport or parsePageReport give it, `gpuErrors` the browser's own. */
-function judgeShaders(report, { shaders, skipped, incomplete }, gpuErrors, more) {
+function judgeShaders(report, { shaders, skipped, limits, incomplete }, gpuErrors, more) {
   if (!(report.gpu_draws > 0)) return unchecked("nothing was drawn in this time");
   if (shaders.length > 0 || report.gpu_untranslated_draws > 0 || gpuErrors.length > 0)
     return fail(`${report.gpu_untranslated_draws} of ${report.gpu_draws} draws untranslated${listed(shaders)}` +
       gpuErrors.slice(0, LISTED).map((e) => `${LINE}${e}`).join(""));
   if (report.skipped_draws > 0)
     return unchecked(`${report.skipped_draws} draws skipped, perhaps rightly (without a target or a program)${listed(skipped)}`);
+  if (limits.length > 0) return unchecked("a limit was reached: draws may be left out for it");
   if (incomplete) return unchecked(INCOMPLETE);
   return pass(`${report.gpu_shaders} translated, no draw left out${more}`);
 }
@@ -222,8 +225,20 @@ export function pageTrouble(text) {
   return [...new Set(lines.map((l) => l.replace(/^ +(?:console|log): (?:\[\w+ *\] )?/, "").trim().slice(0, 200)))];
 }
 
+/** The limits of Voland's own a report says were reached (core/common/log.h, log_limit), each kind once. */
+export function limitsIn(text) {
+  return [...new Set([...text.matchAll(/\blimit: (.+)$/gm)].map((m) => m[1].trim()))];
+}
+
+/** Reaching one leaves something of the game out: a person has to look whether it shows. */
+function judgeLimits(problems) {
+  const limits = limitsIn(problems.map((p) => p.text).join("\n"));
+  if (limits.length > 0) return fail(`${limits.length} reached${limits.map((l) => `${LINE}${l}`).join("")}`);
+  return sortProblems(problems).incomplete ? unchecked(INCOMPLETE) : pass("none reached");
+}
+
 /** The checks that go by the reports. */
-const FROM_REPORTS = ["services", "shaders"];
+const FROM_REPORTS = ["services", "shaders", "limits"];
 
 /** Both sessions' reports as one. When one of them is missing the other: what it shows is so, but it cannot clear the game (judge). */
 function bothReports(first, second) {
@@ -266,6 +281,7 @@ export function judge(first, second, native = null) {
       : fail(first.audioPeak > 0 ? `nothing to hear: ${played(first.audioPeak)}` : "only silence was put out"),
     speed: judgeSpeed(first),
     save: judgeSave(first, second),
+    limits: report ? judgeLimits(report.problems) : unchecked(noReport),
   };
   if (first.silent && !first.crash)
     for (const name of FROM_SESSION)
@@ -338,8 +354,8 @@ export function judgeNative({ exit, error, cut, report: written }) {
   const loaded = report !== null;
   const died = loaded && ["crashed", "deadlock", "exited"].includes(report.status);
   const problems = report?.problems ?? [], found = sortProblems(problems);
-  const { missing, files, shaders, skipped } = found, fatal = problems.filter((p) => FATAL.test(p.text));
-  const others = problems.filter((p) => ![missing, files, shaders, skipped, fatal].some((used) => used.includes(p)));
+  const { limits, missing, files, shaders, skipped } = found, fatal = problems.filter((p) => FATAL.test(p.text));
+  const others = problems.filter((p) => ![limits, missing, files, shaders, skipped, fatal].some((used) => used.includes(p)));
   const ran = loaded ? `${report.virtual_seconds.toFixed(1)} s of the game's clock` : "";
   const checks = {
     loads: loaded ? pass("the file is a game the loader takes")
@@ -358,6 +374,7 @@ export function judgeNative({ exit, error, cut, report: written }) {
     input: unchecked("needs pictures"),
     speed: unchecked("needs the browser"),
     save: unchecked("needs a second start"),
+    limits: loaded ? judgeLimits(problems) : unchecked("it did not start"),
   };
   let grade = "nothing";
   if (loaded && !died) grade = report.presents >= MIN_NATIVE_PRESENTS && report.gpu_draws > 0 && !cut ? "boots" : "not checked";

@@ -29,6 +29,7 @@ test("areas", () => {
   assert.equal(problemArea("[sm] GetServiceHandle(\"nfp:user\"): no HLE service registered"), "Missing services / commands");
   assert.equal(problemArea("[gpu] texture 12 unsupported format"), "Graphics");
   assert.equal(problemArea("something else"), "Other");
+  assert.equal(problemArea("limit: shader length: pixel program 1f00 is longer than 4096 words"), "Limits reached");
 });
 
 test("no core: still a report", () => {

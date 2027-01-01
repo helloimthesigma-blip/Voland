@@ -448,6 +448,12 @@ bool sm_surface_store(const Sm_Insn *in, Sm_Surface_Store *out);
 /* Bytes of a program worth reading: stops after the self-branch the
  * compiler appends past the last EXIT, or at `size`. Returns SPH + code. */
 uint32_t sm_program_extent(const uint8_t *bytes, uint32_t size);
+/* Whether a decoded program can run past its last word: it was cut off. A
+ * jump table's targets are not known here and do not count. */
+bool sm_program_runs_past(const Sm_Program *program);
+/* The local memory a program that uses any (LDL, STL) needs: what its header
+ * asks for, or the farthest offset it names. */
+uint32_t sm_program_local_bytes(const Sm_Program *program);
 
 /* FNV-1a over a byte range (program cache validation). */
 uint32_t sm_hash(const uint8_t *bytes, uint32_t size);

@@ -106,6 +106,11 @@ static const IPC_Buffer *out_buffer(const IPC_Request *req, uint32_t i) {
 /* /dev/nvmap                                                          */
 /* ------------------------------------------------------------------ */
 
+static uint32_t mappings_full(void) {
+  log_limit(LOG_LIMIT_GPU_MEMORY, "all %u GPU mappings are in use: the game's next one fails", NVDRV_MAX_GPU_MAPPINGS);
+  return NV_INSUFFICIENT_MEMORY;
+}
+
 static uint32_t nvmap_ioctl(Nvdrv_State *s, uint32_t nr, uint8_t *d) {
   switch (nr) {
   case 0x01: { /* CREATE {u32 size; u32 handle out} */
@@ -127,6 +132,7 @@ static uint32_t nvmap_ioctl(Nvdrv_State *s, uint32_t nr, uint8_t *d) {
       wr32(d + 4, i + 1u);
       return NV_SUCCESS;
     }
+    log_limit(LOG_LIMIT_GPU_MEMORY, "all %u nvmap handles are in use: the game's next allocation fails", NVMAP_MAX_HANDLES);
     return NV_INSUFFICIENT_MEMORY;
   }
   case 0x03: { /* FROM_ID {u32 id; u32 handle out}: ids are handles */
@@ -407,7 +413,7 @@ static uint32_t as_remap(Nvdrv_State *s, uint8_t *d, uint32_t bytes) {
     if (!h) return NV_BAD_VALUE;
     uint32_t i = 0;
     while (i < NVDRV_MAX_GPU_MAPPINGS && s->mappings[i].in_use) i++;
-    if (i == NVDRV_MAX_GPU_MAPPINGS) return NV_INSUFFICIENT_MEMORY;
+    if (i == NVDRV_MAX_GPU_MAPPINGS) return mappings_full();
     s->mappings[i] = (Gpu_Mapping){true, gpu_va, size, handle, buffer_offset, h->allocated ? h->address : 0u,
                                    ++s->mapping_seq, 0u, 0u}; /* the guest chose the VA */
     if (i + 1u > s->mapping_end) s->mapping_end = i + 1u;
@@ -520,7 +526,7 @@ static uint32_t as_gpu_ioctl(Nvdrv_State *s, uint32_t nr, uint8_t *d) {
       wr64(d + 32, gpu_va);
       return NV_SUCCESS;
     }
-    return NV_INSUFFICIENT_MEMORY;
+    return mappings_full();
   }
   case 0x08: { /* GET_VA_REGIONS {not_used, u32 bufsize io, pad, regions[2] of 24 bytes} */
     wr32(d + 8, 2u * 24u);
@@ -986,9 +992,14 @@ static void mm_written(void *user, uint32_t handle, uint64_t offset, uint64_t by
   if (!s->renderer) return;
   Mm_Written_Range ranges[MM_WRITTEN_MAX_RANGES];
   uint32_t count = 0;
-  for (uint32_t i = 0; i < s->mapping_end && count < MM_WRITTEN_MAX_RANGES; i++) {
+  for (uint32_t i = 0; i < s->mapping_end; i++) {
     const Gpu_Mapping *m = &s->mappings[i];
     if (!m->in_use || m->nvmap_handle != handle) continue;
+    if (count == MM_WRITTEN_MAX_RANGES) {
+      log_limit(LOG_LIMIT_VIDEO, "a movie's surface is mapped more than %u times: textures over the others keep the old picture",
+                MM_WRITTEN_MAX_RANGES);
+      break;
+    }
     const uint64_t start = offset > m->buffer_offset ? offset : m->buffer_offset;
     const uint64_t end = offset + bytes < m->buffer_offset + m->size ? offset + bytes : m->buffer_offset + m->size;
     if (start < end) ranges[count++] = (Mm_Written_Range){m->gpu_va + (start - m->buffer_offset), end - start};
@@ -1011,7 +1022,10 @@ static void run_cmdbufs(Nvdrv_State *s, Nv_Fd *f, const uint8_t *d, uint32_t cmd
     const Nvmap_Handle *h = nvmap_of(s, rd32(e));
     uint32_t words = rd32(e + 8);
     if (!h || !h->allocated) continue;
-    if (words > NVDRV_MAX_CMDBUF_WORDS) words = NVDRV_MAX_CMDBUF_WORDS;
+    if (words > NVDRV_MAX_CMDBUF_WORDS) {
+      log_limit(LOG_LIMIT_VIDEO, "%u words of video commands: only the first %u run", words, NVDRV_MAX_CMDBUF_WORDS);
+      words = NVDRV_MAX_CMDBUF_WORDS;
+    }
     if (!error_is_ok(vmm_read_block(s->hle->vmm, h->address + rd32(e + 4), s->cmdbuf, (uint64_t)words * 4u))) continue;
     mm_engine_submit(engine, &context, s->cmdbuf, words);
   }
@@ -1249,7 +1263,10 @@ static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IP
       error = NV_SUCCESS;
       break;
     }
-    if (error != NV_SUCCESS) error = NV_INSUFFICIENT_MEMORY;
+    if (error != NV_SUCCESS) {
+      log_limit(LOG_LIMIT_GPU_MEMORY, "every driver file is open: Open(\"%s\") fails", path);
+      error = NV_INSUFFICIENT_MEMORY;
+    }
     break;
   }
   if (error == NV_FILE_OPERATION_FAILED) log_warn("[nvdrv] Open(\"%s\"): no such device", path);

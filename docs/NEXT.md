@@ -938,3 +938,23 @@ Diagnostics (environment, `?env=` in the browser; ';' joins several):
   one non-zero xyz.
 - `VOLAND_INTERPRET_AFTER_MS=N` (docs/JIT.md): the interpreter only, N ms
   after the first run.
+
+## 7. Limits that need a new layout or stream version (proposal, 2026-12-28, not started)
+
+None of these has been seen in a game yet; each now warns when it is
+reached (`log_limit`).
+
+- **Read-back in pieces.** A READBACK record names a whole target, so its
+  answer has to fit one buffer: 64 MiB. Two more words, the first row and
+  the number of rows, would let a larger one come back in bands through the
+  same buffer. That is a new stream version: the record grows from 32 to 40
+  bytes, `readbackSurfaces` and `readbackLater` copy from an origin, and
+  `surface_read_back` loops. Only targets over 4096x4096 at 4 bytes need it.
+- **Programs over 4,096 words.** `Sm_Program` holds its instructions in
+  place (`SM_MAX_WORDS`), and so do the per-word tables of `Wgsl_Desc` and
+  the program cache. 8,192 words would double all of them: 96 KiB more for
+  each of the 1,024 cached programs (`RASTER_PROGRAMS`), 96 MiB of the fixed
+  memory (DESIGN.md §4), which has to be found first. The longest
+  program seen has 2,752 words (Mario Kart 8 Deluxe). An alternative is one
+  pool of instructions the programs share, which costs nothing for short
+  ones but changes how the cache evicts.

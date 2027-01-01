@@ -756,6 +756,56 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
   mark_kill_helpers(out);
 }
 
+bool sm_program_runs_past(const Sm_Program *program) {
+  static _Thread_local bool reached[SM_MAX_WORDS];
+  static _Thread_local uint16_t work[SM_MAX_WORDS]; /* each word is put there once */
+  const uint32_t count = program->word_count;
+  if (count < 2u) return true;
+  memset(reached, 0, sizeof(reached));
+  uint32_t top = 0;
+  reached[1] = true; /* the first instruction, after its scheduling word */
+  work[top++] = 1u;
+  while (top) {
+    const Sm_Insn *in = &program->insns[work[--top]];
+    uint32_t to[2], n = 0;
+    const bool always = in->pred == SM_PT && (!sm_tests_cc(in->op) || (in->raw & SM_CC_TEST_MASK) == SM_CC_TRUE);
+    switch ((Sm_Op)in->op) {
+    case SM_OP_BRA: case SM_OP_SSY: case SM_OP_PBK: case SM_OP_PCNT: case SM_OP_CAL:
+      if (in->target >= 0) to[n++] = (uint32_t)in->target;
+      if (in->op != SM_OP_BRA || !always) to[n++] = in->next;
+      break;
+    case SM_OP_EXIT: case SM_OP_SYNC: case SM_OP_BRK: case SM_OP_CONT: case SM_OP_RET: case SM_OP_KIL: case SM_OP_BRX:
+      if (!always) to[n++] = in->next; /* where they go was pushed, and followed there */
+      break;
+    default: to[n++] = in->next; break;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+      if (to[i] >= count) return true;
+      if (reached[to[i]]) continue;
+      reached[to[i]] = true;
+      work[top++] = (uint16_t)to[i];
+    }
+  }
+  return false;
+}
+
+#define LOCAL_OFFSET_SHIFT 20u
+#define LOCAL_OFFSET_BITS 24u
+uint32_t sm_program_local_bytes(const Sm_Program *program) {
+  uint32_t bytes = 0;
+  bool used = false;
+  for (uint32_t i = 0; i < program->word_count; i++) {
+    const Sm_Insn *in = &program->insns[i];
+    if (in->op != SM_OP_LDL && in->op != SM_OP_STL) continue;
+    const uint32_t top = (uint32_t)(in->raw >> 48) & SM_LDST_SPACE_MASK;
+    if (top == SM_LDS_OPCODE || top == SM_STS_OPCODE) continue; /* a compute block's shared memory */
+    used = true;
+    const uint32_t offset = BITS(in->raw, LOCAL_OFFSET_SHIFT, LOCAL_OFFSET_BITS);
+    if (!(offset >> (LOCAL_OFFSET_BITS - 1u)) && offset + sizeof(uint32_t) > bytes) bytes = offset + (uint32_t)sizeof(uint32_t);
+  }
+  return used && program->header.local_memory_bytes > bytes ? program->header.local_memory_bytes : bytes;
+}
+
 /* ---- execution helpers -------------------------------------------- */
 
 /* Control flow's condition-code test (bits 4:0; 15 = always), CSETP's and

@@ -647,8 +647,9 @@ and reads the copy on the CPU - Tears of the Kingdom renders each fused
 weapon into a 256x144 target, copies it out and saves it as the
 inventory's icon PNG - would copy stale bytes. `dma_launch` calls
 `raster3d_gpu_read_back` on its source first: each GPU surface there that
-was drawn since its last readback, at most `RASTER_READBACK_BYTES`, gets a
-READBACK record, and the producer waits (`gpu_stream_wait_readback`) for
+was drawn since its last readback, at most `RASTER_MAX_GPU_TARGET_BYTES`
+(64 MiB; one over `RASTER_READBACK_BYTES`, 4 MiB, is answered into the
+buffer its own upload goes through), gets a READBACK record, and the producer waits (`gpu_stream_wait_readback`) for
 the answer. It gives up only on a consumer that reads nothing for
 `GPU_STREAM_GONE_WAITS` waits (~10 s): with a limit of 2 s, a weapon menu
 opened with a cold shader cache (4.7 s of pipelines in one frame) copied
@@ -769,10 +770,12 @@ anything. Three things make it work:
 #### Larger targets in plain rows
 
 A title draws into tiled targets unless its CPU is to read the result, so
-a pitch-linear one over the small targets' size, up to 4 MiB
-(`ROWS_TARGET_BYTES`, `RASTER_READBACK_BYTES`), is written back too: asked for with
-`GPU_READBACK_LATER` at the fence of the submission that drew it, once per
-drawing, up to 8 at a time (`RASTER_ROWS_READBACKS`). The answer lands at
+a pitch-linear one over the small targets' size, up to 16 MiB
+(`ROWS_TARGET_BYTES`: 1920x1080 at 8 bytes a texel), is written back too:
+asked for with `GPU_READBACK_LATER` at the fence of the submission that
+drew it, once per drawing. The answers go into 8 slots of 4 MiB
+(`RASTER_ROWS_READBACKS`); a larger target takes up to four side by side,
+so two of the largest or eight small ones are on their way at once. The answer lands at
 the first draw or fence after it arrives and is waited for only once it is
 a frame old (`ROWS_TARGET_LAG`, `VOLAND_ROWS_LAG`). Waiting at the fence
 itself, 60 times a second in Super Mario Odyssey, kept its GPU thread

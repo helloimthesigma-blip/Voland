@@ -96,6 +96,13 @@
 #define M3D_CB_LOAD_FIRST 0x8E4u
 #define M3D_CB_LOAD_LAST 0x8F3u
 #define M3D_MACRO_FIRST 0xE00u
+/* SET_FALCON04: the GPU's firmware writes one of its internal registers
+ * (its address the method's data, value and mask in scratch registers 1
+ * and 2) and says so with a 1 in scratch register 0. NVN's macro polls for
+ * that: 29 calls while Kirby starts. */
+#define M3D_SET_FALCON04 0x8C4u
+#define M3D_MME_SHADOW_SCRATCH0 0xD00u
+#define M3D_FALCON_DONE 1u
 #define M3D_SYNCPT_ACTION 0xB2u
 #define M3D_REPORT_SEMAPHORE_A 0x6C0u
 #define M3D_REPORT_SEMAPHORE_B 0x6C1u
@@ -714,6 +721,8 @@ static void t2d_blit(Gpu_Channel *ch, const Gpu_Memory *mem) {
     v0 += dv / 2;
   }
   if ((uint64_t)w * bpp > GPU_LINE_BYTES || (uint64_t)src.width * bpp > GPU_LINE_BYTES || !src.width || !src.height) {
+    if (src.width && src.height)
+      log_limit(LOG_LIMIT_BLIT, "a 2D copy of %ux%u out of rows of %u texels at %u bytes each is left out", w, h, src.width, bpp);
     ch->faults++;
     return;
   }
@@ -942,6 +951,10 @@ static uint32_t mme_bfe_lsl(uint32_t value, uint32_t src_bit, uint32_t dst_bit, 
 
 static int32_t mme_immediate(uint32_t insn) { return (int32_t)(insn >> 14 << 14) >> 14; } /* 18-bit signed */
 
+static void mme_unknown(Gpu_Channel *ch, uint32_t insn) {
+  if (!ch->mme_faults++) log_warn("[gpu] macro instruction %08x not implemented: its result is 0", insn);
+}
+
 /* The non-branch operations' result. */
 static uint32_t mme_evaluate(Gpu_Channel *ch, Mme_Run *m, uint32_t insn) {
   const uint32_t x = m->r[(insn >> 11) & 7u], y = m->r[(insn >> 14) & 7u];
@@ -959,7 +972,7 @@ static uint32_t mme_evaluate(Gpu_Channel *ch, Mme_Run *m, uint32_t insn) {
     case 10: result = x & y; break;
     case 11: result = x & ~y; break;
     case 12: result = ~(x & y); break;
-    default: ch->mme_faults++; break;
+    default: mme_unknown(ch, insn); break;
     }
     return result;
   }
@@ -968,7 +981,7 @@ static uint32_t mme_evaluate(Gpu_Channel *ch, Mme_Run *m, uint32_t insn) {
   case MME_OP_BFE_LSL_IMMEDIATE: return mme_bfe_lsl(y, x, dst_bit, size);
   case MME_OP_BFE_LSL_REGISTER: return mme_bfe_lsl(y, src_bit, x, size);
   case MME_OP_STATE: return ch->engine3d[(x + (uint32_t)mme_immediate(insn)) & (GPU_3D_REGISTER_WORDS - 1u)];
-  default: ch->mme_faults++; return 0;
+  default: mme_unknown(ch, insn); return 0;
   }
 }
 
@@ -1058,6 +1071,8 @@ static void mme_run(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t macro, cons
     if (end && !delayed_branch && !taken_branch_slot) exiting = true;
     ip = next;
   }
+  if (ip >= GPU_MME_CODE_WORDS) log_limit(LOG_LIMIT_MACRO, "macro %u runs past the %u words of macro code", macro, GPU_MME_CODE_WORDS);
+  else log_limit(LOG_LIMIT_MACRO, "macro %u stopped after %u instructions", macro, MME_STEP_LIMIT);
   ch->mme_faults++;
 }
 
@@ -1065,6 +1080,7 @@ void gpu_channel_flush_macro(Gpu_Channel *ch, const Gpu_Memory *mem) {
   if (!ch->mme_pending) return;
   ch->mme_pending = false;
   if (ch->mme_depth == MME_MAX_DEPTH) {
+    log_limit(LOG_LIMIT_MACRO, "macro %u is left out: %u call each other already", ch->mme_macro, MME_MAX_DEPTH);
     ch->mme_faults++;
     return;
   }
@@ -1084,8 +1100,12 @@ static void macro_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t method
   } else if (!ch->mme_pending || ch->mme_macro != macro) {
     return; /* data without its call */
   }
-  if (ch->mme_param_count < GPU_MME_MAX_PARAMS) ch->mme_params[ch->mme_param_count++] = data;
-  else ch->mme_faults++;
+  if (ch->mme_param_count < GPU_MME_MAX_PARAMS) {
+    ch->mme_params[ch->mme_param_count++] = data;
+    return;
+  }
+  log_limit(LOG_LIMIT_MACRO, "macro %u gets only its first %u parameters", macro, GPU_MME_MAX_PARAMS);
+  ch->mme_faults++;
 }
 
 /* LOAD_CONSTANT_BUFFER(i): a word into the selected buffer at the load
@@ -1165,18 +1185,20 @@ static void i2m_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t index, u
     if (!ch->i2m_active) return;
     const uint32_t line_length = ch->i2m[I2M_LINE_LENGTH];
     const uint64_t total = (uint64_t)line_length * ch->i2m[I2M_LINE_COUNT];
-    if (!line_length || line_length > GPU_LINE_BYTES) {
+    if (!line_length) {
       ch->i2m_active = false;
       return;
     }
     for (uint32_t b = 0; b < 4u && ch->i2m_received < total; b++) {
+      const uint32_t line = (uint32_t)(ch->i2m_received / line_length), at = (uint32_t)(ch->i2m_received % line_length);
       ch->line[ch->i2m_line_fill++] = (uint8_t)(data >> (8u * b));
       ch->i2m_received++;
-      if (ch->i2m_line_fill == line_length) {
-        const Dma_Surface dst = i2m_surface(ch);
-        if (!surface_line(ch, mem, &dst, (uint32_t)((ch->i2m_received - 1u) / line_length), ch->line, line_length, true)) ch->faults++;
-        ch->i2m_line_fill = 0;
-      }
+      if (at + 1u < line_length && ch->i2m_line_fill < GPU_LINE_BYTES) continue;
+      /* The line's end, or as much of a longer one as the buffer holds. */
+      Dma_Surface dst = i2m_surface(ch);
+      surface_advance(&dst, at + 1u - ch->i2m_line_fill);
+      if (!surface_line(ch, mem, &dst, line, ch->line, ch->i2m_line_fill, true)) ch->faults++;
+      ch->i2m_line_fill = 0;
     }
     if (ch->i2m_received >= total) {
       ch->i2m_active = false;
@@ -1382,6 +1404,7 @@ static bool method_acts(uint32_t method) {
   case M3D_MME_SHADOW_RAM_CONTROL:
   case M3D_SYNCPT_ACTION:
   case M3D_REPORT_SEMAPHORE_D:
+  case M3D_SET_FALCON04:
   case M3D_DRAW_INLINE_INDEX:
   case M3D_DRAW_INLINE_INDEX2X16:
   case M3D_CLEAR_SURFACE: return true;
@@ -1444,6 +1467,8 @@ static void engine3d_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t met
     }
   } else if (method == M3D_REPORT_SEMAPHORE_D) {
     report_semaphore(ch, mem, &ch->engine3d[M3D_REPORT_SEMAPHORE_A], data, "3D report");
+  } else if (method == M3D_SET_FALCON04) {
+    ch->engine3d[M3D_MME_SHADOW_SCRATCH0] = M3D_FALCON_DONE; /* none of those registers is kept */
   } else {
     ch->ignored_methods++; /* rendering state: the GPU worker's, later */
   }

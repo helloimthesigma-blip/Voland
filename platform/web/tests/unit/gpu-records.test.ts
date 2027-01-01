@@ -118,3 +118,20 @@ test("textures bind where the generated programs declare them", async () => {
   assert.deepEqual(all.slice(16), Array.from({ length: 16 }, (_, i) => MORE_TEXTURES_BINDING_BASE + i));
   assert.ok(MORE_TEXTURES_BINDING_BASE > PS_IMAGE_BINDING);
 });
+
+test("every target the core asks for without waiting fits the browser's limit", async () => {
+  const { LATER_MAX_BYTES, readbackBufferBytes } = await import("../../bindings/gpu-records.ts");
+  const { readFileSync } = await import("node:fs");
+  const header = readFileSync(new URL("../../../../core/gpu/raster3d.h", import.meta.url), "utf8");
+  const slots = Number(/#define RASTER_ROWS_SLOTS_MAX (\d+)u/.exec(header)?.[1]);
+  const slot = /#define RASTER_READBACK_BYTES \(\(size_t\)(\d+) << (\d+)\)/.exec(header);
+  const core = slots * Number(slot?.[1]) * 2 ** Number(slot?.[2]);
+  assert.ok(1920 * 1080 * 8 <= core, "1080p at 8 bytes a texel is one of them");
+  assert.ok(readbackBufferBytes(1920, 1080, 8) <= LATER_MAX_BYTES);
+  /* The padding is worst for narrow ones: at most 255 bytes a row. */
+  for (const width of [60, 640, 1000, 1366, 1920, 2560, 4096])
+    for (const bytesPerPixel of [4, 8, 16]) {
+      const height = Math.min(16384, Math.floor(core / (width * bytesPerPixel)));
+      assert.ok(readbackBufferBytes(width, height, bytesPerPixel) <= LATER_MAX_BYTES, `${width}x${height} at ${bytesPerPixel}`);
+    }
+});

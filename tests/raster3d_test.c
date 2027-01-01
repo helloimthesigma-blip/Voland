@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "common/log.h"
 #include "gpu/block_linear.h"
 #include "gpu/gpu_channel.h"
 #include "gpu/gpu_mirror.h"
@@ -656,6 +657,7 @@ static bool g_tic_rt_bl_pitch;           /* ... through a pitch header (RT_SIZE 
 static uint32_t g_tic_word0; /* texture_state: this format, data types and swizzle (0: A8B8G8R8 UNORM) */
 static bool g_tic_srgb;      /* texture_state: the sRGB bit */
 static bool g_tic_buffer;    /* texture_state: a buffer texture of BUFFER_WIDTH texels at BUFFER_TEXELS */
+static const uint32_t *g_tic_override; /* texture_state: this header instead (NULL: its own) */
 static void texture_state(void) {
   uint32_t tic[8];
   memset(tic, 0, sizeof(tic));
@@ -697,7 +699,7 @@ static void texture_state(void) {
     tic[4] = ((BUFFER_WIDTH - 1u) & 0xffffu) | (6u << 23); /* ONE_D_BUFFER */
     tic[5] = 0;
   }
-  memcpy(g_gpu + (TIC_POOL - GPU_BASE), tic, sizeof(tic));
+  memcpy(g_gpu + (TIC_POOL - GPU_BASE), g_tic_override ? g_tic_override : tic, sizeof(tic));
   const uint32_t rows[2][8] = {{0xff0000ffu, 0xff00ff00u}, {0xffff0000u, 0xffffffffu}};
   memcpy(g_gpu + (TEXELS - GPU_BASE), rows[0], 8);
   memcpy(g_gpu + (TEXELS - GPU_BASE) + 32, rows[1], 8);
@@ -1354,6 +1356,9 @@ static void big_check_rows(const Gpu_Rec_Texture_Write *w, const uint8_t *rows) 
   g_big_rows += w->height;
 }
 
+/* What else a test checks of each TEXTURE_WRITE (NULL: nothing). */
+static void (*g_write_check)(const Gpu_Rec_Texture_Write *w, const uint8_t *rows);
+
 typedef struct Seen_Draw {
   uint32_t count;
   Gpu_Rec_Draw last;
@@ -1492,6 +1497,7 @@ static void stream_drain(Seen_Draw *seen) {
       memcpy(&w, rec.payload, sizeof(w));
       seen->last_write = w;
       if (g_big) big_check_rows(&w, rec.payload + sizeof(w));
+      if (g_write_check) g_write_check(&w, rec.payload + sizeof(w));
       seen->write_layers |= 1u << (w.layer & 31u);
     }
     if (rec.type == GPU_REC_TEXTURE_DESTROY) {
@@ -1977,7 +1983,6 @@ static void test_gpu_upload_keeps_bytes(Raster3d *r) {
  * RGBA8 target; it was refused at 10 MiB and the board showed what its
  * memory held before. */
 #define BIG_FILL 0x5au
-#define BIG_REFUSED_SIZE 4224u /* squared, at 4 bytes: past RASTER_MAX_GPU_TARGET_BYTES */
 static void test_gpu_big_target(Raster3d *r) {
   const uint64_t bytes = block_linear_size(BIG_ROW, BIG_HEIGHT, BIG_BLOCK_HEIGHT_LOG2);
   uint8_t *rows = (uint8_t *)malloc((size_t)BIG_ROW * BIG_HEIGHT);
@@ -2031,9 +2036,12 @@ static void test_gpu_big_target(Raster3d *r) {
   for (uint64_t i = 0; i < bytes; i++) wrong += g_big[i] != BIG_FILL;
   CHECK(!wrong, "the software renderer leaves it alone (%u bytes changed)", wrong);
 
-  g_rt_width = g_rt_height = BIG_REFUSED_SIZE;
+  const uint32_t before = log_limit_hits(LOG_LIMIT_TARGET);
+  g_rt_width = RASTER_MAX_TARGET_SIDE + 1u;
+  g_rt_height = RT_SIZE;
   const Seen_Draw refused = gpu_draw_once(r, FRONT_CW_REG);
-  CHECK(refused.count == 0u, "a target past the limit is refused (%u draws)", refused.count);
+  CHECK(refused.count == 0u && log_limit_hits(LOG_LIMIT_TARGET) > before, "a target past the limit is refused and said so (%u draws)",
+        refused.count);
   g_gpu_rt_bl = false;
   g_gpu_rt_offset = 0;
   g_rt_width = g_rt_height = RT_SIZE;
@@ -2073,6 +2081,16 @@ static void test_gpu_writeback_r16(Raster3d *r) {
   bool listed = false;
   for (uint32_t i = 0; i < count; i++) listed |= list[i].id == id && list[i].bytes_per_pixel == HALF_TEXEL_BYTES_TEST;
   CHECK(id && listed, "an R16_UNORM target is listed with RGBA16F texels (id %u)", id);
+  for (uint32_t i = 0; i < RASTER_GPU_SURFACES; i++) { /* one too large to convert is left out, and that is said */
+    Raster3d_Gpu_Surface *s = &r->gpu_surfaces[i];
+    if (s->id != id) continue;
+    const uint32_t height = s->height, said = log_limit_hits(LOG_LIMIT_SAVE_STATE);
+    s->height = (uint32_t)(RASTER_READBACK_BYTES / (s->width * sizeof(uint16_t))) + 1u;
+    CHECK(raster3d_writeback_list(r, list, RASTER_GPU_SURFACES) == count - 1u && log_limit_hits(LOG_LIMIT_SAVE_STATE) == said + 1u,
+          "an R16_UNORM target over the read-back buffer is left out of a state, said once");
+    s->height = height;
+    break;
+  }
   static uint16_t halves[RT_SIZE * RT_SIZE * 4u];
   for (uint32_t i = 0; i < RT_SIZE * RT_SIZE; i++) {
     halves[4u * i] = (i & 1u) ? HALF_ONE : HALF_HALF;
@@ -9149,6 +9167,344 @@ static void test_program_copies(Raster3d *r) {
   r->on_program_decoded = NULL;
 }
 
+/* ---- limits: what is past them, and what no longer is ---- */
+
+/* A window of `bytes` at BIG_BASE for one test; false without the memory. */
+static bool big_open(uint64_t bytes) {
+  g_big = (uint8_t *)calloc(1, bytes);
+  g_big_bytes = g_big ? bytes : 0;
+  CHECK(g_big, "memory for a large target or texture");
+  return g_big != NULL;
+}
+static void big_close(void) {
+  free(g_big);
+  g_big = NULL;
+  g_write_check = NULL;
+  g_gpu_rt_bl = false;
+  g_gpu_rt_offset = 0;
+  g_rt_width = g_rt_height = RT_SIZE;
+}
+
+/* A target past the 64 MiB its guest bytes go through at once: drawn into,
+ * and they go up in bands. It cannot be read back, which is said. */
+#define HUGE_SIZE 4224u /* squared, at 4 bytes: 68 MiB */
+static uint32_t g_huge_rows, g_huge_wrong;
+static void huge_check(const Gpu_Rec_Texture_Write *w, const uint8_t *rows) {
+  if (w->width != HUGE_SIZE) return;
+  for (uint32_t y = 0; y < w->height; y++)
+    for (uint32_t x = 0; x < HUGE_SIZE; x++) {
+      uint32_t v;
+      memcpy(&v, rows + (size_t)y * w->bytes_per_row + x * 4u, sizeof(v));
+      g_huge_wrong += v != big_texel(x, w->y + y);
+    }
+  g_huge_rows += w->height;
+}
+static void test_gpu_huge_target(Raster3d *r) {
+  static Gpu_Stream stream;
+  if (!big_open(block_linear_size(HUGE_SIZE * 4u, HUGE_SIZE, BIG_BLOCK_HEIGHT_LOG2))) return;
+  for (uint32_t y = 0; y < HUGE_SIZE; y++)
+    for (uint32_t x = 0; x < HUGE_SIZE; x++) {
+      const uint32_t v = big_texel(x, y);
+      memcpy(g_big + block_linear_offset(x * 4u, y, HUGE_SIZE * 4u, BIG_BLOCK_HEIGHT_LOG2), &v, sizeof(v));
+    }
+  g_rt_width = g_rt_height = HUGE_SIZE;
+  g_gpu_rt_bl = true;
+  g_gpu_rt_offset = BIG_BASE - RT_BL;
+  g_huge_rows = g_huge_wrong = 0;
+  g_write_check = huge_check;
+  const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.count == 1u, "a 68 MiB target is drawn into (%u draws)", seen.count);
+  CHECK(g_huge_rows == HUGE_SIZE && !g_huge_wrong, "its guest bytes go up in bands (%u rows, %u wrong texels)", g_huge_rows,
+        g_huge_wrong);
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, readback_consumer, NULL);
+  const uint32_t features = GPU_CONSUMER_READBACK, before = log_limit_hits(LOG_LIMIT_READBACK);
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, &stream);
+  raster3d_gpu_read_back(r, &k_mem, BIG_BASE, 16u);
+  CHECK(log_limit_hits(LOG_LIMIT_READBACK) > before, "it is too large to read back, and that is said");
+  raster3d_set_gpu(r, NULL);
+  big_close();
+}
+
+/* A copy out of a target past 4 MiB (Raster3d.readback) reads what was drawn. */
+static void test_gpu_read_back_large(Raster3d *r) {
+  static Gpu_Stream stream;
+  if (!big_open(block_linear_size(BIG_ROW, BIG_HEIGHT, BIG_BLOCK_HEIGHT_LOG2))) return;
+  g_rt_width = BIG_WIDTH;
+  g_rt_height = BIG_HEIGHT;
+  g_gpu_rt_bl = true;
+  g_gpu_rt_offset = BIG_BASE - RT_BL;
+  (void)gpu_draw_once(r, FRONT_CW_REG);
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, readback_consumer, NULL);
+  const uint32_t features = GPU_CONSUMER_READBACK;
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, &stream);
+  g_readbacks = 0;
+  raster3d_gpu_read_back(r, &k_mem, BIG_BASE, 16u);
+  uint32_t wrong = 0;
+  for (uint32_t y = 0; y < BIG_HEIGHT; y++)
+    for (uint32_t x = 0; x < BIG_WIDTH; x++) {
+      const uint8_t *g = g_big + block_linear_offset(x * 4u, y, BIG_ROW, BIG_BLOCK_HEIGHT_LOG2);
+      wrong += g[0] != (uint8_t)x || g[1] != (uint8_t)y || g[2] != 0x5a || g[3] != 0x70u;
+    }
+  CHECK(g_readbacks == 1u && !wrong, "a 2560x1376 target is read back whole (%u asks, %u wrong texels)", g_readbacks, wrong);
+  raster3d_gpu_read_back(r, &k_mem, BIG_BASE, 16u);
+  CHECK(g_readbacks == 1u, "and once (%u)", g_readbacks);
+  raster3d_set_gpu(r, NULL);
+  big_close();
+}
+
+/* Targets in plain rows past 4 MiB: 1920x1080 at 4 and 8 bytes a texel take
+ * two and four of the ring's eight slots side by side, whatever came before. */
+#define ROWS_FULL_WIDTH 1920u
+#define ROWS_FULL_HEIGHT 1080u
+#define ROWS_FULL_BYTES (ROWS_FULL_WIDTH * ROWS_FULL_HEIGHT * 4u)
+#define ROWS_FULL_TARGETS 3u
+#define RGBA16F_FORMAT_TEST 0xCAu
+static bool rows_full_holds(uint32_t k, uint64_t bytes, uint8_t value) {
+  const uint8_t *at = g_big + (uint64_t)k * ROWS_FULL_BYTES;
+  for (uint64_t i = 0; i < bytes; i++)
+    if (at[i] != value) return false;
+  return true;
+}
+static void test_gpu_rows_target_full(Raster3d *r) {
+  static Gpu_Stream stream;
+  if (!big_open((uint64_t)ROWS_FULL_TARGETS * ROWS_FULL_BYTES)) return;
+  const uint32_t features = GPU_CONSUMER_READBACK | GPU_CONSUMER_READBACK_LATER, format = g_rt_format;
+  g_rt_width = ROWS_FULL_WIDTH;
+  g_rt_height = ROWS_FULL_HEIGHT;
+  (void)gpu_draw_once(r, FRONT_CW_REG); /* the vertices, and a target like those below */
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, rows_wait, &stream);
+  memcpy(g_stream_header + GPU_STREAM_OFF_CONSUMER, &features, sizeof(features));
+  raster3d_set_gpu(r, &stream);
+  g_rows_answer = 0x01;
+  for (uint32_t k = 0; k < 4u; k++) { /* and whatever earlier tests left in rows */
+    small_submission(r);
+    raster3d_end_frame(r);
+    raster3d_fence(r, &k_mem);
+  }
+  g_rows_asks = 0;
+  /* Three in one submission are six slots; again, they wrap around the end. */
+  for (uint32_t round = 0; round < 3u; round++) {
+    g_rows_answer = (uint8_t)(0x21u + round);
+    raster3d_begin_submission(r);
+    for (uint32_t k = 0; k < ROWS_FULL_TARGETS; k++) {
+      base_state(BIG_BASE + (uint64_t)k * ROWS_FULL_BYTES, false, PS_OFFSET);
+      draw_arrays(r, 4, 3);
+    }
+    for (uint32_t f = 0; f < 3u; f++) {
+      raster3d_fence(r, &k_mem);
+      raster3d_end_frame(r);
+    }
+    raster3d_fence(r, &k_mem);
+    for (uint32_t k = 0; k < ROWS_FULL_TARGETS; k++)
+      CHECK(rows_full_holds(k, ROWS_FULL_BYTES, g_rows_answer), "1080p target %u in rows reaches guest memory (round %u)", k, round);
+  }
+  CHECK(g_rows_asks == 3u * ROWS_FULL_TARGETS, "each drawing asked for once (%u asks)", g_rows_asks);
+  /* At 8 bytes a texel: four slots, the second time past the ring's end. */
+  g_rows_asks = 0;
+  g_rt_format = RGBA16F_FORMAT_TEST;
+  g_rt_pitch = ROWS_FULL_WIDTH * 8u;
+  for (uint32_t round = 0; round < 2u; round++) {
+    g_rows_answer = (uint8_t)(0x3cu + round);
+    raster3d_begin_submission(r);
+    base_state(BIG_BASE, false, PS_OFFSET);
+    draw_arrays(r, 4, 3);
+    for (uint32_t f = 0; f < 3u; f++) {
+      raster3d_fence(r, &k_mem);
+      raster3d_end_frame(r);
+    }
+    CHECK(g_rows_asks == round + 1u && rows_full_holds(0, 2u * (uint64_t)ROWS_FULL_BYTES, g_rows_answer),
+          "one of 16 MiB does too (%u asks)", g_rows_asks);
+  }
+  raster3d_set_gpu(r, NULL);
+  g_rt_format = format;
+  g_rt_pitch = 0;
+  big_close();
+}
+
+/* A second colour target and a depth target past the size that goes through
+ * the buffers at once are drawn into beside a small first one. Left out,
+ * a pass kept what they held before, and nothing said so. */
+#define EXTRA_SIZE 4096u
+#define R8_UNORM_FORMAT_TEST 0xF3u
+#define ZT_ZF32_X24S8 0x19u /* 8 bytes: 128 MiB here */
+static void test_gpu_large_extra_targets(Raster3d *r) {
+  static Gpu_Stream stream;
+  Seen_Draw seen;
+  (void)gpu_draw_once(r, FRONT_CW_REG); /* the vertices */
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  g_rt_width = g_rt_height = EXTRA_SIZE;
+  base_state(BIG_BASE, true, PS_OFFSET);
+  g_rt_width = g_rt_height = RT_SIZE;
+  g_regs[0x204] = R8_UNORM_FORMAT_TEST;
+  g_regs[0x210] = 1u; /* RT1: RGBA16F, 128 MiB */
+  g_regs[0x211] = 0;
+  g_regs[0x212] = g_regs[0x213] = EXTRA_SIZE;
+  g_regs[0x214] = RGBA16F_FORMAT_TEST;
+  g_regs[0x215] = 1u << 4;
+  g_regs[0x487] = 2u | (0u << 4) | (1u << 7);
+  g_regs[0x681] = 0x1111;
+  g_regs[0x3f8] = 2u;
+  g_regs[0x3f9] = 0;
+  g_regs[0x3fa] = ZT_ZF32_X24S8;
+  g_regs[0x48a] = g_regs[0x48b] = EXTRA_SIZE;
+  g_regs[0x54e] = 1;
+  g_regs[0x4b3] = g_regs[0x4ba] = 1; /* depth test and write */
+  g_regs[0x4c3] = 0x207; /* always */
+  raster3d_begin_submission(r);
+  draw_arrays(r, 4, 3);
+  raster3d_flush(r, &k_mem);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  CHECK(seen.count == 1u && seen.last.targets[0].id && seen.last.targets[1].id, "both colour targets are drawn into (%u draws, ids %u %u)",
+        seen.count, seen.last.targets[0].id, seen.last.targets[1].id);
+  CHECK(seen.last.depth_id, "and the depth target");
+  raster3d_set_gpu(r, NULL);
+}
+
+/* Textures past the 64 MiB read buffer go up in pieces: an array a layer at
+ * a time, a 3D one a row of blocks deep at a time. Every texel against the
+ * decoder's, given the whole texture at once. */
+#define PIECE_SIZE 1024u
+#define PIECE_LAYERS 17u /* 4 MiB each */
+#define PIECE_DEPTH_LOG2 2u
+static uint8_t *g_pieces; /* the decoded texture */
+static uint32_t g_piece_rows, g_piece_wrong;
+static void piece_check(const Gpu_Rec_Texture_Write *w, const uint8_t *rows) {
+  if (w->width != PIECE_SIZE) return;
+  const size_t row = PIECE_SIZE * 4u;
+  for (uint32_t y = 0; y < w->height; y++)
+    g_piece_wrong += w->bytes_per_row != row || w->layer >= PIECE_LAYERS ||
+                     memcmp(rows + y * row, g_pieces + ((size_t)w->layer * PIECE_SIZE + w->y + y) * row, row) != 0;
+  g_piece_rows += w->height;
+}
+static void test_gpu_texture_pieces(Raster3d *r) {
+  g_pieces = (uint8_t *)malloc((size_t)PIECE_SIZE * PIECE_SIZE * 4u * PIECE_LAYERS * 2u); /* and the decoder's rows */
+  CHECK(g_pieces, "memory for the decoded texture");
+  if (!g_pieces) return;
+  for (uint32_t volume = 0; volume < 2u; volume++) {
+    uint32_t tic[8] = {0};
+    tic[0] = 0x08u | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) | (2u << 19) | (3u << 22) | (4u << 25) | (5u << 28);
+    tic[1] = (uint32_t)BIG_BASE;
+    tic[2] = (uint32_t)(BIG_BASE >> 32) | (3u << 21); /* block linear */
+    tic[3] = (4u << 3) | (volume ? PIECE_DEPTH_LOG2 << 6 : 0u);
+    tic[4] = (PIECE_SIZE - 1u) | ((volume ? 2u : 5u) << 23); /* 3D / 2D array */
+    tic[5] = (PIECE_SIZE - 1u) | ((PIECE_LAYERS - 1u) << 16) | (1u << 31);
+    Tex_Header h;
+    tex_header_parse(tic, &h);
+    const uint64_t raw = tex_read_bytes(&h);
+    CHECK(raw > RASTER_TEXTURE_RAW_BYTES, "a texture past the read buffer (%llu bytes)", (unsigned long long)raw);
+    if (!big_open(raw)) break;
+    uint32_t v = 0x12345678u;
+    for (uint64_t i = 0; i + 4u <= raw; i += 4u) {
+      v = v * 1664525u + 1013904223u;
+      memcpy(g_big + i, &v, sizeof(v));
+    }
+    Tex_Image image;
+    CHECK(tex_decode(&h, g_big, g_pieces, &image) && image.layers == PIECE_LAYERS, "the decoder takes it whole");
+    g_piece_rows = g_piece_wrong = 0;
+    g_write_check = piece_check;
+    g_tic_override = tic;
+    g_gpu_textured = true;
+    const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+    g_gpu_textured = false;
+    g_tic_override = NULL;
+    CHECK(seen.count == 1u && seen.textures == 1u, "%s of 68 MiB is sampled (%u draws, %u textures)",
+          volume ? "a 3D texture" : "an array", seen.count, seen.textures);
+    CHECK(g_piece_rows == PIECE_SIZE * PIECE_LAYERS && !g_piece_wrong, "every texel goes up where it belongs (%u rows, %u wrong)",
+          g_piece_rows, g_piece_wrong);
+    big_close();
+  }
+  free(g_pieces);
+  g_pieces = NULL;
+}
+
+/* What cannot go up in pieces is refused from its header, at every draw
+ * that binds it: nothing hashed, read or created, and said so. */
+#define TIC_ASTC_4X4 0x40u
+#define TIC_RGBA8 0x08u
+#define REFUSED_MEMORY_BYTES (640ull << 20) /* the largest of them */
+static uint32_t g_refused_writes;
+static void refused_check(const Gpu_Rec_Texture_Write *w, const uint8_t *rows) {
+  (void)w;
+  (void)rows;
+  g_refused_writes++;
+}
+static void test_gpu_texture_refused(Raster3d *r) {
+  static const struct {
+    const char *what;
+    uint32_t format, type, width, height, depth, compression;
+  } k_cases[] = {
+      {"an array of 300 layers past the read buffer", TIC_RGBA8, 5u, 256u, 256u, 300u, 0},
+      {"an array of 300 small layers", TIC_RGBA8, 5u, 64u, 64u, 300u, 0},
+      {"a 3D texture of 300 slices", TIC_RGBA8, 2u, 64u, 64u, 300u, 0},
+      {"an array of 544 MiB on the GPU", TIC_RGBA8, 5u, 2048u, 2048u, 34u, 0},
+      {"an ASTC array on a device with only BCn", TIC_ASTC_4X4, 5u, 1024u, 1024u, 70u, GPU_COMPRESSION_BC},
+  };
+  if (!big_open(REFUSED_MEMORY_BYTES)) return; /* any read of it that is not refused finds memory */
+  const uint32_t compression = r->gpu_compression;
+  for (uint32_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    uint32_t tic[8] = {0};
+    tic[0] = k_cases[i].format | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) | (2u << 19) | (3u << 22) | (4u << 25) | (5u << 28);
+    tic[1] = (uint32_t)BIG_BASE;
+    tic[2] = (uint32_t)(BIG_BASE >> 32) | (3u << 21); /* block linear */
+    tic[3] = 4u << 3;
+    tic[4] = (k_cases[i].width - 1u) | (k_cases[i].type << 23);
+    tic[5] = (k_cases[i].height - 1u) | ((k_cases[i].depth - 1u) << 16) | (1u << 31);
+    raster3d_set_gpu_compression(r, k_cases[i].compression);
+    const uint64_t hashed = r->gpu_stats.hashed_bytes, full = r->gpu_stats.full_hashes;
+    const uint32_t before = log_limit_hits(LOG_LIMIT_TEXTURE);
+    g_refused_writes = 0;
+    g_write_check = refused_check;
+    g_tic_override = tic;
+    g_gpu_textured = true;
+    (void)gpu_draw_once(r, FRONT_CW_REG);
+    (void)gpu_draw_once(r, FRONT_CW_REG);
+    g_gpu_textured = false;
+    g_tic_override = NULL;
+    CHECK(!g_refused_writes, "%s: nothing of it goes up (%u writes)", k_cases[i].what, g_refused_writes);
+    CHECK(r->gpu_stats.hashed_bytes == hashed && r->gpu_stats.full_hashes == full, "%s: refused before it is read (%llu bytes hashed)",
+          k_cases[i].what, (unsigned long long)(r->gpu_stats.hashed_bytes - hashed));
+    CHECK(log_limit_hits(LOG_LIMIT_TEXTURE) >= before + 2u, "%s: said so at both draws", k_cases[i].what);
+  }
+  raster3d_set_gpu_compression(r, compression);
+  big_close();
+}
+
+/* A program that runs on past the words the decoder takes is not drawn, and
+ * said so; one that ends before them, with more after it, is. */
+#define LONG_PROGRAM_WORDS 6000u
+#define LONG_PROGRAM_END 4000u /* an instruction word of its bundle */
+#define EXIT_WORD 0xe30000000007000full
+#define NOP_WORD 0x50b0000000070f00ull
+static void test_long_program(Raster3d *r) {
+  if (!big_open(SM_SPH_BYTES + LONG_PROGRAM_WORDS * 8u)) return;
+  for (uint32_t ends = 0; ends < 2u; ends++) {
+    memset(g_big, 0, g_big_bytes);
+    memcpy(g_big, &g_gpu[PROGRAM_REGION + PS_OFFSET - GPU_BASE], SM_SPH_BYTES + 32u); /* its header and first bundle */
+    for (uint32_t i = 4; i < LONG_PROGRAM_WORDS; i++) {
+      const uint64_t word = i % 4u == 0 ? 0u : i + 1u == LONG_PROGRAM_WORDS || (ends && i == LONG_PROGRAM_END + 1u) ? EXIT_WORD : NOP_WORD;
+      memcpy(g_big + SM_SPH_BYTES + i * 8u, &word, sizeof(word));
+    }
+    for (uint32_t i = 1; i < 4u; i++) { /* the first bundle may end the program */
+      const uint64_t word = NOP_WORD;
+      memcpy(g_big + SM_SPH_BYTES + i * 8u, &word, sizeof(word));
+    }
+    const uint32_t before = log_limit_hits(LOG_LIMIT_SHADER);
+    raster3d_begin_submission(r);
+    g_ps_override = (uint32_t)(BIG_BASE - PROGRAM_REGION);
+    const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+    g_ps_override = 0;
+    const bool said = log_limit_hits(LOG_LIMIT_SHADER) > before;
+    CHECK(seen.count == ends && said == !ends, "a program of %u words %s (%u draws, %s)", ends ? LONG_PROGRAM_END : LONG_PROGRAM_WORDS,
+          ends ? "with more after its end is drawn" : "is left out, not cut", seen.count, said ? "warned" : "no warning");
+  }
+  big_close();
+}
+
 int main(void) {
   const size_t bytes = raster3d_storage_bytes();
   uint8_t *storage = (uint8_t *)malloc(bytes + 64u);
@@ -9213,6 +9569,13 @@ int main(void) {
   test_gpu_read_back(&r);
   test_gpu_read_back_aliases(&r);
   test_gpu_copies_into_target(&r);
+  test_gpu_huge_target(&r);
+  test_gpu_read_back_large(&r);
+  test_gpu_rows_target_full(&r);
+  test_gpu_large_extra_targets(&r);
+  test_gpu_texture_pieces(&r);
+  test_gpu_texture_refused(&r);
+  test_long_program(&r);
   test_gpu_rows_targets(&r); /* first: it reads back what earlier tests drew in rows */
   test_gpu_small_targets(&r);
   test_gpu_surface_budget(&r);

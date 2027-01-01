@@ -51,6 +51,15 @@ int main(void) {
     CHECK(strcmp(g_out + length - 4u, "...\n") == 0);
     CHECK((unsigned char)g_out[length - 5u] == 0xA9u); /* a whole character before them */
   }
+  /* A limit: one warning a kind, however often it is reached. */
+  CHECK(log_limit_hits(LOG_LIMIT_TEXTURE) == 0);
+  log_limit(LOG_LIMIT_TEXTURE, "texture %u", 1u);
+  log_limit(LOG_LIMIT_TEXTURE, "texture %u", 2u);
+  log_limit(LOG_LIMIT_BLIT, "blit %u", 3u);
+  CHECK(log_limit_hits(LOG_LIMIT_TEXTURE) == 2u && log_limit_hits(LOG_LIMIT_BLIT) == 1u && log_limit_hits(LOG_LIMIT_SHADER) == 0);
+  log_recent_problems(g_out, sizeof(g_out));
+  CHECK(strstr(g_out, "[WARN ] limit: texture size: texture 1\n") && !strstr(g_out, "texture 2") &&
+        strstr(g_out, "[WARN ] limit: 2D copy width: blit 3\n"));
   printf("[log_test] passed\n");
   return 0;
 }

@@ -72,6 +72,35 @@ void log_tell(uint32_t seconds, const char *format, ...) SWITCH_PRINTF_FORMAT(2,
 void log_tell_done(void);
 size_t log_take_events(char *out, size_t capacity);
 
+/* Voland's own limits: a size or a count past which something a game asked
+ * for is dropped, cut short or skipped. The first time of each kind (since
+ * the program or page started, as the report's list) is a warning, "limit: <kind>: <what>", which the compatibility report keeps and
+ * tools/first-check.mjs lists; the later ones are only counted. A limit a
+ * game can reach must not be silent. Any host thread. */
+typedef enum Log_Limit {
+  LOG_LIMIT_READBACK,         /* a drawn target a copy or the CPU reads: too large to read back */
+  LOG_LIMIT_SAVE_STATE,       /* a drawn target too large for a save state */
+  LOG_LIMIT_READBACK_COUNT,   /* more drawn targets under one copy than are read back */
+  LOG_LIMIT_TARGET,           /* a colour or depth target too large to draw into */
+  LOG_LIMIT_TARGET_UPLOAD,    /* a target drawn over guest bytes too large to upload */
+  LOG_LIMIT_TARGET_BUDGET,    /* targets dropped with what was drawn in them */
+  LOG_LIMIT_TEXTURE,          /* a texture too large to decode or upload */
+  LOG_LIMIT_TEXTURE_CACHE,    /* no room left among the textures in use */
+  LOG_LIMIT_TEXTURE_BINDINGS, /* more textures in one draw than the device binds */
+  LOG_LIMIT_SHADER,           /* a program too long to decode */
+  LOG_LIMIT_LOCAL_MEMORY,     /* a program with more local memory than it gets */
+  LOG_LIMIT_GLOBAL_BUFFER,    /* a storage buffer too large for a draw */
+  LOG_LIMIT_COMPUTE_STORES,   /* a dispatch's stores outside its buffers, lost */
+  LOG_LIMIT_BLIT,             /* a 2D copy wider than its row buffer */
+  LOG_LIMIT_MACRO,            /* a macro's parameters, steps or nesting */
+  LOG_LIMIT_VIDEO,            /* video commands or pictures cut */
+  LOG_LIMIT_GPU_MEMORY,       /* nvmap handles, GPU mappings, driver files */
+  LOG_LIMIT_COUNT,
+} Log_Limit;
+void log_limit(Log_Limit kind, const char *format, ...) SWITCH_PRINTF_FORMAT(2, 3);
+/* How often a limit of this kind was reached. */
+uint32_t log_limit_hits(Log_Limit kind);
+
 #define log_trace(...) log_message(LOG_LEVEL_TRACE, __VA_ARGS__)
 #define log_debug(...) log_message(LOG_LEVEL_DEBUG, __VA_ARGS__)
 #define log_info(...) log_message(LOG_LEVEL_INFO, __VA_ARGS__)
