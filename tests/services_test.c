@@ -3963,7 +3963,9 @@ static void test_audout(void) {
     pcm[i * 2 + 1] = (int16_t)(-i * 50);
   }
   CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0xC000), pcm, sizeof(pcm)));
-  const uint64_t desc[5] = {0, SCRATCH(0xC000), sizeof(pcm), sizeof(pcm), 0};
+  /* The last word, the data's offset, is whatever the stack held: neither the
+   * SDK nor the game writes it (Undertale), and nothing may go by it. */
+  const uint64_t desc[5] = {0, SCRATCH(0xC000), sizeof(pcm), sizeof(pcm), 0x400};
   CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0xB200), desc, sizeof(desc)));
   Test_Ipc_Message a;
   memset(&a, 0, sizeof(a));

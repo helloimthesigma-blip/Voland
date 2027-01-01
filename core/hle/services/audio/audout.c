@@ -226,10 +226,12 @@ static HLE_ServiceResult cmd_append(HLE_Context *c, Service_Object *self, const 
   memset(desc, 0, sizeof(desc));
   if (service_read_in(c, req, 0, desc, sizeof(desc)) != sizeof(desc)) return HLE_RESULT_INVALID_POINTER;
   if (s->queue_count == AUDOUT_MAX_BUFFERS) return AUDOUT_RESULT_BUFFER_COUNT_REACHED;
-  /* {next, buffer, buffer_size, data_size, data_offset} */
+  /* {next, buffer, buffer_size, data_size, data_offset}. The offset is not
+   * used: the SDK's own set-up function leaves it unwritten, and Undertale
+   * hands over a record from its stack with a return address there. */
   const uint64_t data_size = desc[3] < desc[2] ? desc[3] : desc[2];
   Audout_Buffer *b = &s->queue[(s->queue_head + s->queue_count) % AUDOUT_MAX_BUFFERS];
-  *b = (Audout_Buffer){tag, desc[1] + desc[4], data_size, 0};
+  *b = (Audout_Buffer){tag, desc[1], data_size, 0};
   s->queue_count++;
   Audout_State *state = state_of(self);
   if (s->channels == AUDOUT_SURROUND_CHANNELS && !state->surround_sent) {

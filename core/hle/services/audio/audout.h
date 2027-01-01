@@ -12,7 +12,8 @@
  *     12/13 Set/GetAudioOutVolume.
  *
  * A buffer is the guest's AudioOutBuffer {next, buffer, buffer_size,
- * data_size, data_offset}, identified by the u64 tag the guest passes (its
+ * data_size, data_offset} (the offset is ignored: the SDK leaves it
+ * unwritten), identified by the u64 tag the guest passes (its
  * address in libnx). Playback is paced by virtual time - 400 ticks of the
  * 19.2MHz clock per 48kHz frame (§7) - in audout_update: the head
  * buffer's samples are converted to float and written to the §14 ring;
