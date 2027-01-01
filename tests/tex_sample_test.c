@@ -26,6 +26,7 @@
 #include "check.h"
 
 #include "gpu/bc7.h"
+#include "gpu/block_linear.h"
 #include "gpu/texture.h"
 
 #include <math.h>
@@ -118,6 +119,119 @@ static Tex_Header view_header(uint32_t type, uint32_t size, uint32_t depth, uint
   Tex_Header h;
   tex_header_parse(tic, &h);
   return h;
+}
+
+/* A tile width (TEXHEAD_BL_TILE_WIDTH_IN_GOBS) pads a row of blocks to a
+ * multiple of 2^it GOBs. The sizes are Octopath Traveler's: 189 texels of
+ * 4 bytes, 12 GOBs, in rows of 16. */
+#define PAD_SIDE 189u
+#define PAD_TILE_LOG2 3u
+#define PAD_ROW_BYTES 1024u /* 16 GOBs */
+#define PAD_BLOCK_LOG2 4u   /* 128 rows: two rows of blocks */
+#define PAD_BYTES (2u * 16u * 16u * 512u)
+#define TIC_TYPE_2D 1u
+static uint32_t pad_texel(uint32_t x, uint32_t y) { return (x * 2654435761u) ^ (y * 40503u) ^ 0x5a5a5a5au; }
+
+static void check_tile_width(void) {
+  Tex_Header h = view_header(TIC_TYPE_2D, PAD_SIDE, 1u, PAD_BLOCK_LOG2, 0u, 1u, 0u, 0u);
+  const uint64_t plain = tex_read_bytes(&h);
+  CHECK(h.tile_width_log2 == 0u && plain == 2u * 12u * 16u * 512u && !tex_tile_padded(&h) && tex_guest_row_bytes(&h) == 768u);
+  uint32_t tic[8];
+  memcpy(tic, h.words, sizeof(tic));
+  for (uint32_t c = 0; c < 4u; c++) tic[0] |= (TEX_DATA_UNORM << (7u + 3u * c)) | ((TEX_SOURCE_R + c) << (19u + 3u * c));
+  tic[3] |= PAD_TILE_LOG2 << 10;
+  tex_header_parse(tic, &h);
+  CHECK(h.tile_width_log2 == PAD_TILE_LOG2 && h.block_height_log2 == PAD_BLOCK_LOG2);
+  CHECK(tex_tile_padded(&h) && tex_guest_row_bytes(&h) == PAD_ROW_BYTES);
+  CHECK(tex_read_bytes(&h) == PAD_BYTES && tex_layer_stride(&h) == PAD_BYTES);
+  static uint8_t raw[PAD_BYTES], decoded[PAD_SIDE * PAD_SIDE * 8u];
+  uint32_t wrong_address = 0;
+  for (uint32_t y = 0; y < PAD_SIDE; y++)
+    for (uint32_t x = 0; x < PAD_SIDE; x++) {
+      const uint32_t texel = pad_texel(x, y);
+      const uint64_t at = block_linear_offset(x * 4u, y, PAD_ROW_BYTES, PAD_BLOCK_LOG2);
+      uint64_t got = 0;
+      uint32_t bytes = 0;
+      memcpy(raw + at, &texel, sizeof(texel));
+      wrong_address += !tex_texel_address(&h, x, y, 0, &got, &bytes) || got != at || bytes != 4u;
+    }
+  CHECK(wrong_address == 0u);
+  CHECK(tex_decoded_bytes(&h) <= sizeof(decoded));
+  Tex_Image img;
+  CHECK(tex_decode(&h, raw, decoded, &img));
+  uint32_t wrong = 0;
+  for (uint32_t y = 0; y < PAD_SIDE; y++)
+    for (uint32_t x = 0; x < PAD_SIDE; x++) {
+      const uint32_t texel = pad_texel(x, y);
+      wrong += memcmp(img.texels + y * img.row_bytes + x * 4u, &texel, sizeof(texel)) != 0;
+    }
+  CHECK(wrong == 0u);
+  /* The target that lies as it does has its rows and its texels' size;
+   * in one row of blocks (128 rows) the texture's own rows do as well. One
+   * picture several blocks high leaves nothing unsure. */
+  CHECK(tex_level_padded(&h, PAD_SIDE, PAD_ROW_BYTES) && !tex_level_padded(&h, PAD_SIDE, 768u));
+  CHECK(tex_padded_as_target(&h, PAD_SIDE, PAD_SIDE, PAD_ROW_BYTES, PAD_ROW_BYTES, 4u));
+  CHECK(!tex_padded_as_target(&h, PAD_SIDE, PAD_SIDE, PAD_ROW_BYTES, 768u, 4u));
+  CHECK(!tex_padded_as_target(&h, PAD_SIDE, PAD_SIDE, PAD_ROW_BYTES, PAD_ROW_BYTES, 8u));
+  CHECK(tex_padded_as_target(&h, PAD_SIDE, 128u, PAD_ROW_BYTES, 768u, 4u) && !tex_padded_as_target(&h, PAD_SIDE, 129u, PAD_ROW_BYTES, 768u, 4u));
+  CHECK(!tex_tile_unsure(&h));
+  /* One row of blocks: nothing lies elsewhere, but for what follows it. */
+  uint32_t low[8];
+  memcpy(low, tic, sizeof(low));
+  low[5] = (low[5] & ~0xffffu) | (100u - 1u);
+  tex_header_parse(low, &h);
+  CHECK(tex_tile_padded(&h) && !tex_tile_unsure(&h));
+  low[4] = (low[4] & ~(15u << 23)) | ((uint32_t)TIC_TYPE_2D_ARRAY << 23);
+  low[5] |= 1u << 16; /* two layers */
+  tex_header_parse(low, &h);
+  CHECK(tex_layer_count(&h) == 2u && tex_tile_unsure(&h));
+  /* An image as wide as its rows is not padded. */
+  tic[4] = (tic[4] & ~0xffffu) | (PAD_ROW_BYTES / 4u - 1u);
+  tex_header_parse(tic, &h);
+  CHECK(!tex_tile_padded(&h) && tex_guest_row_bytes(&h) == PAD_ROW_BYTES);
+  /* A chain of levels, as wide as 20, 10 and 5 GOBs, tiles of 8: rows of
+   * 24, 16 and 5. The last is narrower than a tile. */
+  h = view_header(TIC_TYPE_2D, 320u, 1u, 1u, 0u, 3u, 0u, 2u);
+  memcpy(tic, h.words, sizeof(tic));
+  tic[3] |= PAD_TILE_LOG2 << 10;
+  tex_header_parse(tic, &h);
+  /* 320, 160 and 80 rows: 20, 10 and 5 blocks of two GOBs. */
+  const uint64_t level0 = 24ull * 20u * 2u * 512u, level1 = 16ull * 10u * 2u * 512u, level2 = 5ull * 5u * 2u * 512u;
+  Tex_Level_Layout l;
+  CHECK(tex_level_layout(&h, 0u, &l) && l.row_bytes == 24u * 64u);
+  CHECK(tex_level_layout(&h, 1u, &l) && l.offset == level0 && l.row_bytes == 16u * 64u);
+  CHECK(tex_level_layout(&h, 2u, &l) && l.offset == level0 + level1 && l.row_bytes == 5u * 64u);
+  CHECK(tex_read_bytes(&h) == level0 && tex_layer_stride(&h) == level0 + level1 + level2);
+  /* A volume: its slices lie in blocks as wide. */
+  h = view_header(TIC_TYPE_3D, 200u, 4u, 0u, 2u, 1u, 0u, 0u);
+  memcpy(tic, h.words, sizeof(tic));
+  tic[3] |= PAD_TILE_LOG2 << 10;
+  tex_header_parse(tic, &h);
+  uint64_t at = 0;
+  uint32_t bytes = 0;
+  CHECK(tex_read_bytes(&h) == 25u * 16u * 4u * 512u); /* 200 rows: 25 blocks down, 13 GOBs across in rows of 16, 4 slices */
+  CHECK(tex_texel_address(&h, 0u, 8u, 1u, &at, &bytes) && at == (16u * 4u + 1u) * 512u);
+  CHECK(!tex_tile_unsure(&h));
+  tic[5] = (tic[5] & ~(0x3fffu << 16)) | (1u << 16); /* two slices in blocks of four */
+  tex_header_parse(tic, &h);
+  CHECK(h.depth == 2u && tex_tile_unsure(&h));
+  /* One row of blocks and two slabs of them. */
+  h = view_header(TIC_TYPE_3D, 200u, 8u, 1u, 2u, 1u, 0u, 0u);
+  memcpy(tic, h.words, sizeof(tic));
+  tic[3] |= PAD_TILE_LOG2 << 10;
+  tic[5] = (tic[5] & ~0xffffu) | (16u - 1u);
+  tex_header_parse(tic, &h);
+  CHECK(h.depth == 8u && h.height == 16u && tex_tile_unsure(&h));
+  tic[5] = (tic[5] & ~0xffffu) | (17u - 1u);
+  tex_header_parse(tic, &h);
+  CHECK(!tex_tile_unsure(&h));
+  /* A view of a chain past its first level, which is one row of blocks. */
+  h = view_header(TIC_TYPE_2D, 200u, 1u, 4u, 0u, 2u, 1u, 1u);
+  memcpy(tic, h.words, sizeof(tic));
+  tic[3] |= PAD_TILE_LOG2 << 10;
+  tic[5] = (tic[5] & ~0xffffu) | (100u - 1u);
+  tex_header_parse(tic, &h);
+  CHECK(h.levels == 1u && h.width == 100u && tex_tile_unsure(&h));
 }
 
 static void check_views(void) {
@@ -216,6 +330,7 @@ static void check_cube_edges(void) {
 int main(void) {
   tex_init_tables();
   check_views();
+  check_tile_width();
   check_cube_edges();
   for (uint32_t i = 0; i < sizeof(g_texels); i++) g_texels[i] = (uint8_t)(i * 7u);
   Tex_Image img;

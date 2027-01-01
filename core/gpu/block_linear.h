@@ -50,6 +50,12 @@ uint64_t block_linear_offset_d(uint32_t x_bytes, uint32_t y, uint32_t width_byte
                                uint32_t block_depth_log2);
 void block_linear_to_pitch_d(const uint8_t *src, uint8_t *dst, uint32_t dst_stride, uint32_t width_bytes,
                              uint32_t height, uint32_t block_height_log2, uint32_t block_depth_log2);
+/* The same for a surface whose rows are `row_width_bytes` wide in guest
+ * memory, of which the first `width_bytes` are copied: a texture padded to
+ * its tile width (texture.h tile_width_log2). */
+void block_linear_to_pitch_wide(const uint8_t *src, uint8_t *dst, uint32_t dst_stride, uint32_t width_bytes,
+                                uint32_t row_width_bytes, uint32_t height, uint32_t block_height_log2,
+                                uint32_t block_depth_log2);
 void pitch_to_block_linear_d(const uint8_t *src, uint32_t src_stride, uint8_t *dst, uint32_t width_bytes,
                              uint32_t height, uint32_t block_height_log2, uint32_t block_depth_log2);
 

@@ -37,15 +37,21 @@ uint64_t block_linear_offset(uint32_t x, uint32_t y, uint32_t width_bytes, uint3
 }
 
 /* Rows are walked in 16-byte runs: each run is contiguous in both. */
-void block_linear_to_pitch_d(const uint8_t *src, uint8_t *dst, uint32_t dst_stride, uint32_t width_bytes,
-                             uint32_t height, uint32_t block_height_log2, uint32_t block_depth_log2) {
+void block_linear_to_pitch_wide(const uint8_t *src, uint8_t *dst, uint32_t dst_stride, uint32_t width_bytes,
+                                uint32_t row_width_bytes, uint32_t height, uint32_t block_height_log2,
+                                uint32_t block_depth_log2) {
   for (uint32_t y = 0; y < height; y++) {
     uint8_t *row = dst + (uint64_t)y * dst_stride;
     for (uint32_t x = 0; x < width_bytes; x += GOB_SPAN) {
       const uint32_t n = width_bytes - x < GOB_SPAN ? width_bytes - x : GOB_SPAN;
-      memcpy(row + x, src + block_linear_offset_d(x, y, width_bytes, block_height_log2, block_depth_log2), n);
+      memcpy(row + x, src + block_linear_offset_d(x, y, row_width_bytes, block_height_log2, block_depth_log2), n);
     }
   }
+}
+
+void block_linear_to_pitch_d(const uint8_t *src, uint8_t *dst, uint32_t dst_stride, uint32_t width_bytes,
+                             uint32_t height, uint32_t block_height_log2, uint32_t block_depth_log2) {
+  block_linear_to_pitch_wide(src, dst, dst_stride, width_bytes, width_bytes, height, block_height_log2, block_depth_log2);
 }
 
 void block_linear_to_pitch(const uint8_t *src, uint8_t *dst, uint32_t dst_stride, uint32_t width_bytes,

@@ -336,6 +336,7 @@ static const char *const k_gap_names[] = {
     [LOG_GAP_SAVE_SIZE] = "save size",
     [LOG_GAP_LAUNCH_DATA] = "launch data",
     [LOG_GAP_INFRARED] = "the infrared camera",
+    [LOG_GAP_TILE_WIDTH] = "texture padding",
 };
 _Static_assert(sizeof(k_gap_names) / sizeof(k_gap_names[0]) == LOG_GAP_COUNT, "every gap has a name");
 static uint32_t g_gap_hits[LOG_GAP_COUNT];

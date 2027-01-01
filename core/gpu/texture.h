@@ -65,6 +65,7 @@ typedef struct Tex_Header {
   uint32_t pitch;           /* PITCH layout */
   uint32_t block_height_log2;
   uint32_t block_depth_log2;
+  uint32_t tile_width_log2; /* block linear: a row of blocks is a multiple of 2^this GOBs wide (tex_row_bytes) */
   uint32_t width, height, depth; /* depth: layers for arrays, slices for 3D */
   uint32_t levels;
   uint32_t base_level;      /* the view's first level (RES_VIEW_MIN_MIP_LEVEL); block-linear headers already start there */
@@ -157,9 +158,30 @@ typedef struct Tex_Level_Layout {
   uint32_t cols, rows, element_bytes;
   bool block_linear;
   uint32_t block_height_log2;
+  uint32_t row_bytes; /* block linear: a row in guest memory, its padding included (tex_row_bytes) */
   uint32_t pitch;
 } Tex_Level_Layout;
 bool tex_level_layout(const Tex_Header *header, uint32_t level, Tex_Level_Layout *out);
+/* A block-linear texture's row of texel blocks in guest memory (level 0),
+ * its padding to whole GOBs and to the tile width included. 0 for a format
+ * the decoder does not know. */
+uint32_t tex_guest_row_bytes(const Tex_Header *header);
+/* Whether the tile width makes those rows wider than whole GOBs: render
+ * targets have no such padding, so none describes the same bytes. */
+bool tex_tile_padded(const Tex_Header *header);
+/* The same of a level `width` texels wide with rows of `row_bytes`. */
+bool tex_level_padded(const Tex_Header *header, uint32_t width, uint32_t row_bytes);
+/* Whether a block-linear target with rows of `target_row_bytes` (whole
+ * GOBs) and texels of `texel_bytes` lies as such a padded image or level
+ * of `height` rows does: its rows are as long, or there is but one row of
+ * blocks, where a texel's address does not depend on their length. */
+bool tex_padded_as_target(const Tex_Header *header, uint32_t width, uint32_t height, uint32_t row_bytes, uint32_t target_row_bytes,
+                          uint32_t texel_bytes);
+/* Whether something of the texture lies elsewhere if hardware does not pad
+ * an image of one row of blocks, or a volume shallower than one block (its
+ * levels past the view's included): no texture seen settles it
+ * (docs/DESIGN.md 13). */
+bool tex_tile_unsure(const Tex_Header *header);
 
 /* Decodes `raw` (tex_read_bytes of guest memory at header->address) into
  * `dst` (tex_decoded_bytes long). */

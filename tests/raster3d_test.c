@@ -942,6 +942,19 @@ static void test_window_origin_scissor(Raster3d *r) {
   }
   g_regs[0x4eb] = g_regs[0x380] = 0;
 }
+/* A texture 40 texels wide whose rows are padded to 64: tiles of two GOBs,
+ * blocks of two, over the memory of the targets drawn at RT_BL. */
+#define PADDED_WIDTH 40u
+#define PADDED_ROW 64u
+static void padded_header(uint32_t tic[8]) {
+  memset(tic, 0, sizeof(uint32_t) * 8u);
+  tic[0] = 0x08u | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) | (2u << 19) | (3u << 22) | (4u << 25) | (5u << 28);
+  tic[1] = (uint32_t)RT_BL;
+  tic[2] = (uint32_t)(RT_BL >> 32) | (3u << 21); /* block linear */
+  tic[3] = (1u << 3) | (1u << 10);                /* blocks and tiles of two GOBs */
+  tic[4] = (PADDED_WIDTH - 1u) | (1u << 23);
+  tic[5] = (RT_SIZE - 1u) | (1u << 31);
+}
 static void test_window_origin(Raster3d *r) {
   for (uint32_t origin = 0; origin < 2u; origin++) {
     const uint32_t top = origin ? RT_SIZE - ORIGIN_VIEW_TEST : 0u;
@@ -1745,6 +1758,7 @@ static uint32_t g_seen_compute_buffer;
 static uint32_t g_seen_store_id, g_seen_store_count, g_seen_store[SEEN_SLICES], g_seen_stores;
 static Gpu_Rec_Buffer_Write g_seen_buffer_write;
 static FILE *g_record_file;
+static void (*g_level_check)(const Gpu_Rec_Texture_Write_Level *w, const uint8_t *rows);
 
 /* What the consumer's buffers hold, for a test that sets g_shadow: the first
  * word of each 256 bytes, in the buffer of each id. */
@@ -1832,6 +1846,11 @@ static void stream_drain(Seen_Draw *seen) {
       memcpy(&seen->reinterpret_dst, rec.payload + sizeof(uint32_t), sizeof(uint32_t));
     }
     if (rec.type == GPU_REC_TEXTURE_WRITE_LEVEL && rec.payload_bytes >= sizeof(Gpu_Rec_Texture_Write_Level) + 16u) {
+      if (g_level_check) {
+        Gpu_Rec_Texture_Write_Level w;
+        memcpy(&w, rec.payload, sizeof(w));
+        g_level_check(&w, rec.payload + sizeof(w));
+      }
       if (!seen->level_writes++) {
         memcpy(&seen->first_level_write, rec.payload, sizeof(seen->first_level_write));
         memcpy(seen->first_level_bytes, rec.payload + sizeof(Gpu_Rec_Texture_Write_Level), 16u);
@@ -3938,6 +3957,97 @@ static void test_gpu_compressed_upload(Raster3d *r) {
         seen.last_texture_format, seen.level_writes);
   g_gpu_textured = false;
   g_bc1_texture = false;
+}
+
+/* A compressed texture whose rows of blocks are padded to a tile width
+ * (Octopath Traveler's portraits): 76x140 DXT1, two levels, tiles of two
+ * GOBs. Level 0 is 3 GOBs wide in rows of 4, level 1 just one tile. Each
+ * block holds its level, column and row. */
+#define TILE_TEXELS (RT_BL + 0x40000u)
+#define TILE_WIDTH 76u
+#define TILE_HEIGHT 140u
+static uint32_t g_tile_blocks, g_tile_wrong;
+static uint32_t tile_block(uint32_t level, uint32_t x, uint32_t y) { return 0x51000000u | (level << 16) | (y << 8) | x; }
+static void tile_check(const Gpu_Rec_Texture_Write_Level *w, const uint8_t *rows) {
+  for (uint32_t y = 0; y < w->height / 4u; y++)
+    for (uint32_t x = 0; x < w->width / 4u; x++) {
+      uint32_t v;
+      memcpy(&v, rows + (size_t)y * w->bytes_per_row + x * 8u, sizeof(v));
+      g_tile_wrong += v != tile_block(w->level, x, w->y / 4u + y);
+      g_tile_blocks++;
+    }
+}
+static void test_gpu_tile_width(Raster3d *r) {
+  static uint32_t tic[8];
+  memset(tic, 0, sizeof(tic));
+  tic[0] = 0x24u | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16) | (2u << 19) | (3u << 22) | (4u << 25) | (5u << 28);
+  tic[1] = (uint32_t)TILE_TEXELS;
+  tic[2] = (uint32_t)(TILE_TEXELS >> 32) | (3u << 21);
+  tic[3] = (1u << 3) | (1u << 10) | (1u << 28); /* blocks of two GOBs, tiles of two, two levels */
+  tic[4] = (TILE_WIDTH - 1u) | (1u << 23);
+  tic[5] = (TILE_HEIGHT - 1u) | (1u << 31);
+  tic[7] = 1u << 4; /* both seen */
+  const uint32_t cols[2] = {19u, 10u}, rows[2] = {35u, 18u}, row_bytes[2] = {256u, 128u};
+  const uint64_t offset[2] = {0u, block_linear_size(256u, 35u, 1u)};
+  for (uint32_t level = 0; level < 2u; level++)
+    for (uint32_t y = 0; y < rows[level]; y++)
+      for (uint32_t x = 0; x < cols[level]; x++) {
+        const uint32_t v = tile_block(level, x, y);
+        memcpy(g_gpu + (TILE_TEXELS - GPU_BASE) + offset[level] + block_linear_offset(x * 8u, y, row_bytes[level], 1u), &v, sizeof(v));
+      }
+  g_gpu_textured = true;
+  g_tic_override = tic;
+  g_level_check = tile_check;
+  raster3d_set_gpu_compression(r, GPU_COMPRESSION_BC);
+  const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+  CHECK(seen.count == 1u && seen.last_texture_format == GPU_FMT_BC1_UNORM && seen.last_texture_levels == 2u,
+        "padded BC1: format %u, %u levels", seen.last_texture_format, seen.last_texture_levels);
+  CHECK(g_tile_blocks == 19u * 35u + 10u * 18u && !g_tile_wrong, "padded BC1: %u blocks sent, %u wrong", g_tile_blocks, g_tile_wrong);
+  raster3d_set_gpu_compression(r, 0);
+  g_level_check = NULL;
+  g_tic_override = NULL;
+  g_gpu_textured = false;
+}
+/* GPU mode: a padded texture is a target's only where their rows are the
+ * same: not one as wide as it (its rows are shorter), one as wide as its
+ * padded rows. In a single row of blocks either will do. Blocks of a
+ * compressed picture are no target's, however wide. */
+static void test_gpu_padded_match(Raster3d *r) {
+  static const struct {
+    uint32_t target_width, height; /* the target's, the texture's */
+    bool bc1, matches;
+  } k_cases[] = {
+      {PADDED_WIDTH, RT_SIZE, false, false},
+      {PADDED_ROW, RT_SIZE, false, true},
+      {PADDED_WIDTH, 16u, false, true},
+      {PADDED_ROW, 16u, false, true},
+      {128u, RT_SIZE, true, false}, /* 24 blocks of 8 bytes in rows of 32: as many texels as the target is wide */
+  };
+  static uint32_t tic[8];
+  for (uint32_t k = 0; k < sizeof(k_cases) / sizeof(k_cases[0]); k++) {
+    g_gpu_rt_bl = true;
+    g_rt_width = k_cases[k].target_width;
+    const Seen_Draw target = gpu_draw_once(r, FRONT_CW_REG);
+    g_gpu_rt_bl = false;
+    g_rt_width = RT_SIZE;
+    padded_header(tic);
+    tic[5] = (k_cases[k].height - 1u) | (1u << 31);
+    if (k_cases[k].bc1) {
+      tic[0] = (tic[0] & ~0x7fu) | 0x24u;
+      tic[4] = (96u - 1u) | (1u << 23);
+    }
+    g_gpu_textured = true;
+    g_tic_override = tic;
+    const Seen_Draw seen = gpu_draw_once(r, FRONT_CW_REG);
+    g_tic_override = NULL;
+    g_gpu_textured = false;
+    uint32_t size_word;
+    memcpy(&size_word, g_seen_data + 4u * (WGSL_DRAW_TEXTURE_PARAMS + WGSL_TEXP_SIZE), sizeof(size_word));
+    CHECK(target.count == 1u && seen.count == 1u && seen.sampled_id && (seen.sampled_id == target.last.targets[0].id) == k_cases[k].matches,
+          "a padded texture %u high at a target %u wide: texture %u, the target's %u", k_cases[k].height, k_cases[k].target_width,
+          seen.sampled_id, target.last.targets[0].id);
+    CHECK(!k_cases[k].matches || size_word == (PADDED_WIDTH | (k_cases[k].height << 16)), "a padded texture in a target: sampled as %08x", size_word);
+  }
 }
 
 /* Packed formats WebGPU samples as they are (ZF32, R11G11B10F, unsigned
@@ -10353,6 +10463,8 @@ int main(void) {
   test_gpu_aliased_targets(&r);
   test_gpu_packed_upload(&r);
   test_gpu_compressed_upload(&r);
+  test_gpu_tile_width(&r);
+  test_gpu_padded_match(&r);
   test_gpu_float32_filter(&r);
   test_gpu_padded_target(&r);
   test_gpu_unexported_target(&r);

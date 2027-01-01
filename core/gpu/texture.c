@@ -57,6 +57,7 @@ void tex_header_parse(const uint32_t words[8], Tex_Header *out) {
     out->address = ((uint64_t)mw(words, 41, 23) << 9) | ((uint64_t)mw(words, 64, 16) << 32);
     out->block_height_log2 = mw(words, 99, 3);
     out->block_depth_log2 = mw(words, 102, 3);
+    out->tile_width_log2 = mw(words, 106, 3);
     break;
   case 2: /* pitch */
   case 1: /* pitch, colour key */
@@ -211,13 +212,74 @@ static uint32_t shrunk_block(uint32_t log2, uint32_t extent) {
   return log2;
 }
 
+/* A row of `cols` blocks of texels in guest memory: padded to the header's
+ * tile width (TEXHEAD_BL_TILE_WIDTH_IN_GOBS), a power of two of GOBs.
+ * Octopath Traveler's pictures have 8: a 189 texel wide one of 4 bytes, 12
+ * GOBs, lies in rows of 16. An image narrower than one tile is not padded:
+ * its 512x512 texture's levels of 8, 4 and 2 GOBs, tiles of 16, take those. */
+static uint32_t tex_row_bytes(const Tex_Header *h, const Format_Info *f, uint32_t cols) {
+  const uint32_t tile = BLOCK_LINEAR_GOB_WIDTH << h->tile_width_log2, bytes = cols * f->bytes;
+  const uint32_t unit = bytes > tile ? tile : BLOCK_LINEAR_GOB_WIDTH;
+  return (bytes + unit - 1u) / unit * unit;
+}
+
+uint32_t tex_guest_row_bytes(const Tex_Header *h) {
+  const Format_Info *f = format_info(h->format);
+  return f ? tex_row_bytes(h, f, (h->width + f->bw - 1u) / f->bw) : 0u;
+}
+
+bool tex_tile_padded(const Tex_Header *h) {
+  const Format_Info *f = format_info(h->format);
+  if (!f || h->layout != TEX_LAYOUT_BLOCK_LINEAR) return false;
+  const uint32_t cols = (h->width + f->bw - 1u) / f->bw;
+  return tex_row_bytes(h, f, cols) != (cols * f->bytes + BLOCK_LINEAR_GOB_WIDTH - 1u) / BLOCK_LINEAR_GOB_WIDTH * BLOCK_LINEAR_GOB_WIDTH;
+}
+
+static uint32_t whole_gobs(uint32_t bytes) {
+  return (bytes + BLOCK_LINEAR_GOB_WIDTH - 1u) / BLOCK_LINEAR_GOB_WIDTH * BLOCK_LINEAR_GOB_WIDTH;
+}
+
+bool tex_level_padded(const Tex_Header *h, uint32_t width, uint32_t row_bytes) {
+  const Format_Info *f = format_info(h->format);
+  return f && h->tile_width_log2 && h->layout == TEX_LAYOUT_BLOCK_LINEAR && row_bytes > whole_gobs((width + f->bw - 1u) / f->bw * f->bytes);
+}
+
+bool tex_padded_as_target(const Tex_Header *h, uint32_t width, uint32_t height, uint32_t row_bytes, uint32_t target_row_bytes,
+                          uint32_t texel_bytes) {
+  const Format_Info *f = format_info(h->format);
+  if (!f || f->bw != 1u || f->bytes != texel_bytes) return false; /* no target holds texels of another size, or blocks */
+  const bool one_row = height <= BLOCK_LINEAR_GOB_HEIGHT << h->block_height_log2;
+  return target_row_bytes == row_bytes || (one_row && target_row_bytes == whole_gobs(width * f->bytes));
+}
+
+bool tex_tile_unsure(const Tex_Header *h) {
+  if (!h->tile_width_log2 || h->layout != TEX_LAYOUT_BLOCK_LINEAR) return false;
+  const Format_Info *f = format_info(h->format);
+  if (!f) return false;
+  /* The whole texture, from its words: a view's address counts the levels
+   * before it (view_levels). */
+  const bool volume = h->type == TEX_TYPE_3D, flat = h->type == TEX_TYPE_1D || h->type == TEX_TYPE_1D_ARRAY;
+  const uint32_t width = mw(h->words, 128, 16) + 1u, height = flat ? 1u : mw(h->words, 160, 16) + 1u;
+  const uint32_t depth = volume ? mw(h->words, 176, 14) + 1u : 1u, levels = mw(h->words, 124, 4) + 1u;
+  const uint32_t block_rows = BLOCK_LINEAR_GOB_HEIGHT << mw(h->words, 99, 3), block_depth = volume ? 1u << mw(h->words, 102, 3) : 1u;
+  const bool layered = tex_layer_count(h) > 1u;
+  for (uint32_t level = 0; level < levels; level++) {
+    const uint32_t cols = (max1(width >> level) + f->bw - 1u) / f->bw, rows = (max1(height >> level) + f->bh - 1u) / f->bh;
+    const uint32_t slices = max1(depth >> level);
+    if (tex_row_bytes(h, f, cols) == whole_gobs(cols * f->bytes)) continue; /* not padded */
+    if (slices < block_depth) return true;
+    if (rows <= block_rows && (layered || level + 1u < levels || slices > block_depth)) return true;
+  }
+  return false;
+}
+
 static uint64_t bl_level_bytes(const Tex_Header *h, const Format_Info *f, uint32_t level) {
   const uint32_t w = max1(h->width >> level), ht = max1(h->height >> level);
   const uint32_t cols = (w + f->bw - 1u) / f->bw, rows = (ht + f->bh - 1u) / f->bh;
   uint32_t bh = h->block_height_log2;
   const uint32_t gob_rows = (rows + BLOCK_LINEAR_GOB_HEIGHT - 1u) / BLOCK_LINEAR_GOB_HEIGHT;
   while (bh > 0 && (1u << (bh - 1u)) >= gob_rows) bh--;
-  return block_linear_size(cols * f->bytes, rows, bh);
+  return block_linear_size(tex_row_bytes(h, f, cols), rows, bh);
 }
 
 static bool is_bl3d(const Tex_Header *h) { return h->type == TEX_TYPE_3D && h->layout == TEX_LAYOUT_BLOCK_LINEAR; }
@@ -249,7 +311,7 @@ static void view_levels(Tex_Header *h, uint32_t last_level) {
       bh = shrunk_block(bh, (rows + BLOCK_LINEAR_GOB_HEIGHT - 1u) / BLOCK_LINEAR_GOB_HEIGHT);
       bd = shrunk_block(bd, slices);
     }
-    skip += bl3d_bytes(cols * f->bytes, rows, slices, bh, bd);
+    skip += bl3d_bytes(tex_row_bytes(h, f, cols), rows, slices, bh, bd);
   }
   h->address += skip;
   h->levels = last_level - base + 1u;
@@ -328,7 +390,7 @@ uint64_t tex_read_bytes(const Tex_Header *h) {
     const Format_Info *f = format_info(h->format);
     if (!f) return 0;
     const uint32_t cols = (h->width + f->bw - 1u) / f->bw, rows = (h->height + f->bh - 1u) / f->bh;
-    return bl3d_bytes(cols * f->bytes, rows, h->depth, h->block_height_log2, h->block_depth_log2);
+    return bl3d_bytes(tex_row_bytes(h, f, cols), rows, h->depth, h->block_height_log2, h->block_depth_log2);
   }
   const uint32_t layers = layer_count(h);
   return tex_layer_stride(h) * (layers - 1u) + tex_level0_bytes(h);
@@ -358,6 +420,7 @@ bool tex_level_layout(const Tex_Header *h, uint32_t level, Tex_Level_Layout *out
     while (bh > 0 && (1u << (bh - 1u)) >= gob_rows) bh--; /* as bl_level_bytes */
     out->block_linear = true;
     out->block_height_log2 = bh;
+    out->row_bytes = tex_row_bytes(h, f, out->cols);
     return true;
   }
   if (h->layout != TEX_LAYOUT_PITCH || level != 0) return false; /* pitch textures have one level */
@@ -580,13 +643,13 @@ bool tex_decode(const Tex_Header *h, const uint8_t *raw, uint8_t *dst, Tex_Image
         for (uint32_t xb = 0; xb < row_bytes; xb += BL3D_RUN_BYTES) {
           const uint32_t n = row_bytes - xb < BL3D_RUN_BYTES ? row_bytes - xb : BL3D_RUN_BYTES;
           memcpy(to + (uint64_t)y * row_bytes + xb,
-                 raw + bl3d_offset(xb, y, layer, row_bytes, rows, h->block_height_log2, h->block_depth_log2), n);
+                 raw + bl3d_offset(xb, y, layer, tex_row_bytes(h, f, cols), rows, h->block_height_log2, h->block_depth_log2), n);
         }
       continue;
     }
     switch (h->layout) {
     case TEX_LAYOUT_BLOCK_LINEAR:
-      block_linear_to_pitch(src, to, row_bytes, row_bytes, rows, h->block_height_log2);
+      block_linear_to_pitch_wide(src, to, row_bytes, row_bytes, tex_row_bytes(h, f, cols), rows, h->block_height_log2, 0);
       break;
     case TEX_LAYOUT_PITCH:
       for (uint32_t y = 0; y < rows; y++) memcpy(to + (uint64_t)y * row_bytes, src + (uint64_t)y * h->pitch, row_bytes);
@@ -948,11 +1011,12 @@ bool tex_texel_address(const Tex_Header *h, uint32_t x, uint32_t y, uint32_t z, 
     *offset = ((uint64_t)z * h->height + y) * row_bytes + (uint64_t)x * f->bytes;
     return true;
   }
+  const uint32_t guest_row = tex_row_bytes(h, f, h->width);
   if (h->type == TEX_TYPE_3D) {
-    *offset = bl3d_offset(x * f->bytes, y, z, row_bytes, h->height, h->block_height_log2, h->block_depth_log2);
+    *offset = bl3d_offset(x * f->bytes, y, z, guest_row, h->height, h->block_height_log2, h->block_depth_log2);
     return true;
   }
-  *offset = (uint64_t)z * tex_layer_stride(h) + bl3d_offset(x * f->bytes, y, 0, row_bytes, h->height, h->block_height_log2, 0);
+  *offset = (uint64_t)z * tex_layer_stride(h) + bl3d_offset(x * f->bytes, y, 0, guest_row, h->height, h->block_height_log2, 0);
   return true;
 }
 
