@@ -3,6 +3,11 @@
 Voland was built up on Hollow Knight: Silksong and has since been brought
 up on more titles. Where they stand (December 2026, browser, Chromium):
 
+The fps figures are kept as they were recorded. Those from before 31 December
+2026 can be up to about 5% too high (up to 11% for short windows), so values
+just above 60 are the counting error; the README's note under its game table
+says why.
+
 | Game | State |
 |---|---|
 | Hollow Knight: Silksong | boot to gameplay at real speed, saves, video cutscenes; 2026-11-27: 53-60 fps in Bellhart and Bonetown, a 20-minute session at 59-60 fps without a frame gap over 50 ms |

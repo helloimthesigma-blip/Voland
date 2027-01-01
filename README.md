@@ -24,13 +24,15 @@ cap is 60 unless noted.
 | Celeste | Chapter 3 (Celestial Resort) | 100% | 60 | none known |
 | Nine Sols | the first cave | 100% | 45 | |
 | Super Mario Odyssey | ten kingdoms, walking (Cap, Cascade, Sand, Wooded, Lake, Seaside, Snow, Luncheon, Bowser's, Moon) and New Donk City | 100% | 47-60 by kingdom (longest pause about 65 ms) | a kingdom's first seconds stutter while its shaders compile; the camera tutorial needs the right stick pushed up |
-| Mario Kart 8 Deluxe (32-bit) | Grand Prix races, all eight cups | 100% | 51-61 in races | the first visit to a course pauses while its shaders are built (about 15-20 s before the first race) |
-| Super Smash Bros. Ultimate | fights on 12 stages, all 71 base fighters unlocked | 100% | 56-62 | none known |
+| Mario Kart 8 Deluxe (32-bit) | Grand Prix races, all eight cups | 100% | about 51-60 in races | the first visit to a course pauses while its shaders are built (about 15-20 s before the first race) |
+| Super Smash Bros. Ultimate | fights on 12 stages, all 71 base fighters unlocked | 100% | about 56-60 | none known |
 | Animal Crossing: New Horizons | arrival on the island | 100% | 29 (the game's cap is 30) | generating the island takes a few minutes |
 | Breath of the Wild (measured on an M1, not yet on the mini) | Hyrule Field, Kakariko, Hateno, Gerudo Town, Goron City, Rito Village, Hebra, Hyrule Castle, all four Divine Beasts (also played: shrines, cooking, horse riding, shield surfing, shops, the Great Fairy, a Lynel, Windblight Ganon, Calamity Ganon, Dark Beast Ganon, a blood moon, the Lost Woods) | 100% (the clock) | 15-20 by place (the game's cap is 30) | below 20 fps its world moves slower than real time (Goron City's 17 fps is about 85%) |
 | Pokemon Scarlet (measured on MacBooks, not on the mini) | the academy and the city outside it on an M5 (also played: the opening, battles, catching, menus, a Team Star fight, the school story) | 100% | 27-30 in the academy, 18-20 outside it (the game's cap is 30) | played as far as the start of the Treasure Hunt; few reflections show on the beach's water (not compared with a console) |
 | Kirby and the Forgotten Land (measured on an M5, not on the mini) | the first jungle, the city and the car ride (also played: the first two worlds to their bosses, a Treasure Road, two players, Waddle Dee Town with its cinema and café, saving) | 100% | 26-30 (the game's cap is 30) | played only to the end of the second world; a new area's first visit pauses for 1-2 s while its shaders compile |
 | Tears of the Kingdom | Great Sky Island, Lookout Landing, sky islands, the Depths (also visited: Kakariko, Hateno, Hyrule Castle, Gerudo Town, Rito Village, Zora's Domain, Goron City, Faron, Hebra) | 100% (the clock) | 12-21 by region (the game's cap is 30) | below 20 fps its world may move slower than real time, as Breath of the Wild's does (not measured yet); a new area's first visit can pause for seconds while its shaders compile |
+
+Most of these fps figures were taken before 31 December 2026 with a counter that moved once a second, so a figure can be up to about 5% too high (up to 11% for Breath of the Wild, which was measured in shorter windows). `perf.mjs` now counts exactly, and the figures will be replaced as the games are measured again. The Speed column uses the console's clock and is not affected.
 
 On an M1 Mac, Silksong gameplay runs at about 33 fps, Super Smash Bros. Ultimate fights at about 31 fps, and Animal Crossing's island at about 18 fps, all with the console's clock at full speed; Mario Kart 8 Deluxe races run at about 43 fps there, which is about 72% of real speed (the M1's slower CPU cores are the limit, not its GPU).
 Only macOS has been tested. Phones: Chrome on Android (64-bit, with WebGPU) should run it - the page fits a phone and plays with a paired controller (there are no touch controls; when the controller cannot rumble, the phone vibrates) - but it has only been checked in Chrome's phone emulation, and a phone must grant the fixed 5.25 GB of memory. iPhones and iPads cannot run it yet, in Safari or Chrome: every iOS browser, Chrome included, uses Safari's engine, which lacks the 64-bit WebAssembly memory Voland needs, and iOS allows a tab far less than 5.25 GB. The numbers come from `platform/web/tools/perf.mjs`,
@@ -92,12 +94,15 @@ Yes, and you can check that without taking our word for it:
   `core/hle/loader/title_fixes.c`, a table for races in a game's own
   loading code. It has two entries, both for Pokemon Scarlet, which stopped
   with a script error in about one start in fifteen
-  (`VOLAND_TITLE_FIXES=0` turns them off). The one per-game setting is a
-  thread-placement default for Hollow Knight in
-  `platform/web/workers/cpu.worker.ts`. To check, read that table and
-  search for game IDs:
+  (`VOLAND_TITLE_FIXES=0` turns them off). Two games have a default of
+  their own in `platform/web/workers/cpu.worker.ts`, both for speed or
+  scheduling, not for what the game does: Hollow Knight's threads may run
+  on any core, and Super Mario Odyssey's compiled code keeps fewer
+  registers in variables. To check, read that table and search for game
+  IDs:
   `grep -rn "0100[0-9A-Fa-f]\{12\}" core platform/web/src platform/web/workers`.
-  The other hits are a system archive, a range limit and a comment.
+  The other hits are a shader instruction's bit pattern, the console's own
+  system archives, a range limit and a comment.
 - **Its bugs are emulator bugs.** The *Known problems* column above lists
   them, such as rare freezes in one game's Grand Prix. Each one is chased
   down to a part of the emulator, such as shader translation or kernel
