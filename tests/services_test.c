@@ -2746,6 +2746,27 @@ static uint32_t list_caches(uint32_t fsp, uint16_t indices[4]) {
   return n;
 }
 
+/* The archive of the running title's save of `type` and `index` as the
+ * manifest lists it ("hash size path"), and the name it is stored under. */
+static int64_t committed_archive(const char *manifest, uint8_t type, uint16_t index, char *name, size_t name_size, uint8_t *out, uint64_t max) {
+  char key[2u * FS_SAVE_ATTRIBUTE_BYTES + 1u];
+  for (uint32_t b = 0; b < FS_SAVE_ATTRIBUTE_BYTES; b++) {
+    const uint8_t v = b < 8u ? (uint8_t)(g_emu.fs.program_id >> (8u * b)) : b == 0x20u ? type : b == 0x22u ? (uint8_t)index : 0u;
+    snprintf(key + 2u * b, 3, "%02x", v);
+  }
+  const char *at = strstr(manifest, key);
+  if (!at) return -1;
+  const char *base = at, *end = strchr(at, '\n');
+  while (base > manifest && base[-1] != '/') base--;
+  const char *path = base;
+  while (path > manifest && path[-1] != ' ' && path[-1] != '\n') path--;
+  const size_t length = end ? (size_t)(end - path) : strlen(path);
+  char whole[512];
+  snprintf(whole, sizeof(whole), "%.*s", (int)length, path);
+  snprintf(name, name_size, "%s", whole + (base - path));
+  return emulator_sd_card_read_file(&g_emu, whole, out, max);
+}
+
 static void test_cache_storages(void) {
   const uint32_t fsp = service("fsp-srv");
   uint16_t index[4];
@@ -2763,6 +2784,10 @@ static void test_cache_storages(void) {
   CHECK(call(first, 10, NULL, 0, NULL).result == 0);
   static char manifest[0x4000];
   uint64_t n = emulator_save_committed_manifest(&g_emu, manifest, sizeof(manifest));
+  static uint8_t archive[0x1000];
+  char stored[256];
+  const int64_t bytes = committed_archive(manifest, FS_TEST_CACHE_TYPE, 0, stored, sizeof(stored), archive, sizeof(archive));
+  CHECK(bytes > 0);
   const uint64_t commits = emulator_save_commits(&g_emu);
   const uint16_t zero = 0, three = 3;
   CHECK(call(fsp, 33, &zero, sizeof(zero), NULL).result == 0);
@@ -2777,6 +2802,12 @@ static void test_cache_storages(void) {
   const uint32_t again = open_save(fsp, 51, 1, FS_TEST_CACHE_TYPE, 0, 0, 0);
   (void)call_ex(again, 7, NULL, 0, &path, FS_RESULT_PATH_NOT_FOUND);
   CHECK(list_caches(fsp, index) == 2);
+  /* What was written is read back under its own name, and under no other. */
+  CHECK(!error_is_ok(emulator_save_restore_archive(&g_emu, "backup", archive, (uint64_t)bytes)));
+  (void)call_ex(again, 7, NULL, 0, &path, FS_RESULT_PATH_NOT_FOUND);
+  CHECK_OK(emulator_save_restore_archive(&g_emu, stored, archive, (uint64_t)bytes));
+  const uint32_t restored = open_save(fsp, 51, 1, FS_TEST_CACHE_TYPE, 0, 0, 0);
+  CHECK(call(restored, 7, NULL, 0, &path).result == 0);
   CHECK(call(fsp, 33, &zero, sizeof(zero), NULL).result == 0 && call(fsp, 33, &three, sizeof(three), NULL).result == 0);
   /* Another title's account save: absent, for both kinds of open, until it
    * is there; its own is created. */

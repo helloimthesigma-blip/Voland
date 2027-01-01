@@ -80,7 +80,8 @@
  *     expectations, 64 usage, 66 load failure.
  *
  *   voland-cli verify-dump <file>
- *       --restore-save FILE.vsave    load a save archive (as "Back up saves" exports them) first
+ *       --restore-save FILE.vsave    load a save archive (as "saves DIR" and "Back up saves" write
+ *                                    them; the file's name says which save it is) first
  *   voland-cli romfs <file.nca> [SUBSTRING [OUTDIR]]
  *     Lists the program's RomFS files whose path contains SUBSTRING (all
  *     without one), with sizes; with OUTDIR, copies them there (flat).

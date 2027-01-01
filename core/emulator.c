@@ -2001,7 +2001,7 @@ Error emulator_save_restore_archive(Emulator* emulator, const char* name, const 
   uint8_t space = 0; /* the save is created if new */
   uint8_t key[FS_SAVE_ATTRIBUTE_BYTES];
   if (!parse_save_name(name, &space, key))
-    return ERR(RESULT_INVALID_ARGUMENT, "save archive: bad name");
+    return ERR(RESULT_INVALID_ARGUMENT, "save archive: the name says which save it is, and must be the one it was written with");
   uint32_t root = 0;
   uint32_t rc = fs_save_root(&emulator->fs, space, key, true, &root);
   if (!rc) rc = save_archive_restore(&emulator->ramfs, root, (const uint8_t*)bytes, size);
