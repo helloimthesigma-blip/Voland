@@ -87,7 +87,7 @@
  *   "trace-start" / "trace-stop FILE" (a Chrome trace of every process in between, the GPU process's Dawn work too), "cheat NAME" (switch on the running cheat whose name
  *   contains NAME, the rest of the line), "type TEXT" (answers the game's keyboard; alone, cancels it), "export-saves FILE" (the Saves
  *   panel's backup tar, for --restore-saves), "sleep MS", "go"
- *   (measure now). Each
+ *   (measure now). A line counts with its newline (tools/drive-file.mjs). Each
  *   command prints "drive: N done ...". "targets DIR [PREFIX [MIN_TEXELS]]" writes every render target (of at least MIN_TEXELS, default 256x256) as .pam; "pageshot FILE" the whole page; "dom FILE" its HTML.
  *   "gpurecord FILE N": the GPU stream from the next present for N presents, as a file
  *   tools/replay-gpu-stream.mjs replays (the core re-creates everything it uses at the start).
@@ -118,6 +118,7 @@ import { fileURLToPath } from "node:url";
 
 import { chromium } from "@playwright/test";
 
+import { DriveFile } from "./drive-file.mjs";
 import { countFrames, framesNow } from "./frame-count.mjs";
 import { launchGuarded, requireSentinel, watchPageForGpuFaults } from "./run-guard.mjs";
 
@@ -909,7 +910,7 @@ async function main() {
     }
     if (opts.drive) {
       /* Commands appended to the drive file, until "go". */
-      const { readFileSync } = await import("node:fs");
+      const driveFile = new DriveFile(opts.drive);
       let done = 0;
       let driveProfile = null; /* "profile-start": the CDP connection and its worker sessions */
       let driveHeap = null; /* "heap-start": the CDP connection and the GPU worker's session */
@@ -917,8 +918,7 @@ async function main() {
       let driveTrace = null; /* "trace-start": the browser-level CDP connection tracing */
       console.log(`drive: waiting for commands in ${opts.drive}`);
       for (;;) {
-        let lines = [];
-        try { lines = readFileSync(opts.drive, "utf8").split("\n").map((l) => l.trim()).filter(Boolean); } catch { /* not yet */ }
+        const lines = driveFile.lines();
         if (done >= lines.length) { await sleep(200); continue; }
         const [cmd, arg, arg2, arg3] = lines[done].split(/\s+/);
         let note = "";

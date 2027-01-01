@@ -1,12 +1,13 @@
 /** node --test tools/first-check-test.mjs: tools/first-check.mjs, its grading and its runs with stand-ins for the browser and voland-cli. */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { DriveFile, UNENDED_LINE_MS } from "./drive-file.mjs";
 import { PictureWatch, chanceOfAnswers, distinctScenes, formatNative, formatResult, isBlank, judge, judgeNative, limitsIn, nativeFailure, pageTrouble,
   parseNativeReport, parsePageReport, responded, thumbDifference } from "./first-check-judge.mjs";
 
@@ -394,9 +395,11 @@ test("a voland-cli that could not run or was ended is the check's failure", () =
 /* ---- whole runs, with stand-ins ---- */
 
 const TOOL = join(dirname(fileURLToPath(import.meta.url)), "first-check.mjs");
+const DRIVE_FILE = new URL("./drive-file.mjs", import.meta.url).href;
 /* perf.mjs as far as first-check.mjs sees it. The game file says how it goes, as JSON. */
 const FAKE_PERF = `import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { DriveFile } from ${JSON.stringify(DRIVE_FILE)};
 const arg = (name) => process.argv[process.argv.indexOf(name) + 1];
 const how = JSON.parse(readFileSync(arg("--game"), "utf8"));
 appendFileSync(join(dirname(arg("--drive")), "events"), basename(arg("--drive"), ".drive") + (process.argv.includes("--no-build") ? "" : " with a build") + "\\n");
@@ -421,13 +424,27 @@ const answer = (line) => {
   if (cmd === "evalfile") writeFileSync(path, how.report ?? "");
   return "";
 };
+/* how.cutIn: an answer with these words comes in two parts, cut in their middle byte, with how.between on the other stream in
+ * between (how.cutOff: nothing more, the run ends). The pause is four times as long as first-check.mjs waits between two looks. */
+const say = async (text) => {
+  const bytes = Buffer.from(text + "\\n"), at = how.cutIn ? bytes.lastIndexOf(how.cutIn) : -1;
+  const cut = at < 0 ? 0 : at + (Buffer.byteLength(how.cutIn) >> 1);
+  if (cut > 0) {
+    process.stdout.write(bytes.subarray(0, cut));
+    if (how.between) console.error(how.between);
+    await new Promise((r) => { setTimeout(r, 200); });
+    if (how.cutOff) process.exit(how.exit);
+  }
+  process.stdout.write(bytes.subarray(cut));
+};
+const drive = new DriveFile(arg("--drive"));
 for (;;) {
-  const lines = readFileSync(arg("--drive"), "utf8").split("\\n").filter(Boolean);
+  const lines = drive.lines();
   if (lines[done] === "go") process.exit(0);
   if (done < lines.length) {
     if (how.exitAt === done) { console.error("run-guard: GPU FAULT - the page crashed"); process.exit(how.exit); }
     const line = lines[done++];
-    console.log("drive: " + done + " done " + line + " " + answer(line));
+    await say("drive: " + done + " done " + line + " " + answer(line));
   } else await new Promise((r) => { setTimeout(r, 5); });
 }
 `;
@@ -563,6 +580,47 @@ test("a session's time begins with the first picture, and a game without any end
   const never = run({ drawsAfter: 1e6 }, [], undefined, 2 * FAST);
   assert.match(never.result, /^game: NOTHING\n/, never.text);
   assert.match(never.result, /FAIL +no crash +no picture in \d{3,} s/);
+});
+
+test("an answer counts when its line is whole", () => {
+  /* Cut in the command it repeats, in the value, and with the other stream's line before the rest. */
+  for (const how of [{ cutIn: "eval (()" }, { cutIn: '"running"' }, { cutIn: '"running"', between: "  console: a line of the page's" }, { cutIn: "100.0%" }]) {
+    const r = run({ ...how, picture: picture(0) });
+    assert.equal(r.code, 0, `${JSON.stringify(how)}: ${r.text}`);
+    assert.match(r.result, /PASS +no crash/, JSON.stringify(how));
+    assert.equal(r.json.first.speed, 100, JSON.stringify(how));
+  }
+  const state = JSON.stringify({ state: "crashed", detail: "Pok\u00e9", frames: 500, sound: null });
+  assert.match(run({ state, cutIn: "\u00e9" }).result, /FAIL +no crash +crashed: Pok\u00e9/, "cut in a character");
+  const off = run({ cutIn: '"running"', cutOff: true, exit: 3 });
+  assert.match(off.result, /FAIL +no crash +the browser run ended \(exit 3\)/, off.text);
+});
+
+test("a command counts with its newline, or once nothing more comes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "drive-file-test-"));
+  try {
+    const path = join(dir, "drive");
+    let now = 5;
+    const drive = new DriveFile(path, () => now);
+    assert.deepEqual(drive.lines(), [], "no file yet");
+    writeFileSync(path, "\n  press z 200  \n\npress Arr");
+    assert.deepEqual(drive.lines(), ["press z 200"]);
+    now += UNENDED_LINE_MS - 1;
+    assert.deepEqual(drive.lines(), ["press z 200"]);
+    appendFileSync(path, "owDown 1");
+    now += 1;
+    assert.deepEqual(drive.lines(), ["press z 200"], "it grew: a second from now");
+    appendFileSync(path, "50\n");
+    assert.deepEqual(drive.lines(), ["press z 200", "press ArrowDown 150"]);
+    appendFileSync(path, "go"); /* by hand, without a newline */
+    assert.deepEqual(drive.lines().length, 2);
+    now += UNENDED_LINE_MS;
+    assert.deepEqual(drive.lines(), ["press z 200", "press ArrowDown 150", "go"]);
+    appendFileSync(path, "\n");
+    assert.deepEqual(drive.lines(), ["press z 200", "press ArrowDown 150", "go"], "and no fourth when it comes after all");
+  } finally {
+    rmSync(dir, { recursive: true, force: true }); /* made above */
+  }
 });
 
 test("an earlier run's files are never this one's", () => {

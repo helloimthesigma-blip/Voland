@@ -159,7 +159,7 @@ async function nativeStage(opts, name) {
     ...(opts.systemFiles.length > 0 ? ["--sdmc", sd] : []), ...presses],
   { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, VOLAND_LOG_LEVEL: "info", VOLAND_GPU_COMPRESSION: DEVICE_FEATURES } });
   let text = "", cut = false;
-  for (const stream of [child.stdout, child.stderr]) stream.on("data", (d) => { text = (text + d).slice(-65536); appendFileSync(log, d); });
+  for (const stream of [child.stdout, child.stderr]) wholeLines(stream, (lines) => { text = (text + lines).slice(-65536); appendFileSync(log, lines); });
   const timer = setTimeout(() => { cut = true; child.kill("SIGKILL"); }, opts.nativeSeconds * NATIVE_WALL_FACTOR * 1000);
   const exit = await new Promise((done, failed) => { child.on("close", (code, signal) => done(code ?? signal)); child.on("error", failed); });
   clearTimeout(timer);
@@ -176,13 +176,31 @@ async function nativeStage(opts, name) {
 
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
+/**
+ * Hands over what `stream` says in whole lines: a chunk may end anywhere, in
+ * the middle of a character too, and another stream's line may come before
+ * the rest. What the stream ends in without a newline was cut off and is
+ * marked so: it is no answer.
+ */
+function wholeLines(stream, take) {
+  let rest = "";
+  stream.setEncoding("utf8");
+  stream.on("data", (d) => {
+    const text = rest + d, end = text.lastIndexOf("\n") + 1;
+    rest = text.slice(end);
+    if (end > 0) take(text.slice(0, end));
+  });
+  stream.on("end", () => { if (rest) take(`cut off: ${rest}\n`); });
+}
+const LAST_WORDS_MS = 2000; /* after its end, for what a run still has in its pipes */
+
 /** One perf.mjs run steered by its drive file. */
 class Session {
   constructor(opts, profile, name) {
     this.drive = join(opts.out, `${name}.drive`);
     this.log = join(opts.out, `${name}.log`);
     writeFileSync(this.drive, "");
-    this.text = "";
+    this.text = ""; /* whole lines only */
     this.sent = 0;
     this.exited = null;
     this.started = false;
@@ -190,10 +208,13 @@ class Session {
       "--user-data-dir", profile, "--log-match", PAGE_TROUBLE.source, "--no-build",
       ...opts.systemFiles.flatMap((f) => ["--system-file", f])];
     this.child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"] });
-    for (const stream of [this.child.stdout, this.child.stderr]) {
-      stream.on("data", (d) => { this.text += d; appendFileSync(this.log, d); });
-    }
-    this.child.on("exit", (code) => { this.exited = code ?? -1; });
+    for (const stream of [this.child.stdout, this.child.stderr])
+      wholeLines(stream, (lines) => { this.text += lines; appendFileSync(this.log, lines); });
+    this.child.on("exit", (code) => {
+      const ended = () => { this.exited ??= code ?? -1; };
+      this.child.on("close", ended);
+      setTimeout(ended, LAST_WORDS_MS).unref(); /* a browser left over may hold the pipes open */
+    });
   }
 
   async until(pattern, ms) {

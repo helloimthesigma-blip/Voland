@@ -31,6 +31,7 @@ import { fileURLToPath } from "node:url";
 
 import { chromium as playwrightChromium } from "@playwright/test";
 
+import { DriveFile } from "./drive-file.mjs";
 import { guardedChromium, testBrowserPids, watchPageForGpuFaults } from "./run-guard.mjs";
 
 /* Test browsers go through the GPU sentinel and a reaper (run-guard.mjs). */
@@ -175,12 +176,10 @@ function spkiPin(file) {
 
 /* Follows a drive file as it grows; resolves at "go". */
 async function drive(page, label, file) {
+  const driveFile = new DriveFile(file);
   let done = 0;
   for (;;) {
-    let lines = [];
-    try {
-      lines = readFileSync(file, "utf8").split("\n").map((l) => l.trim()).filter(Boolean);
-    } catch { /* not written yet */ }
+    const lines = driveFile.lines();
     if (done >= lines.length) {
       await sleep(POLL_MS);
       continue;
