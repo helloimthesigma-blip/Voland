@@ -248,6 +248,12 @@ typedef struct Sm_Program {
    * layer, or which viewport and scissor, its primitives go to. A viewport
    * index stored from RZ alone is 0, as if never written: not counted. */
   bool writes_layer, writes_viewport_index;
+  /* A geometry program that passes each triangle through and only chooses
+   * its layer (sm_layer_copy): the address of the generic input the layer
+   * comes from (0: any other program), and the generic outputs it writes,
+   * each a copy of the same input (as Sm_Header.output_generic). */
+  uint32_t layer_from;
+  uint32_t copied_generic[4];
   /* A vertex program's outputs the fixed function takes: the point size
    * (a[0x6c]) and the user clip distances (bit per plane). */
   bool writes_point_size;

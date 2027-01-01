@@ -9405,6 +9405,137 @@ static void test_program_completed(Raster3d *r) {
   r->stats.shader_faults = faults; /* the cut one ran off its end */
 }
 
+/* A geometry stage that hands each triangle on and only chooses its layer,
+ * as Unreal Engine 4 fills the slices of a volume: one draw, an instance a
+ * slice, each slice another colour. Written the way the compiler does: the
+ * number of a vertex from the primitive's, a test that the primitive has
+ * it, its place, its inputs. */
+#define GS_COPY_OFFSET 0x26f000u
+#define VS_SLICE_OFFSET 0x26f800u
+#define GS_COPY_SLICES 4u
+#define GS_INFO_REG 10u
+#define GS_LAYER_FROM 0x94u
+#define S2R_INFO(d) (0xf0c8000001d70000ull | (d))
+#define MOVE(d, b) (0x5c98078000070000ull | (uint64_t)(b) << 20 | (d))
+#define VMAD_NUMBER(d, a, c) (0x5f04000020070000ull | (uint64_t)(c) << 39 | (uint64_t)(a) << 20 | (uint64_t)(a) << 8 | (d))
+#define VSETP_ABSENT(p, a, b) (0x50f41ba060070007ull | (uint64_t)(b) << 20 | (uint64_t)(a) << 8 | (uint64_t)(p) << 3)
+#define ISBERD(d, a) (0xefd0000000070000ull | (uint64_t)(a) << 8 | (d))
+#define MOV32I_IF(p, d, v) (0x010000000000f000ull | (uint64_t)(v) << 20 | (uint64_t)(p) << 16 | (d))
+#define ALD_OF(d, at, n, v) (0xefd800000007ff00ull | (uint64_t)((n) - 1u) << 47 | (uint64_t)(v) << 39 | (uint64_t)(at) << 20 | (d))
+#define AST_TO(d, at, n) (0xeff000000007ff00ull | (uint64_t)((n) - 1u) << 47 | (uint64_t)(at) << 20 | (d))
+#define OUT_EMIT() 0xfbe000800ff70000ull
+#define QUARTER_OF(d, a) (0x1e00000000070000ull | 0x3e800000ull << 20 | (uint64_t)(a) << 8 | (d)) /* FMUL32I */
+/* The program; `odd`: 0 as it should be, else one thing is different. */
+static uint32_t layer_copy_code(uint64_t *code, uint32_t odd) {
+  uint32_t n = 0;
+  code[n++] = S2R_INFO(GS_INFO_REG);
+  code[n++] = MOVE(0, 255);
+  for (uint32_t k = 0; k < 3u; k++) {
+    const uint32_t v = odd == 1u ? 2u - k : k; /* the triangle turned round */
+    code[n++] = MOV32I(11, v);
+    code[n++] = VMAD_NUMBER(12, GS_INFO_REG, 11);
+    code[n++] = VSETP_ABSENT(0, GS_INFO_REG, 11);
+    code[n++] = ISBERD(4, 12);
+    code[n++] = MOV32I_IF(0, 4, 0x80000000u);
+    code[n++] = ALD_OF(16, 0x70, 4, 4);
+    code[n++] = ALD_OF(20, 0x80, 4, 4);
+    code[n++] = ALD_OF(24, 0x90, 2, 4);
+    if (odd == 2u && k == 1u) code[n++] = MOVE(20, 21); /* a colour that is no copy */
+    code[n++] = AST_TO(16, 0x70, 4);
+    code[n++] = AST_TO(20, 0x80, odd == 3u ? 3 : 4);     /* a colour left out */
+    code[n++] = AST_TO(25, odd == 4u && k == 2u ? 0x94 : 0x64, 1); /* no layer for one vertex */
+    code[n++] = OUT_EMIT();
+  }
+  code[n++] = EXIT();
+  return n;
+}
+static void layer_copy_state(uint32_t odd) {
+  uint8_t sph[SM_SPH_BYTES];
+  uint32_t words[SM_SPH_BYTES / 4u];
+  memcpy(sph, g_gpu + (PROGRAM_REGION - GPU_BASE) + VS_OFFSET, sizeof(sph));
+  sph[0x36] = 0xff; /* the vertex program writes generic 0 and 1 */
+  const uint64_t vs[] = {ALD(0, 0x80, 4), AST(0, 0x70, 4), ALD(4, 0x90, 4), ALD(8, 0x2f8, 1), I2F_S32(9, 8), QUARTER_OF(9, 9),
+                         AST(9, 0x80, 1) /* red: a quarter an instance */, AST(5, 0x84, 3), AST(4, 0x90, 1), AST(8, GS_LAYER_FROM, 1), EXIT()};
+  write_program(VS_SLICE_OFFSET, sph, vs, sizeof(vs) / sizeof(vs[0]));
+  memcpy(words, sph, sizeof(words));
+  words[0] = (words[0] & ~(0xfu << 10)) | ((uint32_t)SM_STAGE_GEOMETRY << 10);
+  words[2] = 1u << 24;                             /* run once a triangle */
+  words[3] = (words[3] & ~(0xfu << 24)) | 7u << 24; /* a triangle strip */
+  words[4] = (words[4] & ~0xfffu) | 3u;
+  memcpy(sph, words, sizeof(sph));
+  static uint64_t code[64];
+  write_program(GS_COPY_OFFSET, sph, code, layer_copy_code(code, odd));
+  g_vs_offset = VS_SLICE_OFFSET;
+  base_state(RT, false, PS_OFFSET);
+  g_vs_offset = VS_OFFSET;
+  g_regs[0x800 + 16u * 4u] = 1u | ((uint32_t)SM_STAGE_GEOMETRY << 4);
+  g_regs[0x801 + 16u * 4u] = GS_COPY_OFFSET;
+  g_regs[REG_RT_LAYERS_TEST] = GS_COPY_SLICES;
+  g_regs[REG_RT_ARRAY_PITCH_TEST] = RT_LAYER_BYTES / 4u;
+  g_regs[0x487] = 0x0fac6881u;
+  for (uint32_t i = 0; i < 4u; i++) vertex(i, i & 1u ? 1.0f : -1.0f, i & 2u ? 1.0f : -1.0f, 0, 1, 0, 1);
+}
+static void draw_slices(Raster3d *r) {
+  Raster3d_Draw d;
+  memset(&d, 0, sizeof(d));
+  d.kind = RASTER_DRAW_ARRAYS;
+  d.topology = TOPOLOGY_STRIP_TEST;
+  d.count = 4;
+  d.instances = GS_COPY_SLICES;
+  raster3d_draw(r, g_regs, &g_bindings, &k_mem, &d);
+}
+static void test_layer_copy(Raster3d *r) {
+  const uint32_t slice[2] = {10, 50};
+  static const uint8_t k_red[GS_COPY_SLICES] = {0, 64, 128, 191};
+  for (uint32_t odd = 0; odd < 5u; odd++) { /* only the first is what it should be */
+    layer_copy_state(odd);
+    raster3d_begin_submission(r);
+    clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+    for (uint32_t i = 1; i < GS_COPY_SLICES; i++) raster3d_clear(r, g_regs, &k_mem, 0x3cu | (i << CLEAR_LAYER_SHIFT_TEST));
+    draw_slices(r);
+    raster3d_flush(r, &k_mem);
+    for (uint32_t i = 0; i < GS_COPY_SLICES; i++)
+      for (uint32_t k = 0; k < 2u; k++) { /* (both triangles) */
+        const uint8_t *p = pixel(RT + i * RT_LAYER_BYTES, false, slice[k], slice[k]);
+        if (!odd) CHECK(rgba_is(p, k_red[i], 255, 0, 255), "slice %u at %u: %08x", i, slice[k], *(const uint32_t *)(const void *)p);
+        else if (i) CHECK(rgba_is(p, 0, 0, 255, 255), "program %u: slice %u is left alone (%08x)", odd, i, *(const uint32_t *)(const void *)p);
+      }
+  }
+  static Sm_Program known;
+  layer_copy_state(0);
+  sm_program_decode(g_gpu + (PROGRAM_REGION - GPU_BASE) + GS_COPY_OFFSET, SM_SPH_BYTES + 8u * 64u, PROGRAM_REGION + GS_COPY_OFFSET, &known);
+  CHECK(known.layer_from == GS_LAYER_FROM && known.copied_generic[0] == 0xfu && !known.unknown_ops,
+        "recognised: the layer from 0x%x, copies 0x%x, %u words not known", known.layer_from, known.copied_generic[0], known.unknown_ops);
+  /* The GPU path: a record an instance, each into another target. */
+  static Gpu_Stream stream;
+  layer_copy_state(0);
+  Seen_Draw seen;
+  memset(&seen, 0, sizeof(seen));
+  gpu_stream_init(&stream, g_stream_header, (uint8_t *)g_stream_ring, GPU_RING_BYTES, stream_wait, &seen);
+  raster3d_set_gpu(r, &stream);
+  raster3d_begin_submission(r);
+  uint32_t ids[GS_COPY_SLICES] = {0};
+  draw_slices(r);
+  raster3d_flush(r, &k_mem);
+  gpu_stream_publish(&stream);
+  stream_drain(&seen);
+  uint32_t found = 0;
+  for (uint32_t i = 0; i < GS_COPY_SLICES; i++)
+    for (uint32_t k = 0; k < RASTER_GPU_SURFACES; k++) {
+      const Raster3d_Gpu_Surface *s = &r->gpu_surfaces[k];
+      if (!s->in_use || s->address != RT + i * RT_LAYER_BYTES) continue;
+      ids[i] = s->id;
+      found++;
+      break;
+    }
+  CHECK(seen.count == GS_COPY_SLICES && found == GS_COPY_SLICES && seen.last.targets[0].id == ids[GS_COPY_SLICES - 1u],
+        "GPU: a record and a slice an instance (%u records, %u slices, the last into %x of %x)", seen.count, found, seen.last.targets[0].id,
+        ids[GS_COPY_SLICES - 1u]);
+  raster3d_set_gpu(r, NULL);
+  raster3d_gpu_forget(r);
+  g_regs[0x800 + 16u * 4u] = 0;
+}
+
 /* A clear is limited to the clear rectangle and to viewport 0's clip as the
  * register says, depth and stencil as well as colour. */
 #define CLEAR_CLIP_TEST 16u
@@ -9934,6 +10065,7 @@ int main(void) {
   test_gpu_compute(&r);
   test_gpu_compute_volume(&r);
   test_program_copies(&r);
+  test_layer_copy(&r);
   test_clear_limits(&r);
   test_geometry_stage_logged(&r);
   test_program_at_the_end(&r);

@@ -654,6 +654,139 @@ static void mark_kill_helpers(Sm_Program *p) {
   }
 }
 
+/* ---- geometry programs that only choose the layer ---- */
+
+/* What a register holds while such a program is followed. */
+typedef enum Gs_Kind {
+  GS_UNKNOWN = 0,
+  GS_CONST,  /* the number `value` */
+  GS_INFO,   /* S2R of the invocation's info: the primitive's number and its vertex count */
+  GS_NUMBER, /* the number of the primitive's vertex `value` in the vertex buffer */
+  GS_VERTEX, /* ISBERD of that: where vertex `value`'s outputs lie */
+  GS_INPUT,  /* its attribute at byte `address` */
+} Gs_Kind;
+typedef struct Gs_Value {
+  Gs_Kind kind;
+  uint32_t value, address;
+} Gs_Value;
+
+#define GS_VERTICES 3u /* a triangle in, a triangle out */
+#define GS_NO_GUARD 0xffu
+#define GS_NO_VERTEX 0x80000000u /* read in place of a vertex the primitive does not have */
+#define SPH_GS_THREADS(words) ((words)[2] >> 24)
+#define SPH_GS_TOPOLOGY(words) (((words)[3] >> 24) & 0xfu)
+#define SPH_GS_VERTICES(words) ((words)[4] & 0xfffu)
+#define SPH_GS_TRIANGLE_STRIP 7u
+/* Fields of the instructions below; what is left of a word must be exactly
+ * the form that was read, so that no modifier goes unnoticed. */
+#define GS_DST 0xffull
+#define GS_A (0xffull << 8)
+#define GS_B (0xffull << 20)
+#define GS_C (0xffull << 39)     /* VMAD's third operand; ALD's and AST's vertex */
+#define GS_PRED (7ull << 16)
+#define GS_PRED_DST (7ull << 3)
+#define GS_ADDRESS (0x3ffull << 20)
+#define GS_SIZE (3ull << 47)
+#define GS_IMM32 (0xffffffffull << 20)
+#define GS_MOV 0x5c98078000070000ull
+#define GS_MOV32I 0x010000000000f000ull
+#define GS_IADD32I 0x1c00000000070000ull
+#define GS_S2R_INFO 0xf0c8000001d70000ull  /* invocation info */
+#define GS_VMAD 0x5f04000020070000ull      /* a byte of Ra by a byte of Rb, plus Rc: primitive * its vertices + n */
+#define GS_ISBERD 0xefd0000000070000ull
+#define GS_VSETP 0x50f41ba060070007ull     /* P = the primitive has no vertex Rb (a byte of Ra) */
+#define GS_ALD 0xefd800000007ff00ull
+#define GS_AST 0xeff000000007ff00ull
+#define GS_OUT_EMIT 0xfbe000800ff70000ull
+#define GS_EXIT 0xe30000000007000full
+
+/* Whether geometry program `p` puts out each triangle it gets as it is and
+ * only chooses the layer: one strip of three vertices, vertex k's outputs
+ * copies of input vertex k's at the same address, and the layer, the same
+ * word for all three, a generic one of them. Followed instruction by
+ * instruction; the compiler's way to a vertex's inputs (which tests for
+ * primitives of fewer vertices; triangles have them all) is known, and any other
+ * instruction, a branch or a loop means no. */
+static bool sm_layer_copy(const Sm_Program *p, uint32_t *layer_from, uint32_t copied[4]) {
+  const uint32_t *sph = p->header.words;
+  if (p->header.stage != SM_STAGE_GEOMETRY || SPH_GS_THREADS(sph) != 1u || SPH_GS_TOPOLOGY(sph) != SPH_GS_TRIANGLE_STRIP ||
+      SPH_GS_VERTICES(sph) != GS_VERTICES)
+    return false;
+  Gs_Value regs[SM_RZ + 1u];
+  memset(regs, 0, sizeof(regs));
+  regs[SM_RZ].kind = GS_CONST;
+  uint8_t guard[SM_PT + 1u]; /* a predicate: "there is no vertex n" */
+  memset(guard, GS_NO_GUARD, sizeof(guard));
+  uint32_t emitted = 0, from[GS_VERTICES] = {0}, position = 0, generic[4] = {0}, first[4] = {0};
+  for (uint32_t i = 0; i < p->word_count; i++) {
+    const Sm_Insn *in = &p->insns[i];
+    const uint64_t w = in->raw;
+    if (in->op == SM_OP_SCHED || (in->op == SM_OP_NOP && in->pred == SM_PT)) continue;
+    const uint32_t dst = BITS(w, 0, 8), at = BITS(w, 20, 10), words = BITS(w, 47, 2) + 1u;
+    const Gs_Value a = regs[BITS(w, 8, 8)], b = regs[BITS(w, 20, 8)], c = regs[BITS(w, 39, 8)];
+    Gs_Value made = {GS_UNKNOWN, 0, 0};
+    if ((w & ~(GS_DST | GS_PRED | GS_IMM32)) == GS_MOV32I) {
+      const uint32_t n = in->pred == SM_PT ? GS_NO_GUARD : in->pred < SM_PT ? guard[in->pred] : GS_NO_GUARD;
+      if (in->pred == SM_PT) made = (Gs_Value){GS_CONST, BITS(w, 20, 32), 0};
+      else if (n != GS_NO_GUARD && regs[dst].kind == GS_VERTEX && regs[dst].value == n && BITS(w, 20, 32) == GS_NO_VERTEX) made = regs[dst];
+      else return false;
+    } else if ((w & ~(GS_DST | GS_A | GS_IMM32)) == GS_IADD32I) {
+      if (a.kind == GS_CONST) made = (Gs_Value){GS_CONST, a.value + BITS(w, 20, 32), 0};
+    } else if ((w & ~(GS_DST | GS_B)) == GS_MOV) {
+      made = b;
+    } else if ((w & ~GS_DST) == GS_S2R_INFO) {
+      made.kind = GS_INFO;
+    } else if ((w & ~(GS_DST | GS_A | GS_B | GS_C)) == GS_VMAD) {
+      if (a.kind == GS_INFO && b.kind == GS_INFO && c.kind == GS_CONST && c.value < GS_VERTICES) made = (Gs_Value){GS_NUMBER, c.value, 0};
+    } else if ((w & ~(GS_DST | GS_A)) == GS_ISBERD) {
+      if (a.kind == GS_NUMBER) made = (Gs_Value){GS_VERTEX, a.value, 0};
+    } else if ((w & ~(GS_PRED_DST | GS_A | GS_B)) == GS_VSETP) {
+      const uint32_t pred = BITS(w, 3, 3);
+      guard[pred] = a.kind == GS_INFO && b.kind == GS_CONST && b.value < GS_VERTICES && pred != SM_PT ? (uint8_t)b.value : GS_NO_GUARD;
+      continue;
+    } else if ((w & ~(GS_DST | GS_ADDRESS | GS_C | GS_SIZE)) == GS_ALD) {
+      if (c.kind != GS_VERTEX || dst + words > SM_RZ) return false;
+      for (uint32_t k = 0; k < words; k++) regs[dst + k] = (Gs_Value){GS_INPUT, c.value, at + 4u * k};
+      continue;
+    } else if ((w & ~(GS_DST | GS_ADDRESS | GS_C | GS_SIZE)) == GS_AST) {
+      if (c.kind != GS_CONST || c.value || dst + words > SM_RZ || emitted == GS_VERTICES) return false;
+      for (uint32_t k = 0; k < words; k++) {
+        const uint32_t to = at + 4u * k;
+        const Gs_Value v = regs[dst + k];
+        if (v.kind != GS_INPUT || v.value != emitted) return false;
+        if (to == SM_ATTR_LAYER) {
+          from[emitted] = v.address;
+          continue;
+        }
+        if (v.address != to) return false;
+        if (to >= SM_ATTR_POSITION && to < SM_ATTR_GENERIC) position |= 1u << (to - SM_ATTR_POSITION) / 4u;
+        else if (to >= SM_ATTR_GENERIC && to < SM_ATTR_GENERIC + 16u * SM_ATTR_GENERIC_COUNT)
+          generic[(to - SM_ATTR_GENERIC) / 128u] |= 1u << ((to - SM_ATTR_GENERIC) / 4u) % 32u;
+        else return false;
+      }
+      continue;
+    } else if ((w & ~(GS_DST | GS_A)) == GS_OUT_EMIT) {
+      if (a.kind != GS_CONST || a.value || emitted == GS_VERTICES || position != 0xfu) return false;
+      if (from[emitted] < SM_ATTR_GENERIC || from[emitted] >= SM_ATTR_GENERIC + 16u * SM_ATTR_GENERIC_COUNT || from[emitted] != from[0]) return false;
+      if (!emitted) memcpy(first, generic, sizeof(first));
+      else if (memcmp(first, generic, sizeof(first)) != 0) return false;
+      memset(generic, 0, sizeof(generic)); /* what is not written again is not defined */
+      position = 0;
+      emitted++;
+      made = (Gs_Value){GS_CONST, 0, 0}; /* the handle of the next vertex: not a number, only handed on */
+    } else if (w == GS_EXIT) {
+      if (emitted != GS_VERTICES) return false;
+      *layer_from = from[0];
+      memcpy(copied, first, sizeof(first));
+      return true;
+    } else {
+      return false;
+    }
+    if (dst != SM_RZ) regs[dst] = made;
+  }
+  return false;
+}
+
 void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm_Program *out) {
   out->address = address;
   out->byte_size = size;
@@ -754,6 +887,10 @@ void sm_program_decode(const uint8_t *bytes, uint32_t size, uint64_t address, Sm
     if (op != SM_OP_SCHED && op != SM_OP_NOP && (op != SM_OP_BARRIER || bar_sync)) following = i;
   }
   mark_kill_helpers(out);
+  out->layer_from = 0;
+  memset(out->copied_generic, 0, sizeof(out->copied_generic));
+  if (out->header.stage == SM_STAGE_GEOMETRY && sm_layer_copy(out, &out->layer_from, out->copied_generic))
+    out->unknown_ops = 0; /* (every word of it was understood) */
 }
 
 bool sm_program_runs_past(const Sm_Program *program) {

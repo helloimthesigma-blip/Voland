@@ -991,33 +991,12 @@ outputs, the size of a save and starting a program again are done.
 - **USB keyboard and mouse.** Never connected; Undertale, Katana ZERO and
   Balatro ask and play without.
 
-## 9. Geometry stages (2026-12-29, design, not started)
+## 9. Geometry stages (one kind done 2026-12-29, the others not started)
 
-A draw with a geometry stage is drawn without it. One game is known to have
-one: Octopath Traveler, in the draws just before and after its first
-picture. Read on 2026-12-29: 32 instances of a rectangle (topology 5, four
-vertices), and a stage that puts out one triangle strip of three vertices,
-each a copy of its input vertex, whose layer is a word the vertex program
-wrote (a[0x90]). So it fills the 32 slices of a volume, one an instance.
-
-**The case worth doing first** is that one: the stage passes each triangle
-through and only chooses the layer. Engines use it to fill
-the slices of a volume (colour grading, light) on hardware whose vertex
-stage cannot name a layer. WebGPU has no geometry stage and needs none here:
-
-- Recognised, from the decoded program alone: no branches; at most three
-  vertices out, as a triangle strip, one run a primitive; vertex k's outputs
-  are copies of input vertex k's; one input word goes to the layer
-  (a[0x64]), the same for all three. Anything else keeps the warning.
-- `draw_pass` already runs a vertex program that writes the layer for its
-  first vertex and moves the draw's targets to that layer (`draw_layer`,
-  `layer_targets`), an instance at a time. The recognised stage only says
-  which of the vertex program's outputs is the layer.
-- The pixel program reads what the geometry stage wrote. Where the copy
-  changes an output's number, the varyings are looked up through a table of
-  them (`varying_index`, `output_word`).
-- No change to the stream or to the browser's side. Left out: a layer that
-  differs between the triangles of one instance (said once, as now).
+A draw with a geometry stage is drawn without it, except for one kind: a
+stage that hands each triangle on and only chooses its layer (DESIGN.md
+section 13). Octopath Traveler has that one. Its program is recognised, but
+the game has not been run with the change yet.
 
 **Any other geometry stage** makes or drops vertices. It would run on the
 CPU after the vertex program, as stream output does, or as a compute pass

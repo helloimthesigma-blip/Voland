@@ -11126,20 +11126,48 @@ static uint32_t draw_output(const Sm_Thread *t, uint32_t a, const char *what, co
   return lanes[0];
 }
 
-/* A draw whose vertex program writes the layer (gl_Layer) or the viewport
- * index (`viewport` not NULL): those its first vertex names, from the
- * program run here for that vertex alone.
+/* The draw's geometry program, if it is one that passes the triangles
+ * through and takes their layer from an output of the vertex program `vs`
+ * (Sm_Program.layer_from), and the draw is as without it but for that. */
+static const Sm_Program *draw_layer_copy(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, const Raster3d_Draw *draw,
+                                         const Sm_Program *vs) {
+  const uint64_t region = addr40(regs[REG_PROGRAM_REGION], regs[REG_PROGRAM_REGION + 1u]);
+  const Sm_Program *gs = NULL, *ps = NULL;
+  uint32_t geometry = 0, pixel = 0;
+  for (uint32_t j = 0; j < PIPELINE_STAGES; j++) {
+    const uint32_t *p = regs + REG_PIPELINE + j * REG_PIPELINE_STRIDE, type = (p[0] >> 4) & 0xfu;
+    if (!(p[0] & 1u)) continue;
+    if (type == SM_STAGE_GEOMETRY) geometry = j;
+    else if (type == SM_STAGE_PIXEL) pixel = j;
+    else if (type != SM_STAGE_VERTEX && type != 0u) return NULL; /* tessellation */
+  }
+  if (!geometry || !vs || vs->writes_layer || vs->writes_viewport_index || (regs[REG_STREAM_OUTPUT] & 1u)) return NULL;
+  if (draw->topology != TOPOLOGY_TRIANGLES && draw->topology != TOPOLOGY_TRIANGLE_STRIP && draw->topology != TOPOLOGY_TRIANGLE_FAN) return NULL;
+  gs = program_get(r, region + regs[REG_PIPELINE + geometry * REG_PIPELINE_STRIDE + 1u], mem);
+  if (!gs || !gs->layer_from) return NULL;
+  if (!pixel) return gs;
+  ps = program_get(r, region + regs[REG_PIPELINE + pixel * REG_PIPELINE_STRIDE + 1u], mem);
+  for (uint32_t w = 0; ps && w < SM_ATTR_GENERIC_COUNT * 4u; w++) /* (one it reads and the stage leaves out has no value) */
+    if (ps->header.input_interp[w] != SM_INTERP_UNUSED && !((gs->copied_generic[w / 32u] >> (w % 32u)) & 1u)) return NULL;
+  return gs;
+}
+
+/* A draw whose vertex program writes the layer (gl_Layer; `layer_at` is
+ * SM_ATTR_LAYER, or the output its geometry stage makes the layer of; 0:
+ * no layer) or the viewport index (`viewport` not NULL): those its first
+ * vertex names, from the program run here for that vertex alone.
  * Each instance is its own draw, so a layer per instance (Pokemon
  * Scarlet's colour-grading LUT: 32 slices, one instance each, layer =
  * instance + a base) is followed exactly; a layer that changes within an
  * instance is not (logged; the first vertex's is used). */
 static void draw_layer(Raster3d *r, const uint32_t *regs, const Raster3d_Bindings *bindings, const Gpu_Memory *mem,
-                       const Raster3d_Draw *draw, const Sm_Program *vs, uint32_t vs_group, uint32_t *layer, uint32_t *viewport) {
+                       const Raster3d_Draw *draw, const Sm_Program *vs, uint32_t vs_group, uint32_t layer_at, uint32_t *layer,
+                       uint32_t *viewport) {
   uint32_t ids[2];
   if (!draw_vertex_id(draw, regs, mem, 0, &ids[0]) || !draw_vertex_id(draw, regs, mem, 1, &ids[1])) return;
   Draw_Context *ctx = vertex_context(r, regs, bindings, mem, draw, vs, vs_group);
   if (!vertex_program_run(ctx, ids, 2)) return;
-  if (vs->writes_layer) *layer = draw_output(r->thread, SM_ATTR_LAYER, "layer", vs);
+  if (layer_at) *layer = draw_output(r->thread, layer_at, "layer", vs);
   if (viewport) *viewport = draw_output(r->thread, SM_ATTR_VIEWPORT_INDEX, "viewport index", vs);
 }
 
@@ -11256,7 +11284,8 @@ static void note_unhandled_state(const Raster3d *r, const uint32_t *regs, const 
   }
 }
 
-/* What a geometry stage that is not run would have done, once per program:
+/* What a geometry stage does, once per program - only one that passes the
+ * triangles through and names their layer is done here (draw_layer_copy):
  * its header's fields (NVIDIA's shader program header: common words 2, 3
  * and 4), whether it names a layer or a viewport, and the target it draws
  * into. It is decoded for that too, so VOLAND_DUMP_SHADERS has it. One
@@ -11298,6 +11327,7 @@ static void log_geometry_stage(Raster3d *r, const uint32_t *regs, const Gpu_Memo
            p->writes_layer ? (p->writes_viewport_index ? "layer and viewport" : "the layer")
                            : (p->writes_viewport_index ? "the viewport" : "no layer"),
            draw->count, draw->topology, draw->instances > 1u ? draw->instances : 1u);
+  if (p->layer_from) log_info("[gpu] ... it passes each triangle through, into the layer its vertices have in a[0x%x]", p->layer_from);
   const uint32_t *rt = regs + REG_RT + ((regs[REG_CT_SELECT] >> 4) & 7u) * REG_RT_STRIDE;
   const bool volume = (rt[RT_WORD_LAYERS] & RT_LAYERS_VOLUME) || (rt[RT_WORD_MEMORY] & RT_MEMORY_VOLUME);
   log_info("[gpu] ... %u colour target(s), the first %ux%u format 0x%x, %u %s from %u; layer register 0x%x; depth target %s, its size word 0x%x",
@@ -11313,6 +11343,7 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
   /* Stream output and the layer drawn to are each instance's own. */
   uint32_t wanted = (regs[REG_STREAM_OUTPUT] & 1u) ? 1u : draw->instances;
   uint32_t made = 1;
+  bool passes_through = false; /* the draw's geometry stage only chooses the layer: done here */
   if (g_find_repeat_cb == -2) {
     const char *v = getenv("VOLAND_FIND_REPEAT_CB");
     g_find_repeat_cb = v && (uint32_t)atoi(v) < SM_CBUF_SLOTS ? atoi(v) : -1;
@@ -11331,9 +11362,12 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
       if (!logged) log_info("[gpu] vertex program %llx picks its viewport: run here for each instance", (unsigned long long)vs->address);
       logged = true;
     }
-    if (vs && (vs->writes_layer || picks_viewport)) {
+    const Sm_Program *copy = vs ? draw_layer_copy(r, regs, mem, draw, vs) : NULL;
+    passes_through = copy != NULL;
+    if (vs && (vs->writes_layer || copy || picks_viewport)) {
       wanted = 1;
-      draw_layer(r, regs, bindings, mem, draw, vs, vs_group, &layer, picks_viewport ? &viewport : NULL);
+      draw_layer(r, regs, bindings, mem, draw, vs, vs_group, copy ? copy->layer_from : vs->writes_layer ? SM_ATTR_LAYER : 0u, &layer,
+                 picks_viewport ? &viewport : NULL);
     }
     /* A layer the registers name; 0 is also a SET_RT_LAYER never sent. */
     const uint32_t fixed = regs[REG_RT_LAYER];
@@ -11390,7 +11424,7 @@ static uint32_t draw_pass(Raster3d *r, const uint32_t *regs, const Raster3d_Bind
       ps_group = group;
     } else {
       static uint32_t logged;
-      if (logged++ < STAGE_LOG_LIMIT)
+      if (!passes_through && logged++ < STAGE_LOG_LIMIT)
         log_warn("[gpu] draw enables pipeline stage %u of type %u (program %llx): not run", j, type,
                  (unsigned long long)(region + p[1]));
       if (type == SM_STAGE_GEOMETRY) log_geometry_stage(r, regs, mem, draw, region + p[1]);
