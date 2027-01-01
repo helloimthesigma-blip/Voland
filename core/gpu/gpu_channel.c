@@ -1355,6 +1355,14 @@ static void i2m_method(Gpu_Channel *ch, const Gpu_Memory *mem, uint32_t index, u
       ch->i2m_active = false;
       return;
     }
+    /* A whole word inside a line, as nearly all are: no byte of it ends the
+     * line or the upload, so none needs its place worked out. */
+    if (line_length <= GPU_LINE_BYTES && ch->i2m_line_fill + sizeof(data) < line_length && ch->i2m_received + sizeof(data) < total) {
+      memcpy(ch->line + ch->i2m_line_fill, &data, sizeof(data));
+      ch->i2m_line_fill += (uint32_t)sizeof(data);
+      ch->i2m_received += sizeof(data);
+      return;
+    }
     for (uint32_t b = 0; b < 4u && ch->i2m_received < total; b++) {
       const uint32_t line = (uint32_t)(ch->i2m_received / line_length), at = (uint32_t)(ch->i2m_received % line_length);
       ch->line[ch->i2m_line_fill++] = (uint8_t)(data >> (8u * b));

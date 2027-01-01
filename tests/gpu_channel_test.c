@@ -1096,6 +1096,7 @@ static void test_inline_long_lines(void) {
       uint32_t word = 0;
       for (uint32_t b = 0; b < 4u; b++) word |= (uint32_t)i2m_long_byte(i + b) << (8u * b);
       gpu_channel_method(&g_channel, &k_mem, 3, 0x6D, word);
+      CHECK(g_channel.i2m_line_fill < GPU_LINE_BYTES); /* never past the staging line */
     }
     uint32_t wrong = 0;
     for (uint32_t y = 0; y < I2M_LONG_LINES; y++)
@@ -1105,6 +1106,75 @@ static void test_inline_long_lines(void) {
       }
     CHECK(!wrong && g_channel.i2m_uploads == 1 && g_channel.faults == 0);
   }
+}
+
+/* Lines of every length around a word, a GOB and the staging line, their
+ * words lying across the lines' ends: each byte lands in its place, nothing
+ * beside it changes - not by what fills the last word up either. */
+#define I2M_TEST_LINES 3u
+#define I2M_TEST_ROOM 17u /* at least this much after each line */
+#define I2M_TEST_AT 0x2000u
+#define I2M_LINE_COUNT_METHOD 0x61u
+#define I2M_DATA_METHOD 0x6Du
+static uint8_t g_expected[MEM_BYTES];
+static void i2m_start(uint32_t bytes, uint32_t lines, uint32_t at, uint32_t row, bool tiled) {
+  gpu_channel_init(&g_channel);
+  one(3, 0, 0xA140);
+  const uint64_t dst = MEM_BASE + at;
+  const uint32_t setup[7] = {bytes, lines, (uint32_t)(dst >> 32), (uint32_t)dst, row, 0 /* block: 1 GOB */, row};
+  inc(3, 0x60, setup, 7);
+  one(3, 0x6C, !tiled);
+  submit();
+  memset(g_mem, 0xEE, sizeof(g_mem)); /* the pushbuffer's own words too */
+}
+static void test_inline_line_lengths(void) {
+  static const uint32_t k_bytes[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 63, 64, 65, GPU_LINE_BYTES - 1u, GPU_LINE_BYTES, GPU_LINE_BYTES + 1u};
+  for (uint32_t i = 0; i < sizeof(k_bytes) / sizeof(k_bytes[0]); i++)
+    for (uint32_t tiled = 0; tiled < 2u; tiled++) {
+      const uint32_t bytes = k_bytes[i], total = bytes * I2M_TEST_LINES;
+      const uint32_t row = (bytes + I2M_TEST_ROOM + BLOCK_LINEAR_GOB_WIDTH - 1u) / BLOCK_LINEAR_GOB_WIDTH * BLOCK_LINEAR_GOB_WIDTH;
+      const uint32_t at = I2M_TEST_AT + (tiled ? 0u : 3u);
+      i2m_start(bytes, I2M_TEST_LINES, at, row, tiled != 0);
+      memset(g_expected, 0xEE, sizeof(g_expected));
+      for (uint32_t n = 0; n < total; n++) {
+        const uint32_t x = n % bytes, y = n / bytes;
+        g_expected[at + (tiled ? (uint32_t)block_linear_offset(x, y, row, 0) : y * row + x)] = i2m_long_byte(n);
+      }
+      for (uint32_t n = 0; n < total; n += 4u) {
+        CHECK(g_channel.i2m_uploads == 0);
+        uint32_t word = 0;
+        for (uint32_t b = 0; b < 4u; b++) word |= (n + b < total ? (uint32_t)i2m_long_byte(n + b) : 0xDDu) << (8u * b);
+        gpu_channel_method(&g_channel, &k_mem, 3, I2M_DATA_METHOD, word);
+        CHECK(g_channel.i2m_line_fill < GPU_LINE_BYTES);
+      }
+      CHECK(memcmp(g_mem, g_expected, sizeof(g_mem)) == 0);
+      CHECK(g_channel.i2m_uploads == 1 && g_channel.faults == 0);
+      gpu_channel_method(&g_channel, &k_mem, 3, I2M_DATA_METHOD, 0x55555555u); /* a word too many goes nowhere */
+      CHECK(memcmp(g_mem, g_expected, sizeof(g_mem)) == 0 && g_channel.i2m_uploads == 1);
+    }
+}
+
+/* An upload of no lines, and one whose line count is lowered to what has
+ * come already: the next word ends them, and goes nowhere. */
+static void test_inline_no_lines_left(void) {
+  const uint32_t bytes = 64, word = 0x04030201u;
+  memset(g_expected, 0xEE, sizeof(g_expected));
+  i2m_start(bytes, 0, I2M_TEST_AT, bytes, false);
+  gpu_channel_method(&g_channel, &k_mem, 3, I2M_DATA_METHOD, word);
+  CHECK(g_channel.i2m_uploads == 1 && !g_channel.i2m_active);
+  for (uint32_t n = 0; n < bytes; n += 4u) gpu_channel_method(&g_channel, &k_mem, 3, I2M_DATA_METHOD, word);
+  CHECK(g_channel.i2m_uploads == 1 && memcmp(g_mem, g_expected, sizeof(g_mem)) == 0);
+
+  i2m_start(bytes, I2M_TEST_LINES, I2M_TEST_AT, bytes, false);
+  for (uint32_t n = 0; n < bytes; n += 4u) {
+    gpu_channel_method(&g_channel, &k_mem, 3, I2M_DATA_METHOD, word);
+    memcpy(g_expected + I2M_TEST_AT + n, &word, sizeof(word));
+  }
+  CHECK(g_channel.i2m_uploads == 0 && g_channel.i2m_active);
+  gpu_channel_method(&g_channel, &k_mem, 3, I2M_LINE_COUNT_METHOD, 1);
+  gpu_channel_method(&g_channel, &k_mem, 3, I2M_DATA_METHOD, word);
+  CHECK(g_channel.i2m_uploads == 1 && !g_channel.i2m_active && g_channel.faults == 0);
+  CHECK(memcmp(g_mem, g_expected, sizeof(g_mem)) == 0);
 }
 
 /* 2D engine (902D) PIXELS_FROM_MEMORY: a pitch -> block-linear upload at
@@ -1396,6 +1466,8 @@ int main(void) {
   test_mme();
   test_inline_to_memory();
   test_inline_long_lines();
+  test_inline_line_lengths();
+  test_inline_no_lines_left();
   test_firmware_call();
   test_limits_said();
   test_2d_blit();
