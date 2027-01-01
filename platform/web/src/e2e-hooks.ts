@@ -24,6 +24,8 @@ export interface VolandAudioReport {
   readonly peakRight?: number;
   /** Holes torn into the sound (sound-meter.ts). */
   readonly silentPieces?: number;
+  /** Frames whose two sides differ (sound-meter.ts). */
+  readonly sidesApart?: number;
   /** Runs of silence (ring-processor.ts). */
   readonly dropouts?: number;
   readonly fill: number;

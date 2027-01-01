@@ -65,6 +65,7 @@ static Sound_Meter blocks(bool shifted, bool drums) {
 int main(void) {
   const Sound_Meter whole = tone(RATE, 0, 0, 1.0f);
   CHECK(whole.silent_pieces == 0 && whole.sound_frames > RATE - RATE / 100u && whole.sound_frames <= RATE);
+  CHECK(whole.sides_apart == 0 && tone(RATE, 0, 0, 0.5f).sides_apart > RATE - RATE / 100u);
   CHECK(whole.peak[0] > 0.249f && whole.peak[0] <= 0.25f && whole.peak[1] == whole.peak[0]);
 
   /* A cut may fall on the wave's zero, so not all of them need count. */

@@ -76,7 +76,7 @@ export const PICTURE_SAMPLE = "(()=>{const v=document.querySelector('canvas#game
   "const c=document.createElement('canvas');c.width=16;c.height=9;const g=c.getContext('2d');g.imageSmoothingQuality='high';g.drawImage(v,0,0,16,9);" +
   "const d=g.getImageData(0,0,16,9).data;let t='';for(let i=0;i<d.length;i+=4)t+=Math.round((d[i]+d[i+1]+d[i+2])/3).toString(16).padStart(2,'0');return t})()";
 export const STATE_SAMPLE = "(()=>{const a=window.__VOLAND_AUDIO__;return JSON.stringify({state:document.querySelector('[data-testid=run-state]')?.dataset.state," +
-  `detail:(document.querySelector('[data-testid=run-state]')?.textContent??'').slice(0,120),frames:window.__VOLAND_STATS__?.presents??0,sound:a?{seconds:a.soundFrames/${AUDIO_RATE},left:a.peakLeft,right:a.peakRight,pieces:a.silentPieces}:null})})()`;
+  `detail:(document.querySelector('[data-testid=run-state]')?.textContent??'').slice(0,120),frames:window.__VOLAND_STATS__?.presents??0,sound:a?{seconds:a.soundFrames/${AUDIO_RATE},left:a.peakLeft,right:a.peakRight,pieces:a.silentPieces,apart:a.sidesApart}:null})})()`;
 
 export class PictureWatch {
   frames = -1;
@@ -121,10 +121,10 @@ const JUMP_SHARE = 0.25;      /* of all jumps: a hard-edged tone in step with th
 const slowStart = ({ waited }) => (waited >= FROZEN_SECONDS ? `; its first picture took ${Math.round(waited)} s` : "");
 const played = (peak) => `loudest sample ${peak.toFixed(peak < 0.01 ? 5 : 2)} of 1`;
 
-/** Sound put out: { seconds (that held sound), left, right (the loudest sample of each side), pieces (src/audio/sound-meter.ts, platform/cli/sound_meter.h) and,
+/** Sound put out: { seconds (that held sound), left, right (the loudest sample of each side), pieces, apart (frames whose sides differ; src/audio/sound-meter.ts, platform/cli/sound_meter.h) and,
  * from voland-cli only, jumps, blockJumps (of these, at one place of the game's blocks) and block (the length in frames of the blocks these fell in) };
  * `silent`: what no sound at all means. The pitch, the speed and which side is which are for a person to hear. */
-function judgeSound({ seconds, left, right, pieces, jumps = 0, blockJumps = 0, block = 0 }, silent) {
+function judgeSound({ seconds, left, right, pieces, apart, jumps = 0, blockJumps = 0, block = 0 }, silent) {
   const peak = Math.max(left, right);
   if (peak < AUDIBLE) return peak > 0 ? { ...silent, detail: `nothing to hear: ${played(peak)}` } : silent;
   const holes = `${pieces} hole(s) in ${Math.round(seconds)} s of sound`;
@@ -132,7 +132,7 @@ function judgeSound({ seconds, left, right, pieces, jumps = 0, blockJumps = 0, b
   if (blockJumps > FEW_JUMPS && blockJumps * JUMP_BLOCKS * block > seconds * AUDIO_RATE && blockJumps >= JUMP_SHARE * jumps)
     return fail(`the blocks of sound do not join: ${blockJumps} jumps at the same place of ${Math.round((seconds * AUDIO_RATE) / block)} blocks of ${block} frames`);
   if (peak >= LOUD && Math.min(left, right) < AUDIBLE) return fail(`only the ${left > right ? "left" : "right"} side has sound, ${played(peak)}`);
-  return pass(`${played(peak)}${peak >= FULL_SCALE ? " (may be clipped)" : ""}, ${holes}`);
+  return pass(`${played(peak)}${peak >= FULL_SCALE ? " (may be clipped)" : ""}, ${holes}${apart === 0 ? ", both sides the same in every sample" : ""}`); // some games are
 }
 
 /** The browser did not answer (`silent`: how long). What such a session lacks says nothing about the game. */
@@ -416,7 +416,7 @@ export function judgeNative({ exit, error, cut, report: written }) {
     pictures: unchecked(loaded ? `${report.presents} handed over; what they show needs a GPU` : "it did not start"),
     sound: !loaded ? unchecked("it did not start")
       : report.audio_sound_frames === undefined ? unchecked("this voland-cli does not measure its sound")
-      : judgeSound({ seconds: report.audio_sound_frames / AUDIO_RATE, left: report.audio_peak_left, right: report.audio_peak_right, pieces: report.audio_silent_pieces,
+      : judgeSound({ seconds: report.audio_sound_frames / AUDIO_RATE, left: report.audio_peak_left, right: report.audio_peak_right, pieces: report.audio_silent_pieces, apart: report.audio_sides_apart,
         jumps: report.audio_jumps, blockJumps: report.audio_block_jumps, block: report.audio_block_frames }, unchecked("silent so far")),
     input: unchecked("needs pictures"),
     speed: unchecked("needs the browser"),

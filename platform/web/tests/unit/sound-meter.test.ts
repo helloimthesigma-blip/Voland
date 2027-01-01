@@ -54,6 +54,15 @@ test("holes count against the time that holds sound, however long the silence be
   assert.ok(clean.silentPieces === 0 && Math.abs(clean.soundFrames - RATE * 10) < RATE / 10);
 });
 
+test("one sound on both sides is told from two", () => {
+  const meter = new SoundMeter();
+  const same = Float32Array.from({ length: 128 }, (_, i) => Math.sin(i / 7) / 4);
+  meter.add(same, same.slice());
+  assert.equal(meter.sidesApart, 0);
+  meter.add(same, same.map((v, i) => (i === 5 ? v + 0.001 : v)));
+  assert.equal(meter.sidesApart, 1);
+});
+
 test("a side without sound shows in its peak", () => {
   const m = tone(RATE, () => false, 0);
   assert.ok(m.peakLeft > 0.2 && m.peakRight === 0);

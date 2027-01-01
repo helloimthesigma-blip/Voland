@@ -18,5 +18,5 @@ test("the first-run check can read the page's picture and state", async ({ page 
   await page.mouse.click(5, 5); // a further gesture, in case the sound started suspended
   /* The sound thread's first report comes a quarter of a second after it starts. */
   await expect.poll(async () => JSON.parse(String(await page.evaluate(STATE_SAMPLE))).sound, { timeout: 20_000 })
-    .toMatchObject({ seconds: expect.any(Number), left: expect.any(Number), right: expect.any(Number), pieces: expect.any(Number) });
+    .toMatchObject({ seconds: expect.any(Number), left: expect.any(Number), right: expect.any(Number), pieces: expect.any(Number), apart: expect.any(Number) });
 });

@@ -1280,6 +1280,7 @@ static bool write_report(const char *path, const Emulator *emu, const char *stat
   fprintf(out, "audio_peak_left %.6f\naudio_peak_right %.6f\n", (double)g_sound.peak[0], (double)g_sound.peak[1]);
   fprintf(out, "audio_sound_frames %llu\naudio_silent_pieces %llu\n", (unsigned long long)g_sound.sound_frames,
           (unsigned long long)g_sound.silent_pieces);
+  fprintf(out, "audio_sides_apart %llu\n", (unsigned long long)g_sound.sides_apart);
   fprintf(out, "audio_block_frames %u\naudio_jumps %llu\naudio_block_jumps %llu\n", g_sound.jump_block, (unsigned long long)g_sound.jumps,
           (unsigned long long)g_sound.block_jumps);
   const Raster3d_Stats *g = &emu->renderer.stats;

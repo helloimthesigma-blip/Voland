@@ -37,6 +37,7 @@
 typedef struct Sound_Meter {
   uint64_t sound_frames; /* those with sound, and the silent pieces */
   uint64_t silent_pieces;
+  uint64_t sides_apart;  /* frames whose two sides differ; none: one sound on both */
   float peak[SOUND_METER_CHANNELS]; /* the loudest sample of each side, 0..1 */
   /* The scan's own state. */
   float recent[SOUND_EDGE_FRAMES];  /* how loud the last frames before the silence were, a ring */

@@ -17,6 +17,8 @@ export const NOTHING = 0.5 / 32768; /* half a step of 16-bit sound */
 
 export class SoundMeter {
   silentPieces = 0;
+  /** Frames whose two sides differ; none: one sound on both. */
+  sidesApart = 0;
   /** Frames with sound, and the silent pieces. */
   soundFrames = 0;
   /** The loudest sample of each side since the start, 0..1. */
@@ -33,6 +35,7 @@ export class SoundMeter {
       const l = Math.abs(left[i] ?? 0);
       const r = Math.abs(right[i] ?? 0);
       const loud = l > r ? l : r;
+      if (left[i] !== right[i]) this.sidesApart++;
       if (l > this.peakLeft) this.peakLeft = l;
       if (r > this.peakRight) this.peakRight = r;
       if (loud < NOTHING) {

@@ -45,6 +45,7 @@ void sound_meter_add(Sound_Meter *m, const float *samples, uint32_t frames) {
     const float left = level(samples[i * SOUND_METER_CHANNELS]), right = level(samples[i * SOUND_METER_CHANNELS + 1u]);
     const float loud = left > right ? left : right;
     find_jump(m, samples[i * SOUND_METER_CHANNELS], samples[i * SOUND_METER_CHANNELS + 1u]);
+    if (samples[i * SOUND_METER_CHANNELS] != samples[i * SOUND_METER_CHANNELS + 1u]) m->sides_apart++;
     if (left > m->peak[0]) m->peak[0] = left;
     if (right > m->peak[1]) m->peak[1] = right;
     if (loud < SOUND_NOTHING) {

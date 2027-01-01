@@ -25,7 +25,7 @@ const problem = (text, count = 1) => ({ count, text });
 
 const good = () => ({ loaded: true, loadError: "", crash: "", ended: true, frames: 9000, waited: 3, longestFreeze: 2,
   thumbs: [picture(0), picture(60), picture(120), picture(180), picture(60)], probes: probes(10, 16, 1, 16),
-  sound: { seconds: 60, left: 0.4, right: 0.3, pieces: 0 }, speed: 100, fps: 60, madeFor: null, saves: { "a/save.dat": "11" }, savesError: "", savesAtStart: null,
+  sound: { seconds: 60, left: 0.4, right: 0.3, pieces: 0, apart: 9 }, speed: 100, fps: 60, madeFor: null, saves: { "a/save.dat": "11" }, savesError: "", savesAtStart: null,
   report: report(), gpuErrors: [] });
 const again = () => ({ ...good(), savesAtStart: { "a/save.dat": "11" } });
 const states = (r) => Object.fromEntries(Object.entries(r.checks).map(([k, c]) => [k, c.state]));
@@ -179,6 +179,10 @@ test("sound with holes, or on one side only, is not sound that is right", () => 
   assert.equal(sound({ seconds: 4, pieces: 5 }).state, "pass");
   assert.equal(sound({ seconds: 10, pieces: 20 }).state, "fail", "two a second, however long it was silent before");
   assert.equal(sound({ seconds: 10, pieces: 0 }).state, "pass");
+  assert.deepEqual([sound({ apart: 0 }).state, native(["audio_sides_apart 0"]).checks.sound.state], ["pass", "pass"]);
+  assert.match(sound({ apart: 0 }).detail, /both sides the same in every sample/);
+  assert.match(native(["audio_sides_apart 0"]).checks.sound.detail, /both sides the same/);
+  assert.doesNotMatch(sound({}).detail + native([]).checks.sound.detail, /both sides/);
   assert.match(sound({ right: 0 }).detail, /only the left side/);
   assert.match(sound({ left: 0 }).detail, /only the right side/);
   assert.equal(sound({ left: 0.01, right: 0 }).state, "pass", "a quiet sound from one side");
@@ -289,7 +293,7 @@ test("the text names the grade and every check, and never says finished", () => 
   assert.equal(text.split("\n").length, 13);
 });
 
-const REPORT = ["status running", "slices 90000", "virtual_seconds 7.500", "svcs 5000", "audio_frames 360000", "audio_peak_left 0.250000", "audio_peak_right 0.200000", "audio_sound_frames 360000", "audio_silent_pieces 0", "audio_block_frames 800", "audio_jumps 30", "audio_block_jumps 2",
+const REPORT = ["status running", "slices 90000", "virtual_seconds 7.500", "svcs 5000", "audio_frames 360000", "audio_peak_left 0.250000", "audio_peak_right 0.200000", "audio_sound_frames 360000", "audio_silent_pieces 0", "audio_sides_apart 9", "audio_block_frames 800", "audio_jumps 30", "audio_block_jumps 2",
   "presents 300", "gpu_draws 9000", "gpu_untranslated_draws 0", "gpu_shaders 80"];
 const native = (lines, more = {}) => judgeNative({ exit: 3, error: "", cut: false, report: parseNativeReport([...REPORT, ...lines].join("\n")), ...more });
 

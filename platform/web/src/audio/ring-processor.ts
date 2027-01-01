@@ -30,6 +30,7 @@ interface HeardReport {
   readonly peakLeft: number;
   readonly peakRight: number;
   readonly silentPieces: number;
+  readonly sidesApart: number;
   readonly underruns: number;
   readonly dropouts: number;
 }
@@ -92,8 +93,8 @@ class RingProcessor extends AudioWorkletProcessor {
 
   /** The part every report has. */
   private heard(): HeardReport {
-    const { peakLeft, peakRight, silentPieces, soundFrames } = this.meter;
-    return { blocks: this.blocks, soundFrames, peakLeft, peakRight, silentPieces, underruns: this.underruns, dropouts: this.dropouts };
+    const { peakLeft, peakRight, silentPieces, sidesApart, soundFrames } = this.meter;
+    return { blocks: this.blocks, soundFrames, peakLeft, peakRight, silentPieces, sidesApart, underruns: this.underruns, dropouts: this.dropouts };
   }
 
   process(_inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
