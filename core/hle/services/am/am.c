@@ -1139,6 +1139,8 @@ static HLE_ServiceResult cmd_applet_get_result(HLE_Context *c, Service_Object *s
   return applet ? applet->result : HLE_RESULT_INVALID_STATE;
 }
 
+#define AM_PUSH_INTERACTIVE_IN_DATA 103u
+
 /* PushInData / PushExtraStorage / PushInteractiveInData: the IStorage in
  * input object 0 is kept by the applet. */
 static HLE_ServiceResult cmd_applet_push(HLE_Context *c, Service_Object *self, const IPC_Request *req,
@@ -1148,6 +1150,8 @@ static HLE_ServiceResult cmd_applet_push(HLE_Context *c, Service_Object *self, c
   Am_State *s = state_of(self);
   Am_Applet *applet = applet_of(s, self->state);
   if (!applet) return HLE_RESULT_INVALID_STATE;
+  if (req->command_id == AM_PUSH_INTERACTIVE_IN_DATA && applet->applet_id == AM_APPLET_SWKBD)
+    log_gap(LOG_GAP_INLINE_KEYBOARD, "the game talks to a keyboard inside its own picture: it gets no answer");
   const Service_Object *storage = ipc_request_in_object(self, req, 0);
   if (!storage || storage->interface != &s->storage || !storage_of(s, storage->state)) return HLE_RESULT_SUCCESS;
   if (applet->in_count < AM_APPLET_STORAGES) {
@@ -1374,6 +1378,18 @@ static HLE_ServiceResult cmd_create_movie_maker(HLE_Context *c, Service_Object *
   return HLE_RESULT_SUCCESS;
 }
 
+static HLE_ServiceResult cmd_extend_save_data(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                              IPC_Response *res) {
+  log_gap(LOG_GAP_SAVE_SIZE, "the game made its save larger: accepted, but the size it reads stays the same");
+  return service_cmd_out_zero128(c, self, req, res);
+}
+
+static HLE_ServiceResult cmd_unpop_to_user_channel(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                   IPC_Response *res) {
+  log_gap(LOG_GAP_LAUNCH_DATA, "the game left data for its next start: dropped");
+  return service_cmd_ok(c, self, req, res);
+}
+
 static const Service_Command k_application_functions_commands[] = {
     {1, cmd_pop_launch_parameter, "PopLaunchParameter"},
     {10, cmd_request_to_start, "CreateApplicationAndPushAndRequestToStart"},
@@ -1382,7 +1398,7 @@ static const Service_Command k_application_functions_commands[] = {
     {21, cmd_get_desired_language, "GetDesiredLanguage"},
     {22, service_cmd_ok, "SetTerminateResult_stub"},
     {23, cmd_get_display_version, "GetDisplayVersion"},
-    {25, service_cmd_out_zero128, "ExtendSaveData"},
+    {25, cmd_extend_save_data, "ExtendSaveData"},
     {26, cmd_get_save_data_size, "GetSaveDataSize"},
     {27, cmd_create_cache_storage, "CreateCacheStorage"},
     {30, service_cmd_ok, "BeginBlockingHomeButtonShortAndLongPressed_stub"},
@@ -1402,7 +1418,7 @@ static const Service_Command k_application_functions_commands[] = {
     {110, service_cmd_out_u8_false, "QueryApplicationPlayStatistics_stub"},
     {111, service_cmd_out_u8_false, "QueryApplicationPlayStatisticsByUid_stub"},
     {121, service_cmd_ok, "ClearUserChannel_stub"},
-    {122, service_cmd_ok, "UnpopToUserChannel_stub"},
+    {122, cmd_unpop_to_user_channel, "UnpopToUserChannel_stub"},
     {123, cmd_get_previous_program_index, "GetPreviousProgramIndex"},
     {124, service_cmd_ok, "EnableApplicationAllThreadDumpOnCrash_stub"},
     {130, cmd_gpu_error_event, "GetGpuErrorDetectedSystemEvent"},
@@ -1444,7 +1460,7 @@ static const Service_Command k_library_applet_accessor_commands[] = {
     {100, cmd_applet_push, "PushInData"},
     {101, cmd_applet_pop_out, "PopOutData"},
     {102, cmd_applet_push, "PushExtraStorage"},
-    {103, cmd_applet_push, "PushInteractiveInData"},
+    {AM_PUSH_INTERACTIVE_IN_DATA, cmd_applet_push, "PushInteractiveInData"},
     {104, cmd_no_data, "PopInteractiveOutData"},
     {105, cmd_applet_out_event, "GetPopOutDataEvent"},
     {106, cmd_applet_interactive_event, "GetPopInteractiveOutDataEvent"},

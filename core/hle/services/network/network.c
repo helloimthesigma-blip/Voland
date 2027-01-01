@@ -5,6 +5,8 @@
 
 #define BSD_FIRST_SOCKET_CALL 2u
 #define BSD_LAST_SOCKET_CALL 31u
+#define BSD_SOCKET 2u
+#define BSD_SOCKET_EXEMPT 3u
 #define BSD_CLOSE 26u
 #define BSD_AF_INET 2u
 #define BSD_SOCK_DGRAM 2u
@@ -59,6 +61,8 @@ static HLE_ServiceResult cmd_socket_call(HLE_Context *c, Service_Object *self, c
     (void)ipc_response_push_u32(res, 0);
     return HLE_RESULT_SUCCESS;
   }
+  if (req->command_id == BSD_SOCKET || req->command_id == BSD_SOCKET_EXEMPT)
+    log_gap(LOG_GAP_SOCKET, "the game asked for a socket: refused, the console is offline");
   (void)ipc_response_push_u32(res, (uint32_t)-1);
   (void)ipc_response_push_u32(res, BSD_ENETDOWN);
   return HLE_RESULT_SUCCESS;
@@ -604,6 +608,7 @@ void network_init(Network_State *s) {
   s->ssl_context = SERVICE_INTERFACE("ISslContext", k_ssl_context_commands, 0, s);
   s->ssl_connection = SERVICE_INTERFACE("ISslConnection", k_ssl_connection_commands, 0, s);
   ldn_init(&s->ldn, NETWORK_DEFAULT_CONSOLE_ID);
+  sfdnsres_init(&s->sfdnsres);
   s->ldn.pump = pump_callback;
   s->ldn.pump_user = s;
   bsd_udp_init(&s->udp);
@@ -623,5 +628,6 @@ Error network_register(Network_State *s, SM_Registry *registry) {
   Error err = sm_registry_add(registry, "ssl", &s->ssl);
   if (error_is_ok(err)) err = sm_registry_add(registry, "ssl:s", &s->ssl);
   if (error_is_ok(err)) err = ldn_register(&s->ldn, registry);
+  if (error_is_ok(err)) err = sfdnsres_register(&s->sfdnsres, registry);
   return err;
 }

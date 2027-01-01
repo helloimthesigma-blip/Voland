@@ -10,7 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define OPUS_MAX_PACKET_BYTES 1275u
 #define OPUS_MAX_FRAMES 48u
 #define OPUS_MAX_CHANNELS 255u
 #define OPUS_SILENCE_CHUNK_BYTES 4096u
@@ -255,16 +254,32 @@ static void opus_stats_note(const int16_t *pcm, uint64_t count) {
   memset(&g_opus_level, 0, sizeof(g_opus_level));
 }
 
+/* The packet of a decode call: its bytes in `*body` (valid until the next
+ * call - services run one at a time) and their count, or 0 if the header
+ * and the buffer do not hold one. */
+static uint32_t read_packet(HLE_Context *c, const IPC_Request *req, const uint8_t **body) {
+  static uint8_t packet[HWOPUS_MAX_PACKET_BYTES];
+  uint8_t header[HWOPUS_PACKET_HEADER_BYTES];
+  const IPC_Buffer *in = service_in_buffer(req, 0);
+  if (!in || in->size <= sizeof(header) || !error_is_ok(vmm_read_block(c->vmm, in->gva, header, sizeof(header)))) return 0;
+  const uint32_t size = ((uint32_t)header[0] << 24) | ((uint32_t)header[1] << 16) | ((uint32_t)header[2] << 8) | header[3];
+  if (size > in->size - sizeof(header)) return 0;
+  if (size > sizeof(packet)) {
+    log_limit(LOG_LIMIT_OPUS_PACKET, "a packet of %u bytes is not decoded (at most %u)", size, HWOPUS_MAX_PACKET_BYTES);
+    return 0;
+  }
+  if (!error_is_ok(vmm_read_block(c->vmm, in->gva + sizeof(header), packet, size))) return 0;
+  *body = packet;
+  return size;
+}
+
 static HLE_ServiceResult decode(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res,
                                 bool with_perf, bool takes_reset) {
   const uint64_t state = self->state;
   const uint32_t rate = state_rate(state), channels = state_channels(state);
-  uint8_t packet[HWOPUS_PACKET_HEADER_BYTES + OPUS_MAX_PACKET_BYTES];
-  const uint64_t got = service_read_in(c, req, 0, packet, sizeof(packet));
-  if (got < HWOPUS_PACKET_HEADER_BYTES + 1u) return HWOPUS_RESULT_INVALID_PACKET;
-  const uint32_t size = ((uint32_t)packet[0] << 24) | ((uint32_t)packet[1] << 16) | ((uint32_t)packet[2] << 8) | packet[3];
-  if (size == 0 || size > OPUS_MAX_PACKET_BYTES || HWOPUS_PACKET_HEADER_BYTES + size > got) return HWOPUS_RESULT_INVALID_PACKET;
-  const uint8_t *body = packet + HWOPUS_PACKET_HEADER_BYTES;
+  const uint8_t *body = NULL;
+  const uint32_t size = read_packet(c, req, &body);
+  if (size == 0) return HWOPUS_RESULT_INVALID_PACKET;
   const IPC_Buffer *out = service_out_buffer(req, 0);
   if (!out) return HWOPUS_RESULT_INVALID_ARGUMENT;
   uint32_t samples = 0;

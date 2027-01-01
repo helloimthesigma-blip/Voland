@@ -30,6 +30,11 @@
 
 #define HWOPUS_WORK_BUFFER_BYTES 0x40000u
 #define HWOPUS_PACKET_HEADER_BYTES 8u
+/* The longest packet read. One frame is at most 1275 bytes (RFC 6716
+ * §3.2.1), but a packet holds up to 48 of them and a multistream one a
+ * packet a stream: this is room for the longest packet of one stream
+ * (48 frames), and for eight streams of 120 ms in 20 ms frames. */
+#define HWOPUS_MAX_PACKET_BYTES 0x10000u
 #define HWOPUS_MODULE 111u
 #define HWOPUS_RESULT_INVALID_ARGUMENT ((6u << 9) | HWOPUS_MODULE)
 /* A packet that cannot be decoded: the one result nn::codec hands its

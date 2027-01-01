@@ -38,6 +38,8 @@ speed, CPU backend, GPU and browser. Usually it says what is missing:
 | `svcBreak reason=0x80000007`, then `reason=0x0` | the game's own code threw an exception and aborted |
 | `untranslatedGpuDraws` > 0 | shaders the WGSL translator could not handle (draws skipped) |
 | `textureMisses` > 0 | texture formats or sizes the decoder does not support |
+| `limit: ...` | a size or count of Voland's own was passed: something was left out |
+| `gap: ...` | the game asked for something that is not there yet and went on. A notice: many games do without. If something is wrong in the game, start here |
 
 Natively, `voland-cli run GAME.nca` prints the same lines. Two
 environment variables help: `VOLAND_BACKTRACE=1` adds per-thread
@@ -85,7 +87,8 @@ titles).
   (MiiModel, the NG word lists) needs the user's own console copy under
   "System files".
 - **Offline services answer "signed out"** (`prepo`, `friend`, `bcat`,
-  `caps`, `pctl`, `nifm`). Online features stay empty by design
+  `caps`, `pctl`, `nifm`). Host names are never found (`sfdnsres`), and a
+  socket is only given for wireless play. Online features stay empty by design
   (§1.6, §20).
 - **Language**: Settings > Console language (Auto = the browser's). The log
   says `[am] GetDesiredLanguage: fr (...)`. Some games (Super Mario Odyssey)

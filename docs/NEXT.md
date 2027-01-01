@@ -958,3 +958,20 @@ reached (`log_limit`).
   program seen has 2,752 words (Mario Kart 8 Deluxe). An alternative is one
   pool of instructions the programs share, which costs nothing for short
   ones but changes how the cache evicts.
+
+## 8. Service gaps left for later (survey 2026-12-28, not started)
+
+Each is worked out from the code; no game we have is known to fail on one.
+They warn once when a game gets there ("gap: ...", `log_gap`).
+
+- **Sockets while offline.** Creating a socket fails outside wireless play.
+  On a console without a network it can still be created and bound; only
+  sending and connecting fail. A null or numeric host name in a lookup
+  belongs here too.
+- **File dates.** Every file has none, so a list of saves sorts wrongly.
+- **System font.** No Chinese, Japanese or Korean, and few signs beyond the
+  buttons. A free font has to be chosen (size, license).
+- **Several audio outputs at once.** A second one takes the first one's place.
+- **Save sizes and a next start.** Making a save larger, and starting a
+  program again with data, are accepted or missing.
+- **USB keyboard and mouse.** Never connected.

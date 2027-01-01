@@ -627,6 +627,7 @@ static HLE_ServiceResult cmd_get_timestamp(HLE_Context *c, Service_Object *self,
   if (rc) return rc;
   uint8_t stamp[FS_TIMESTAMP_BYTES];
   memset(stamp, 0, sizeof(stamp)); /* created/modified/accessed 0, is_valid 0 */
+  log_gap(LOG_GAP_FILE_DATE, "the game asked when a file was made or changed: answered as not known");
   (void)ipc_response_push_bytes(res, stamp, sizeof(stamp));
   return HLE_RESULT_SUCCESS;
 }

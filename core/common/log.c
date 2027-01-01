@@ -297,20 +297,56 @@ static const char *const k_limit_names[] = {
     [LOG_LIMIT_MACRO] = "GPU macro",
     [LOG_LIMIT_VIDEO] = "video",
     [LOG_LIMIT_GPU_MEMORY] = "GPU memory table",
+    [LOG_LIMIT_OPUS_PACKET] = "Opus packet",
 };
 _Static_assert(sizeof(k_limit_names) / sizeof(k_limit_names[0]) == LOG_LIMIT_COUNT, "every limit has a name");
 static uint32_t g_limit_hits[LOG_LIMIT_COUNT];
 
-void log_limit(Log_Limit kind, const char *format, ...) {
-  if ((uint32_t)kind >= LOG_LIMIT_COUNT || __atomic_fetch_add(&g_limit_hits[kind], 1u, __ATOMIC_RELAXED)) return;
+/* The first one of its kind (`hits` 0 before it) as "<group>: <name>: <what>". */
+static void warn_once(uint32_t *hits, const char *group, const char *name, const char *format, va_list args) {
+  if (__atomic_fetch_add(hits, 1u, __ATOMIC_RELAXED)) return;
   char text[LOG_RECENT_LINE_BYTES];
+  (void)vsnprintf(text, sizeof(text), format, args);
+  log_warn("%s: %s: %s", group, name, text);
+}
+
+void log_limit(Log_Limit kind, const char *format, ...) {
+  if ((uint32_t)kind >= LOG_LIMIT_COUNT) return;
   va_list args;
   va_start(args, format);
-  (void)vsnprintf(text, sizeof(text), format, args);
+  warn_once(&g_limit_hits[kind], "limit", k_limit_names[kind], format, args);
   va_end(args);
-  log_warn("limit: %s: %s", k_limit_names[kind], text);
 }
 
 uint32_t log_limit_hits(Log_Limit kind) {
   return (uint32_t)kind < LOG_LIMIT_COUNT ? __atomic_load_n(&g_limit_hits[kind], __ATOMIC_RELAXED) : 0u;
+}
+
+static const char *const k_gap_names[] = {
+    [LOG_GAP_SOCKET] = "network socket",
+    [LOG_GAP_NAME_LOOKUP] = "name lookup",
+    [LOG_GAP_MICROPHONE] = "microphone",
+    [LOG_GAP_AUDIO_OUT] = "audio output",
+    [LOG_GAP_AUDIO_RATE] = "audio renderer rate",
+    [LOG_GAP_FILE_DATE] = "file dates",
+    [LOG_GAP_INLINE_KEYBOARD] = "inline keyboard",
+    [LOG_GAP_FONT] = "system font",
+    [LOG_GAP_MOUSE_KEYBOARD] = "mouse and keyboard",
+    [LOG_GAP_GESTURE] = "touch gestures",
+    [LOG_GAP_SAVE_SIZE] = "save size",
+    [LOG_GAP_LAUNCH_DATA] = "launch data",
+};
+_Static_assert(sizeof(k_gap_names) / sizeof(k_gap_names[0]) == LOG_GAP_COUNT, "every gap has a name");
+static uint32_t g_gap_hits[LOG_GAP_COUNT];
+
+void log_gap(Log_Gap kind, const char *format, ...) {
+  if ((uint32_t)kind >= LOG_GAP_COUNT) return;
+  va_list args;
+  va_start(args, format);
+  warn_once(&g_gap_hits[kind], "gap", k_gap_names[kind], format, args);
+  va_end(args);
+}
+
+uint32_t log_gap_hits(Log_Gap kind) {
+  return (uint32_t)kind < LOG_GAP_COUNT ? __atomic_load_n(&g_gap_hits[kind], __ATOMIC_RELAXED) : 0u;
 }

@@ -26,7 +26,7 @@ static void release_head(Audout_State *s, HLE_Context *c) {
 
 /* Plays `frames` frames of the queue (or of silence once it runs dry). */
 static void play(Audout_State *s, HLE_Context *c, uint64_t frames) {
-  const uint32_t frame_bytes = s->channels * (uint32_t)sizeof(int16_t);
+  const uint32_t frame_bytes = AUDOUT_CHANNELS * (uint32_t)sizeof(int16_t);
   while (frames > 0 && s->queue_count > 0) {
     Audout_Buffer *b = &s->queue[s->queue_head];
     const uint64_t left = (b->size - b->consumed) / frame_bytes;
@@ -41,11 +41,8 @@ static void play(Audout_State *s, HLE_Context *c, uint64_t frames) {
       continue;
     }
     for (uint64_t i = 0; i < n; i++) {
-      const float left_sample = (float)s->pcm[i * s->channels] * PCM_SCALE * s->volume;
-      const float right_sample = s->channels > 1u ? (float)s->pcm[i * s->channels + 1u] * PCM_SCALE * s->volume
-                                                  : left_sample;
-      s->frames[i * 2u] = left_sample;
-      s->frames[i * 2u + 1u] = right_sample;
+      s->frames[i * 2u] = (float)s->pcm[i * AUDOUT_CHANNELS] * PCM_SCALE * s->volume;
+      s->frames[i * 2u + 1u] = (float)s->pcm[i * AUDOUT_CHANNELS + 1u] * PCM_SCALE * s->volume;
     }
     audio_ring_mix(AUDIO_RING_STREAM_AUDOUT, s->frames, (uint32_t)n);
     b->consumed += n * frame_bytes;
@@ -84,18 +81,24 @@ static HLE_ServiceResult cmd_list(HLE_Context *c, Service_Object *self, const IP
   return HLE_RESULT_SUCCESS;
 }
 
-/* {u32 rate, u32 channels, u64 aruid} + name in/out -> {rate, channels,
- * format, state} + IAudioOut. */
+/* {u32 rate, u16 channels, u16 not used, u64 aruid} + name in/out ->
+ * {rate, channels, format, state} + IAudioOut. The half that is not used
+ * holds what the caller left there: a 2 from libnx, 0xCAFE from the SDK.
+ * An output opens with two channels also when 0 or 1 is asked for, and says
+ * so: that is what other emulators do; nobody has looked on a console. */
 static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IPC_Request *req, IPC_Response *res) {
   Audout_State *s = state_of(self);
-  uint32_t rate = 0, channels = 0;
+  uint32_t rate = 0, channel_word = 0;
   (void)ipc_request_read_u32(req, 0, &rate);
-  (void)ipc_request_read_u32(req, 4, &channels);
+  (void)ipc_request_read_u32(req, 4, &channel_word);
   if (rate != 0 && rate != AUDOUT_SAMPLE_RATE) return HLE_RESULT_INVALID_ENUM_VALUE;
-  /* libnx sends 0x00020000 for "2"; a plain 1 or 2 is accepted as well. */
-  const uint32_t count = channels >> 16 ? channels >> 16 : channels;
-  s->channels = count == 1u ? 1u : 2u;
+  const uint32_t count = channel_word & 0xFFFFu;
+  if (s->open_count > 0)
+    log_gap(LOG_GAP_AUDIO_OUT, "the game opened a second audio output: it takes the place of the first");
+  else if (count > AUDOUT_CHANNELS)
+    log_gap(LOG_GAP_AUDIO_OUT, "the game asked for %u channels of audio output: it gets two", count);
   s->open = true;
+  s->open_count++;
   s->started = false;
   s->queue_count = s->released_count = 0;
   char name[AUDOUT_NAME_BYTES];
@@ -103,7 +106,7 @@ static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IP
   memcpy(name, AUDOUT_DEVICE_NAME, sizeof(AUDOUT_DEVICE_NAME));
   (void)service_write_out(c, req, 0, name, sizeof(name));
   (void)ipc_response_push_u32(res, AUDOUT_SAMPLE_RATE);
-  (void)ipc_response_push_u32(res, s->channels);
+  (void)ipc_response_push_u32(res, AUDOUT_CHANNELS);
   (void)ipc_response_push_u32(res, AUDOUT_PCM_INT16);
   (void)ipc_response_push_u32(res, AUDOUT_STATE_STOPPED);
   (void)ipc_response_push_object(res, &s->audio_out, 0);
@@ -129,7 +132,7 @@ static HLE_ServiceResult cmd_start(HLE_Context *c, Service_Object *self, const I
     s->started = true;
     s->last_ticks = c->scheduler ? c->scheduler->ticks : 0;
     s->tick_remainder = 0;
-    log_info("[audout] started: %u channel(s)", s->channels);
+    log_info("[audout] started: %u channel(s)", AUDOUT_CHANNELS);
   }
   return HLE_RESULT_SUCCESS;
 }
@@ -270,12 +273,17 @@ static const Service_Command k_audio_out_commands[] = {
     {13, cmd_get_volume, "GetAudioOutVolume"},
 };
 
+static void audio_out_closed(void *service_state, uint64_t object_state) {
+  (void)object_state;
+  ((Audout_State *)service_state)->open_count--;
+}
+
 void audout_init(Audout_State *s) {
   memset(s, 0, sizeof(*s));
-  s->channels = 2;
   s->volume = 1.0f;
   s->manager = SERVICE_INTERFACE("audout:u", k_manager_commands, 0, s);
   s->audio_out = SERVICE_INTERFACE("IAudioOut", k_audio_out_commands, 0, s);
+  s->audio_out.on_close = audio_out_closed;
 }
 
 Error audout_register(Audout_State *s, SM_Registry *registry) { return sm_registry_add(registry, "audout:u", &s->manager); }

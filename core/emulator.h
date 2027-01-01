@@ -27,6 +27,7 @@
 #include "hle/services/am/am.h"
 #include "hle/services/acc/acc.h"
 #include "hle/services/apm/apm.h"
+#include "hle/services/audio/audin.h"
 #include "hle/services/audio/audout.h"
 #include "hle/services/audio/audren.h"
 #include "hle/services/fs/fs.h"
@@ -127,6 +128,7 @@ typedef struct Emulator
   bool nfp_ready;        /* nfp_init ran: later processes keep the figure (nfp_restart) */
   Hwopus_State hwopus;   /* Opus decoding (silent until a decoder lands) */
   Audout_State audout;   /* PCM audio out (§14) */
+  Audin_State audin;     /* microphones: none */
   Audren_State *audren;  /* the audio renderer (§14); service arena */
   Ns_State ns;           /* application records (§12) */
   Acc_State acc;         /* one local user */

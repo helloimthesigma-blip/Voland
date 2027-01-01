@@ -1,6 +1,6 @@
 /**
  * audout:u - PCM audio output (§14): what libnx homebrew plays sound
- * through. One device, "DeviceOut": 48kHz, 16-bit PCM, 1 or 2 channels.
+ * through. One device, "DeviceOut": 48kHz, 16-bit PCM, 2 channels.
  *
  *   IAudioOutManager: 0/2 ListAudioOuts(Auto), 1/3 OpenAudioOut(Auto)
  *   IAudioOut: 0 GetAudioOutState, 1 Start, 2 Stop, 3/7 AppendAudioOut-
@@ -29,6 +29,7 @@
 #include "hle/services/sm/sm.h"
 
 #define AUDOUT_SAMPLE_RATE 48000u
+#define AUDOUT_CHANNELS 2u
 #define AUDOUT_TICKS_PER_FRAME 400u   /* 19.2MHz / 48kHz */
 #define AUDOUT_MAX_BUFFERS 32u
 #define AUDOUT_CHUNK_FRAMES 1024u
@@ -50,8 +51,8 @@ typedef struct Audout_State {
   Service_Interface manager;
   Service_Interface audio_out;
   bool open;
+  uint32_t open_count; /* IAudioOut objects alive: they share this one stream */
   bool started;
-  uint32_t channels;
   float volume;
   Audout_Buffer queue[AUDOUT_MAX_BUFFERS];
   uint32_t queue_head, queue_count;

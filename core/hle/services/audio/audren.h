@@ -36,6 +36,11 @@
 #define AUDREN_SAMPLE_RATE 48000u
 #define AUDREN_FRAME_SAMPLES 240u            /* 5ms at 48kHz */
 #define AUDREN_TICKS_PER_FRAME 96000u        /* 19.2MHz * 5ms */
+/* The console's other rate: a renderer opened at 32 kHz mixes frames of
+ * 160 samples; its device output is raised to 48 kHz, 3 samples for 2. */
+#define AUDREN_LOW_SAMPLE_RATE 32000u
+#define AUDREN_LOW_FRAME_SAMPLES 160u        /* 5ms at 32kHz */
+#define AUDREN_UPSAMPLE_TAPS 32u
 #define AUDREN_MAX_VOICES 256u
 #define AUDREN_MAX_CHANNELS 256u             /* voice channel resources */
 #define AUDREN_MAX_MIXES 64u
@@ -262,6 +267,7 @@ typedef struct Audren_Renderer {
   Audren_Sink sinks[AUDREN_MAX_SINKS];
   float mix_buffers[AUDREN_MAX_MIX_BUFFERS][AUDREN_FRAME_SAMPLES];
   float output[AUDREN_FRAME_SAMPLES * 2u];
+  float upsample_history[(AUDREN_UPSAMPLE_TAPS - 1u) * 2u]; /* 32 kHz: the device output's last samples */
   Audren_Splitter splitters[AUDREN_MAX_SPLITTERS];
   Audren_SplitterDest splitter_dests[AUDREN_MAX_SPLITTER_DESTS];
   Audren_Effect effects[AUDREN_MAX_EFFECTS];

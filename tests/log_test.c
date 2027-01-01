@@ -60,6 +60,16 @@ int main(void) {
   log_recent_problems(g_out, sizeof(g_out));
   CHECK(strstr(g_out, "[WARN ] limit: texture size: texture 1\n") && !strstr(g_out, "texture 2") &&
         strstr(g_out, "[WARN ] limit: 2D copy width: blit 3\n"));
+  /* A quiet gap: the same, under its own name and count. */
+  CHECK(log_gap_hits(LOG_GAP_FILE_DATE) == 0);
+  log_gap(LOG_GAP_FILE_DATE, "file %u", 1u);
+  log_gap(LOG_GAP_FILE_DATE, "file %u", 2u);
+  log_gap(LOG_GAP_FONT, "font %u", 3u);
+  CHECK(log_gap_hits(LOG_GAP_FILE_DATE) == 2u && log_gap_hits(LOG_GAP_FONT) == 1u && log_gap_hits(LOG_GAP_SOCKET) == 0);
+  CHECK(log_gap_hits(LOG_GAP_COUNT) == 0 && log_limit_hits(LOG_LIMIT_TEXTURE) == 2u);
+  log_recent_problems(g_out, sizeof(g_out));
+  CHECK(strstr(g_out, "[WARN ] gap: file dates: file 1\n") && !strstr(g_out, "file 2") &&
+        strstr(g_out, "[WARN ] gap: system font: font 3\n"));
   printf("[log_test] passed\n");
   return 0;
 }

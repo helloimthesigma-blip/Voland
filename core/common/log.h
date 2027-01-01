@@ -95,11 +95,36 @@ typedef enum Log_Limit {
   LOG_LIMIT_MACRO,            /* a macro's parameters, steps or nesting */
   LOG_LIMIT_VIDEO,            /* video commands or pictures cut */
   LOG_LIMIT_GPU_MEMORY,       /* nvmap handles, GPU mappings, driver files */
+  LOG_LIMIT_OPUS_PACKET,      /* an Opus packet longer than the decoder reads */
   LOG_LIMIT_COUNT,
 } Log_Limit;
 void log_limit(Log_Limit kind, const char *format, ...) SWITCH_PRINTF_FORMAT(2, 3);
 /* How often a limit of this kind was reached. */
 uint32_t log_limit_hits(Log_Limit kind);
+
+/* Quiet gaps: what a game asked for and got a fixed answer to, or that was
+ * accepted and does nothing. The game goes on, so nothing else shows it.
+ * The first time of each kind is a warning, "gap: <kind>: <what>", kept
+ * and listed as a limit's is; the later ones are only counted. It is a
+ * notice and not a fault: many games ask and do without. Any host thread. */
+typedef enum Log_Gap {
+  LOG_GAP_SOCKET,         /* a network socket refused: the console is offline */
+  LOG_GAP_NAME_LOOKUP,    /* a host name answered with "not found" */
+  LOG_GAP_MICROPHONE,     /* a microphone could not be opened */
+  LOG_GAP_AUDIO_OUT,      /* a second audio output, or more than two channels */
+  LOG_GAP_AUDIO_RATE,     /* an audio renderer's rate and frame the console does not have */
+  LOG_GAP_FILE_DATE,      /* a file's dates, answered as not known */
+  LOG_GAP_INLINE_KEYBOARD,/* the keyboard shown inside the game's own picture */
+  LOG_GAP_FONT,           /* the system font of buttons and other signs: only the buttons are there */
+  LOG_GAP_MOUSE_KEYBOARD, /* a USB mouse or keyboard, never connected */
+  LOG_GAP_GESTURE,        /* touch gestures, never reported */
+  LOG_GAP_SAVE_SIZE,      /* a save made larger: its size reads as before */
+  LOG_GAP_LAUNCH_DATA,    /* data for the game's next start, dropped */
+  LOG_GAP_COUNT,
+} Log_Gap;
+void log_gap(Log_Gap kind, const char *format, ...) SWITCH_PRINTF_FORMAT(2, 3);
+/* How often a gap of this kind was met. */
+uint32_t log_gap_hits(Log_Gap kind);
 
 #define log_trace(...) log_message(LOG_LEVEL_TRACE, __VA_ARGS__)
 #define log_debug(...) log_message(LOG_LEVEL_DEBUG, __VA_ARGS__)

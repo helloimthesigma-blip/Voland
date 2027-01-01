@@ -515,6 +515,7 @@ static void reset_process_services(Emulator* emulator) {
   social_set_time(&emulator->social, &emulator->time);
   hwopus_init(&emulator->hwopus);
   audout_init(&emulator->audout);
+  audin_init(&emulator->audin);
   if (emulator->audren) audren_init(emulator->audren);
   acc_init(&emulator->acc);
   ns_init(&emulator->ns);
@@ -537,6 +538,7 @@ static Error register_services(Emulator* emulator) {
   if (error_is_ok(err)) err = nfp_register(&emulator->nfp, &emulator->sm);
   if (error_is_ok(err)) err = hwopus_register(&emulator->hwopus, &emulator->sm);
   if (error_is_ok(err)) err = audout_register(&emulator->audout, &emulator->sm);
+  if (error_is_ok(err)) err = audin_register(&emulator->audin, &emulator->sm);
   if (error_is_ok(err) && emulator->audren) err = audren_register(emulator->audren, &emulator->sm);
   if (error_is_ok(err)) err = acc_register(&emulator->acc, &emulator->sm);
   if (error_is_ok(err)) err = ns_register(&emulator->ns, &emulator->sm);

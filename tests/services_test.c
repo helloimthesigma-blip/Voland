@@ -1434,7 +1434,8 @@ static void close_handle(uint32_t handle) {
  * 0 if the call failed. */
 static uint32_t hwopus_test_decode(uint32_t decoder, uint32_t command, const uint8_t *packet, uint32_t bytes,
                                    int16_t *pcm, uint32_t pcm_bytes) {
-  uint8_t in[8 + 1275];
+  static uint8_t in[8 + 8192];
+  CHECK(bytes <= sizeof(in) - 8u);
   memset(in, 0, 8);
   in[2] = (uint8_t)(bytes >> 8);
   in[3] = (uint8_t)bytes;
@@ -1567,6 +1568,27 @@ static void test_sdk_startup_services(void) {
     resolve.receive_list[0].size = 8;
     CHECK(call(nsd, 11, NULL, 0, &resolve).result == 0 && rd64(SCRATCH(0x9100)) == 0);
   }
+  /* audin: no microphone in any list, and none opens. */
+  {
+    const uint32_t audin = service("audin:u");
+    Test_Ipc_Message names;
+    memset(&names, 0, sizeof(names));
+    names.receives[0] = (Test_Ipc_Buffer){SCRATCH(0x9000), 0x100, 0};
+    names.receive_count = 1;
+    static const uint32_t k_lists[] = {0, 2, 4};
+    for (uint32_t i = 0; i < sizeof(k_lists) / sizeof(k_lists[0]); i++) {
+      const Test_Ipc_Reply listed = call(audin, k_lists[i], NULL, 0, &names);
+      CHECK(test_le32(listed.data) == 0);
+    }
+    CHECK(log_gap_hits(LOG_GAP_MICROPHONE) == 0); /* looking is no gap */
+    const uint32_t open_in[4] = {48000, 0x00010000, 0, 0};
+    names.sends[0] = (Test_Ipc_Buffer){SCRATCH(0x9200), 0x100, 0};
+    names.send_count = 1;
+    CHECK(AUDIN_RESULT_NOT_FOUND == 0x299u); /* 2153-0001 */
+    CHECK(call_ex(audin, 1, open_in, sizeof(open_in), &names, AUDIN_RESULT_NOT_FOUND).move_count == 0);
+    CHECK(call_ex(audin, 3, open_in, sizeof(open_in), &names, AUDIN_RESULT_NOT_FOUND).move_count == 0);
+    CHECK(log_gap_hits(LOG_GAP_MICROPHONE) == 2u);
+  }
   const uint32_t ro = service("ldr:ro");
   CHECK(call(ro, 4, NULL, 0, NULL).result == 0);
   /* LoadModule: a 3-page NRO (.text, .rodata, .data) plus a 1-page .bss
@@ -1691,6 +1713,39 @@ static void test_sdk_startup_services(void) {
         const uint32_t reset = 0;
         (void)call_ex(decoder, 8, &reset, sizeof(reset), &d, HWOPUS_RESULT_INVALID_PACKET);
         CHECK(HWOPUS_RESULT_INVALID_PACKET == 0x226Fu);
+      }
+      /* Several frames in one packet, longer than any one frame can be: all
+       * six of them come out, the tone to the end. The same with its claimed
+       * size past the buffer, cut short, or past what is read at all: refused,
+       * and the decoder goes on. */
+      {
+        enum { FRAMES = 6, SAMPLES = 960 * FRAMES };
+        static int16_t six[SAMPLES * 2];
+        CHECK(sizeof(k_tone_long) > 1275u);
+        CHECK(hwopus_test_decode(decoder, 8, k_tone_long, sizeof(k_tone_long), six, sizeof(six)) == SAMPLES);
+        for (uint32_t f = 1; f < FRAMES; f++) CHECK(hwopus_test_is_tone(six + 960u * 2u * f, 2));
+        const struct { uint32_t claimed, sent; } k_bad[] = {
+            {sizeof(k_tone_long) + 1u, sizeof(k_tone_long)}, /* one byte past the buffer */
+            {sizeof(k_tone_long), 1000u},                    /* a buffer too short */
+            {1300u, 1300u},                                  /* whole, but its frames do not fit in it */
+            {HWOPUS_MAX_PACKET_BYTES + 1u, 0x10100u},        /* more than is read */
+            {0xFFFFFFFFu, sizeof(k_tone_long)}};             /* a size that wraps */
+        for (uint32_t i = 0; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+          const uint8_t header[HWOPUS_PACKET_HEADER_BYTES] = {(uint8_t)(k_bad[i].claimed >> 24), (uint8_t)(k_bad[i].claimed >> 16),
+                                                              (uint8_t)(k_bad[i].claimed >> 8), (uint8_t)k_bad[i].claimed};
+          CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x10000), header, sizeof(header)));
+          CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x10000) + sizeof(header), k_tone_long, sizeof(k_tone_long)));
+          Test_Ipc_Message d;
+          memset(&d, 0, sizeof(d));
+          d.sends[0] = (Test_Ipc_Buffer){SCRATCH(0x10000), sizeof(header) + k_bad[i].sent, 0};
+          d.send_count = 1;
+          d.receives[0] = (Test_Ipc_Buffer){SCRATCH(0x2D000), sizeof(six), 0};
+          d.receive_count = 1;
+          const uint32_t no_reset = 0;
+          (void)call_ex(decoder, 8, &no_reset, sizeof(no_reset), &d, HWOPUS_RESULT_INVALID_PACKET);
+        }
+        CHECK(log_limit_hits(LOG_LIMIT_OPUS_PACKET) == 1u); /* only the one Voland does not read */
+        CHECK(hwopus_test_decode(decoder, 8, k_tone_long, sizeof(k_tone_long), six, sizeof(six)) == SAMPLES);
       }
       /* Multistream: two mono streams onto two channels. */
       static uint32_t ms_params[4 + 64];
@@ -3247,6 +3302,216 @@ static void test_audren_sessions(void) {
   close_handle(c);
 }
 
+/* A tone through a renderer at one of the console's two rates, measured in
+ * what the output gets: its pitch, its steps from sample to sample, and how
+ * far it is from a clean sine. */
+typedef struct Tone_Case {
+  uint32_t rate, samples; /* the renderer's */
+  uint32_t voice_rate, hz;
+  double min_snr; /* dB */
+} Tone_Case;
+
+static void test_audren_tone(const Tone_Case *k) {
+  enum { FRAMES = 24, OUT = FRAMES * 240, SKIP = 480, PCM = 8000, CHANNEL = 0x70, VOICE = 0x170, MIX = 0x930, SINK = 0x140 };
+  const double amplitude = 0.25, turn = 6.283185307179586;
+  static int16_t pcm[PCM];
+  for (int i = 0; i < PCM; i++) pcm[i] = (int16_t)lrint(amplitude * 32768.0 * sin(turn * k->hz * i / k->voice_rate));
+  CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x20000), pcm, sizeof(pcm)));
+
+  uint8_t param[0x48];
+  memset(param, 0, sizeof(param));
+  put32(param + 0x00, k->rate);
+  put32(param + 0x04, k->samples);
+  put32(param + 0x08, 2);
+  put32(param + 0x10, 1);
+  put32(param + 0x14, 1);
+  put32(param + 0x30, 0x34564552u); /* REV4 */
+  const uint32_t renderer = object(service("audren:u"), 0, param, sizeof(param));
+  CHECK(test_le32(call(renderer, 0, NULL, 0, NULL).data) == k->rate);
+  CHECK(test_le32(call(renderer, 1, NULL, 0, NULL).data) == k->samples);
+
+  static uint8_t in[0x40 + CHANNEL + VOICE + MIX + SINK];
+  memset(in, 0, sizeof(in));
+  put32(in + 0x00, 0x34564552u);
+  put32(in + 0x0C, VOICE);
+  put32(in + 0x10, CHANNEL);
+  put32(in + 0x18, MIX);
+  put32(in + 0x1C, SINK);
+  put32(in + 0x3C, sizeof(in));
+  uint8_t *p = in + 0x40;
+  putf(p + 4, 1.0f);
+  putf(p + 8, 0.5f);
+  p[0x64] = 1;
+  p += CHANNEL;
+  p[0x08] = p[0x09] = 1; /* new, used */
+  p[0x0B] = 2;           /* PCM16 */
+  put32(p + 0x0C, k->voice_rate);
+  put32(p + 0x18, 1);
+  putf(p + 0x1C, 1.0f);
+  putf(p + 0x20, 1.0f);
+  put32(p + 0x3C, 1);
+  put32(p + 0x5C, 0xFFFFFFFFu);
+  put64(p + 0x60, SCRATCH(0x20000));
+  put64(p + 0x68, sizeof(pcm));
+  put32(p + 0x74, PCM);
+  p += VOICE;
+  putf(p + 0x00, 1.0f);
+  put32(p + 0x04, k->rate);
+  put32(p + 0x08, 2);
+  p[0x0C] = 1;
+  put32(p + 0x924, 0x7FFFFFFFu);
+  p += MIX;
+  p[0] = p[1] = 1; /* device sink */
+  put32(p + 0x120, 2);
+  p[0x125] = 1;
+  CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x10000), in, sizeof(in)));
+  Test_Ipc_Message m;
+  memset(&m, 0, sizeof(m));
+  m.receives[0] = (Test_Ipc_Buffer){SCRATCH(0x18000), 0x1000, 0};
+  m.receives[1] = (Test_Ipc_Buffer){SCRATCH(0x19000), 0, 0};
+  m.receive_count = 2;
+  m.sends[0] = (Test_Ipc_Buffer){SCRATCH(0x10000), sizeof(in), 0};
+  m.send_count = 1;
+  (void)call(renderer, 4, NULL, 0, &m);
+
+  audio_ring_reset();
+  (void)call(renderer, 5, NULL, 0, NULL); /* Start */
+  const uint64_t t0 = g_emu.scheduler.ticks;
+  static float out[OUT * 2];
+  for (uint32_t f = 0; f < FRAMES; f++) { /* 5 ms each, whatever the rate */
+    audren_update(g_emu.audren, &g_emu.hle, t0 + (f + 1ull) * AUDREN_TICKS_PER_FRAME);
+    audio_ring_mix_flush(AUDIO_RING_STREAM_BIT(AUDIO_RING_STREAM_RENDERER));
+    CHECK(audio_ring_drain(out + f * 480u, 1000) == 240u);
+  }
+  (void)call(renderer, 6, NULL, 0, NULL);
+  close_handle(renderer);
+
+  double first = 0.0, last = 0.0, step = 0.0, a = 0.0, b = 0.0, noise = 0.0;
+  uint32_t turns = 0;
+  for (uint32_t i = SKIP; i < OUT; i++) {
+    const double was = out[(i - 1u) * 2u], now = out[i * 2u], angle = turn * k->hz * i / 48000.0;
+    if (fabs(now - was) > step) step = fabs(now - was);
+    if (was < 0.0 && now >= 0.0) {
+      last = i - now / (now - was);
+      if (turns++ == 0) first = last;
+    }
+    a += now * sin(angle) * 2.0 / (OUT - SKIP);
+    b += now * cos(angle) * 2.0 / (OUT - SKIP);
+    CHECK(fabs(out[i * 2u + 1u] - now * 0.5) < 1e-6); /* the right channel, at its volume */
+  }
+  CHECK(turns > 1u);
+  const double pitch = (turns - 1u) * 48000.0 / (last - first);
+  for (uint32_t i = SKIP; i < OUT; i++) {
+    const double angle = turn * k->hz * i / 48000.0, off = out[i * 2u] - a * sin(angle) - b * cos(angle);
+    noise += off * off / (OUT - SKIP);
+  }
+  const double snr = 10.0 * log10((a * a + b * b) / 2.0 / noise);
+  const double steepest = amplitude * 2.0 * sin(turn / 2.0 * k->hz / 48000.0); /* between two samples of the sine */
+  fprintf(stderr, "[services_test] %u Hz tone, renderer %u/%u, voice %u: %.3f Hz, level %.4f, largest step %.4f of %.4f, %.1f dB clean\n",
+          k->hz, k->rate, k->samples, k->voice_rate, pitch, sqrt(a * a + b * b), step, steepest, snr);
+  CHECK(fabs(pitch - k->hz) < k->hz * 0.0005);
+  CHECK(fabs(sqrt(a * a + b * b) - amplitude) < amplitude * 0.03);
+  CHECK(step < steepest * 1.05);
+  CHECK(snr > k->min_snr);
+}
+
+static void test_audren_rates(void) {
+  /* A voice at the renderer's own rate shows the output step alone; one at
+   * another rate goes through the voice's straight-line steps first. */
+  static const Tone_Case k_cases[] = {{48000, 240, 48000, 1000, 75.0}, {32000, 160, 32000, 1000, 75.0},
+                                      {32000, 160, 32000, 10000, 60.0}, {32000, 160, 48000, 1000, 45.0}};
+  for (uint32_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) test_audren_tone(&k_cases[i]);
+}
+
+/* What a game asks for and quietly does not get is said once a kind - and
+ * not for its everyday neighbours. */
+static void test_quiet_gaps(void) {
+  /* One output of two channels at a time is all there is. (The one that
+   * test_audout opened is still there.) */
+  const uint32_t audout = service("audout:u");
+  CHECK(g_emu.audout.open_count == 1u && log_gap_hits(LOG_GAP_AUDIO_OUT) == 0);
+  const uint32_t stereo[4] = {48000, 2, 0, 0}, surround[4] = {48000, 0xCAFE0006u, 0, 0};
+  close_handle(object(audout, 1, stereo, sizeof(stereo)));
+  CHECK(g_emu.audout.open_count == 1u && log_gap_hits(LOG_GAP_AUDIO_OUT) == 1u);
+  g_emu.audout.open_count = 0; /* as if it had been closed */
+  /* One after the other, as the SDK asks (the count in the low half, 0xCAFE
+   * above it) and as libnx does. For 0, 1 and 2 it is two channels, and four
+   * samples are two frames: 1 opened a mono stream, at half speed for a game
+   * that sends both channels anyway. */
+  static const uint32_t k_asked[] = {0xCAFE0000u, 0xCAFE0001u, 0xCAFE0002u, 0x00020000u, 1u, 2u};
+  static const int16_t k_two_frames[4] = {8192, -8192, 8192, -8192};
+  CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0xA000), k_two_frames, sizeof(k_two_frames)));
+  const uint64_t buffer[5] = {0, SCRATCH(0xA000), sizeof(k_two_frames), sizeof(k_two_frames), 0};
+  CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0xA100), buffer, sizeof(buffer)));
+  Test_Ipc_Message append, released;
+  memset(&append, 0, sizeof(append));
+  append.sends[0] = (Test_Ipc_Buffer){SCRATCH(0xA100), sizeof(buffer), 0};
+  append.send_count = 1;
+  memset(&released, 0, sizeof(released));
+  released.receives[0] = (Test_Ipc_Buffer){SCRATCH(0xA200), 8, 0};
+  released.receive_count = 1;
+  const uint64_t tag = 0xA0D20;
+  for (size_t i = 0; i < sizeof(k_asked) / sizeof(k_asked[0]); i++) {
+    const uint32_t open[4] = {48000, k_asked[i], 0, 0};
+    const Test_Ipc_Reply opened = call(audout, 1, open, sizeof(open), NULL);
+    CHECK(opened.move_count == 1 && test_le32(opened.data + 4) == 2u);
+    const uint32_t out = opened.move_handles[0];
+    (void)call(out, 3, &tag, sizeof(tag), &append);
+    (void)call(out, 1, NULL, 0, NULL); /* Start */
+    const uint64_t before = g_emu.audout.played_frames;
+    audout_update(&g_emu.audout, &g_emu.hle, g_emu.scheduler.ticks + 2u * AUDOUT_TICKS_PER_FRAME);
+    CHECK(g_emu.audout.played_frames == before + 2u && test_le32(call(out, 5, NULL, 0, &released).data) == 1u);
+    close_handle(out);
+  }
+  CHECK(g_emu.audout.open_count == 0 && log_gap_hits(LOG_GAP_AUDIO_OUT) == 1u);
+  close_handle(object(audout, 1, surround, sizeof(surround)));
+  CHECK(log_gap_hits(LOG_GAP_AUDIO_OUT) == 2u);
+
+  /* Dates of a file that is there. */
+  const uint32_t files = object(service("fsp-srv"), 18, NULL, 0); /* the SD card */
+  static const char k_path[0x301] = "/";
+  CHECK_OK(vmm_write_block(g_emu.vmm, SCRATCH(0x9000), k_path, sizeof(k_path)));
+  const Test_Ipc_Message path = with_x(SCRATCH(0x9000), sizeof(k_path));
+  CHECK(call(files, 14, NULL, 0, &path).data[24] == 0); /* not known */
+  CHECK(log_gap_hits(LOG_GAP_FILE_DATE) == 1u);
+
+  const uint32_t hid = service("hid");
+  const uint64_t who = 0;
+  (void)call(hid, 11, &who, sizeof(who), NULL); /* the touch screen works */
+  CHECK(log_gap_hits(LOG_GAP_MOUSE_KEYBOARD) == 0 && log_gap_hits(LOG_GAP_GESTURE) == 0);
+  (void)call(hid, 21, &who, sizeof(who), NULL);
+  (void)call(hid, 31, &who, sizeof(who), NULL);
+  (void)call(hid, 91, &who, sizeof(who), NULL);
+  CHECK(log_gap_hits(LOG_GAP_MOUSE_KEYBOARD) == 2u && log_gap_hits(LOG_GAP_GESTURE) == 1u);
+
+  const uint32_t pl = service("pl:u");
+  const uint32_t chinese = 1, icons = 5;
+  (void)call_ex(pl, 0, &icons, sizeof(icons), NULL, HLE_RESULT_NOT_FOUND); /* no font at all is a failed call */
+  static const uint8_t k_font[16];
+  emulator_set_shared_font(&g_emu, k_font, sizeof(k_font));
+  (void)call(pl, 0, &chinese, sizeof(chinese), NULL);
+  CHECK(log_gap_hits(LOG_GAP_FONT) == 0);
+  (void)call(pl, 0, &icons, sizeof(icons), NULL);
+  CHECK(log_gap_hits(LOG_GAP_FONT) == 1u);
+
+  const Applet_Session a = applet_session();
+  CHECK(dom(a.oe, a.functions, 25, NULL, 0, NULL, 0).result == 0);
+  CHECK(dom(a.oe, a.functions, 122, NULL, 0, NULL, 0).result == 0);
+  CHECK(log_gap_hits(LOG_GAP_SAVE_SIZE) == 1u && log_gap_hits(LOG_GAP_LAUNCH_DATA) == 1u);
+  static const uint8_t k_words[0x20];
+  const void *const in[] = {k_words};
+  const uint32_t bytes[] = {sizeof(k_words)};
+  const uint32_t keyboard = applet_open(&a, AM_APPLET_SWKBD, in, bytes, 1);
+  CHECK(log_gap_hits(LOG_GAP_INLINE_KEYBOARD) == 0); /* the full-screen one works */
+  Test_Ipc_Message push;
+  memset(&push, 0, sizeof(push));
+  push.in_objects[0] = dom_storage(a.oe, a.creator, k_words, sizeof(k_words));
+  push.in_object_count = 1;
+  CHECK(dom(a.oe, keyboard, 103, NULL, 0, &push, 0).result == 0);
+  CHECK(log_gap_hits(LOG_GAP_INLINE_KEYBOARD) == 1u);
+  applet_close(&a, keyboard);
+}
+
 /* A voice's wave-buffer queue as a client drives it: the 4-slot ring, a
  * sent byte cleared on append and set after each update, and the consumed
  * count the renderer answers with. The voice names a mix that does not
@@ -3710,8 +3975,12 @@ int main(void) {
   test_audren(AUDREN_REVERB_EARLY);
   test_audren(AUDREN_REVERB_LATE);
   test_audren(AUDREN_MIXER);
+  test_audren_rates();
+  CHECK(log_gap_hits(LOG_GAP_AUDIO_RATE) == 0); /* both of the console's rates are whole */
   test_audren_sessions();
+  CHECK(log_gap_hits(LOG_GAP_AUDIO_RATE) == 2u); /* frames of 480 and 120 samples are not */
   test_audren_queue();
+  test_quiet_gaps();
   test_sd_manifest();
   test_sd_leaves_room_for_saves();
   test_system_queries();

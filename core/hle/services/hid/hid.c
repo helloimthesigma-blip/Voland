@@ -766,13 +766,25 @@ static HLE_ServiceResult cmd_create_vibration_list(HLE_Context *c, Service_Objec
   return HLE_RESULT_SUCCESS;
 }
 
+static HLE_ServiceResult cmd_activate_mouse_keyboard(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                                     IPC_Response *res) {
+  log_gap(LOG_GAP_MOUSE_KEYBOARD, "the game reads a USB mouse or keyboard: none is ever connected");
+  return service_cmd_ok(c, self, req, res);
+}
+
+static HLE_ServiceResult cmd_activate_gesture(HLE_Context *c, Service_Object *self, const IPC_Request *req,
+                                              IPC_Response *res) {
+  log_gap(LOG_GAP_GESTURE, "the game reads touch gestures: none is ever reported (single touches are)");
+  return service_cmd_ok(c, self, req, res);
+}
+
 /* Sorted by id. "_stub" marks accepted-and-inert commands (§12). */
 static const Service_Command k_hid_commands[] = {
     {0, cmd_create_applet_resource, "CreateAppletResource"},
     {1, service_cmd_ok, "ActivateDebugPad_stub"},
     {11, service_cmd_ok, "ActivateTouchScreen_stub"},
-    {21, service_cmd_ok, "ActivateMouse_stub"},
-    {31, service_cmd_ok, "ActivateKeyboard_stub"},
+    {21, cmd_activate_mouse_keyboard, "ActivateMouse"},
+    {31, cmd_activate_mouse_keyboard, "ActivateKeyboard"},
     {32, service_cmd_ok, "SendKeyboardLockKeyEvent_stub"},
     {66, service_cmd_ok, "StartSixAxisSensor_stub"},
     {67, service_cmd_ok, "StopSixAxisSensor_stub"},
@@ -786,7 +798,7 @@ static const Service_Command k_hid_commands[] = {
     {81, service_cmd_ok, "ResetGyroscopeZeroDriftMode_stub"},
     {82, cmd_is_six_axis_sensor_at_rest, "IsSixAxisSensorAtRest"},
     {83, service_cmd_out_u8_false, "IsFirmwareUpdateAvailableForSixAxisSensor_stub"},
-    {91, service_cmd_ok, "ActivateGesture_stub"},
+    {91, cmd_activate_gesture, "ActivateGesture"},
     {100, cmd_set_supported_style_set, "SetSupportedNpadStyleSet"},
     {101, cmd_get_supported_style_set, "GetSupportedNpadStyleSet"},
     {102, cmd_set_supported_npad_id_type, "SetSupportedNpadIdType"},

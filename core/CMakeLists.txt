@@ -54,11 +54,13 @@ set(SWITCH_CORE_SOURCES
   hle/services/network/ldn_net.c
   hle/services/network/net_ring.c
   hle/services/network/network.c
+  hle/services/network/sfdnsres.c
   hle/services/pl/pl.c
   hle/services/misc/misc.c
   hle/services/nfp/nfp.c
   hle/services/social/social.c
   hle/services/audio/hwopus.c
+  hle/services/audio/audin.c
   hle/services/audio/audout.c
   hle/services/audio/audren.c
   hle/services/acc/acc.c

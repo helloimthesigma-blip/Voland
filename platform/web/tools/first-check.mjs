@@ -35,7 +35,9 @@
  * dir; an own one must be new or empty, without white space in its path):
  * result.txt, result.json, report.txt, *.png. What could not be judged
  * says "not checked" and keeps the grade below "playable"; what the run
- * without a GPU found missing counts in the final result too.
+ * without a GPU found missing counts in the final result too. "gaps" is
+ * what the game asked for and quietly did not get: a notice, which only a
+ * person can judge, so it says "not checked" when there is one.
  *
  * Exit code: 0 when graded, whatever the grade. 1 when the check itself
  * failed - the GPU sentinel refused, the build failed, the port was taken,

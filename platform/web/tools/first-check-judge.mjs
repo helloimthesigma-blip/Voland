@@ -169,16 +169,18 @@ const SYSTEM_FILE = /OpenDataStorageByDataId\(([0-9a-f]{16})\): system archives 
 const SHADERS = /not translated|undecoded instruction|stays on the CPU|not drawn|nothing is drawn|record limit: dropped|draws are dropped|: not run$/;
 const SKIPPED = /draw skipped/;
 const LIMIT = /^limit: /;
+const GAP = /^gap: /;
 const LISTED = 12;
 const LINE = "\n                 ";
 const listed = (problems) => problems.slice(0, LISTED).map((p) => `${LINE}${p.count}x ${p.text}`).join("") +
   (problems.length > LISTED ? `${LINE}and ${problems.length - LISTED} more` : "");
 
-/** A report's problems by what they are. A limit's line is a limit, whatever words it has. */
+/** A report's problems by what they are. A limit's line is a limit and a gap's a gap, whatever words it has. */
 function sortProblems(problems) {
-  const limits = problems.filter((p) => LIMIT.test(p.text)), rest = problems.filter((p) => !LIMIT.test(p.text));
+  const limits = problems.filter((p) => LIMIT.test(p.text)), gaps = problems.filter((p) => GAP.test(p.text));
+  const rest = problems.filter((p) => !limits.includes(p) && !gaps.includes(p));
   const of = (pattern) => rest.filter((p) => pattern.test(p.text));
-  return { limits, missing: of(MISSING), files: of(SYSTEM_FILE), shaders: of(SHADERS), skipped: of(SKIPPED),
+  return { limits, gaps, missing: of(MISSING), files: of(SYSTEM_FILE), shaders: of(SHADERS), skipped: of(SKIPPED),
     incomplete: problems.some((p) => NOT_KEPT.test(p.text)) };
 }
 
@@ -237,8 +239,18 @@ function judgeLimits(problems) {
   return sortProblems(problems).incomplete ? unchecked(INCOMPLETE) : pass("none reached");
 }
 
+/**
+ * What the game asked for and quietly did not get (core/common/log.h, log_gap). Many games ask and do without, so a
+ * person has to look whether this one does: a notice, never a fault and never a pass.
+ */
+function judgeGaps(gaps, incomplete) {
+  if (gaps.length > 0) return unchecked(`${gaps.length} met; see whether the game does without${gaps.map((g) => `${LINE}${g}`).join("")}`);
+  return incomplete ? unchecked(INCOMPLETE) : pass("none met");
+}
+const gapTexts = ({ gaps }) => gaps.map((p) => p.text.replace(GAP, ""));
+
 /** The checks that go by the reports. */
-const FROM_REPORTS = ["services", "shaders", "limits"];
+const FROM_REPORTS = ["services", "shaders", "limits", "gaps"];
 
 /** Both sessions' reports as one. When one of them is missing the other: what it shows is so, but it cannot clear the game (judge). */
 function bothReports(first, second) {
@@ -253,7 +265,7 @@ function bothReports(first, second) {
  * first / second: { loaded, loadError, crash, ended, frames, waited, longestFreeze (PictureWatch), thumbs, probes, audioReports, audioPeak,
  *                   speed, fps, madeFor (frames a second, null: not known), saves (null: not taken out), savesError,
  *                   savesAtStart (the same), report (parsePageReport's), gpuErrors }; second may be null.
- * native: judgeNative's result, or null: what failed there has failed.
+ * native: judgeNative's result, or null: what failed there has failed, and a gap met there is one.
  */
 export function judge(first, second, native = null) {
   const scenes = distinctScenes(first.thumbs);
@@ -282,6 +294,8 @@ export function judge(first, second, native = null) {
     speed: judgeSpeed(first),
     save: judgeSave(first, second),
     limits: report ? judgeLimits(report.problems) : unchecked(noReport),
+    gaps: report || native?.gaps?.length > 0
+      ? judgeGaps([...new Set([...(found ? gapTexts(found) : []), ...(native?.gaps ?? [])])], found?.incomplete ?? false) : unchecked(noReport),
   };
   if (first.silent && !first.crash)
     for (const name of FROM_SESSION)
@@ -354,8 +368,8 @@ export function judgeNative({ exit, error, cut, report: written }) {
   const loaded = report !== null;
   const died = loaded && ["crashed", "deadlock", "exited"].includes(report.status);
   const problems = report?.problems ?? [], found = sortProblems(problems);
-  const { limits, missing, files, shaders, skipped } = found, fatal = problems.filter((p) => FATAL.test(p.text));
-  const others = problems.filter((p) => ![limits, missing, files, shaders, skipped, fatal].some((used) => used.includes(p)));
+  const { limits, gaps, missing, files, shaders, skipped } = found, fatal = problems.filter((p) => !gaps.includes(p) && FATAL.test(p.text));
+  const others = problems.filter((p) => ![limits, gaps, missing, files, shaders, skipped, fatal].some((used) => used.includes(p)));
   const ran = loaded ? `${report.virtual_seconds.toFixed(1)} s of the game's clock` : "";
   const checks = {
     loads: loaded ? pass("the file is a game the loader takes")
@@ -375,11 +389,12 @@ export function judgeNative({ exit, error, cut, report: written }) {
     speed: unchecked("needs the browser"),
     save: unchecked("needs a second start"),
     limits: loaded ? judgeLimits(problems) : unchecked("it did not start"),
+    gaps: loaded ? judgeGaps(gapTexts(found), found.incomplete) : unchecked("it did not start"),
   };
   let grade = "nothing";
   if (loaded && !died) grade = report.presents >= MIN_NATIVE_PRESENTS && report.gpu_draws > 0 && !cut ? "boots" : "not checked";
   else if (cut || files.length > 0) grade = "not checked";
-  return { grade, checks, others };
+  return { grade, checks, others, gaps: gapTexts(found) };
 }
 
 /** The native stage's result as text, with the warnings no check used. */

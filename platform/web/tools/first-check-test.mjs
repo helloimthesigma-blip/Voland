@@ -51,7 +51,8 @@ test("everything seen and good: playable", () => {
 
 test("what was not checked is never a pass and keeps a game from playable", () => {
   for (const [name, change] of [["save", { saves: {} }], ["save", { saves: null }], ["sound", { audioReports: 0, audioPeak: 0 }], ["speed", { speed: null }],
-    ["limits", { report: null }], ["services", { report: null }], ["shaders", { report: null }]]) {
+    ["limits", { report: null }], ["services", { report: null }], ["shaders", { report: null }], ["gaps", { report: null }],
+    ["gaps", { report: report({ problems: [problem("gap: file dates: the game asked when a file was made")] }) }]]) {
     const r = judge({ ...good(), ...change }, again());
     assert.equal(r.checks[name].state, "not checked", name);
     assert.equal(r.grade, "in-game", name);
@@ -253,7 +254,7 @@ test("the text names the grade and every check, and never says finished", () => 
   const text = formatResult("game", judge({ ...good(), saves: {} }, null));
   assert.match(text, /^game: IN-GAME\n/);
   assert.match(text, /NOT CHECKED\s+save/);
-  assert.equal(text.split("\n").length, 12);
+  assert.equal(text.split("\n").length, 13);
 });
 
 const REPORT = ["status running", "slices 90000", "virtual_seconds 7.500", "svcs 5000", "audio_frames 360000", "audio_peak 0.250000",
@@ -264,7 +265,7 @@ test("without a GPU: a clean run boots, and what needs a GPU is not checked", ()
   const r = native([]);
   assert.equal(r.grade, "boots");
   assert.deepEqual(states(r), { loads: "pass", "no crash": "pass", services: "pass", shaders: "pass", pictures: "not checked",
-    sound: "pass", input: "not checked", speed: "not checked", save: "not checked", limits: "pass" });
+    sound: "pass", input: "not checked", speed: "not checked", save: "not checked", limits: "pass", gaps: "pass" });
 });
 
 test("without a GPU: missing commands and shaders are listed", () => {
@@ -316,9 +317,9 @@ test("without a GPU: draws lost for another reason than translation are seen", (
 
 test("a full list of problems is no clean one", () => {
   const r = native(["problem 12\t(other distinct problems not kept)"]);
-  for (const name of ["services", "shaders", "limits"]) assert.equal(r.checks[name].state, "not checked", name);
+  for (const name of ["services", "shaders", "limits", "gaps"]) assert.equal(r.checks[name].state, "not checked", name);
   const page = judge({ ...good(), report: report({ problems: [problem("(other distinct problems not kept)", 12)] }) }, again());
-  for (const name of ["services", "shaders", "limits"]) assert.equal(page.checks[name].state, "not checked", name);
+  for (const name of ["services", "shaders", "limits", "gaps"]) assert.equal(page.checks[name].state, "not checked", name);
 });
 
 test("a voland-cli that could not run or was ended is the check's failure", () => {
@@ -474,4 +475,21 @@ test("limits that were reached are listed, by either stage", () => {
   assert.equal(judge(good(), mute).checks.limits.state, "not checked");
   assert.deepEqual(limitsIn(`GPU\n        1x  ${line}\n        1x  a limit\n        3x  ${line}\n`), [line.slice("limit: ".length)]);
   assert.deepEqual(limitsIn("nothing\n"), []);
+});
+
+test("what a game quietly did not get is a notice: listed by both stages, no fault and no pass", () => {
+  const socket = "gap: network socket: the game asked for a socket: refused, not implemented, abort", dates = "gap: file dates: the game asked when a file was made";
+  const r = native([`problem 1\t[WARN ] ${socket}`, "problem 2\t[WARN ] [gpu] something else"]);
+  assert.equal(r.grade, "boots");
+  assert.equal(r.checks.gaps.state, "not checked");
+  assert.match(r.checks.gaps.detail, /^1 met; .*\n +network socket: the game asked/);
+  assert.equal(r.checks.services.state, "pass", "a gap's words make it nothing else");
+  assert.equal(r.others.length, 1);
+  assert.doesNotMatch(formatNative("x", native([`problem 1\t[WARN ] ${socket}`, "status crashed"])).split("gaps")[0], /network socket/);
+  const both = judge({ ...good(), report: report({ problems: [problem(dates)] }) }, again(), r);
+  assert.equal(both.grade, "in-game");
+  assert.match(both.checks.gaps.detail, /^2 met; .*\n +file dates: .*\n +network socket: /);
+  assert.equal(judge(good(), again(), r).checks.gaps.state, "not checked", "met without a GPU only");
+  assert.match(judge(good(), { ...again(), report: null, crash: "the browser run ended" }).checks.gaps.detail, /the second session left no report/);
+  assert.equal(judge(good(), again(), native([])).grade, "playable");
 });

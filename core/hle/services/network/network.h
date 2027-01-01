@@ -20,6 +20,7 @@
  *        CreateConnection -> ISslConnection whose I/O fails "not
  *        connected"), 5 SetInterfaceVersion and the other setup calls.
  *   ldn:u: local wireless (ldn.h).
+ *   sfdnsres: host names, never found (sfdnsres.h).
  */
 #ifndef SWITCH_HLE_SERVICES_NETWORK_NETWORK_H
 #define SWITCH_HLE_SERVICES_NETWORK_NETWORK_H
@@ -29,6 +30,7 @@
 #include "hle/services/network/bsd_udp.h"
 #include "hle/services/network/ldn.h"
 #include "hle/services/network/net_ring.h"
+#include "hle/services/network/sfdnsres.h"
 #include "hle/services/sm/sm.h"
 
 #define NIFM_MODULE 110u
@@ -49,6 +51,7 @@ typedef struct Network_State {
   Service_Interface ssl_connection;
   Kernel_Event *request_event;
   Ldn_State ldn; /* ldn:u (local wireless) */
+  Sfdnsres_State sfdnsres;
   Bsd_Udp udp;   /* bsd: sockets on the ldn network */
   Net_Ring tx, rx; /* the page's transport (net_ring.h); base NULL: none attached */
   /* Wireless-play traffic since the last report (network_pump logs one

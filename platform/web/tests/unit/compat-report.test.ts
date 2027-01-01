@@ -30,6 +30,10 @@ test("areas", () => {
   assert.equal(problemArea("[gpu] texture 12 unsupported format"), "Graphics");
   assert.equal(problemArea("something else"), "Other");
   assert.equal(problemArea("limit: shader length: pixel program 1f00 is longer than 4096 words"), "Limits reached");
+  const gap = "gap: audio output: the game opened a second audio output: it takes the place of the first";
+  const text = formatReport({ titleId: "", backend: "jit", slices: 1, virtualSeconds: 1, wallSeconds: 1, render: {},
+    problems: `1\t[WARN ] ${gap}\n1\t[WARN ] something else\n` }, CONTEXT);
+  assert.match(text, /Other:\n {8}1x {2}something else\n\nNot there yet, the game went on \(may not matter\):\n {8}1x {2}gap: audio output: /);
 });
 
 test("no core: still a report", () => {

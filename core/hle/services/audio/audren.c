@@ -526,6 +526,19 @@ static void splitter_route(Audren_Renderer *s, const Audren_Voice *v, uint32_t c
   }
 }
 
+static float render_rate(const Audren_Renderer *s) {
+  return s->sample_rate == AUDREN_LOW_SAMPLE_RATE ? (float)AUDREN_LOW_SAMPLE_RATE : (float)AUDREN_SAMPLE_RATE;
+}
+
+/* The samples of 5 ms at a renderer's rate, and how many of them it mixes. */
+static uint32_t render_samples_of(uint32_t sample_rate) {
+  return sample_rate == AUDREN_LOW_SAMPLE_RATE ? AUDREN_LOW_FRAME_SAMPLES : AUDREN_FRAME_SAMPLES;
+}
+static uint32_t render_samples(const Audren_Renderer *s) {
+  const uint32_t most = render_samples_of(s->sample_rate);
+  return s->sample_count < most ? s->sample_count : most;
+}
+
 /* A voice mixes into its own destination mix with its channels' mix
  * volumes; with none (UNUSED_MIX_ID), through its splitter; with neither,
  * nowhere - it still plays (buffers are consumed), unheard. */
@@ -534,7 +547,7 @@ static void render_voice(Audren_Renderer *s, HLE_Context *c, Audren_Voice *v) {
   const Audren_Mix *dest = direct ? find_mix(s, v->dest_mix_id) : NULL;
   if (direct && !dest && v->state == VOICE_STARTED) note_features(s, FEATURE_VOICE_NO_MIX);
   const bool split = !direct && v->splitter_id != AUDREN_NO_SPLITTER && v->splitter_id != UNUSED_MIX_ID;
-  const float ratio = (float)v->sample_rate * (v->pitch > 0.0f ? v->pitch : 1.0f) / (float)AUDREN_SAMPLE_RATE;
+  const float ratio = (float)v->sample_rate * (v->pitch > 0.0f ? v->pitch : 1.0f) / render_rate(s);
   if (!v->primed) {
     pull_frame(v, c, v->cur);
     pull_frame(v, c, v->next);
@@ -553,8 +566,9 @@ static void render_voice(Audren_Renderer *s, HLE_Context *c, Audren_Voice *v) {
     routed += routes[ch].count;
   }
   if (split && !routed) note_features(s, FEATURE_SPLITTER_UNROUTED);
-  const float frame_samples = (float)(s->sample_count < AUDREN_FRAME_SAMPLES ? s->sample_count : AUDREN_FRAME_SAMPLES);
-  for (uint32_t i = 0; i < s->sample_count && i < AUDREN_FRAME_SAMPLES; i++) {
+  const uint32_t n = render_samples(s);
+  const float frame_samples = (float)n;
+  for (uint32_t i = 0; i < n; i++) {
     /* volumes ramp from last frame's across this one, as on the console */
     const float t = (float)i / frame_samples;
     const float volume = v->previous_volume + (v->volume - v->previous_volume) * t;
@@ -1583,7 +1597,7 @@ static void apply_effects(Audren_Renderer *s, HLE_Context *c, const Audren_Mix *
 }
 
 static void render_frame(Audren_Renderer *s, HLE_Context *c) {
-  const uint32_t n = s->sample_count < AUDREN_FRAME_SAMPLES ? s->sample_count : AUDREN_FRAME_SAMPLES;
+  const uint32_t n = render_samples(s);
   s->device_output = false;
   memset(s->mix_buffers, 0, sizeof(s->mix_buffers));
   for (uint32_t i = 0; i < s->voice_count && i < AUDREN_MAX_VOICES; i++) {
@@ -1665,6 +1679,55 @@ static void render_frame(Audren_Renderer *s, HLE_Context *c) {
   s->frames_rendered++;
 }
 
+/* A 32 kHz renderer's device frame at the output's 48 kHz, added to `mix`:
+ * 3 samples for every 2, each from the 32 around its place (a low-pass at
+ * the 16 kHz the frame can hold, sinc under a Kaiser window of beta 7).
+ * One of three falls on a sample, delayed by half the window (half a
+ * millisecond), and is that sample; the other two lie a third to either
+ * side, with the same weights read in opposite directions. */
+#define UPSAMPLE_IN 2u
+#define UPSAMPLE_OUT 3u
+#define UPSAMPLE_HISTORY (AUDREN_UPSAMPLE_TAPS - 1u)
+_Static_assert(AUDREN_LOW_FRAME_SAMPLES * UPSAMPLE_OUT == AUDREN_FRAME_SAMPLES * UPSAMPLE_IN, "a frame is as long at both rates");
+
+/* w[j]: sinc(x) x kaiser(x / 16) for x = j - 15 - 1/3, scaled to a sum of 1. */
+static const float k_upsample_third[AUDREN_UPSAMPLE_TAPS] = {
+    -2.430327464e-04f, 6.093460921e-04f, -1.238673994e-03f, 2.236151499e-03f,
+    -3.729129572e-03f, 5.871030619e-03f, -8.849422109e-03f, 1.290289810e-02f,
+    -1.835604697e-02f, 2.569297162e-02f, -3.571977610e-02f, 4.995855076e-02f,
+    -7.175635076e-02f, 1.102491705e-01f, -2.021598554e-01f, 8.259039157e-01f,
+    4.112129654e-01f, -1.596860291e-01f, 9.443210245e-02f, -6.329268873e-02f,
+    4.459698743e-02f, -3.200655680e-02f, 2.299768242e-02f, -1.635743363e-02f,
+    1.141459119e-02f, -7.750279672e-03f, 5.074218536e-03f, -3.167543656e-03f,
+    1.855380018e-03f, -9.936174892e-04f, 4.626135397e-04f, -1.641391358e-04f,
+};
+
+static void upsample_into(Audren_Renderer *s, float mix[AUDREN_FRAME_SAMPLES * 2u]) {
+  float in[(UPSAMPLE_HISTORY + AUDREN_LOW_FRAME_SAMPLES) * 2u]; /* the last frame's end, then this frame */
+  memcpy(in, s->upsample_history, sizeof(s->upsample_history));
+  const uint32_t have = s->device_output ? render_samples(s) : 0u;
+  memcpy(in + UPSAMPLE_HISTORY * 2u, s->output, have * 2u * sizeof(float));
+  memset(in + (UPSAMPLE_HISTORY + have) * 2u, 0, (AUDREN_LOW_FRAME_SAMPLES - have) * 2u * sizeof(float));
+  for (uint32_t i = 0; i < AUDREN_FRAME_SAMPLES; i++) {
+    const uint32_t at = i * UPSAMPLE_IN / UPSAMPLE_OUT, third = i * UPSAMPLE_IN % UPSAMPLE_OUT;
+    const float *x = in + at * 2u; /* the 32 samples: AUDREN_UPSAMPLE_TAPS / 2 - 1 before the place, the rest after */
+    float l = 0.0f, r = 0.0f;
+    if (third == 0) {
+      l = x[(AUDREN_UPSAMPLE_TAPS / 2u - 1u) * 2u];
+      r = x[(AUDREN_UPSAMPLE_TAPS / 2u - 1u) * 2u + 1u];
+    } else {
+      for (uint32_t j = 0; j < AUDREN_UPSAMPLE_TAPS; j++) {
+        const float w = k_upsample_third[third == 1u ? j : UPSAMPLE_HISTORY - j];
+        l += x[j * 2u] * w;
+        r += x[j * 2u + 1u] * w;
+      }
+    }
+    mix[i * 2u] += l;
+    mix[i * 2u + 1u] += r;
+  }
+  memcpy(s->upsample_history, in + AUDREN_LOW_FRAME_SAMPLES * 2u, sizeof(s->upsample_history));
+}
+
 /* Renders one session's frames due by now; their device output is added
  * into `mix` frame by frame. Returns how many frames were rendered. */
 static uint64_t update_renderer(Audren_Renderer *s, HLE_Context *c, uint64_t now_ticks,
@@ -1680,6 +1743,10 @@ static uint64_t update_renderer(Audren_Renderer *s, HLE_Context *c, uint64_t now
   if (frames > AUDREN_MAX_FRAMES_PER_UPDATE) frames = AUDREN_MAX_FRAMES_PER_UPDATE;
   for (uint64_t f = 0; f < frames; f++) {
     render_frame(s, c);
+    if (s->sample_rate == AUDREN_LOW_SAMPLE_RATE) {
+      upsample_into(s, mix[f]);
+      continue;
+    }
     if (!s->device_output) continue;
     for (uint32_t i = 0; i < AUDREN_FRAME_SAMPLES * 2u; i++) mix[f][i] += s->output[i];
   }
@@ -2198,7 +2265,13 @@ static HLE_ServiceResult cmd_open(HLE_Context *c, Service_Object *self, const IP
   for (uint32_t k = 0; k < AUDREN_REVERBS_PER_RENDERER; k++) s->reverbs[k].owner = 0;
   s->reverb_pool_full_logged = false;
   s->sample_rate = rate ? rate : AUDREN_SAMPLE_RATE;
-  s->sample_count = count ? count : AUDREN_FRAME_SAMPLES;
+  s->sample_count = count ? count : render_samples_of(s->sample_rate);
+  if ((s->sample_rate != AUDREN_SAMPLE_RATE && s->sample_rate != AUDREN_LOW_SAMPLE_RATE) ||
+      s->sample_count != render_samples_of(s->sample_rate))
+    log_gap(LOG_GAP_AUDIO_RATE, "the game mixes at %u Hz in frames of %u samples: its sound may be broken up or at the wrong pitch",
+            s->sample_rate, s->sample_count);
+  memset(s->output, 0, sizeof(s->output));
+  memset(s->upsample_history, 0, sizeof(s->upsample_history));
   s->mix_buffer_count = mix_buffers;
   s->voice_count = voices < AUDREN_MAX_VOICES ? voices : AUDREN_MAX_VOICES;
   s->sink_count = 0;

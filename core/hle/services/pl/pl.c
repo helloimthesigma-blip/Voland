@@ -3,6 +3,7 @@
 #include "hle/services/service_util.h"
 
 #define PL_LOAD_STATE_LOADED 1u
+#define PL_FONT_EXTENSION 5u /* Nintendo's own signs: buttons, controllers, arrows */
 
 static Pl_State *state_of(Service_Object *self) { return (Pl_State *)self->interface->service_state; }
 
@@ -13,9 +14,14 @@ static bool has_font(const Pl_State *s) {
 static HLE_ServiceResult cmd_request_load(HLE_Context *c, Service_Object *self, const IPC_Request *req,
                                           IPC_Response *res) {
   (void)c;
-  (void)req;
   (void)res;
-  return has_font(state_of(self)) ? HLE_RESULT_SUCCESS : HLE_RESULT_NOT_FOUND;
+  uint32_t type = 0;
+  (void)ipc_request_read_u32(req, 0, &type);
+  if (!has_font(state_of(self))) return HLE_RESULT_NOT_FOUND;
+  /* The Chinese and Korean ones are loaded by games in any language. */
+  if (type == PL_FONT_EXTENSION)
+    log_gap(LOG_GAP_FONT, "the game loads the system font of signs: it gets one with the buttons and arrows, other signs show as boxes");
+  return HLE_RESULT_SUCCESS;
 }
 
 static HLE_ServiceResult cmd_get_load_state(HLE_Context *c, Service_Object *self, const IPC_Request *req,
