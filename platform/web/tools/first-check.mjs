@@ -265,8 +265,7 @@ const isThumb = (t) => /^[0-9a-f]{288}$/.test(t);
 /** Reads how the game is into `seen`: false once it has ended. */
 async function look(session, seen, watch) {
   const now = JSON.parse(await session.read(STATE_SAMPLE));
-  seen.audioReports += now.audio;
-  seen.audioPeak = Math.max(seen.audioPeak, now.peak);
+  seen.sound = now.sound ?? seen.sound;
   seen.frames = Math.max(seen.frames, now.frames);
   watch.note(Date.now() / 1000, now.frames);
   Object.assign(seen, { waited: watch.waited, longestFreeze: watch.longest });
@@ -348,7 +347,7 @@ async function reportOf(session, path) {
 }
 
 const nothingSeen = (opts) => ({ loaded: false, loadError: "", crash: "", ended: false, silent: "", frames: 0, waited: 0, longestFreeze: 0, thumbs: [], probes: [],
-  audioReports: 0, audioPeak: 0, speed: null, fps: null, madeFor: opts.fps, saves: null, savesError: "", savesAtStart: null, report: null, gpuErrors: [] });
+  sound: null, speed: null, fps: null, madeFor: opts.fps, saves: null, savesError: "", savesAtStart: null, report: null, gpuErrors: [] });
 
 /** One session: starts the game, lets `during` watch it, and ends it. Throws only when the check itself failed. */
 async function watchSession(opts, profile, name, during) {

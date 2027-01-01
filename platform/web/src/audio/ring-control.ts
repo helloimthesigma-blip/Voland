@@ -42,13 +42,3 @@ export function nextSetpoint(state: SetpointState, dropout: boolean, base: numbe
   if (quiet < SETPOINT_QUIET_BLOCKS || state.frames <= base) return { frames: state.frames, quietBlocks: quiet };
   return { frames: Math.max(base, state.frames - SETPOINT_STEP_FRAMES / 2), quietBlocks: 0 };
 }
-
-/** The loudest sample of `samples`, or `so far` if that was louder. */
-export function loudest(samples: Float32Array, soFar: number): number {
-  let peak = soFar;
-  for (const v of samples) {
-    const level = Math.abs(v);
-    if (level > peak) peak = level;
-  }
-  return peak;
-}

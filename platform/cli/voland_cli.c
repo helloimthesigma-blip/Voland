@@ -104,6 +104,7 @@
 #include "gpu/gpu_mirror.h"
 #include "hle/kernel/parallel.h"
 #include "play.h"
+#include "sound_meter.h"
 #ifdef __APPLE__
 #include <libproc.h>
 #include <sys/resource.h>
@@ -164,7 +165,23 @@ static uint64_t cli_now_ns(void) {
 #define WAV_HEADER_BYTES 44u
 #define WAV_DRAIN_FRAMES 4096u
 
-static float g_audio_peak; /* the loudest sample the guest has played, 0..1 */
+static Sound_Meter g_sound; /* what the guest has played */
+
+/* How many frames the game hands over at a time: the block that plays on its
+ * one audio output, or the audio renderer's when it uses none. Of several
+ * outputs none is taken: their blocks need not begin together. */
+static uint32_t sound_block(const Emulator *emu) {
+  const Audout_Session *one = NULL;
+  for (uint32_t i = 0; i < AUDOUT_SESSIONS; i++) {
+    const Audout_Session *s = &emu->audout.sessions[i];
+    if (!s->started) continue;
+    if (one) return 0;
+    one = s;
+  }
+  if (!one) return AUDREN_FRAME_SAMPLES;
+  if (one->queue_count == 0) return g_sound.block; /* between two blocks */
+  return (uint32_t)(one->queue[one->queue_head].size / (one->channels * sizeof(int16_t)));
+}
 
 /* Drains the audio ring into an open WAV file (16-bit stereo). */
 static uint64_t drain_audio(FILE *wav) {
@@ -176,9 +193,8 @@ static uint64_t drain_audio(FILE *wav) {
     for (uint32_t i = 0; i < n * AUDIO_RING_CHANNELS; i++) {
       const float v = frames[i] > 1.0f ? 1.0f : frames[i] < -1.0f ? -1.0f : frames[i];
       pcm[i] = (int16_t)(v * 32767.0f);
-      const float level = v < 0.0f ? -v : v;
-      if (level > g_audio_peak) g_audio_peak = level;
     }
+    sound_meter_add(&g_sound, frames, n);
     if (wav) fwrite(pcm, sizeof(int16_t) * AUDIO_RING_CHANNELS, n, wav);
     total += n;
   }
@@ -1260,7 +1276,11 @@ static bool write_report(const char *path, const Emulator *emu, const char *stat
   fprintf(out, "virtual_seconds %.3f\n", (double)emu->scheduler.ticks / (double)SCHEDULER_TIMER_HZ);
   fprintf(out, "svcs %llu\n", (unsigned long long)emu->hle.svc_call_count);
   fprintf(out, "audio_frames %llu\n", (unsigned long long)audio_frames);
-  fprintf(out, "audio_peak %.6f\n", (double)g_audio_peak);
+  fprintf(out, "audio_peak_left %.6f\naudio_peak_right %.6f\n", (double)g_sound.peak[0], (double)g_sound.peak[1]);
+  fprintf(out, "audio_sound_frames %llu\naudio_silent_pieces %llu\n", (unsigned long long)g_sound.sound_frames,
+          (unsigned long long)g_sound.silent_pieces);
+  fprintf(out, "audio_block_frames %u\naudio_jumps %llu\naudio_block_jumps %llu\n", g_sound.jump_block, (unsigned long long)g_sound.jumps,
+          (unsigned long long)g_sound.block_jumps);
   const Raster3d_Stats *g = &emu->renderer.stats;
   fprintf(out, "draws %llu\n", (unsigned long long)g->draws);
   fprintf(out, "skipped_draws %llu\n", (unsigned long long)g->skipped_draws);
@@ -2090,6 +2110,7 @@ static int run(int argc, char **argv) {
       memset(&emu.renderer.gpu_stats, 0, sizeof(emu.renderer.gpu_stats));
       g_gpu_stream.bytes = g_gpu_stream.records = 0;
     }
+    sound_meter_block(&g_sound, sound_block(&emu));
     audio_frames += drain_audio(wav); /* and plays (or discards) every sample */
     slices++;
     if (g_gpu_file && dump_every && slices % dump_every == 0) {

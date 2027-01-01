@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { RATE_LIMIT, loudest, nextRatio } from "../../src/audio/ring-control.ts";
+import { RATE_LIMIT, nextRatio } from "../../src/audio/ring-control.ts";
 
 const CAPACITY = 4096;
 
@@ -64,11 +64,4 @@ test("the adaptive setpoint steps up on dropouts, stops at max, and eases back a
   assert.equal(s.frames, max - SETPOINT_STEP_FRAMES / 2);
   for (let i = 0; i < SETPOINT_QUIET_BLOCKS * 20; i++) s = nextSetpoint(s, false, base, max);
   assert.equal(s.frames, base, "never below base");
-});
-
-test("the loudest sample counts by its size, whatever its sign, and is kept", () => {
-  assert.equal(loudest(new Float32Array([0, 0, 0]), 0), 0);
-  assert.equal(loudest(new Float32Array([0.25, -0.5, 0.125]), 0), 0.5);
-  assert.equal(loudest(new Float32Array([0.25]), 0.75), 0.75);
-  assert.equal(loudest(new Float32Array([]), 0.75), 0.75);
 });

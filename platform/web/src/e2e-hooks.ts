@@ -16,8 +16,14 @@ export interface VolandE2EBootMilestone {
 export interface VolandAudioReport {
   readonly blocks: number;
   readonly underruns: number;
-  /** The loudest sample put out since the page started, 0..1 (0: only silence so far). */
-  readonly peak?: number;
+  /** Frames (48 kHz) that held sound since the page started; a game that starts itself again
+   * goes on in the same output (startAudioOutput), so all of these run on. */
+  readonly soundFrames?: number;
+  /** The loudest sample of each side since then, 0..1 (0: only silence so far). */
+  readonly peakLeft?: number;
+  readonly peakRight?: number;
+  /** Holes torn into the sound (sound-meter.ts). */
+  readonly silentPieces?: number;
   /** Runs of silence (ring-processor.ts). */
   readonly dropouts?: number;
   readonly fill: number;

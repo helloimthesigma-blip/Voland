@@ -25,7 +25,7 @@ const problem = (text, count = 1) => ({ count, text });
 
 const good = () => ({ loaded: true, loadError: "", crash: "", ended: true, frames: 9000, waited: 3, longestFreeze: 2,
   thumbs: [picture(0), picture(60), picture(120), picture(180), picture(60)], probes: probes(10, 16, 1, 16),
-  audioReports: 40, audioPeak: 0.4, speed: 100, fps: 60, madeFor: null, saves: { "a/save.dat": "11" }, savesError: "", savesAtStart: null,
+  sound: { seconds: 60, left: 0.4, right: 0.3, pieces: 0 }, speed: 100, fps: 60, madeFor: null, saves: { "a/save.dat": "11" }, savesError: "", savesAtStart: null,
   report: report(), gpuErrors: [] });
 const again = () => ({ ...good(), savesAtStart: { "a/save.dat": "11" } });
 const states = (r) => Object.fromEntries(Object.entries(r.checks).map(([k, c]) => [k, c.state]));
@@ -50,7 +50,7 @@ test("everything seen and good: playable", () => {
 });
 
 test("what was not checked is never a pass and keeps a game from playable", () => {
-  for (const [name, change] of [["save", { saves: {} }], ["save", { saves: null }], ["sound", { audioReports: 0, audioPeak: 0 }], ["speed", { speed: null }],
+  for (const [name, change] of [["save", { saves: {} }], ["save", { saves: null }], ["sound", { sound: null }], ["speed", { speed: null }],
     ["limits", { report: null }], ["services", { report: null }], ["shaders", { report: null }], ["gaps", { report: null }],
     ["gaps", { report: report({ problems: [problem("gap: file dates: the game asked when a file was made")] }) }]]) {
     const r = judge({ ...good(), ...change }, again());
@@ -62,7 +62,7 @@ test("what was not checked is never a pass and keeps a game from playable", () =
 
 test("each failure is named and lowers the grade", () => {
   const cases = [
-    ["sound", { audioPeak: 0 }, "in-game"],
+    ["sound", { sound: { seconds: 60, left: 0, right: 0, pieces: 0 } }, "in-game"],
     ["speed", { speed: 60 }, "in-game"],
     ["limits", { report: report({ problems: [problem("limit: texture size: texture 1024x1024 is not sampled")] }) }, "in-game"],
     ["services", { report: report({ problems: [problem("[ipc] IFoo: unimplemented command 12")] }) }, "in-game"],
@@ -91,7 +91,7 @@ test("a session cut short, few scenes or no answer to input: not in-game", () =>
 });
 
 test("a browser that does not answer: nothing is said against the game, and why", () => {
-  const silent = "no answer within 30 s", nothing = { ended: false, silent, thumbs: [], frames: 0, audioPeak: 0 };
+  const silent = "no answer within 30 s", nothing = { ended: false, silent, thumbs: [], frames: 0, sound: { seconds: 0, left: 0, right: 0, pieces: 0 } };
   const early = judge({ ...good(), ...nothing }, null);
   assert.equal(early.grade, "not checked");
   for (const name of ["no crash", "pictures", "sound"]) {
@@ -166,8 +166,40 @@ test("full clock with few pictures is not full speed", () => {
 });
 
 test("a residue in the mixer is not sound", () => {
-  assert.equal(judge({ ...good(), audioPeak: 0.00001 }, again()).checks.sound.state, "fail");
-  assert.equal(native(["audio_peak 0.000010"]).checks.sound.state, "not checked");
+  assert.equal(judge({ ...good(), sound: { seconds: 60, left: 0.00001, right: 0, pieces: 0 } }, again()).checks.sound.state, "fail");
+  assert.equal(native(["audio_peak_left 0.000010", "audio_peak_right 0"]).checks.sound.state, "not checked");
+});
+
+test("sound with holes, or on one side only, is not sound that is right", () => {
+  const sound = (change) => judge({ ...good(), sound: { ...good().sound, ...change } }, again()).checks.sound;
+  assert.equal(sound({ pieces: 1700 }).state, "fail", "28 a second");
+  assert.match(sound({ pieces: 1700 }).detail, /1700 hole\(s\) in 60 s/);
+  assert.equal(sound({ pieces: 31 }).state, "fail");
+  assert.equal(sound({ pieces: 30 }).state, "pass", "a few while it loads");
+  assert.equal(sound({ seconds: 4, pieces: 5 }).state, "pass");
+  assert.equal(sound({ seconds: 10, pieces: 20 }).state, "fail", "two a second, however long it was silent before");
+  assert.equal(sound({ seconds: 10, pieces: 0 }).state, "pass");
+  assert.match(sound({ right: 0 }).detail, /only the left side/);
+  assert.match(sound({ left: 0 }).detail, /only the right side/);
+  assert.equal(sound({ left: 0.01, right: 0 }).state, "pass", "a quiet sound from one side");
+  assert.match(sound({ left: 1 }).detail, /may be clipped/);
+  assert.doesNotMatch(sound({}).detail, /clipped/);
+  const holes = native(["audio_silent_pieces 200"]).checks.sound;
+  assert.equal(holes.state, "fail");
+  assert.match(holes.detail, /200 hole\(s\) in 8 s/);
+  const jumps = (all, there) => native([`audio_jumps ${all}`, `audio_block_jumps ${there}`]).checks.sound;
+  assert.equal(jumps(110, 50).state, "fail");
+  assert.match(jumps(110, 50).detail, /50 jumps at the same place of 450 blocks of 800 frames/);
+  assert.equal(jumps(110, 45).state, "pass", "one block in ten may be a beat");
+  assert.equal(jumps(210, 50).state, "pass", "a hard-edged tone");
+  const katana = native(["audio_sound_frames 1929000", "audio_block_frames 800", "audio_jumps 1314", "audio_block_jumps 660"]).checks.sound;
+  assert.equal(katana.state, "fail", "Katana ZERO until 2026-12-30, whatever block length came last");
+  const late = (pieces) => native(["audio_frames 14400000", "audio_sound_frames 480000", `audio_silent_pieces ${pieces}`]).checks.sound;
+  assert.equal(late(20).state, "fail", "five minutes put out, ten seconds of them sound");
+  assert.match(late(20).detail, /20 hole\(s\) in 10 s of sound/);
+  assert.equal(late(0).state, "pass");
+  const old = judgeNative({ exit: 3, error: "", cut: false, report: parseNativeReport(REPORT.filter((l) => !l.startsWith("audio_sound_frames")).join("\n")) });
+  assert.equal(old.checks.sound.state, "not checked", "an older voland-cli");
 });
 
 test("a freeze is counted up to the last reading", () => {
@@ -257,7 +289,7 @@ test("the text names the grade and every check, and never says finished", () => 
   assert.equal(text.split("\n").length, 13);
 });
 
-const REPORT = ["status running", "slices 90000", "virtual_seconds 7.500", "svcs 5000", "audio_frames 360000", "audio_peak 0.250000",
+const REPORT = ["status running", "slices 90000", "virtual_seconds 7.500", "svcs 5000", "audio_frames 360000", "audio_peak_left 0.250000", "audio_peak_right 0.200000", "audio_sound_frames 360000", "audio_silent_pieces 0", "audio_block_frames 800", "audio_jumps 30", "audio_block_jumps 2",
   "presents 300", "gpu_draws 9000", "gpu_untranslated_draws 0", "gpu_shaders 80"];
 const native = (lines, more = {}) => judgeNative({ exit: 3, error: "", cut: false, report: parseNativeReport([...REPORT, ...lines].join("\n")), ...more });
 
@@ -294,7 +326,7 @@ test("without a GPU: a bad file, a crash and a run too short are told apart", ()
   const crash = native(["status crashed", "crash_pc 0x80001234"]);
   assert.equal(crash.grade, "nothing");
   assert.match(crash.checks["no crash"].detail, /crashed after 7.5 s.*0x80001234/);
-  const early = native(["presents 0", "gpu_draws 0", "gpu_shaders 0", "audio_peak 0"]);
+  const early = native(["presents 0", "gpu_draws 0", "gpu_shaders 0", "audio_peak_left 0", "audio_peak_right 0"]);
   assert.equal(early.grade, "not checked");
   assert.equal(early.checks.shaders.state, "not checked");
   assert.equal(early.checks.sound.state, "not checked");

@@ -67,6 +67,7 @@ export function chanceOfAnswers(answers, pressed, moved, control) {
  * far. `still`: how long there had been no new one at the last reading, `longest`: the longest of these once there were
  * any. `waited`: how long the first one took, or has not come: a slow start is not a freeze.
  */
+const AUDIO_RATE = 48000; /* frames a second, in the page (audio-output.ts) and in voland-cli */
 /* What the check reads from the page, as expressions for perf.mjs's `eval`
  * (e2e/first-check.spec.ts runs both in the real one).
  * The picture as 16 x 9 cells of brightness, two hex digits each. The
@@ -75,7 +76,7 @@ export const PICTURE_SAMPLE = "(()=>{const v=document.querySelector('canvas#game
   "const c=document.createElement('canvas');c.width=16;c.height=9;const g=c.getContext('2d');g.imageSmoothingQuality='high';g.drawImage(v,0,0,16,9);" +
   "const d=g.getImageData(0,0,16,9).data;let t='';for(let i=0;i<d.length;i+=4)t+=Math.round((d[i]+d[i+1]+d[i+2])/3).toString(16).padStart(2,'0');return t})()";
 export const STATE_SAMPLE = "(()=>{const a=window.__VOLAND_AUDIO__;return JSON.stringify({state:document.querySelector('[data-testid=run-state]')?.dataset.state," +
-  "detail:(document.querySelector('[data-testid=run-state]')?.textContent??'').slice(0,120),frames:window.__VOLAND_STATS__?.presents??0,audio:a?1:0,peak:a?.peak??0})})()";
+  `detail:(document.querySelector('[data-testid=run-state]')?.textContent??'').slice(0,120),frames:window.__VOLAND_STATS__?.presents??0,sound:a?{seconds:a.soundFrames/${AUDIO_RATE},left:a.peakLeft,right:a.peakRight,pieces:a.silentPieces}:null})})()`;
 
 export class PictureWatch {
   frames = -1;
@@ -108,10 +109,31 @@ const FULL_SPEED = 95;        /* % of the console's clock, and of the frame rate
 const TOP_FPS = 60;
 const SLOWEST_FPS = 19;       /* 20 a second is the lowest rate a console game runs at on purpose */
 const AUDIBLE = 4 / 32768;    /* a few steps of 16-bit sound; less is a rest, not music */
+const LOUD = 0.02;            /* one side this loud and nothing on the other: that side is missing */
+const FULL_SCALE = 32767 / 32768;
+const FEW_PIECES = 5;         /* holes in the sound that a loading time may tear */
+const PIECES_A_SECOND = 0.5;  /* more than this is a crackle */
+const FEW_JUMPS = 10;         /* at one place of the game's blocks */
+const JUMP_BLOCKS = 10;       /* one in so many blocks with a jump there: the blocks do not join */
+const JUMP_SHARE = 0.25;      /* of all jumps: a hard-edged tone in step with the blocks has them in many places */
 
 /** Said beside a pass, for a person to know: how long the first picture took, when that was long. */
 const slowStart = ({ waited }) => (waited >= FROZEN_SECONDS ? `; its first picture took ${Math.round(waited)} s` : "");
 const played = (peak) => `loudest sample ${peak.toFixed(peak < 0.01 ? 5 : 2)} of 1`;
+
+/** Sound put out: { seconds (that held sound), left, right (the loudest sample of each side), pieces (src/audio/sound-meter.ts, platform/cli/sound_meter.h) and,
+ * from voland-cli only, jumps, blockJumps (of these, at one place of the game's blocks) and block (the length in frames of the blocks these fell in) };
+ * `silent`: what no sound at all means. The pitch, the speed and which side is which are for a person to hear. */
+function judgeSound({ seconds, left, right, pieces, jumps = 0, blockJumps = 0, block = 0 }, silent) {
+  const peak = Math.max(left, right);
+  if (peak < AUDIBLE) return peak > 0 ? { ...silent, detail: `nothing to hear: ${played(peak)}` } : silent;
+  const holes = `${pieces} hole(s) in ${Math.round(seconds)} s of sound`;
+  if (pieces > FEW_PIECES && pieces > PIECES_A_SECOND * seconds) return fail(`the sound is full of holes: ${holes}`);
+  if (blockJumps > FEW_JUMPS && blockJumps * JUMP_BLOCKS * block > seconds * AUDIO_RATE && blockJumps >= JUMP_SHARE * jumps)
+    return fail(`the blocks of sound do not join: ${blockJumps} jumps at the same place of ${Math.round((seconds * AUDIO_RATE) / block)} blocks of ${block} frames`);
+  if (peak >= LOUD && Math.min(left, right) < AUDIBLE) return fail(`only the ${left > right ? "left" : "right"} side has sound, ${played(peak)}`);
+  return pass(`${played(peak)}${peak >= FULL_SCALE ? " (may be clipped)" : ""}, ${holes}`);
+}
 
 /** The browser did not answer (`silent`: how long). What such a session lacks says nothing about the game. */
 const noAnswer = ({ silent }) => `${silent}: a hung game and a hung tool look the same here`;
@@ -272,7 +294,7 @@ function bothReports(first, second) {
 }
 
 /**
- * first / second: { loaded, loadError, crash, ended, frames, waited, longestFreeze (PictureWatch), thumbs, probes, audioReports, audioPeak,
+ * first / second: { loaded, loadError, crash, ended, frames, waited, longestFreeze (PictureWatch), thumbs, probes, sound (STATE_SAMPLE's last),
  *                   speed, fps, madeFor (frames a second, null: not known), saves (null: not taken out), savesError,
  *                   savesAtStart (the same), report (parsePageReport's), gpuErrors }; second may be null.
  * native: judgeNative's result, or null: what failed there has failed, and a gap met there is one.
@@ -298,9 +320,8 @@ export function judge(first, second, native = null) {
     shaders: report ? judgeShaders(report, found, gpuErrors, "")
       : gpuErrors.length > 0 ? fail(gpuErrors.slice(0, LISTED).join(LINE)) : unchecked(noReport),
     input: judgeInput(first.probes),
-    sound: first.audioReports === 0 ? unchecked("the page never reported on its sound output")
-      : first.audioPeak >= AUDIBLE ? pass(played(first.audioPeak))
-      : fail(first.audioPeak > 0 ? `nothing to hear: ${played(first.audioPeak)}` : "only silence was put out"),
+    sound: first.sound?.pieces === undefined ? unchecked("the page never reported on its sound output")
+      : judgeSound(first.sound, fail("only silence was put out")),
     speed: judgeSpeed(first),
     save: judgeSave(first, second),
     limits: report ? judgeLimits(report.problems) : unchecked(noReport),
@@ -393,8 +414,10 @@ export function judgeNative({ exit, error, cut, report: written }) {
     services: !loaded || report.svcs === 0 ? unchecked("nothing was asked for") : judgeServices(found, ` in ${ran}`),
     shaders: loaded ? judgeShaders(report, found, [], "; whether they compile is for the browser to show") : unchecked("nothing was drawn in this time"),
     pictures: unchecked(loaded ? `${report.presents} handed over; what they show needs a GPU` : "it did not start"),
-    sound: loaded && report.audio_peak >= AUDIBLE ? pass(played(report.audio_peak))
-      : unchecked(loaded ? "silent so far" : "it did not start"),
+    sound: !loaded ? unchecked("it did not start")
+      : report.audio_sound_frames === undefined ? unchecked("this voland-cli does not measure its sound")
+      : judgeSound({ seconds: report.audio_sound_frames / AUDIO_RATE, left: report.audio_peak_left, right: report.audio_peak_right, pieces: report.audio_silent_pieces,
+        jumps: report.audio_jumps, blockJumps: report.audio_block_jumps, block: report.audio_block_frames }, unchecked("silent so far")),
     input: unchecked("needs pictures"),
     speed: unchecked("needs the browser"),
     save: unchecked("needs a second start"),

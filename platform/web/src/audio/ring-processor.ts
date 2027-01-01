@@ -12,8 +12,9 @@
  * Ring (core/audio/audio_ring.h): +0 write index, +4 read index (u32
  * frames), +8 float32 stereo frames.
  */
-import { loudest, nextRatio, nextSetpoint, type RateState, type SetpointState } from "./ring-control.ts";
+import { nextRatio, nextSetpoint, type RateState, type SetpointState } from "./ring-control.ts";
 import { PlaybackGate, type RingAccess, SlowStretch } from "./slow-stretch.ts";
+import { SoundMeter } from "./sound-meter.ts";
 
 /* The AudioWorkletGlobalScope surface this module uses (not in lib.dom). */
 declare abstract class AudioWorkletProcessor {
@@ -22,6 +23,16 @@ declare abstract class AudioWorkletProcessor {
   abstract process(inputs: Float32Array[][], outputs: Float32Array[][], parameters: Record<string, Float32Array>): boolean;
 }
 declare function registerProcessor(name: string, ctor: new (options: { processorOptions: RingOptions }) => AudioWorkletProcessor): void;
+
+interface HeardReport {
+  readonly blocks: number;
+  readonly soundFrames: number;
+  readonly peakLeft: number;
+  readonly peakRight: number;
+  readonly silentPieces: number;
+  readonly underruns: number;
+  readonly dropouts: number;
+}
 
 export interface RingOptions {
   readonly memory: WebAssembly.Memory;
@@ -50,7 +61,7 @@ class RingProcessor extends AudioWorkletProcessor {
   private underruns = 0;
   /** Runs of silence (each counted once, however many frames it lasts). */
   private dropouts = 0;
-  private peak = 0;
+  private readonly meter = new SoundMeter();
   private starved = false;
   /** Sound has reached the setpoint once: dropouts before it are the boot's silence. */
   private primed = false;
@@ -79,6 +90,12 @@ class RingProcessor extends AudioWorkletProcessor {
     };
   }
 
+  /** The part every report has. */
+  private heard(): HeardReport {
+    const { peakLeft, peakRight, silentPieces, soundFrames } = this.meter;
+    return { blocks: this.blocks, soundFrames, peakLeft, peakRight, silentPieces, underruns: this.underruns, dropouts: this.dropouts };
+  }
+
   process(_inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
     const out = outputs[0];
     const left = out?.[0];
@@ -93,19 +110,20 @@ class RingProcessor extends AudioWorkletProcessor {
     if (before === "stretch" && mode !== "stretch") this.stretch.reset();
     if (mode === "stretch") {
       this.stretch.render(this.ring, left, right, this.gate.speed);
-      this.peak = loudest(left, loudest(right, this.peak));
+      this.meter.add(left, right);
       if (++this.blocks % REPORT_EVERY_BLOCKS === 0) {
-        this.port.postMessage({ blocks: this.blocks, peak: this.peak, underruns: this.underruns, dropouts: this.dropouts, fill: (write - (Atomics.load(this.indices, 1) >>> 0)) >>> 0, ratio: 1, speed: this.gate.speed, stretching: true });
+        this.port.postMessage({ ...this.heard(), fill: (write - (Atomics.load(this.indices, 1) >>> 0)) >>> 0, ratio: 1, speed: this.gate.speed, stretching: true });
       }
       return true;
     }
     if (mode === "wait") {
       left.fill(0);
       right.fill(0);
+      this.meter.add(left, right);
       /* What is left from before the stop was heard already (or is a scrap). */
       if (this.gate.stopped && fill > 0) this.ring.setReadIndex(write);
       if (++this.blocks % REPORT_EVERY_BLOCKS === 0) {
-        this.port.postMessage({ blocks: this.blocks, peak: this.peak, underruns: this.underruns, dropouts: this.dropouts, fill, ratio: 1, setpoint: this.setpoint.frames });
+        this.port.postMessage({ ...this.heard(), fill, ratio: 1, setpoint: this.setpoint.frames });
       }
       return true;
     }
@@ -136,14 +154,14 @@ class RingProcessor extends AudioWorkletProcessor {
       available -= whole;
     }
     Atomics.store(this.indices, 1, read | 0);
-    this.peak = loudest(left, loudest(right, this.peak));
+    this.meter.add(left, right);
     if (fill >= this.setpoint.frames) this.primed = true;
     if (!this.fixedSetpoint) {
       this.setpoint = nextSetpoint(this.setpoint, this.primed && this.dropouts > dropoutsBefore,
                                    Math.round(this.capacity * SETPOINT_BASE), Math.round(this.capacity * SETPOINT_MAX));
     }
     if (++this.blocks % REPORT_EVERY_BLOCKS === 0) {
-      this.port.postMessage({ blocks: this.blocks, peak: this.peak, underruns: this.underruns, dropouts: this.dropouts, fill, ratio: step.ratio,
+      this.port.postMessage({ ...this.heard(), fill, ratio: step.ratio,
                               setpoint: this.setpoint.frames });
     }
     return true;

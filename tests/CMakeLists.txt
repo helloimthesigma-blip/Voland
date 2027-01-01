@@ -333,6 +333,13 @@ add_executable(cli_play_test cli_play_test.c ${PROJECT_SOURCE_DIR}/platform/cli/
 target_include_directories(cli_play_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/cli)
 target_link_libraries(cli_play_test PRIVATE switch_core)
 add_test(NAME cli_play_test COMMAND cli_play_test)
+# How voland-cli measures sound: silent pieces and each side's peak, on made-up recordings.
+add_executable(sound_meter_test sound_meter_test.c ${PROJECT_SOURCE_DIR}/platform/cli/sound_meter.c)
+target_include_directories(sound_meter_test PRIVATE ${PROJECT_SOURCE_DIR}/platform/cli)
+if(UNIX)
+  target_link_libraries(sound_meter_test PRIVATE m)
+endif()
+add_test(NAME sound_meter_test COMMAND sound_meter_test)
 # Golden image: the core's test card must hash identically on every host.
 add_test(NAME cli_golden_test_card
          COMMAND voland-cli run ${VOLAND_DEMO_NRO} --test-card --expect-frame-hash 777dcb7dfea1bd25)
