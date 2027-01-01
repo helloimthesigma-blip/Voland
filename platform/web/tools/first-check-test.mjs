@@ -1,0 +1,461 @@
+/** node --test tools/first-check-test.mjs: tools/first-check.mjs, its grading and its runs with stand-ins for the browser and voland-cli. */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { PictureWatch, chanceOfAnswers, distinctScenes, formatNative, formatResult, isBlank, judge, judgeNative, nativeFailure, pageTrouble,
+  parseNativeReport, parsePageReport, responded, thumbDifference } from "./first-check-judge.mjs";
+
+const CELLS = 144;
+const hex = (v) => Math.round(v).toString(16).padStart(2, "0");
+/** A picture: a gradient that starts at `from` and wraps. */
+const picture = (from) => Array.from({ length: CELLS }, (_, i) => hex((from + i * 37) % 256)).join("");
+const flat = (v) => hex(v).repeat(CELLS);
+const answered = { pressed: true, before: picture(0), idle: picture(0), after: picture(90) };
+const ignored = { ...answered, after: picture(0) };
+const still = { ...ignored, pressed: false };
+const probes = (answers, tries, moved, control) => [...Array(answers).fill(answered), ...Array(tries - answers).fill(ignored),
+  ...Array(moved).fill({ ...answered, pressed: false }), ...Array(control - moved).fill(still)];
+const report = (more = {}) => ({ gpu_draws: 9000, gpu_untranslated_draws: 0, gpu_shaders: 80, skipped_draws: 0, problems: [], ...more });
+const problem = (text, count = 1) => ({ count, text });
+
+const good = () => ({ loaded: true, loadError: "", crash: "", ended: true, frames: 9000, waited: 3, longestFreeze: 2,
+  thumbs: [picture(0), picture(60), picture(120), picture(180), picture(60)], probes: probes(10, 16, 1, 16),
+  audioReports: 40, audioPeak: 0.4, speed: 100, fps: 60, madeFor: null, saves: { "a/save.dat": "11" }, savesError: "", savesAtStart: null,
+  report: report(), gpuErrors: [] });
+const again = () => ({ ...good(), savesAtStart: { "a/save.dat": "11" } });
+const states = (r) => Object.fromEntries(Object.entries(r.checks).map(([k, c]) => [k, c.state]));
+
+test("pictures: flat ones are blank, equal ones one scene", () => {
+  assert.ok(isBlank(flat(0)) && isBlank(flat(255)) && isBlank(""));
+  assert.ok(!isBlank(picture(0)));
+  assert.equal(thumbDifference(flat(0), flat(16)), 16);
+  assert.equal(distinctScenes([flat(0), picture(0), picture(0), picture(90), flat(200)]), 2);
+});
+
+test("an input counts only when the picture moves more than by itself", () => {
+  assert.ok(responded(answered));
+  assert.ok(!responded(ignored));
+  assert.ok(!responded({ before: picture(0), idle: picture(90), after: picture(180) }), "a film plays on");
+});
+
+test("everything seen and good: playable", () => {
+  const r = judge(good(), again());
+  assert.equal(r.grade, "playable");
+  assert.ok(Object.values(states(r)).every((s) => s === "pass"));
+});
+
+test("what was not checked is never a pass and keeps a game from playable", () => {
+  for (const [name, change] of [["save", { saves: {} }], ["save", { saves: null }], ["sound", { audioReports: 0, audioPeak: 0 }], ["speed", { speed: null }],
+    ["services", { report: null }], ["shaders", { report: null }]]) {
+    const r = judge({ ...good(), ...change }, again());
+    assert.equal(r.checks[name].state, "not checked", name);
+    assert.equal(r.grade, "in-game", name);
+  }
+  assert.equal(judge(good(), null).checks.save.state, "not checked");
+});
+
+test("each failure is named and lowers the grade", () => {
+  const cases = [
+    ["sound", { audioPeak: 0 }, "in-game"],
+    ["speed", { speed: 60 }, "in-game"],
+    ["services", { report: report({ problems: [problem("[ipc] IFoo: unimplemented command 12")] }) }, "in-game"],
+    ["shaders", { report: report({ problems: [problem("[gpu] pixel program 1f00 not translated: 40 varyings")] }) }, "in-game"],
+    ["shaders", { report: report({ gpu_untranslated_draws: 3000 }) }, "in-game"],
+    ["shaders", { gpuErrors: ["gpu: WebGPU: Invalid CommandBuffer"] }, "in-game"],
+    ["no crash", { crash: "crashed: svcBreak" }, "boots"],
+    ["no crash", { longestFreeze: 45 }, "boots"],
+    ["pictures", { frames: 5, thumbs: [] }, "nothing"],
+    ["pictures", { thumbs: [flat(0), flat(0), flat(9)] }, "nothing"],
+    ["loads", { loaded: false, loadError: "not a game", thumbs: [], probes: [], frames: 0 }, "nothing"],
+  ];
+  for (const [name, change, grade] of cases) {
+    const r = judge({ ...good(), ...change }, again());
+    assert.equal(r.checks[name].state, "fail", name);
+    assert.equal(r.grade, grade, name);
+  }
+});
+
+test("a session cut short, few scenes or no answer to input: not in-game", () => {
+  assert.equal(judge({ ...good(), ended: false }, again()).grade, "boots");
+  assert.equal(judge({ ...good(), thumbs: [picture(0), picture(90)] }, again()).grade, "boots");
+  const r = judge({ ...good(), probes: probes(0, 16, 0, 16) }, again());
+  assert.equal(r.checks.input.state, "not checked");
+  assert.equal(r.grade, "boots");
+});
+
+test("a browser that does not answer: nothing is said against the game, and why", () => {
+  const silent = "no answer within 30 s", nothing = { ended: false, silent, thumbs: [], frames: 0, audioPeak: 0 };
+  const early = judge({ ...good(), ...nothing }, null);
+  assert.equal(early.grade, "not checked");
+  for (const name of ["no crash", "pictures", "sound"]) {
+    assert.equal(early.checks[name].state, "not checked", name);
+    assert.match(early.checks[name].detail, /no answer within 30 s: a hung game and a hung tool look the same here/, name);
+  }
+  assert.equal(judge({ ...good(), ended: false, silent }, null).grade, "boots", "what was seen before counts");
+  assert.equal(judge({ ...good(), ...nothing, crash: "crashed" }, null).checks["no crash"].state, "fail");
+  const save = judge(good(), { ...again(), ended: false, silent, frames: 0, longestFreeze: 45 }).checks.save;
+  assert.equal(save.state, "not checked");
+  assert.match(save.detail, /the second start: no answer within 30 s: a hung game and a hung tool look the same here/);
+});
+
+test("a save must be the same at the second start, and the game run over it", () => {
+  assert.equal(judge(good(), { ...again(), savesAtStart: {} }).checks.save.state, "fail");
+  assert.equal(judge(good(), { ...again(), savesAtStart: { "a/save.dat": "22" } }).checks.save.state, "fail");
+  assert.equal(judge(good(), { ...again(), crash: "crashed" }).checks.save.state, "fail");
+  assert.equal(judge(good(), { ...again(), frames: 3 }).checks.save.state, "fail");
+  assert.equal(judge(good(), { ...again(), loaded: false, loadError: "no" }).checks.save.state, "fail");
+  const frozen = judge(good(), { ...again(), longestFreeze: 45, frames: 70 });
+  assert.equal(frozen.checks.save.state, "fail", "a game that hangs over its own save");
+  assert.equal(frozen.grade, "in-game");
+  assert.equal(judge(good(), { ...again(), thumbs: [flat(0), flat(0)] }).checks.save.state, "fail", "a black second start");
+  assert.equal(judge(good(), { ...again(), ended: false }).checks.save.state, "not checked");
+});
+
+test("saves that could not be taken out are not lost saves, and not none", () => {
+  const first = judge({ ...good(), saves: null, savesError: "failed: a dialog in front" }, null).checks.save;
+  assert.equal(first.state, "not checked");
+  assert.match(first.detail, /a dialog in front/);
+  const second = judge(good(), { ...again(), savesAtStart: null, savesError: "failed: a dialog in front" }).checks.save;
+  assert.equal(second.state, "not checked");
+  assert.match(second.detail, /a dialog in front/);
+});
+
+test("a demo that moves by itself does not answer input", () => {
+  const input = (...of) => judge({ ...good(), probes: probes(...of) }, again()).checks.input.state;
+  assert.equal(input(2, 35, 0, 35), "not checked", "two of 35 are chance");
+  assert.equal(input(9, 18, 9, 18), "not checked", "as often without an input");
+  assert.equal(input(16, 16, 0, 0), "not checked", "nothing to compare with");
+  assert.equal(input(10, 16, 1, 16), "pass");
+  assert.ok(Math.abs(chanceOfAnswers(3, 3, 0, 3) - 1 / 20) < 1e-12 && chanceOfAnswers(0, 5, 0, 5) === 1);
+  /* A deaf game with a cut every 7 s, tried as play() does. */
+  let passed = 0, seed = 1;
+  const random = () => { seed = (seed * 48271) % 2147483647; return seed / 2147483647; };
+  const RUNS = 300, CUT = 7;
+  for (let run = 0; run < RUNS; run++) {
+    const tries = [];
+    for (let at = random() * CUT; at < 300;) {
+      const pressed = random() < 0.5, cut = (from, to) => Math.floor(from / CUT) !== Math.floor(to / CUT);
+      const quiet = !cut(at, at + 1.1), moved = cut(at + 1.1, at + 1.9);
+      tries.push({ pressed, before: picture(0), idle: quiet ? picture(0) : picture(90), after: picture((quiet ? 0 : 90) + (moved ? 90 : 0)) });
+      at += pressed ? 6.6 : 2;
+    }
+    if (judge({ ...good(), probes: tries }, again()).checks.input.state === "pass") passed++;
+  }
+  assert.ok(passed <= RUNS * 0.02, `${passed} of ${RUNS} deaf games passed`);
+});
+
+test("full clock with few pictures is not full speed", () => {
+  const speed = (fps, madeFor = null) => judge({ ...good(), fps, madeFor }, again()).checks.speed.state;
+  assert.equal(speed(0), "fail");
+  assert.equal(speed(3), "fail");
+  assert.equal(speed(30), "not checked");
+  assert.equal(speed(30, 30), "pass");
+  assert.equal(speed(24, 30), "fail");
+  assert.equal(speed(59.7), "pass");
+  assert.equal(speed(15, 15), "pass", "the person said so");
+  assert.equal(speed(10, 10), "pass");
+  assert.equal(speed(12, 15), "fail");
+  assert.equal(speed(15), "fail", "nobody said so");
+});
+
+test("a residue in the mixer is not sound", () => {
+  assert.equal(judge({ ...good(), audioPeak: 0.00001 }, again()).checks.sound.state, "fail");
+  assert.equal(native(["audio_peak 0.000010"]).checks.sound.state, "not checked");
+});
+
+test("a freeze is counted up to the last reading", () => {
+  const w = new PictureWatch();
+  for (const [at, frames] of [[100, 5], [107, 200], [114, 200], [129, 200]]) w.note(at, frames);
+  assert.equal(w.longest, 22);
+  w.note(140, 200);
+  assert.deepEqual([w.still, w.longest], [33, 33]);
+  w.note(141, 201);
+  assert.deepEqual([w.still, w.longest], [0, 33]);
+});
+
+test("a late first picture is no freeze, and none at all no pass", () => {
+  const late = new PictureWatch(), never = new PictureWatch(), stops = new PictureWatch();
+  for (let at = 0; at <= 90; at++) {
+    late.note(at, at < 45 ? 0 : at * 60);
+    never.note(at, 0);
+    stops.note(at, at < 45 ? 0 : Math.min(at, 50));
+  }
+  assert.deepEqual([late.waited, late.longest], [45, 0]);
+  assert.deepEqual([never.waited, never.longest, never.still], [90, 0, 90]);
+  assert.deepEqual([stops.waited, stops.longest], [45, 40]);
+  const of = (w, session) => ({ ...session, waited: w.waited, longestFreeze: w.longest });
+  const slow = judge(of(late, good()), of(late, again()));
+  assert.equal(slow.grade, "playable");
+  assert.match(slow.checks["no crash"].detail, /its first picture took 45 s/);
+  assert.match(slow.checks.save.detail, /its first picture took 45 s/);
+  assert.doesNotMatch(judge(good(), again()).checks["no crash"].detail, /first picture/);
+  const black = { ...of(never, good()), frames: 0, thumbs: [], probes: [] };
+  const none = judge(black, null);
+  assert.equal(none.grade, "nothing");
+  assert.equal(none.checks["no crash"].state, "fail");
+  assert.match(none.checks["no crash"].detail, /no picture in 90 s/);
+  const over = judge(good(), { ...of(never, again()), frames: 0, thumbs: [], probes: [] }).checks.save;
+  assert.equal(over.state, "fail");
+  assert.match(over.detail, /no picture in 90 s/);
+  assert.equal(judge(of(stops, good()), again()).checks["no crash"].state, "fail", "it draws late, then stops");
+  assert.equal(judge(good(), of(stops, again())).checks.save.state, "fail");
+});
+
+test("a session without a report takes away passes, not failures", () => {
+  const bad = report({ gpu_untranslated_draws: 5, problems: [problem("[ipc] IFoo: unimplemented command 12")] });
+  const mute = { report: null, ended: false, crash: "the browser run ended" };
+  for (const [first, second] of [[{ ...good(), report: bad }, { ...again(), ...mute }], [{ ...good(), report: null }, { ...again(), report: bad }]]) {
+    const r = judge(first, second);
+    assert.equal(r.checks.services.state, "fail");
+    assert.match(r.checks.services.detail, /IFoo: unimplemented command 12/);
+    assert.equal(r.checks.shaders.state, "fail");
+  }
+  const clean = judge(good(), { ...again(), ...mute });
+  for (const name of ["services", "shaders"]) {
+    assert.equal(clean.checks[name].state, "not checked", name);
+    assert.match(clean.checks[name].detail, /the second session left no report/);
+  }
+  assert.match(judge({ ...good(), report: null }, again()).checks.services.detail, /the first session left no report/);
+  assert.equal(judge({ ...good(), report: null }, { ...again(), report: null }).checks.services.state, "not checked");
+});
+
+test("what failed without a GPU keeps the game from playable", () => {
+  const r = judge(good(), again(), native(["problem 3\t[WARN ] [ipc] IFoo: unimplemented command 12", "gpu_untranslated_draws 3000"]));
+  assert.equal(r.checks.services.state, "fail");
+  assert.match(r.checks.shaders.detail, /without a GPU: 3000 of 9000 draws/);
+  assert.equal(r.grade, "in-game");
+  assert.equal(judge(good(), again(), native([])).grade, "playable", "what it could not check does not count");
+  assert.equal(judge(good(), { ...again(), report: report({ gpu_untranslated_draws: 1 }) }).checks.shaders.state, "fail", "the second session counts");
+});
+
+test("the page's report and log are read", () => {
+  const text = ["State: running", "", "Renderer: draws=5 skippedDraws=2 shaderFaults=0 gpuDraws=90 untranslatedGpuDraws=7 translatedShaders=4 presents=9", "",
+    "Graphics:", "        3x  [gpu] pixel program 1f00 not translated: 40 varyings", "        1x  (other distinct problems not kept)"].join("\n");
+  assert.deepEqual(parsePageReport(text), { gpu_draws: 90, gpu_untranslated_draws: 7, gpu_shaders: 4, skipped_draws: 2,
+    problems: [problem("[gpu] pixel program 1f00 not translated: 40 varyings", 3), problem("(other distinct problems not kept)")] });
+  assert.equal(parsePageReport("Renderer: \n"), null, "no core");
+  assert.equal(parsePageReport(""), null);
+  assert.deepEqual(pageTrouble(["  console: [ERROR] gpu: WebGPU: [Invalid Texture]", "  log: [ERROR] gpu: WebGPU: [Invalid Texture]", "  log: [WARN ] gpu: draw samples unknown texture 5",
+    "  log: [WARN ] gpu: [gpu] draw skipped: vertex program declares texture 3 texture_3d<f32>, bound 2d",
+    "  log: [WARN ] gpu: [gpu] pipeline refused by the device, its draws skipped (vertex program 9 B): x",
+    "  log: [WARN ] [gpu] draw skipped: RT0 unusable", "WebGPU: in no log line"].join("\n")), ["gpu: WebGPU: [Invalid Texture]", "gpu: draw samples unknown texture 5",
+    "gpu: [gpu] draw skipped: vertex program declares texture 3 texture_3d<f32>, bound 2d",
+    "gpu: [gpu] pipeline refused by the device, its draws skipped (vertex program 9 B): x"]);
+});
+
+test("the text names the grade and every check, and never says finished", () => {
+  const text = formatResult("game", judge({ ...good(), saves: {} }, null));
+  assert.match(text, /^game: IN-GAME\n/);
+  assert.match(text, /NOT CHECKED\s+save/);
+  assert.equal(text.split("\n").length, 11);
+});
+
+const REPORT = ["status running", "slices 90000", "virtual_seconds 7.500", "svcs 5000", "audio_frames 360000", "audio_peak 0.250000",
+  "presents 300", "gpu_draws 9000", "gpu_untranslated_draws 0", "gpu_shaders 80"];
+const native = (lines, more = {}) => judgeNative({ exit: 3, error: "", cut: false, report: parseNativeReport([...REPORT, ...lines].join("\n")), ...more });
+
+test("without a GPU: a clean run boots, and what needs a GPU is not checked", () => {
+  const r = native([]);
+  assert.equal(r.grade, "boots");
+  assert.deepEqual(states(r), { loads: "pass", "no crash": "pass", services: "pass", shaders: "pass", pictures: "not checked",
+    sound: "pass", input: "not checked", speed: "not checked", save: "not checked" });
+});
+
+test("without a GPU: missing commands and shaders are listed", () => {
+  const r = native(["problem 3\t[WARN ] [ipc] IFoo: unimplemented command 12", "problem 1\t[WARN ] [gpu] pixel program 1f00 not translated: 40 varyings",
+    "problem 2\t[WARN ] [ipc] IFileSystem:OpenFile failed: 0x202"]);
+  assert.equal(r.checks.services.state, "fail");
+  assert.match(r.checks.services.detail, /3x \[ipc\] IFoo: unimplemented command 12/);
+  assert.equal(r.checks.shaders.state, "fail");
+  assert.match(formatNative("x", r), /other warnings:\n +2x \[ipc\] IFileSystem:OpenFile failed/);
+});
+
+test("without a GPU: a crash after a missing system file is not held against the game", () => {
+  const line = "problem 1\t[WARN ] [fs] OpenDataStorageByDataId(0100000000000823): system archives are not shipped (§1.6); add your console's copy";
+  const crash = native([line, "status crashed"]);
+  assert.equal(crash.grade, "not checked");
+  assert.equal(crash.checks["no crash"].state, "not checked");
+  assert.match(crash.checks["no crash"].detail, /0100000000000823.*--system-file/);
+  assert.equal(crash.checks.services.state, "fail");
+  assert.equal(native([line]).grade, "boots", "a game that goes on without it does boot");
+});
+
+test("without a GPU: a bad file, a crash and a run too short are told apart", () => {
+  const bad = judgeNative({ exit: 66, error: "load failed: not an NCA", cut: false, report: null });
+  assert.equal(bad.grade, "nothing");
+  assert.match(bad.checks.loads.detail, /not an NCA/);
+  const crash = native(["status crashed", "crash_pc 0x80001234"]);
+  assert.equal(crash.grade, "nothing");
+  assert.match(crash.checks["no crash"].detail, /crashed after 7.5 s.*0x80001234/);
+  const early = native(["presents 0", "gpu_draws 0", "gpu_shaders 0", "audio_peak 0"]);
+  assert.equal(early.grade, "not checked");
+  assert.equal(early.checks.shaders.state, "not checked");
+  assert.equal(early.checks.sound.state, "not checked");
+  assert.equal(judgeNative({ exit: 66, error: "load failed: not an NCA", cut: false, report: parseNativeReport(REPORT.join("\n")) }).grade, "nothing",
+    "a report the run did not write");
+  const cut = judgeNative({ exit: "SIGKILL", error: "", cut: true, report: null });
+  assert.equal(cut.grade, "not checked");
+  assert.ok(Object.values(states(cut)).every((s) => s === "not checked"));
+  assert.equal(judgeNative({ exit: "SIGSEGV", error: "", cut: false, report: null }).grade, "nothing", "the emulator itself crashed");
+});
+
+test("without a GPU: draws lost for another reason than translation are seen", () => {
+  for (const line of ["[gpu] draw of 40000000 bytes exceeds the stream's record limit: dropped",
+    "[gpu] vertex program 1f00 faults in the interpreter: its draws are dropped"])
+    assert.equal(native([`problem 9\t[WARN ] ${line}`]).checks.shaders.state, "fail", line);
+  const skipped = native(["skipped_draws 7", "problem 7\t[WARN ] [gpu] draw skipped: RT0 unusable"]).checks.shaders;
+  assert.equal(skipped.state, "not checked");
+  assert.match(skipped.detail, /7 draws skipped.*\n +7x \[gpu\] draw skipped: RT0/);
+});
+
+test("a full list of problems is no clean one", () => {
+  const r = native(["problem 12\t(other distinct problems not kept)"]);
+  for (const name of ["services", "shaders"]) assert.equal(r.checks[name].state, "not checked", name);
+  const page = judge({ ...good(), report: report({ problems: [problem("(other distinct problems not kept)", 12)] }) }, again());
+  for (const name of ["services", "shaders"]) assert.equal(page.checks[name].state, "not checked", name);
+});
+
+test("a voland-cli that could not run or was ended is the check's failure", () => {
+  for (const exit of [64, 126, 127, "SIGKILL", "SIGTERM"]) assert.notEqual(nativeFailure({ exit, cut: false }), "", String(exit));
+  for (const exit of [0, 1, 2, 3, 66, "SIGSEGV", "SIGABRT"]) assert.equal(nativeFailure({ exit, cut: false }), "", String(exit));
+  assert.equal(nativeFailure({ exit: "SIGKILL", cut: true }), "", "its own time limit");
+});
+
+/* ---- whole runs, with stand-ins ---- */
+
+const TOOL = join(dirname(fileURLToPath(import.meta.url)), "first-check.mjs");
+/* perf.mjs as far as first-check.mjs sees it. The game file says how it goes, as JSON. */
+const FAKE_PERF = `import { readFileSync, writeFileSync } from "node:fs";
+const arg = (name) => process.argv[process.argv.indexOf(name) + 1];
+const how = JSON.parse(readFileSync(arg("--game"), "utf8"));
+if (how.before) { console.error(how.before); process.exit(how.exit); }
+console.log("drive: waiting for commands");
+if (how.log) console.log(how.log);
+let done = 0, frames = 0, readings = 0;
+const began = Date.now(), wait = (arg("--drive").endsWith("second.drive") ? how.secondDrawsAfter : how.drawsAfter) ?? 0;
+const stops = arg("--drive").endsWith("second.drive") ? how.secondStopsAt : how.stopsAt;
+const answer = (line) => {
+  const [cmd, path, ...rest] = line.split(" ");
+  if (cmd === "eval" && line.includes("run-state") && how.state) return how.state;
+  if (cmd === "eval" && line.includes("run-state")) return JSON.stringify({ state: "running", detail: "", frames: Date.now() - began < wait * 1000 || ++readings > stops ? frames : frames += 100, audio: 1, peak: 0.5 });
+  if (cmd === "eval") return (arg("--drive").endsWith("second.drive") ? how.secondPicture : undefined) ?? how.picture ?? "0f".repeat(144);
+  if (cmd === "measure") return "fps 60.00 virtual 100.0% of real time";
+  if (cmd === "export-saves" && how.saves) return how.saves;
+  if (cmd === "export-saves") { /* a tar of one empty file */
+    writeFileSync(path, Buffer.concat([Buffer.from("save.dat".padEnd(124, "\\0") + "0".padEnd(32, "\\0") + "0"), Buffer.alloc(2048)]));
+    return path;
+  }
+  if (cmd === "evalfile") writeFileSync(path, how.report ?? "");
+  return "";
+};
+for (;;) {
+  const lines = readFileSync(arg("--drive"), "utf8").split("\\n").filter(Boolean);
+  if (lines[done] === "go") process.exit(0);
+  if (done < lines.length) {
+    if (how.exitAt === done) { console.error("run-guard: GPU FAULT - the page crashed"); process.exit(how.exit); }
+    const line = lines[done++];
+    console.log("drive: " + done + " done " + line + " " + answer(line));
+  } else await new Promise((r) => { setTimeout(r, 5); });
+}
+`;
+/* A minute in four seconds, for first-check.mjs's own clock and its stand-in's. */
+const FAST = 15;
+const fastClock = (times) => `data:text/javascript,${encodeURIComponent(`const now = Date.now, began = now(); Date.now = () => began + (now() - began) * ${times};`)}`;
+function run(how, args = [], prepare = () => undefined, times = FAST) {
+  const dir = mkdtempSync(join(tmpdir(), "first-check-test-"));
+  try {
+    const perf = join(dir, "perf.mjs"), game = join(dir, "game.nca"), out = join(dir, "out"), cli = join(dir, "cli");
+    writeFileSync(perf, FAKE_PERF);
+    writeFileSync(game, JSON.stringify(how));
+    mkdirSync(out);
+    prepare({ out, cli });
+    const r = spawnSync(process.execPath, [TOOL, "--game", game, "--out", out, "--perf", perf, "--minutes", "0.1", ...args.map((a) => a.replace("DIR", dir))],
+      { encoding: "utf8", timeout: 60_000, env: { ...process.env, NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import ${fastClock(times)}` } });
+    const read = (name) => (existsSync(join(out, name)) ? readFileSync(join(out, name), "utf8") : "");
+    return { code: r.status, text: `${r.stdout}${r.stderr}`, result: read("result.txt"), json: JSON.parse(read("result.json") || "{}") };
+  } finally {
+    rmSync(dir, { recursive: true, force: true }); /* made above */
+  }
+}
+const script = (body) => ({ cli }) => { writeFileSync(cli, `#!/bin/sh\n${body}\n`); chmodSync(cli, 0o755); };
+
+test("a check that could not run is no grade and an error", () => {
+  const cases = [
+    [{ before: "perf.mjs: REFUSED - the GPU sentinel tripped\nFind out why first", exit: 4 }, /REFUSED - the GPU sentinel tripped/],
+    [{ before: "Error: npx exited with 1", exit: 1 }, /npx exited with 1/],
+    [{ before: "Error: port 4877 already has a server", exit: 1 }, /port 4877/],
+    [{ exitAt: 2, exit: 1, saves: "no game saves stored" }, /the browser run ended \(exit 1\)/],
+    [{ picture: "throws TypeError: Failed to execute 'drawImage'" }, /the page cannot be read: throws TypeError: Failed to execute 'drawImage'/],
+    [{ state: "throws ReferenceError: gone" }, /the page cannot be read: throws ReferenceError/],
+    [{ state: "no JSON" }, /JSON/],
+    [{ secondPicture: "throws TypeError: no canvas" }, /the page cannot be read: throws TypeError: no canvas/],
+    [{ report: "throws TypeError: no report" }, /the page cannot be read: throws TypeError: no report/],
+  ];
+  for (const [how, why] of cases) {
+    const r = run(how);
+    assert.equal(r.code, 1, r.text);
+    assert.match(r.result, /^game: CHECK FAILED\n/);
+    assert.match(r.result, why);
+    assert.equal(r.json.grade, undefined);
+  }
+  assert.equal(run({}, ["--cli", "DIR/nothing", "--native-only"]).code, 1, "no voland-cli");
+  assert.equal(run({}, ["--cli", "DIR/cli", "--native-only"], script("exit 64")).code, 1, "an option it does not know");
+});
+
+test("a file the page refuses, and a page that crashes in the game, are results", () => {
+  const refused = run({ before: "Error: the game did not load: This file is not a game", exit: 1 });
+  assert.equal(refused.code, 0, refused.text);
+  assert.match(refused.result, /^game: NOTHING\n +FAIL +loads +This file is not a game/);
+  const crashed = run({ exitAt: 6, exit: 3 });
+  assert.equal(crashed.code, 0, crashed.text);
+  assert.match(crashed.result, /FAIL +no crash +the browser run ended \(exit 3\): run-guard: GPU FAULT - the page crashed/);
+});
+
+test("a run keeps what the page and the export said", () => {
+  const r = run({ saves: "failed: TimeoutError", log: "  console: [ERROR] gpu: WebGPU: [Invalid Texture]",
+    report: "Renderer: skippedDraws=0 gpuDraws=90 untranslatedGpuDraws=0 translatedShaders=4\n" });
+  assert.equal(r.code, 0, r.text);
+  assert.match(r.result, /NOT CHECKED +save +the saves could not be taken out: failed: TimeoutError/);
+  assert.match(r.result, /FAIL +shaders .*\n +gpu: WebGPU: \[Invalid Texture\]/);
+  assert.match(r.result, /PASS +no crash/);
+});
+
+test("a game that stops just before the end of a session has stopped", () => {
+  const first = run({ stopsAt: 2, saves: "no game saves stored" });
+  assert.match(first.result, /FAIL +no crash +no new picture for \d\d s/, first.text);
+  const second = run({ secondStopsAt: 4 });
+  assert.match(second.result, /PASS +no crash/, second.text);
+  assert.match(second.result, /FAIL +save +the second start with the save stood still for \d\d s/);
+});
+
+test("a session's time begins with the first picture, and a game without any ends", () => {
+  const late = run({ drawsAfter: 40, secondDrawsAfter: 100, picture: picture(0) });
+  assert.match(late.result, /PASS +no crash +ran to the end of the session; its first picture took \d{2,} s/, late.text);
+  assert.match(late.result, /PASS +save .*its first picture took \d{2,} s/);
+  assert.ok(late.json.first.probes.length > 0 && late.json.second.probes.length > 0, "it was played after that");
+  const never = run({ drawsAfter: 1e6 }, [], undefined, 2 * FAST);
+  assert.match(never.result, /^game: NOTHING\n/, never.text);
+  assert.match(never.result, /FAIL +no crash +no picture in \d{3,} s/);
+});
+
+test("an earlier run's files are never this one's", () => {
+  const stale = ({ out }) => writeFileSync(join(out, "native.report"), REPORT.join("\n"));
+  const r = run({}, ["--cli", "DIR/cli", "--native-only"], (at) => { stale(at); script("echo 'voland-cli: load failed: not an NCA' >&2; exit 66")(at); });
+  assert.equal(r.code, 1, r.text);
+  assert.match(r.text, /not empty/);
+  assert.doesNotMatch(r.text, /BOOTS/);
+  const fresh = run({}, ["--cli", "DIR/cli", "--native-only"], script("echo 'voland-cli: load failed: not an NCA' >&2; exit 66"));
+  assert.equal(fresh.code, 0, fresh.text);
+  assert.match(fresh.text, /NOTHING\n +FAIL +loads +load failed: not an NCA/);
+});
+
+test("a folder with white space in its path is refused", () => {
+  const r = run({}, ["--out", "DIR/a folder"]);
+  assert.equal(r.code, 1);
+  assert.match(r.text, /white space/);
+});

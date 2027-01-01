@@ -16,6 +16,8 @@ export interface VolandE2EBootMilestone {
 export interface VolandAudioReport {
   readonly blocks: number;
   readonly underruns: number;
+  /** The loudest sample put out since the page started, 0..1 (0: only silence so far). */
+  readonly peak?: number;
   /** Runs of silence (ring-processor.ts). */
   readonly dropouts?: number;
   readonly fill: number;

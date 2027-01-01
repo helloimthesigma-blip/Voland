@@ -12,7 +12,7 @@
  * Ring (core/audio/audio_ring.h): +0 write index, +4 read index (u32
  * frames), +8 float32 stereo frames.
  */
-import { nextRatio, nextSetpoint, type RateState, type SetpointState } from "./ring-control.ts";
+import { loudest, nextRatio, nextSetpoint, type RateState, type SetpointState } from "./ring-control.ts";
 import { PlaybackGate, type RingAccess, SlowStretch } from "./slow-stretch.ts";
 
 /* The AudioWorkletGlobalScope surface this module uses (not in lib.dom). */
@@ -50,6 +50,7 @@ class RingProcessor extends AudioWorkletProcessor {
   private underruns = 0;
   /** Runs of silence (each counted once, however many frames it lasts). */
   private dropouts = 0;
+  private peak = 0;
   private starved = false;
   /** Sound has reached the setpoint once: dropouts before it are the boot's silence. */
   private primed = false;
@@ -92,8 +93,9 @@ class RingProcessor extends AudioWorkletProcessor {
     if (before === "stretch" && mode !== "stretch") this.stretch.reset();
     if (mode === "stretch") {
       this.stretch.render(this.ring, left, right, this.gate.speed);
+      this.peak = loudest(left, loudest(right, this.peak));
       if (++this.blocks % REPORT_EVERY_BLOCKS === 0) {
-        this.port.postMessage({ blocks: this.blocks, underruns: this.underruns, dropouts: this.dropouts, fill: (write - (Atomics.load(this.indices, 1) >>> 0)) >>> 0, ratio: 1, speed: this.gate.speed, stretching: true });
+        this.port.postMessage({ blocks: this.blocks, peak: this.peak, underruns: this.underruns, dropouts: this.dropouts, fill: (write - (Atomics.load(this.indices, 1) >>> 0)) >>> 0, ratio: 1, speed: this.gate.speed, stretching: true });
       }
       return true;
     }
@@ -103,7 +105,7 @@ class RingProcessor extends AudioWorkletProcessor {
       /* What is left from before the stop was heard already (or is a scrap). */
       if (this.gate.stopped && fill > 0) this.ring.setReadIndex(write);
       if (++this.blocks % REPORT_EVERY_BLOCKS === 0) {
-        this.port.postMessage({ blocks: this.blocks, underruns: this.underruns, dropouts: this.dropouts, fill, ratio: 1, setpoint: this.setpoint.frames });
+        this.port.postMessage({ blocks: this.blocks, peak: this.peak, underruns: this.underruns, dropouts: this.dropouts, fill, ratio: 1, setpoint: this.setpoint.frames });
       }
       return true;
     }
@@ -134,13 +136,14 @@ class RingProcessor extends AudioWorkletProcessor {
       available -= whole;
     }
     Atomics.store(this.indices, 1, read | 0);
+    this.peak = loudest(left, loudest(right, this.peak));
     if (fill >= this.setpoint.frames) this.primed = true;
     if (!this.fixedSetpoint) {
       this.setpoint = nextSetpoint(this.setpoint, this.primed && this.dropouts > dropoutsBefore,
                                    Math.round(this.capacity * SETPOINT_BASE), Math.round(this.capacity * SETPOINT_MAX));
     }
     if (++this.blocks % REPORT_EVERY_BLOCKS === 0) {
-      this.port.postMessage({ blocks: this.blocks, underruns: this.underruns, dropouts: this.dropouts, fill, ratio: step.ratio,
+      this.port.postMessage({ blocks: this.blocks, peak: this.peak, underruns: this.underruns, dropouts: this.dropouts, fill, ratio: step.ratio,
                               setpoint: this.setpoint.frames });
     }
     return true;

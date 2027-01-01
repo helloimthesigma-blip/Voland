@@ -57,6 +57,12 @@
  *                                    to M again: the frame hash and virtual time must match
  *       --svc-stats                  print per-SVC call counts at the end
  *       --dump-audio FILE            write what the guest played as a 48kHz stereo WAV
+ *       --report FILE                at the end, what happened, a "key value" line each, then
+ *                                    "problem COUNT TEXT" per distinct warning or error
+ *                                    (tools/first-check.mjs reads it)
+ *       --stop-after SECONDS         end the run after so much processor time (as a slice limit):
+ *                                    on a busy machine wall time says little
+ *       --no-host-video              no video decoder of the host's: films stay black
  *       --input SLICE:BUTTONS:SLICES player 1 holds BUTTONS (hex, HidNpadButton
  *                                    bits) from SLICE for SLICES slices (repeatable);
  *                                    bits 16-19 tilt the left stick (left, up, right, down)
@@ -150,6 +156,8 @@ static uint64_t cli_now_ns(void) {
 #define WAV_HEADER_BYTES 44u
 #define WAV_DRAIN_FRAMES 4096u
 
+static float g_audio_peak; /* the loudest sample the guest has played, 0..1 */
+
 /* Drains the audio ring into an open WAV file (16-bit stereo). */
 static uint64_t drain_audio(FILE *wav) {
   static float frames[WAV_DRAIN_FRAMES * AUDIO_RING_CHANNELS];
@@ -160,6 +168,8 @@ static uint64_t drain_audio(FILE *wav) {
     for (uint32_t i = 0; i < n * AUDIO_RING_CHANNELS; i++) {
       const float v = frames[i] > 1.0f ? 1.0f : frames[i] < -1.0f ? -1.0f : frames[i];
       pcm[i] = (int16_t)(v * 32767.0f);
+      const float level = v < 0.0f ? -v : v;
+      if (level > g_audio_peak) g_audio_peak = level;
     }
     if (wav) fwrite(pcm, sizeof(int16_t) * AUDIO_RING_CHANNELS, n, wav);
     total += n;
@@ -1214,6 +1224,41 @@ static void dump_saves(Emulator *emu, const char *dir) {
   }
 }
 
+/* --report: the run in a form a tool can read. A value a mode does not
+ * produce is left out (the GPU lines without --gpu-stream), never 0. */
+#define REPORT_PROBLEMS_BYTES (256u * 1024u)
+static bool write_report(const char *path, const Emulator *emu, const char *status, uint64_t slices, uint64_t audio_frames,
+                         bool gpu_mode) {
+  static char problems[REPORT_PROBLEMS_BYTES];
+  FILE *out = fopen(path, "w");
+  if (!out) return false;
+  fprintf(out, "status %s\n", status);
+  fprintf(out, "slices %llu\n", (unsigned long long)slices);
+  fprintf(out, "virtual_seconds %.3f\n", (double)emu->scheduler.ticks / (double)SCHEDULER_TIMER_HZ);
+  fprintf(out, "svcs %llu\n", (unsigned long long)emu->hle.svc_call_count);
+  fprintf(out, "audio_frames %llu\n", (unsigned long long)audio_frames);
+  fprintf(out, "audio_peak %.6f\n", (double)g_audio_peak);
+  const Raster3d_Stats *g = &emu->renderer.stats;
+  fprintf(out, "draws %llu\n", (unsigned long long)g->draws);
+  fprintf(out, "skipped_draws %llu\n", (unsigned long long)g->skipped_draws);
+  fprintf(out, "shader_faults %llu\n", (unsigned long long)g->shader_faults);
+  fprintf(out, "unknown_shader_ops %llu\n", (unsigned long long)g->unknown_ops);
+  fprintf(out, "texture_misses %llu\n", (unsigned long long)g->texture_misses);
+  if (gpu_mode) {
+    const Raster3d_Gpu_Stats *gs = &emu->renderer.gpu_stats;
+    fprintf(out, "presents %llu\n", (unsigned long long)gs->presents);
+    fprintf(out, "gpu_draws %llu\n", (unsigned long long)gs->draws);
+    fprintf(out, "gpu_untranslated_draws %llu\n", (unsigned long long)gs->untranslated_draws);
+    fprintf(out, "gpu_shaders %llu\n", (unsigned long long)gs->shaders);
+  } else {
+    fprintf(out, "presents %u\n", framebuffer_published());
+  }
+  if (emu->scheduler.crash_pc) fprintf(out, "crash_pc 0x%llx\n", (unsigned long long)emu->scheduler.crash_pc);
+  (void)log_distinct_problems(problems, sizeof(problems));
+  for (char *line = strtok(problems, "\n"); line; line = strtok(NULL, "\n")) fprintf(out, "problem %s\n", line);
+  return fclose(out) == 0;
+}
+
 /* --gpu-stream: the ring the GPU-mode producer writes, drained into a file
  * whenever it fills and after every slice. The browser's size, so the same
  * draws fit a record (TOTK's 2.3 MB draws were dropped at 4 MiB). */
@@ -1488,7 +1533,9 @@ static int run(int argc, char **argv) {
   uint64_t gpu_thread_draws_from = 0; /* the draw count when the GPU thread (re)started: its per-draw cost */
   static uint64_t measure_cycles[SCHEDULER_MAX_THREADS];
   bool poll_coalescing = true, pin_ideal_cores = false, free_placement = false, pacing = false;
-  const char *mods_dir = NULL;
+  const char *mods_dir = NULL, *report_path = NULL;
+  uint64_t stop_after = 0; /* --stop-after, in seconds of processor time (0: no limit) */
+  bool host_video = true;
   bool test_card = false, svc_stats = false, swkbd_cancel = false, jit_fallbacks = false;
   uint64_t jit_fallbacks_from = 0;
   uint32_t jit_hot_top = 0;
@@ -1554,6 +1601,12 @@ static int run(int argc, char **argv) {
       svc_stats = true;
     } else if (!strcmp(argv[i], "--restore-save") && has_value) {
       if (restore_save_count < MAX_RESTORE_SAVES) restore_saves[restore_save_count++] = argv[++i];
+    } else if (!strcmp(argv[i], "--report") && has_value) {
+      report_path = argv[++i];
+    } else if (!strcmp(argv[i], "--stop-after") && has_value) {
+      stop_after = strtoull(argv[++i], NULL, 0);
+    } else if (!strcmp(argv[i], "--no-host-video")) {
+      host_video = false;
     } else if (!strcmp(argv[i], "--dump-audio") && has_value) {
       audio_path = argv[++i];
     } else if (!strcmp(argv[i], "--font") && has_value) {
@@ -1625,7 +1678,9 @@ static int run(int argc, char **argv) {
   }
   emulator_set_debug_output(&emu, on_guest_output, NULL);
 #ifdef VOLAND_CLI_VIDEO
-  emulator_set_video_backend(&emu, video_vt_backend(&emu.video));
+  if (host_video) emulator_set_video_backend(&emu, video_vt_backend(&emu.video));
+#else
+  (void)host_video;
 #endif
   framebuffer_reset();
   if (test_card) (void)framebuffer_publish_test_card(TEST_CARD_WIDTH, TEST_CARD_HEIGHT);
@@ -1788,8 +1843,10 @@ static int run(int argc, char **argv) {
     trace_length = (end && *end == ':') ? strtoull(end + 1, NULL, 0) : 1u;
   }
   uint64_t measure_start_ns = 0, measure_ticks = 0, measure_presents = 0;
+  const clock_t loop_start = clock();
   while (slices < max_slices && (status == EMULATOR_RUNNING || status == EMULATOR_IDLE) &&
-         !(g_gpu_draws_to && g_gpu_presents >= g_gpu_draws_to) && !g_gpu_full) {
+         !(g_gpu_draws_to && g_gpu_presents >= g_gpu_draws_to) && !g_gpu_full &&
+         !(stop_after && (uint64_t)(clock() - loop_start) >= stop_after * CLOCKS_PER_SEC)) {
     if (jit_fallbacks_from && slices == jit_fallbacks_from) jit_set_fallback_profile(true);
 #ifndef _WIN32
     if (snapshot_dir && snapshot_at && slices == snapshot_at) {
@@ -2106,6 +2163,8 @@ static int run(int argc, char **argv) {
   fprintf(stderr, "voland-cli: %s after %llu slices, virtual time %llu ticks, %llu SVCs\n",
           k_status[status], (unsigned long long)slices, (unsigned long long)emu.scheduler.ticks,
           (unsigned long long)emu.hle.svc_call_count);
+  if (report_path && !write_report(report_path, &emu, k_status[status], slices, audio_frames, gpu_stream_path != NULL))
+    fprintf(stderr, "voland-cli: cannot write %s\n", report_path);
   if (width) fprintf(stderr, "voland-cli: frame %ux%u fnv1a64=%016llx\n", width, height, (unsigned long long)frame_hash);
   if (getenv("VOLAND_DUMP_THREADS")) emulator_dump_threads(&emu, true); /* every thread at the end, with backtraces */
   if (emu.nvdrv.captured_submissions || emu.nvdrv.uncaptured_submissions)
@@ -2440,7 +2499,8 @@ static void usage(void) {
           "             --gpu-async (GPU work on its own thread, beside the guest; not deterministic)\n"
           "             --no-gpu-compute (compute dispatches stay on the CPU)\n"
           "             --gpu-stats-from SLICE (GPU counters from that slice on)\n"
-          "  checking:  --test-card  --expect-output TEXT  --expect-frame-hash HEX\n"
+          "  checking:  --report FILE  --stop-after SECONDS  --no-host-video\n"
+          "             --test-card  --expect-output TEXT  --expect-frame-hash HEX\n"
           "             --svc-stats  --measure-from SLICE [--measure-seconds S]\n"
           "             --savestate-check N:M (save at N, run to M, restore, re-run: same frame?)\n"
           "       voland-cli verify-dump <file>\n"

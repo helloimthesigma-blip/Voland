@@ -743,7 +743,9 @@ async function main() {
       }
     }
     await page.getByTestId("load-input").setInputFiles(opts.game);
-    await page.getByTestId("load-success").waitFor({ timeout: 600_000 });
+    const refused = page.getByTestId("load-error");
+    await page.getByTestId("load-success").or(refused).first().waitFor({ timeout: 600_000 });
+    if (await refused.isVisible()) throw new Error(`the game did not load: ${(await refused.innerText()).replace(/\s+/g, " ")}`);
     const worker = await (async () => {
       for (let i = 0; i < 100; i++) {
         const w = page.workers().find((x) => /cpu\.worker/.test(x.url()));
@@ -1064,6 +1066,10 @@ async function main() {
         } else if (cmd === "eval") {
           /* eval EXPR: a page expression's value (diagnostics, e.g. document.activeElement?.outerHTML). */
           note = String(await page.evaluate((expr) => { try { return String((0, eval)(expr)); } catch (e) { return `throws ${e}`; } }, lines[done].slice(cmd.length).trim())).slice(0, 300);
+        } else if (cmd === "evalfile") { /* evalfile FILE EXPR - the whole value, to FILE */
+          const text = String(await page.evaluate((expr) => { try { return (0, eval)(expr); } catch (e) { return `throws ${e}`; } }, lines[done].slice(cmd.length).trim().slice(arg.length).trim()));
+          writeFileSync(arg, text);
+          note = `${text.length} chars`;
         } else if (cmd === "dom") {
           writeFileSync(arg, await page.content());
         } else if (cmd === "pageshot") {
