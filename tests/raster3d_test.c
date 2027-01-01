@@ -800,40 +800,169 @@ static void texture_state_bc1(void) {
   for (uint32_t b = 0; b < 4u; b++) memset(g_gpu + (TEXELS - GPU_BASE) + (b / 2u) * 32u + (b % 2u) * 8u, (int)(b + 1u), 8);
 }
 
-/* SET_VIEWPORT_SCALE_OFFSET disabled (Super Mario Odyssey's scene passes):
- * clip-space positions map onto the surface clip rectangle, +y up, and
- * the viewport registers are ignored. */
-static void test_viewport_disabled(Raster3d *r) {
+/* SET_VIEWPORT_SCALE_OFFSET disabled: positions are pixels, the viewport's
+ * registers are not read (an OpenGL driver's glGenerateMipmap: one
+ * triangle over the whole level). */
+static void window_triangle(float extent) {
+  vertex(0, 0.0f, 0.0f, 1, 0, 0, 1);
+  vertex(1, extent, 0.0f, 1, 0, 0, 1);
+  vertex(2, 0.0f, extent, 1, 0, 0, 1);
+}
+#define WINDOW_CORNER_TEST 32u      /* a triangle over a part of the target */
+#define WINDOW_BEYOND_TEST 20000.0f /* one far past the target's edges */
+static void test_window_positions(Raster3d *r) {
+  static const float k_extent[] = {RT_SIZE * 2.0f, WINDOW_BEYOND_TEST};
+  for (uint32_t i = 0; i < 2u; i++) {
+    base_state(RT, false, PS_OFFSET);
+    g_regs[0x64b] = 0;
+    g_regs[REG_SURFACE_CLIP_H_TEST] = RT_SIZE << 16;
+    g_regs[REG_SURFACE_CLIP_H_TEST + 1u] = RT_SIZE << 16;
+    g_regs[REG_VIEWPORT_CLIP_TEST] = RT_SIZE << 16;
+    g_regs[REG_VIEWPORT_CLIP_TEST + 1u] = RT_SIZE << 16;
+    raster3d_begin_submission(r);
+    clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+    window_triangle(k_extent[i]);
+    draw_arrays(r, 4, 3);
+    raster3d_flush(r, &k_mem);
+    uint32_t filled = 0;
+    for (uint32_t y = 0; y < RT_SIZE; y++)
+      for (uint32_t x = 0; x < RT_SIZE; x++) filled += rgba_is(pixel(RT, false, x, y), 255, 0, 0, 255);
+    CHECK(filled == RT_SIZE * RT_SIZE, "positions in pixels, a triangle of %g: %u of %u pixels", (double)k_extent[i], filled,
+          RT_SIZE * RT_SIZE);
+  }
+  raster3d_begin_submission(r);
+  clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+  window_triangle((float)WINDOW_CORNER_TEST);
+  draw_arrays(r, 4, 3);
+  raster3d_flush(r, &k_mem);
+  CHECK(rgba_is(pixel(RT, false, 5, 5), 255, 0, 0, 255), "positions in pixels: the top left corner is drawn");
+  CHECK(rgba_is(pixel(RT, false, WINDOW_CORNER_TEST + 4u, 5), 0, 0, 255, 255), "positions in pixels: right of the triangle is not");
+  CHECK(rgba_is(pixel(RT, false, 5, RT_SIZE - 5u), 0, 0, 255, 255), "positions in pixels: below the triangle is not");
+}
+
+/* ... and past the clip-space guard band (4096): a target wider than that. */
+#define WIDE_WIDTH_TEST 8192u
+#define WIDE_HEIGHT_TEST 4u
+static void test_window_guard_band(Raster3d *r) {
+  const uint32_t width = g_rt_width, height = g_rt_height;
+  g_rt_width = WIDE_WIDTH_TEST;
+  g_rt_height = WIDE_HEIGHT_TEST;
   base_state(RT, false, PS_OFFSET);
   g_regs[0x64b] = 0;
-  const float unused_scale = 1.0f, unused_offset = 0.0f; /* would draw a speck at the origin */
-  for (uint32_t c = 0; c < 2u; c++) {
-    memcpy(&g_regs[0x280 + c], &unused_scale, 4);
-    memcpy(&g_regs[0x283 + c], &unused_offset, 4);
+  raster3d_begin_submission(r);
+  clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+  window_triangle(WINDOW_BEYOND_TEST);
+  draw_arrays(r, 4, 3);
+  raster3d_flush(r, &k_mem);
+  uint32_t filled = 0;
+  for (uint32_t x = 0; x < WIDE_WIDTH_TEST; x++) filled += rgba_is(g_gpu + (RT - GPU_BASE) + x * 4u, 255, 0, 0, 255);
+  CHECK(filled == WIDE_WIDTH_TEST, "positions in pixels, a target %u wide: %u pixels of its first row", WIDE_WIDTH_TEST, filled);
+  g_rt_width = width;
+  g_rt_height = height;
+}
+
+/* A clear with the transform off, as Super Mario Odyssey's clear macro
+ * leaves it for its own clear: the clear covers the target all the same,
+ * and the next draw, with the transform on again, is in clip space. */
+static void test_clear_transform_off(Raster3d *r) {
+  static const uint32_t k_control[] = {0x101u, 0x1101u}; /* the game's; limited to the viewport clip too */
+  for (uint32_t i = 0; i < 2u; i++) {
+    base_state(RT, false, PS_OFFSET);
+    raster3d_begin_submission(r);
+    clear_to(r, 0.0f, 1.0f, 0.0f, 1.0f);
+    g_regs[0x64b] = 0;
+    g_regs[0x43e] = k_control[i];
+    g_regs[REG_VIEWPORT_CLIP_TEST] = g_regs[REG_VIEWPORT_CLIP_TEST + 1u] = 0xffffu << 16; /* wide open, as the macro sets it */
+    clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+    raster3d_flush(r, &k_mem);
+    uint32_t cleared = 0;
+    for (uint32_t y = 0; y < RT_SIZE; y++)
+      for (uint32_t x = 0; x < RT_SIZE; x++) cleared += rgba_is(pixel(RT, false, x, y), 0, 0, 255, 255);
+    CHECK(cleared == RT_SIZE * RT_SIZE, "a clear with the transform off, control 0x%x: %u of %u pixels", k_control[i], cleared, RT_SIZE * RT_SIZE);
+    g_regs[0x64b] = 1;
+    vertex(0, -1.0f, -1.0f, 1, 0, 0, 1);
+    vertex(1, 1.0f, -1.0f, 1, 0, 0, 1);
+    vertex(2, -1.0f, 1.0f, 1, 0, 0, 1);
+    draw_arrays(r, 4, 3);
+    raster3d_flush(r, &k_mem);
+    CHECK(rgba_is(pixel(RT, false, 10, RT_SIZE / 2u), 255, 0, 0, 255), "the draw after it is in clip space");
+    CHECK(rgba_is(pixel(RT, false, RT_SIZE - 5u, RT_SIZE - 5u), 0, 0, 255, 255), "the draw after it leaves the other corner");
   }
-  g_regs[REG_SURFACE_CLIP_H_TEST] = RT_SIZE << 16;
-  g_regs[REG_SURFACE_CLIP_H_TEST + 1u] = RT_SIZE << 16;
-  raster3d_begin_submission(r);
-  clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
-  vertex(0, -1.0f, -1.0f, 1, 0, 0, 1);
-  vertex(1, 1.0f, -1.0f, 1, 0, 0, 1);
-  vertex(2, -1.0f, 1.0f, 1, 0, 0, 1);
-  draw_arrays(r, 4, 3);
-  raster3d_flush(r, &k_mem);
-  CHECK(rgba_is(pixel(RT, false, 10, 53), 255, 0, 0, 255), "viewport disabled: the triangle fills the surface clip, +y up");
-  CHECK(rgba_is(pixel(RT, false, 53, 10), 0, 0, 255, 255), "viewport disabled: the opposite corner is the clear colour");
-  /* A viewport clip inside the target bounds it instead (SMO's 1280x720
-   * HUD composited into a 1600x900 target): the left half here. */
-  g_regs[REG_VIEWPORT_CLIP_TEST] = (RT_SIZE / 2u) << 16;
-  g_regs[REG_VIEWPORT_CLIP_TEST + 1u] = RT_SIZE << 16;
-  raster3d_begin_submission(r);
-  clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
-  draw_arrays(r, 4, 3);
-  raster3d_flush(r, &k_mem);
-  CHECK(rgba_is(pixel(RT, false, 10, 53), 255, 0, 0, 255), "viewport clip: the triangle's corner is still drawn");
-  CHECK(rgba_is(pixel(RT, false, 24, 28), 0, 0, 255, 255), "viewport clip: the triangle is half as wide");
-  g_regs[REG_VIEWPORT_CLIP_TEST] = 0;
-  g_regs[REG_VIEWPORT_CLIP_TEST + 1u] = 0;
+  g_regs[0x43e] = 0;
+}
+
+/* The viewport clip and the scissor count their rows from the bottom with a
+ * lower-left window origin, as the viewport itself (Cassette Beasts: a 1280x720
+ * viewport in a 1920x1080 target lost its lower half). */
+#define ORIGIN_VIEW_TEST 40u /* the viewport's and its clip's size */
+static void origin_state(uint32_t origin) {
+  base_state(RT, false, PS_OFFSET);
+  const float half = ORIGIN_VIEW_TEST / 2.0f;
+  for (uint32_t c = 0; c < 2u; c++) {
+    memcpy(&g_regs[0x280 + c], &half, 4);
+    memcpy(&g_regs[0x283 + c], &half, 4);
+  }
+  g_regs[REG_VIEWPORT_CLIP_TEST] = ORIGIN_VIEW_TEST << 16;
+  g_regs[REG_VIEWPORT_CLIP_TEST + 1u] = ORIGIN_VIEW_TEST << 16;
+  g_regs[0x4eb] = origin;
+  for (uint32_t i = 0; i < 4u; i++) vertex(i, i & 1u ? 1.0f : -1.0f, i & 2u ? 1.0f : -1.0f, 1, 0, 0, 1);
+}
+/* A scissor over some of its rows (Dead Cells' map: 26 to 166 of 720). */
+#define ORIGIN_SCISSOR_X0_TEST 8u
+#define ORIGIN_SCISSOR_X1_TEST 32u
+#define ORIGIN_SCISSOR_Y0_TEST 4u
+#define ORIGIN_SCISSOR_Y1_TEST 16u
+static void origin_scissor(void) {
+  g_regs[0x380] = 1u;
+  g_regs[0x381] = ORIGIN_SCISSOR_X1_TEST << 16 | ORIGIN_SCISSOR_X0_TEST;
+  g_regs[0x382] = ORIGIN_SCISSOR_Y1_TEST << 16 | ORIGIN_SCISSOR_Y0_TEST;
+}
+static void test_window_origin_scissor(Raster3d *r) {
+  for (uint32_t origin = 0; origin < 2u; origin++) {
+    const uint32_t top = origin ? RT_SIZE - ORIGIN_SCISSOR_Y1_TEST : ORIGIN_SCISSOR_Y0_TEST;
+    const uint32_t end = top + ORIGIN_SCISSOR_Y1_TEST - ORIGIN_SCISSOR_Y0_TEST;
+    for (uint32_t clear = 0; clear < 2u; clear++) {
+      origin_state(origin);
+      raster3d_begin_submission(r);
+      clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+      origin_scissor();
+      g_regs[0x43e] = 0x100u; /* SET_CLEAR_SURFACE_CONTROL: the scissor */
+      if (clear) clear_to(r, 1.0f, 0.0f, 0.0f, 1.0f);
+      else draw_arrays(r, 5, 4);
+      raster3d_flush(r, &k_mem);
+      uint32_t wrong = 0;
+      for (uint32_t y = 0; y < RT_SIZE; y++)
+        for (uint32_t x = 0; x < RT_SIZE; x++) {
+          const bool in = x >= ORIGIN_SCISSOR_X0_TEST && x < ORIGIN_SCISSOR_X1_TEST && y >= top && y < end;
+          wrong += !rgba_is(pixel(RT, false, x, y), in ? 255 : 0, 0, in ? 0 : 255, 255);
+        }
+      CHECK(!wrong, "window origin %u, the scissor of %s: %u pixels wrong", origin, clear ? "a clear" : "a draw", wrong);
+      g_regs[0x43e] = 0;
+    }
+  }
+  g_regs[0x4eb] = g_regs[0x380] = 0;
+}
+static void test_window_origin(Raster3d *r) {
+  for (uint32_t origin = 0; origin < 2u; origin++) {
+    const uint32_t top = origin ? RT_SIZE - ORIGIN_VIEW_TEST : 0u;
+    for (uint32_t clear = 0; clear < 2u; clear++) { /* a draw; a clear limited to the viewport clip */
+      origin_state(origin);
+      raster3d_begin_submission(r);
+      clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+      g_regs[0x43e] = 0x1000u; /* SET_CLEAR_SURFACE_CONTROL: the viewport clip */
+      if (clear) clear_to(r, 1.0f, 0.0f, 0.0f, 1.0f);
+      else draw_arrays(r, 5, 4);
+      raster3d_flush(r, &k_mem);
+      uint32_t wrong = 0;
+      for (uint32_t y = 0; y < RT_SIZE; y++)
+        for (uint32_t x = 0; x < RT_SIZE; x++) {
+          const bool in = x < ORIGIN_VIEW_TEST && y >= top && y < top + ORIGIN_VIEW_TEST;
+          wrong += !rgba_is(pixel(RT, false, x, y), in ? 255 : 0, 0, in ? 0 : 255, 255);
+        }
+      CHECK(!wrong, "window origin %u, %s: %u pixels wrong", origin, clear ? "a clear" : "a draw", wrong);
+    }
+  }
+  g_regs[0x4eb] = g_regs[0x43e] = 0;
 }
 
 static void test_texture(Raster3d *r) {
@@ -1218,6 +1347,133 @@ static uint32_t depth24_at(uint32_t x, uint32_t y) {
   const uint8_t *zt = g_gpu + (ZT - GPU_BASE);
   const uint32_t at = (uint32_t)block_linear_offset(x * 4u, y, RT_SIZE * 4u, 0);
   return (uint32_t)zt[at + 1u] | (uint32_t)zt[at + 2u] << 8 | (uint32_t)zt[at + 3u] << 16;
+}
+
+/* test_window_positions with depth: stored as it is, not by the viewport's scale. One before
+ * 0 is clamped or cut by PIXEL_MIN_Z, whatever the geometry clip. */
+#define REG_CLIP_CONTROL_TEST 0x64fu
+#define CLIP_XYZ_CUT_TEST (3u << 11)            /* the geometry is clipped in x, y and z; pixels out of range are cut */
+#define CLIP_XYZ_CLAMP_TEST ((3u << 11) | 0x18u) /* ... or clamped, near and far */
+static void depth_target(uint32_t height) {
+  g_regs[0x3f8] = (uint32_t)(ZT >> 32);
+  g_regs[0x3f9] = (uint32_t)ZT;
+  g_regs[0x3fa] = ZT_Z24S8;
+  g_regs[0x3fb] = 0;
+  g_regs[0x48a] = RT_SIZE;
+  g_regs[0x48b] = height;
+  g_regs[0x54e] = 1;
+  g_regs[0x4e7] = 0xffu;
+}
+static void test_window_depth(Raster3d *r) {
+  static const struct {
+    uint32_t clip;
+    float z, want; /* want < 0: not drawn */
+  } k_cases[] = {{CLIP_XYZ_CLAMP_TEST, 0.25f, 0.25f}, {CLIP_XYZ_CUT_TEST, 0.25f, 0.25f}, {CLIP_XYZ_CLAMP_TEST, -0.5f, 0.0f},
+                 {CLIP_XYZ_CUT_TEST, -0.5f, -1.0f}};
+  for (uint32_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    base_state(RT, false, PS_OFFSET);
+    depth_target(RT_SIZE);
+    raster3d_begin_submission(r);
+    memcpy(&g_regs[0x364], &(float){1.0f}, 4);
+    clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+    raster3d_clear(r, g_regs, &k_mem, 1u);
+    g_regs[0x64b] = 0;
+    g_regs[REG_CLIP_CONTROL_TEST] = k_cases[i].clip;
+    g_regs[0x4b3] = g_regs[0x4ba] = 1;
+    g_regs[0x4c3] = FUNC_ALWAYS;
+    window_triangle(RT_SIZE * 2.0f);
+    for (uint32_t v = 0; v < 3u; v++) putf(VERTICES + (uint64_t)g_vertex_stride * v + 8u, k_cases[i].z);
+    draw_arrays(r, 4, 3);
+    raster3d_flush(r, &k_mem);
+    const bool drawn = k_cases[i].want >= 0.0f;
+    const uint32_t got = depth24_at(20, 20), want = drawn ? (uint32_t)(k_cases[i].want * 0xffffff) : 0xffffffu;
+    CHECK(rgba_is(pixel(RT, false, 20, 20), drawn ? 255 : 0, 0, drawn ? 0 : 255, 255), "depth %g in pixels, clip 0x%x: %s", (double)k_cases[i].z,
+          k_cases[i].clip, drawn ? "drawn" : "cut");
+    CHECK(got + 2u >= want && got <= want + 2u, "depth %g in pixels, clip 0x%x: stored %06x, not %06x", (double)k_cases[i].z, k_cases[i].clip,
+          got, want);
+  }
+  g_regs[0x54e] = g_regs[0x4b3] = g_regs[0x4ba] = 0;
+}
+
+/* A colour and a depth target of different heights: a clear flips the
+ * viewport clip about the line the draws after it do, whichever of the two
+ * it clears. With the surface clip set, about its lower edge. */
+#define UNEQUAL_LOW_TEST 48u
+#define UNEQUAL_HIGH_TEST 72u
+/* The scissor of a clear counts from the same line: with the depth target
+ * the shorter one, an open scissor leaves the colour target's rows past it. */
+static void test_window_origin_scissor_heights(Raster3d *r) {
+  static const uint32_t k_rows[][2] = {{0, 0xffffu}, {ORIGIN_SCISSOR_Y0_TEST, ORIGIN_SCISSOR_Y1_TEST}}; /* first, end */
+  for (uint32_t i = 0; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    origin_state(1u);
+    depth_target(UNEQUAL_LOW_TEST);
+    g_regs[REG_SURFACE_CLIP_H_TEST] = g_regs[REG_SURFACE_CLIP_H_TEST + 1u] = 0;
+    raster3d_begin_submission(r);
+    memcpy(&g_regs[0x364], &(float){1.0f}, 4);
+    g_regs[0x43e] = 0;
+    clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+    raster3d_clear(r, g_regs, &k_mem, 1u);
+    g_regs[0x380] = 1u;
+    g_regs[0x381] = RT_SIZE << 16;
+    g_regs[0x382] = k_rows[i][1] << 16 | k_rows[i][0];
+    g_regs[0x43e] = 0x100u;
+    memcpy(&g_regs[0x364], &(float){0.0f}, 4);
+    clear_to(r, 0.0f, 1.0f, 0.0f, 1.0f); /* the scissor's rows: green, depth 0 */
+    raster3d_clear(r, g_regs, &k_mem, 1u);
+    raster3d_flush(r, &k_mem);
+    const uint32_t end = UNEQUAL_LOW_TEST - k_rows[i][0];
+    const uint32_t top = k_rows[i][1] > UNEQUAL_LOW_TEST ? 0u : UNEQUAL_LOW_TEST - k_rows[i][1];
+    uint32_t wrong = 0;
+    for (uint32_t y = 0; y < RT_SIZE; y++) {
+      const bool in = y >= top && y < end;
+      wrong += !rgba_is(pixel(RT, false, 4, y), 0, in ? 255 : 0, in ? 0 : 255, 255);
+      if (y < UNEQUAL_LOW_TEST) wrong += (depth24_at(4, y) == 0) != in;
+    }
+    CHECK(!wrong, "scissor from row %u, unequal heights: %u rows cleared wrong", k_rows[i][0], wrong);
+  }
+  g_regs[0x4eb] = g_regs[0x43e] = g_regs[0x54e] = g_regs[0x380] = 0;
+}
+static void test_window_origin_heights(Raster3d *r) {
+  static const struct {
+    uint32_t depth_rows, surface_clip, lines; /* lines: the rows the origin counts from */
+  } k_cases[] = {{UNEQUAL_HIGH_TEST, 0, RT_SIZE}, {UNEQUAL_HIGH_TEST, RT_SIZE, RT_SIZE}, {UNEQUAL_LOW_TEST, 0, UNEQUAL_LOW_TEST},
+                 {UNEQUAL_LOW_TEST, UNEQUAL_LOW_TEST, UNEQUAL_LOW_TEST}, {RT_SIZE, UNEQUAL_LOW_TEST, UNEQUAL_LOW_TEST}};
+  for (uint32_t i = 0; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {
+    origin_state(1u);
+    depth_target(k_cases[i].depth_rows);
+    g_regs[REG_SURFACE_CLIP_H_TEST] = k_cases[i].surface_clip ? RT_SIZE << 16 : 0u;
+    g_regs[REG_SURFACE_CLIP_H_TEST + 1u] = k_cases[i].surface_clip << 16;
+    const uint32_t top = k_cases[i].lines - ORIGIN_VIEW_TEST;
+    raster3d_begin_submission(r);
+    memcpy(&g_regs[0x364], &(float){1.0f}, 4);
+    g_regs[0x43e] = 0;
+    clear_to(r, 0.0f, 0.0f, 1.0f, 1.0f);
+    raster3d_clear(r, g_regs, &k_mem, 1u);
+    g_regs[0x43e] = 0x1000u;
+    memcpy(&g_regs[0x364], &(float){0.0f}, 4);
+    clear_to(r, 0.0f, 1.0f, 0.0f, 1.0f); /* the viewport clip's rows: green, depth 0 */
+    raster3d_clear(r, g_regs, &k_mem, 1u);
+    raster3d_flush(r, &k_mem);
+    uint32_t wrong = 0;
+    for (uint32_t y = 0; y < RT_SIZE; y++) {
+      const bool in = y >= top && y < top + ORIGIN_VIEW_TEST;
+      wrong += !rgba_is(pixel(RT, false, 4, y), 0, in ? 255 : 0, in ? 0 : 255, 255);
+      if (y < k_cases[i].depth_rows) wrong += (depth24_at(4, y) == 0) != in;
+    }
+    CHECK(!wrong, "heights case %u: %u rows cleared wrong", i, wrong);
+    g_regs[0x4b3] = 1;
+    g_regs[0x4c3] = FUNC_ALWAYS; /* the draw: over exactly the rows cleared */
+    draw_arrays(r, 5, 4);
+    raster3d_flush(r, &k_mem);
+    wrong = 0;
+    for (uint32_t y = 0; y < RT_SIZE; y++) {
+      const bool in = y >= top && y < top + ORIGIN_VIEW_TEST;
+      wrong += !rgba_is(pixel(RT, false, 4, y), in ? 255 : 0, 0, in ? 0 : 255, 255);
+    }
+    CHECK(!wrong, "heights case %u: %u rows drawn wrong", i, wrong);
+    g_regs[0x4b3] = 0;
+  }
+  g_regs[0x4eb] = g_regs[0x43e] = g_regs[0x54e] = 0;
 }
 
 /* A pixel program's depth output register: past its colour outputs and the
@@ -7756,6 +8012,7 @@ typedef struct State_Draws {
   uint32_t count;
   Gpu_Rec_Draw draw[STATE_RECORDS];
   float vertices[STATE_VERTEX_FLOATS]; /* the first CPU-vertex record's */
+  float viewport[WGSL_VP_FLAGS];       /* the last draw's scale, offset and target size */
   Gpu_Rec_Clear clear; /* the last one */
 } State_Draws;
 static char g_state_ps[STATE_TEXT_BYTES], g_state_vs[STATE_TEXT_BYTES]; /* the last pixel / vertex module */
@@ -7789,6 +8046,15 @@ static void state_drain(void *user, volatile int32_t *word, int32_t expected) {
       if (!seen->count && !d.vs_shader_id) { /* they come last, padded to 8 bytes: 16-byte vectors need none */
         const uint32_t bytes = d.vertex_count * (16u + 16u * d.varying_count);
         memcpy(seen->vertices, rec.payload + rec.payload_bytes - bytes, bytes < sizeof(seen->vertices) ? bytes : sizeof(seen->vertices));
+      }
+      const uint8_t *b = rec.payload + sizeof(d);
+      for (uint32_t i = 0; i < d.binding_count; i++) {
+        Gpu_Rec_Binding binding;
+        memcpy(&binding, b, sizeof(binding));
+        b += sizeof(binding);
+        if (binding.kind != GPU_BIND_DATA) continue;
+        if (binding.bytes >= 4u * (WGSL_DRAW_VIEWPORT + WGSL_VP_WORDS)) memcpy(seen->viewport, b + 4u * WGSL_DRAW_VIEWPORT, sizeof(seen->viewport));
+        b += binding.bytes;
       }
       if (seen->count < STATE_RECORDS) seen->draw[seen->count] = d;
       seen->count++;
@@ -7833,6 +8099,67 @@ static State_Draws gpu_state_draw(Raster3d *r, uint32_t features, uint32_t topol
   raster3d_set_gpu_compression(r, saved);
   raster3d_gpu_forget(r);
   return seen;
+}
+
+/* test_window_positions and test_window_origin in the GPU path's records. */
+static void test_gpu_window_space(Raster3d *r) {
+  base_state(RT, false, PS_OFFSET);
+  g_regs[0x64b] = 0;
+  window_triangle(RT_SIZE * 2.0f);
+  const bool cpu_vertices = r->cpu_vertices;
+  r->cpu_vertices = true; /* the record has the positions */
+  State_Draws seen = gpu_state_draw(r, 0, 4, 3);
+  r->cpu_vertices = cpu_vertices;
+  const uint32_t stride = 4u + 4u * seen.draw[0].varying_count;
+  static const float k_corner[3][2] = {{-1.0f, 1.0f}, {3.0f, 1.0f}, {-1.0f, -3.0f}}; /* WebGPU's: +y up, the target -1..1 */
+  CHECK(seen.count == 1u && !seen.draw[0].vs_shader_id, "positions in pixels: %u records", seen.count);
+  for (uint32_t i = 0; i < 3u; i++) {
+    const float *v = seen.vertices + i * stride;
+    CHECK(v[0] == k_corner[i][0] && v[1] == k_corner[i][1] && v[2] == 0.0f, "positions in pixels: vertex %u is at (%g, %g), depth %g", i,
+          (double)v[0], (double)v[1], (double)v[2]);
+  }
+  /* The GPU vertex stage has the same as constants. */
+  seen = gpu_state_draw(r, 0, 4, 3);
+  static const float k_window[WGSL_VP_FLAGS] = {1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, RT_SIZE, RT_SIZE};
+  CHECK(seen.count == 1u && seen.draw[0].vs_shader_id && !memcmp(seen.viewport, k_window, sizeof(k_window)),
+        "positions in pixels, GPU vertex stage: scale %g %g %g offset %g %g %g target %g %g", (double)seen.viewport[0],
+        (double)seen.viewport[1], (double)seen.viewport[2], (double)seen.viewport[3], (double)seen.viewport[4],
+        (double)seen.viewport[5], (double)seen.viewport[6], (double)seen.viewport[7]);
+  /* A depth before 0, by PIXEL_MIN_Z: WebGPU clamps it or cuts it, as the software renderer. */
+  for (uint32_t clamp = 0; clamp < 2u; clamp++) {
+    g_regs[REG_CLIP_CONTROL_TEST] = clamp ? CLIP_XYZ_CLAMP_TEST : CLIP_XYZ_CUT_TEST;
+    seen = gpu_state_draw(r, 0, 4, 3);
+    CHECK(seen.count == 1u && !(seen.draw[0].flags & GPU_DRAW_UNCLIPPED_DEPTH) == !clamp, "positions in pixels, near clamp %u: flags %x",
+          clamp, seen.draw[0].flags);
+  }
+  for (uint32_t origin = 0; origin < 2u; origin++) {
+    origin_state(origin);
+    seen = gpu_state_draw(r, 0, 5, 4);
+    const int32_t top = origin ? (int32_t)(RT_SIZE - ORIGIN_VIEW_TEST) : 0;
+    const int32_t *s = seen.draw[0].scissor;
+    CHECK(seen.count == 1u && s[0] == 0 && s[1] == top && s[2] == (int32_t)ORIGIN_VIEW_TEST && s[3] == (int32_t)ORIGIN_VIEW_TEST,
+          "window origin %u: the draw's rectangle is %d,%d %dx%d", origin, s[0], s[1], s[2], s[3]);
+  }
+  /* The scissor of a clear and of the draw after it. */
+  static const float k_blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+  for (uint32_t origin = 0; origin < 2u; origin++) {
+    origin_state(origin);
+    origin_scissor();
+    g_regs[0x43e] = 0x100u;
+    g_state_clear = k_blue;
+    seen = gpu_state_draw(r, 0, 5, 4);
+    g_state_clear = NULL;
+    const int32_t want[4] = {(int32_t)ORIGIN_SCISSOR_X0_TEST,
+                             (int32_t)(origin ? RT_SIZE - ORIGIN_SCISSOR_Y1_TEST : ORIGIN_SCISSOR_Y0_TEST),
+                             (int32_t)(ORIGIN_SCISSOR_X1_TEST - ORIGIN_SCISSOR_X0_TEST),
+                             (int32_t)(ORIGIN_SCISSOR_Y1_TEST - ORIGIN_SCISSOR_Y0_TEST)};
+    const int32_t *s = seen.draw[0].scissor, *c = seen.clear.rect;
+    CHECK(seen.count == 1u && !memcmp(s, want, sizeof(want)), "window origin %u, scissor: the draw's rectangle is %d,%d %dx%d", origin,
+          s[0], s[1], s[2], s[3]);
+    CHECK(!memcmp(c, want, sizeof(want)), "window origin %u, scissor: the clear's rectangle is %d,%d %dx%d", origin, c[0], c[1], c[2],
+          c[3]);
+  }
+  g_regs[0x4eb] = g_regs[0x43e] = g_regs[0x380] = 0;
 }
 
 #define CLIP_LARGE_VERTICES 4098u /* past raster3d.c GPU_CPU_CLIP_VERTICES */
@@ -9989,7 +10316,14 @@ int main(void) {
   test_one_colour_for_all_targets(&r);
   test_unwritten_attribute(&r);
   test_viewport_swizzle(&r);
-  test_viewport_disabled(&r);
+  test_window_positions(&r);
+  test_window_depth(&r);
+  test_window_guard_band(&r);
+  test_clear_transform_off(&r);
+  test_window_origin(&r);
+  test_window_origin_scissor(&r);
+  test_window_origin_heights(&r);
+  test_window_origin_scissor_heights(&r);
   test_texture(&r);
   test_render_to_texture(&r);
   test_texture_change(&r);
@@ -10085,6 +10419,7 @@ int main(void) {
   test_depth_bounds(&r);
   test_dual_source(&r);
   test_strip_provoking(&r);
+  test_gpu_window_space(&r);
   test_gpu_user_clip(&r);
   test_gpu_points(&r);
   test_gpu_blend_state(&r);

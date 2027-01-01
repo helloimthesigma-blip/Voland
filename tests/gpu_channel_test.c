@@ -694,6 +694,25 @@ static void test_mme(void) {
   one(2, 0xE0A, 0);
   submit();
   CHECK(g_channel.engine3d[0x380] == 1 && g_channel.engine3d[0x381] == 0x1234);
+  /* The viewport transform, on since power-on, comes back on: Super Mario
+   * Odyssey's clear macro turns it off for its own clear. */
+  const uint32_t transform[] = {
+      mme_addi(2, 6, 0, 0x49, false),  mme_addi(4, 0, 0, 2, false), /* passthrough */
+      mme_addi(2, 6, 0, 0x64B, false), mme_addi(4, 0, 0, 0, false),
+      mme_addi(2, 6, 0, 0xD18, false), mme_state(4, 0, 0, 0x64B),
+      mme_addi(2, 6, 0, 0x49, false),  mme_addi(4, 0, 0, 3, false), /* replay */
+      mme_addi(2, 6, 0, 0x64B, false), mme_addi(4, 0, 0, 0, false),
+      mme_addi(2, 6, 0, 0x49, false),  mme_addi(4, 0, 0, 1, true), /* track again */
+      mme_addi(1, 0, 0, 0, false),
+  };
+  one(2, 0x45, 128);
+  port(2, 0x46, transform, sizeof(transform) / 4);
+  one(2, 0x47, 6);
+  one(2, 0x48, 128);
+  one(2, 0xD18, 9);
+  one(2, 0xE0C, 0); /* CALL_MME_MACRO(6) */
+  submit();
+  CHECK(g_channel.engine3d[0xD18] == 0 && g_channel.engine3d[0x64B] == 1);
   /* A register nothing has written replays its power-on value. */
   one(2, 0x49, 3);
   one(2, 0x286, 0);

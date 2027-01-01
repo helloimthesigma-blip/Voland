@@ -173,10 +173,12 @@ enum { VIEWPORT_SCALE_X, VIEWPORT_SCALE_Y, VIEWPORT_SCALE_Z, VIEWPORT_OFFSET_X, 
 
 #define PIPELINE_STAGES 6u
 #define MAX_TARGETS 8u
+#define TARGET_HEIGHT_MASK 0x1ffffu
 #define SPAN_MIN_PIXELS 1024 /* bounding box at which a blend table pays off */
 #define SUBPIXEL_BITS 8
 #define SUBPIXEL_ONE (1 << SUBPIXEL_BITS)
 #define GUARD_BAND 4096.0f          /* clip-space x/y limit, in w units */
+#define GUARD_BAND_WINDOW 65536.0f  /* the same for positions given in pixels */
 #define FIXED_CLIP_PLANES 7u        /* plane_distance's own; user clip plane k is FIXED_CLIP_PLANES + k */
 #define MAX_POLY 20u                /* a triangle's corners, and one more per clip plane */
 #define VERTEX_CACHE 1024u /* direct-mapped by index; covers a prefetched chunk */
@@ -758,7 +760,7 @@ static bool color_target_desc(const Raster3d *r, const uint32_t *regs, uint32_t 
     out->pitch = rt[2] & 0xfffffffu;
     out->width = out->pitch / f->bytes;
   }
-  out->height = rt[3] & 0x1ffffu;
+  out->height = rt[3] & TARGET_HEIGHT_MASK;
   if (out->block_height_log2 > 5u) out->block_height_log2 = 5u;
   if (!out->width || !out->height) return false;
   return target_fits(r, out);
@@ -819,7 +821,7 @@ static bool zeta_desc(const Raster3d *r, const uint32_t *regs, Surface_Desc *out
   out->block_height_log2 = (regs[REG_ZT_BLOCK] >> 4) & 0xfu;
   if (out->block_height_log2 > 5u) out->block_height_log2 = 5u;
   out->width = regs[REG_ZT_SIZE_A] & 0xfffffffu;
-  out->height = regs[REG_ZT_SIZE_B] & 0x1ffffu;
+  out->height = regs[REG_ZT_SIZE_B] & TARGET_HEIGHT_MASK;
   out->depth = true;
   if (!out->address || !out->bytes_per_pixel || !out->width || !out->height) return false;
   return target_fits(r, out);
@@ -1018,17 +1020,74 @@ static void rect_intersect(Rect *a, int32_t x0, int32_t y0, int32_t x1, int32_t 
   if (y1 < a->y1) a->y1 = y1;
 }
 
-static void rect_scissor(Rect *rect, const uint32_t *regs) {
+/* With a lower-left window origin the scissor's rows count from the bottom
+ * (`height`: window_rows), as the viewport's do: Dead Cells' map, in the
+ * lower right corner, has the rows 26 to 166 of 720. */
+static void rect_scissor(Rect *rect, const uint32_t *regs, int32_t height) {
   if (!(regs[REG_SCISSOR] & 1u)) return;
   const uint32_t h = regs[REG_SCISSOR + 1u], v = regs[REG_SCISSOR + 2u];
-  rect_intersect(rect, (int32_t)(h & 0xffffu), (int32_t)(v & 0xffffu), (int32_t)(h >> 16), (int32_t)(v >> 16));
+  const int32_t first = (int32_t)(v & 0xffffu), end = (int32_t)(v >> 16);
+  const bool lower_left = (regs[REG_WINDOW_ORIGIN] & WINDOW_ORIGIN_LOWER_LEFT) != 0;
+  rect_intersect(rect, (int32_t)(h & 0xffffu), lower_left ? height - end : first, (int32_t)(h >> 16), lower_left ? height - first : end);
 }
 
-static void rect_viewport_clip(Rect *rect, const uint32_t *regs) {
+/* The rows a lower-left window origin counts from the bottom of, for draws
+ * and clears alike: the surface clip's bottom edge when one is set inside
+ * the target (`rows` rows: the smallest a draw has, or the one cleared),
+ * else the smallest height among the targets bound. The registers alone
+ * decide wherever they can, so that a clear and the draws after it flip
+ * about the same line when colour and depth differ in height. Which of the
+ * two the console takes is not known: they were equal in every game seen. */
+static int32_t window_rows(const uint32_t *regs, int32_t rows) {
+  const uint32_t select = regs[REG_CT_SELECT], count = (select & 0xfu) < MAX_TARGETS ? (select & 0xfu) : MAX_TARGETS;
+  uint32_t lowest = 0, highest = 0;
+  for (uint32_t i = 0; i <= count; i++) { /* the colour targets, then depth */
+    const uint32_t *rt = regs + REG_RT + ((select >> (4u + 3u * i)) & 7u) * REG_RT_STRIDE;
+    const bool depth = i == count;
+    if (depth ? !(regs[REG_ZT_SELECT] & 1u) || !addr40(regs[REG_ZT_A], regs[REG_ZT_B]) : !addr40(rt[0], rt[1])) continue;
+    const uint32_t bound = (depth ? regs[REG_ZT_SIZE_B] : rt[3]) & TARGET_HEIGHT_MASK;
+    if (!bound) continue;
+    if (!lowest || bound < lowest) lowest = bound;
+    if (bound > highest) highest = bound;
+  }
+  const uint32_t clip = regs[REG_SURFACE_CLIP_V], bottom = (clip & 0xffffu) + (clip >> 16);
+  if ((clip >> 16) && (regs[REG_SURFACE_CLIP_H] >> 16) && bottom <= highest) return (int32_t)bottom;
+  return lowest ? (int32_t)lowest : rows;
+}
+
+/* The clip rectangle is in the viewport's own window space: with a
+ * lower-left window origin its rows count from the bottom, as the
+ * viewport's do (`height`: window_rows). */
+static void rect_viewport_clip(Rect *rect, const uint32_t *regs, int32_t height) {
   const uint32_t h = regs[REG_VIEWPORT_CLIP], v = regs[REG_VIEWPORT_CLIP + 1u];
   if (!h && !v) return;
-  const int32_t x0 = (int32_t)(h & 0xffffu), y0 = (int32_t)(v & 0xffffu);
-  rect_intersect(rect, x0, y0, x0 + (int32_t)(h >> 16), y0 + (int32_t)(v >> 16));
+  const int32_t x0 = (int32_t)(h & 0xffffu), rows = (int32_t)(v >> 16);
+  int32_t y0 = (int32_t)(v & 0xffffu);
+  if (regs[REG_WINDOW_ORIGIN] & WINDOW_ORIGIN_LOWER_LEFT) y0 = height - y0 - rows;
+  rect_intersect(rect, x0, y0, x0 + (int32_t)(h >> 16), y0 + rows);
+}
+
+/* Whether the clear and surface clip rectangles count from the bottom too
+ * with a lower-left window origin is not known: no game here has shown one
+ * that would tell. They are taken from the top; the first that would differ
+ * is logged. */
+static void note_lower_left_rect(const uint32_t *regs, int32_t y0, int32_t y1, int32_t height, const char *what) {
+  static bool noted;
+  if (y1 > height) y1 = height;
+  if (noted || !(regs[REG_WINDOW_ORIGIN] & WINDOW_ORIGIN_LOWER_LEFT) || y0 == height - y1) return;
+  noted = true;
+  log_warn("[gpu] a %s of rows %d to %d of %d with a lower-left window origin: counted from the top", what, y0, y1, height);
+}
+
+/* A clear whose target is taller than the line the origin counts from
+ * (window_rows): its scissor stops there, as the draws do. That is Voland's
+ * choice, no game has shown it: the first is logged. */
+static void note_lower_left_clear(const uint32_t *regs, int32_t rows, int32_t height) {
+  static bool noted;
+  if (noted || !(regs[REG_SCISSOR] & 1u) || !(regs[REG_WINDOW_ORIGIN] & WINDOW_ORIGIN_LOWER_LEFT) || height >= rows) return;
+  noted = true;
+  log_warn("[gpu] a clear's scissor of rows %u to %u with a lower-left window origin: counted from row %d of its target's %d",
+           regs[REG_SCISSOR + 2u] & 0xffffu, regs[REG_SCISSOR + 2u] >> 16, height, rows);
 }
 
 /* ---- clears ------------------------------------------------------- */
@@ -1038,13 +1097,18 @@ static void rect_viewport_clip(Rect *rect, const uint32_t *regs) {
 #define CLEAR_IN_SCISSOR 0x100u
 #define CLEAR_IN_VIEWPORT_CLIP 0x1000u
 static void rect_clear(Rect *rect, const uint32_t *regs) {
+  const int32_t height = window_rows(regs, rect->y1);
   const uint32_t control = regs[REG_CLEAR_CONTROL];
-  if (control & CLEAR_IN_SCISSOR) rect_scissor(rect, regs);
+  if (control & CLEAR_IN_SCISSOR) {
+    note_lower_left_clear(regs, rect->y1, height);
+    rect_scissor(rect, regs, height);
+  }
   if (control & CLEAR_IN_RECT) {
     const uint32_t h = regs[REG_CLEAR_RECT_H], v = regs[REG_CLEAR_RECT_V];
     rect_intersect(rect, (int32_t)(h & 0xffffu), (int32_t)(v & 0xffffu), (int32_t)(h >> 16), (int32_t)(v >> 16));
+    note_lower_left_rect(regs, (int32_t)(v & 0xffffu), (int32_t)(v >> 16), height, "clear rectangle");
   }
-  if (control & CLEAR_IN_VIEWPORT_CLIP) rect_viewport_clip(rect, regs);
+  if (control & CLEAR_IN_VIEWPORT_CLIP) rect_viewport_clip(rect, regs, height);
 }
 
 static void gpu_clear(Raster3d *r, const uint32_t *regs, const Gpu_Memory *mem, uint32_t clear);
@@ -3654,7 +3718,7 @@ typedef struct Raster_State {
   Rect clip;
   int32_t surface_height;
   float vp_scale[3], vp_offset[3];
-  bool viewport_transform;
+  float guard_band;  /* GUARD_BAND, or GUARD_BAND_WINDOW with the transform off */
   uint32_t viewport_swizzle;
   bool lower_left;
   uint32_t layer; /* the layer the draw renders into: the pixel program's layer input */
@@ -4029,52 +4093,36 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs, uint32_t topology) 
     Target *t = &rs->targets[i];
     for (uint32_t c = 0; c < 4; c++) t->blend_const[c] = t->format ? clamp_fixed(t->format, rs->blend_const[c]) : rs->blend_const[c];
   }
-  rs->surface_height = height;
+  rs->lower_left = (regs[REG_WINDOW_ORIGIN] & WINDOW_ORIGIN_LOWER_LEFT) != 0;
+  rs->surface_height = rs->lower_left ? window_rows(regs, height) : height; /* (read for that origin only) */
   rs->clip = (Rect){0, 0, width, height};
-  rect_scissor(&rs->clip, regs);
-  rect_viewport_clip(&rs->clip, regs);
+  rect_scissor(&rs->clip, regs, rs->surface_height);
+  rect_viewport_clip(&rs->clip, regs, rs->surface_height);
   {
     const uint32_t h = regs[REG_SURFACE_CLIP_H], v = regs[REG_SURFACE_CLIP_V];
-    if (h >> 16 && v >> 16)
+    if (h >> 16 && v >> 16) {
+      note_lower_left_rect(regs, (int32_t)(v & 0xffffu), (int32_t)(v & 0xffffu) + (int32_t)(v >> 16), height, "surface clip");
       rect_intersect(&rs->clip, (int32_t)(h & 0xffffu), (int32_t)(v & 0xffffu), (int32_t)(h & 0xffffu) + (int32_t)(h >> 16),
                      (int32_t)(v & 0xffffu) + (int32_t)(v >> 16));
+    }
   }
   if (rs->clip.x0 >= rs->clip.x1 || rs->clip.y0 >= rs->clip.y1) return false;
   for (uint32_t c = 0; c < 3; c++) {
     rs->vp_scale[c] = f32(regs[REG_VIEWPORT + c]);
     rs->vp_offset[c] = f32(regs[REG_VIEWPORT + 3u + c]);
   }
-  rs->viewport_transform = true;
-  if (!(regs[REG_VIEWPORT_SCALE_OFFSET] & 1u)) {
-    /* SET_VIEWPORT_SCALE_OFFSET disabled: x and y map onto the viewport
-     * clip rectangle (else the surface clip), not the viewport registers;
-     * depth keeps the registers' range (SMO's upscale quad sits at z -1:
-     * unmapped, WebGPU clips it).
-     * Positions are still clip space - Super Mario Odyssey's render
-     * target macro disables it for every scene pass. */
-    uint32_t h = regs[REG_SURFACE_CLIP_H], v = regs[REG_SURFACE_CLIP_V];
-    {
-      /* The viewport's own clip rectangle, when set and inside the target,
-       * bounds it instead: SMO composites its 1280x720 HUD into a 1600x900
-       * target whose surface clip is the whole target. */
-      const uint32_t vh = regs[REG_VIEWPORT_CLIP], vv = regs[REG_VIEWPORT_CLIP + 1u];
-      if (vh >> 16 && vv >> 16 && (vh & 0xffffu) + (vh >> 16) <= (uint32_t)width && (vv & 0xffffu) + (vv >> 16) <= (uint32_t)height) {
-        h = vh;
-        v = vv;
-      }
+  const bool in_pixels = !(regs[REG_VIEWPORT_SCALE_OFFSET] & 1u);
+  rs->guard_band = in_pixels ? GUARD_BAND_WINDOW : GUARD_BAND;
+  if (in_pixels) {
+    /* SET_VIEWPORT_SCALE_OFFSET disabled: positions are in pixels and depth
+     * as stored, nothing is scaled. OpenGL drivers fill smaller texture
+     * levels this way (glGenerateMipmap in Cassette Beasts). */
+    for (uint32_t c = 0; c < 3; c++) {
+      rs->vp_scale[c] = 1.0f;
+      rs->vp_offset[c] = 0.0f;
     }
-    if (!(h >> 16) || !(v >> 16)) { /* no surface clip: the whole target */
-      h = (uint32_t)width << 16;
-      v = (uint32_t)height << 16;
-    }
-    const float half_w = (float)(h >> 16) * 0.5f, half_h = (float)(v >> 16) * 0.5f;
-    rs->vp_scale[0] = half_w;
-    rs->vp_scale[1] = -half_h; /* +y up, as NVN's own viewports (scale y < 0) */
-    rs->vp_offset[0] = (float)(h & 0xffffu) + half_w;
-    rs->vp_offset[1] = (float)(v & 0xffffu) + half_h;
   }
   rs->viewport_swizzle = regs[REG_VIEWPORT_SWIZZLE];
-  rs->lower_left = (regs[REG_WINDOW_ORIGIN] & WINDOW_ORIGIN_LOWER_LEFT) != 0;
   rs->layer = g_draw_layer;
   rs->z_zero_to_one = (regs[REG_Z_CLIP_RANGE] & 1u) != 0;
   const uint32_t clip_control = regs[REG_VIEW_VOLUME_CLIP_CONTROL];
@@ -4082,6 +4130,14 @@ static bool setup_state(Draw_Context *ctx, Raster_State *rs, uint32_t topology) 
   const bool z_clipped = geometry_clip == CLIP_GEOMETRY_FRUSTUM_XYZ || geometry_clip == CLIP_GEOMETRY_FRUSTUM_Z;
   rs->clamp_near = !z_clipped && (clip_control & CLIP_CONTROL_PIXEL_MIN_Z_CLAMP) != 0u;
   rs->clamp_far = !z_clipped && (clip_control & CLIP_CONTROL_PIXEL_MAX_Z_CLAMP) != 0u;
+  if (in_pixels && !rs->z_zero_to_one && !rs->clamp_near) {
+    /* Unscaled, the depths -w to 0 lie before WebGPU's range, 0 to 1. What
+     * the console does with them is not known; PIXEL_MIN_Z says whether a
+     * pixel out of range is clamped or cut, so it decides here, for both
+     * renderers. A clamp there is one at both ends (WebGPU's only one). */
+    rs->clamp_near = rs->clamp_far = (clip_control & CLIP_CONTROL_PIXEL_MIN_Z_CLAMP) != 0u;
+    rs->z_zero_to_one = !rs->clamp_near;
+  }
   /* A plane the program writes no distance for clips nothing. */
   for (uint32_t k = 0; k < SM_CLIP_PLANES; k++) {
     if (!((regs[REG_USER_CLIP_ENABLE] & USER_CLIP_ENABLE_MASK & ctx->vs->clip_distances) >> k & 1u)) continue;
@@ -4446,11 +4502,9 @@ static void to_screen(const Raster_State *rs, const Vertex *v, Screen_Vertex *ou
   const float w = v->pos[3];
   const float iw = 1.0f / w;
   float x = v->pos[0] * iw, y = v->pos[1] * iw, z = v->pos[2] * iw;
-  if (rs->viewport_transform) {
-    x = x * rs->vp_scale[0] + rs->vp_offset[0];
-    y = y * rs->vp_scale[1] + rs->vp_offset[1];
-    z = z * rs->vp_scale[2] + rs->vp_offset[2];
-  }
+  x = x * rs->vp_scale[0] + rs->vp_offset[0];
+  y = y * rs->vp_scale[1] + rs->vp_offset[1];
+  z = z * rs->vp_scale[2] + rs->vp_offset[2];
   if (rs->lower_left) y = (float)rs->surface_height - y;
   out->x = x;
   out->y = y;
@@ -4743,11 +4797,8 @@ static uint64_t triangle_extent(const Raster_State *rs, const Vertex *const v[3]
   float x0 = 0.0f, x1 = 0.0f, y0 = 0.0f, y1 = 0.0f;
   for (uint32_t i = 0; i < 3u; i++) {
     const float iw = 1.0f / v[i]->pos[3];
-    float x = v[i]->pos[0] * iw, y = v[i]->pos[1] * iw;
-    if (rs->viewport_transform) {
-      x = x * rs->vp_scale[0] + rs->vp_offset[0];
-      y = y * rs->vp_scale[1] + rs->vp_offset[1];
-    }
+    const float x = v[i]->pos[0] * iw * rs->vp_scale[0] + rs->vp_offset[0];
+    float y = v[i]->pos[1] * iw * rs->vp_scale[1] + rs->vp_offset[1];
     if (rs->lower_left) y = (float)rs->surface_height - y;
     if (i == 0 || x < x0) x0 = x;
     if (i == 0 || x > x1) x1 = x;
@@ -4792,10 +4843,10 @@ static float plane_distance(const Raster_State *rs, const Vertex *v, uint32_t pl
   /* A clamped plane clips nothing: the pixels' depth is clamped. */
   case 0: return rs->clamp_near ? w : (rs->z_zero_to_one ? z : z + w); /* near */
   case 1: return rs->clamp_far ? w : w - z;                            /* far */
-  case 2: return GUARD_BAND * w - x;
-  case 3: return GUARD_BAND * w + x;
-  case 4: return GUARD_BAND * w - y;
-  case 5: return GUARD_BAND * w + y;
+  case 2: return rs->guard_band * w - x;
+  case 3: return rs->guard_band * w + x;
+  case 4: return rs->guard_band * w - y;
+  case 5: return rs->guard_band * w + y;
   case 6: return w - 1e-6f;                      /* w > 0 */
   default: {                                     /* a user clip plane */
     const uint32_t k = plane - FIXED_CLIP_PLANES;
@@ -4873,7 +4924,7 @@ static void draw_triangle(Raster_State *rs, const Vertex *a, const Vertex *b, co
 
 /* Points and lines become small screen-aligned quads in clip space. */
 static void draw_point(Raster_State *rs, const Vertex *v) {
-  if (v->pos[3] <= 0.0f || !rs->viewport_transform) return;
+  if (v->pos[3] <= 0.0f) return;
   const uint32_t *regs = rs->ctx->regs;
   const float size = rs->program_point_size ? v->point_size : f32(regs[REG_POINT_SIZE]);
   const float half = (size > 0.0f ? size : 1.0f) * 0.5f;
@@ -4899,7 +4950,7 @@ static void draw_point(Raster_State *rs, const Vertex *v) {
 }
 
 static void draw_line(Raster_State *rs, const Vertex *a, const Vertex *b) {
-  if (a->pos[3] <= 0.0f || b->pos[3] <= 0.0f || !rs->viewport_transform) return;
+  if (a->pos[3] <= 0.0f || b->pos[3] <= 0.0f) return;
   const float sx = rs->vp_scale[0] != 0.0f ? fabsf(rs->vp_scale[0]) : 1.0f;
   const float sy = rs->vp_scale[1] != 0.0f ? fabsf(rs->vp_scale[1]) : 1.0f;
   float dx = (b->pos[0] / b->pos[3] - a->pos[0] / a->pos[3]) * sx;
@@ -4972,7 +5023,7 @@ static void emit_triangle(Raster_State *rs, Vertex_Cache *cache, uint32_t i0, ui
     log_info("[gpu]   on screen (%g %g) (%g %g) (%g %g); viewport %s scale %g %g offset %g %g, lower-left %d, cull %d face 0x%x "
              "front %s (FRONT_FACE 0x%x WINDOW_ORIGIN 0x%x swizzle 0x%x)",
              (double)sv[0].x, (double)sv[0].y, (double)sv[1].x, (double)sv[1].y, (double)sv[2].x, (double)sv[2].y,
-             rs->viewport_transform ? "on" : "off", (double)rs->vp_scale[0], (double)rs->vp_scale[1], (double)rs->vp_offset[0],
+             (rs->ctx->regs[REG_VIEWPORT_SCALE_OFFSET] & 1u) ? "on" : "off", (double)rs->vp_scale[0], (double)rs->vp_scale[1], (double)rs->vp_offset[0],
              (double)rs->vp_offset[1], rs->lower_left, rs->cull, rs->cull_face, rs->front_ccw ? "ccw" : "cw",
              rs->ctx->regs[REG_FRONT_FACE], rs->ctx->regs[REG_WINDOW_ORIGIN], rs->ctx->regs[REG_VIEWPORT_SWIZZLE]);
   }
@@ -9380,7 +9431,7 @@ static bool gpu_prepare_textures(Raster_State *rs, const Gpu_Probe *pixel_probe)
     }
     vp[WGSL_VP_TARGET] = u32f((float)g->width);
     vp[WGSL_VP_TARGET + 1u] = u32f((float)g->height);
-    vp[WGSL_VP_FLAGS] = rs->viewport_transform ? WGSL_VP_TRANSFORM : 0u;
+    vp[WGSL_VP_FLAGS] = WGSL_VP_TRANSFORM; /* off: scale 1, offset 0 (setup_state) */
     vp[WGSL_VP_SWIZZLE] = rs->viewport_swizzle;
     /* Every vertex stage reads its instance id here (wgsl.c's iid), pulled
      * or not: gpu_data outlives the draw, so an unset word is the last
@@ -11232,13 +11283,13 @@ static bool targets_have_base(const uint32_t *regs) {
 /* Whether a program that writes the viewport index could pick a viewport
  * that differs from viewport 0. If not, its draws need no vertex run here
  * and their instances still merge (Super Smash Bros. Ultimate has such a
- * program). Compared is what the renderer reads: the transform (its x and
- * y only while SET_VIEWPORT_SCALE_OFFSET is on), the clip rectangle, the
+ * program). Compared is what the renderer reads: the transform (only while
+ * SET_VIEWPORT_SCALE_OFFSET is on), the swizzle, the clip rectangle, the
  * scissor.
  * Assumed: a program picks no viewport the guest left unset, which would
- * draw nothing: one with a zero x or y scale, or with the transform off
- * (x and y then map onto the clip rectangle) an empty clip rectangle. An
- * index that names one all the same draws with viewport 0. */
+ * draw nothing: one with a zero x or y scale, or with the transform off an
+ * empty clip rectangle. An index that names one all the same draws with
+ * viewport 0. */
 static bool viewports_differ(const uint32_t *regs) {
   const bool transform = (regs[REG_VIEWPORT_SCALE_OFFSET] & 1u) != 0;
   const uint32_t *vp0 = regs + REG_VIEWPORT, *clip0 = regs + REG_VIEWPORT_CLIP, *scissor0 = regs + REG_SCISSOR;
@@ -11246,11 +11297,10 @@ static bool viewports_differ(const uint32_t *regs) {
     const uint32_t *vp = vp0 + v * VIEWPORT_WORDS, *clip = clip0 + v * VIEWPORT_CLIP_WORDS, *scissor = scissor0 + v * SCISSOR_STRIDE;
     if (transform ? f32(vp[VIEWPORT_SCALE_X]) == 0.0f || f32(vp[VIEWPORT_SCALE_Y]) == 0.0f : !(clip[0] >> 16) || !(clip[1] >> 16)) continue;
     if (transform && (vp[VIEWPORT_SCALE_X] != vp0[VIEWPORT_SCALE_X] || vp[VIEWPORT_SCALE_Y] != vp0[VIEWPORT_SCALE_Y] ||
-                      vp[VIEWPORT_OFFSET_X] != vp0[VIEWPORT_OFFSET_X] || vp[VIEWPORT_OFFSET_Y] != vp0[VIEWPORT_OFFSET_Y]))
+                      vp[VIEWPORT_OFFSET_X] != vp0[VIEWPORT_OFFSET_X] || vp[VIEWPORT_OFFSET_Y] != vp0[VIEWPORT_OFFSET_Y] ||
+                      vp[VIEWPORT_SCALE_Z] != vp0[VIEWPORT_SCALE_Z] || vp[VIEWPORT_OFFSET_Z] != vp0[VIEWPORT_OFFSET_Z]))
       return true;
-    if (vp[VIEWPORT_SCALE_Z] != vp0[VIEWPORT_SCALE_Z] || vp[VIEWPORT_OFFSET_Z] != vp0[VIEWPORT_OFFSET_Z] ||
-        vp[VIEWPORT_SWIZZLE] != vp0[VIEWPORT_SWIZZLE] || clip[0] != clip0[0] || clip[1] != clip0[1])
-      return true;
+    if (vp[VIEWPORT_SWIZZLE] != vp0[VIEWPORT_SWIZZLE] || clip[0] != clip0[0] || clip[1] != clip0[1]) return true;
     if ((scissor[0] ^ scissor0[0]) & 1u) return true;
     if ((scissor[0] & 1u) && (scissor[1] != scissor0[1] || scissor[2] != scissor0[2])) return true;
   }
