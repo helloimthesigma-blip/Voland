@@ -1900,9 +1900,9 @@ static void (*g_write_check)(const Gpu_Rec_Texture_Write *w, const uint8_t *rows
 typedef struct Seen_Draw {
   uint32_t count;
   Gpu_Rec_Draw last;
-  uint32_t raw[12]; /* the first vertex: ids, then two input vectors */
+  uint32_t raw[12]; /* the last draw's first vertex: ids, then two input vectors (0: it brings none) */
   uint32_t indices[SEEN_INDICES];
-  uint32_t index_count;
+  uint32_t index_count; /* of the indices in its record: none when they are pooled */
   uint32_t last_index; /* the record's last index (0: none) */
   uint32_t unpulled; /* draws of a vertex stage with fetched inputs (no GPU_DRAW_VERTEX_PULL) */
   bool vertex_shader;
@@ -2180,16 +2180,22 @@ static void stream_drain(Seen_Draw *seen) {
       }
       /* Bindings: the data binding's bytes follow it; vertices come last. */
       const uint32_t vertex_bytes = seen->last.vs_shader_id ? 16u * (1u + seen->last.vertex_input_count) : 0u;
-      const uint32_t index_bytes = (seen->last.flags & GPU_DRAW_POOLED_INDICES) ? 0u : seen->last.index_count * 4u;
+      /* A pulled draw brings no vertices and a pooled one no indices: what
+       * lies behind the record is not this draw's, and may be past the ring. */
+      const uint32_t indices = (seen->last.flags & GPU_DRAW_POOLED_INDICES) ? 0u : seen->last.index_count;
+      const uint32_t index_bytes = indices * 4u;
       /* Records are padded to 8 bytes after the indices. */
       const uint32_t tail = seen->last.vertex_count * vertex_bytes + index_bytes + (8u - index_bytes % 8u) % 8u;
+      memset(seen->raw, 0, sizeof(seen->raw));
+      memset(seen->indices, 0, sizeof(seen->indices));
+      seen->index_count = seen->last_index = 0;
       if (vertex_bytes && tail <= rec.payload_bytes) {
         const uint8_t *vertices = rec.payload + rec.payload_bytes - tail;
-        memcpy(seen->raw, vertices, vertex_bytes < sizeof(seen->raw) ? vertex_bytes : sizeof(seen->raw));
-        seen->index_count = seen->last.index_count < SEEN_INDICES ? seen->last.index_count : SEEN_INDICES;
-        memcpy(seen->indices, vertices + seen->last.vertex_count * vertex_bytes, seen->index_count * 4u);
-        if (index_bytes)
-          memcpy(&seen->last_index, vertices + seen->last.vertex_count * vertex_bytes + index_bytes - 4u, 4u);
+        const uint8_t *ids = vertices + seen->last.vertex_count * vertex_bytes;
+        if (seen->last.vertex_count) memcpy(seen->raw, vertices, vertex_bytes < sizeof(seen->raw) ? vertex_bytes : sizeof(seen->raw));
+        seen->index_count = indices < SEEN_INDICES ? indices : SEEN_INDICES;
+        memcpy(seen->indices, ids, seen->index_count * 4u);
+        if (indices) memcpy(&seen->last_index, ids + index_bytes - 4u, 4u);
       }
     }
     gpu_stream_consume(g_stream_header, &rec);
@@ -2200,6 +2206,15 @@ static void stream_wait(void *user, volatile int32_t *word, int32_t expected) {
   (void)word;
   (void)expected;
   stream_drain((Seen_Draw *)user);
+}
+
+/* Bytes no draw sends, in the whole ring: read from behind a record, they show. */
+#define RING_POISON 0xa5
+static void ring_poison(void) { memset(g_stream_ring, RING_POISON, sizeof(g_stream_ring)); }
+static bool no_vertex_seen(const Seen_Draw *seen) {
+  uint32_t any = 0;
+  for (uint32_t i = 0; i < sizeof(seen->raw) / sizeof(seen->raw[0]); i++) any |= seen->raw[i];
+  return any == 0;
 }
 
 /* The 32-bit word at byte `offset` of the last draw's pooled pixel-stage
@@ -4570,12 +4585,14 @@ static void test_gpu_vertex_stage(Raster3d *r) {
    * vertex pool off; it is tested below). */
   r->no_vertex_pull = false;
   r->no_vertex_pool = true;
+  ring_poison();
   gpu = gpu_draw_once(r, FRONT_CW_REG);
   CHECK(gpu.count == 1 && (gpu.last.flags & GPU_DRAW_VERTEX_PULL) && gpu.last.vertex_count == 0u &&
             gpu.last.index_count == 3u && gpu.last.vertex_input_count == 2u,
         "pulled: flags %u, %u vertices, %u indices, %u inputs", gpu.last.flags, gpu.last.vertex_count,
         gpu.last.index_count, gpu.last.vertex_input_count);
   CHECK(gpu.indices[0] == 0u && gpu.indices[1] == 1u && gpu.indices[2] == 2u, "pulled indices are the vertex ids");
+  CHECK(no_vertex_seen(&gpu), "a pulled draw's record holds no vertex (%x ...)", gpu.raw[0]);
   uint32_t vsi[WGSL_VSI_WORDS];
   memcpy(vsi, g_seen_data + 4u * WGSL_DRAW_VS_INPUTS, sizeof(vsi));
   const uint32_t attrib = g_regs[REG_VERTEX_ATTRIB_TEST];
@@ -4686,6 +4703,7 @@ static void test_gpu_vertex_stage(Raster3d *r) {
    * from the pool instead of carrying them. */
   g_index_size = 2u;
   raster3d_begin_submission(r);
+  ring_poison();
   pooled = gpu_draw_topology(r, FRONT_CW_REG, 4, 6);
   CHECK(pooled.count == 1 && (pooled.last.flags & GPU_DRAW_POOLED_INDICES) && (pooled.last.flags & GPU_DRAW_INDEX16) &&
             pooled.last.index_count == 6u && pooled.last.index_buffer != 0u &&
@@ -4693,6 +4711,8 @@ static void test_gpu_vertex_stage(Raster3d *r) {
             pooled.last.index_offset % 2u == 0u && pooled.last.base_vertex == 0,
         "pooled indices: flags 0x%x, %u indices, buffer %x (resident %x), offset %u", pooled.last.flags,
         pooled.last.index_count, pooled.last.index_buffer, pooled.resident_binding, pooled.last.index_offset);
+  CHECK(no_vertex_seen(&pooled) && pooled.index_count == 0u && pooled.indices[0] == 0u && pooled.last_index == 0u,
+        "a pooled draw's record holds neither vertex nor index (%x ..., %u indices)", pooled.raw[0], pooled.index_count);
   /* Past the first batch the indices are taken by their range alone (no
    * id through the assembler); without the pool they are read back into
    * the record. */
