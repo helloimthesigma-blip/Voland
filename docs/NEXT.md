@@ -996,8 +996,9 @@ outputs, the size of a save and starting a program again are done.
 
 A draw with a geometry stage is drawn without it, except for one kind: a
 stage that hands each triangle on and only chooses its layer (DESIGN.md
-section 13). Octopath Traveler has that one. Its program is recognised, but
-the game has not been run with the change yet.
+section 13). Octopath Traveler has that one, and has been played with it. It
+also has others: at least three that draw a point light's shadow into the six
+sides of a cube. Those are left out.
 
 **Any other geometry stage** makes or drops vertices. It would run on the
 CPU after the vertex program, as stream output does, or as a compute pass
